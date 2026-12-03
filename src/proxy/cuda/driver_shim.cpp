@@ -640,13 +640,13 @@ RF_EXPORT CUresult CUDAAPI cuCtxSynchronize(){
     {
       auto gate=s.gate.shared();
       auto c=bound(s);
-      if(c&&c->native){
+      if(c){
         std::lock_guard operation(c->operation_mutex);
-        if(c->native->active())return c->native->invoke([](NativeDriver& d){return d.sync();});
+        if(live(c))return sync_context(*c,deadline());
       }
     }
     // Release shared ownership before requesting exclusive ownership.
-    // Remote transport failure can invalidate shared virtual addresses.
+    // Prune stale bindings under exclusive ownership before retrying lookup.
     return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;return sync_context(*bound(s),deadline());});
   }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
   catch(...){return CUDA_ERROR_UNKNOWN;}

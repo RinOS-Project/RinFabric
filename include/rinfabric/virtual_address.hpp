@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <map>
 #include <optional>
+#include <mutex>
 namespace rinfabric {
 // Logical CUDA pointer tokens, not native or CPU-dereferenceable addresses.
 struct RemoteRange {
@@ -18,8 +19,8 @@ public:
   explicit VirtualAddressSpace(std::size_t max_live=1048576):max_live_(max_live){}
   // Configure once, before issuing any token. Caller owns the reservation.
   bool configure_reserved_range(std::uint64_t base,std::uint64_t bytes) noexcept;
-  std::uint64_t range_begin() const noexcept{return base_;}
-  std::uint64_t range_end() const noexcept{return limit_;}
+  std::uint64_t range_begin() const noexcept{std::lock_guard lock(mutex_);return base_;}
+  std::uint64_t range_end() const noexcept{std::lock_guard lock(mutex_);return limit_;}
   VirtualAddressSpace(const VirtualAddressSpace&)=delete;
   VirtualAddressSpace& operator=(const VirtualAddressSpace&)=delete;
   // Session identities must be unique for the lifetime of the proxy.
@@ -29,8 +30,9 @@ public:
   bool erase(std::uint64_t session,std::uint64_t base);
   void invalidate(std::uint64_t session) noexcept;
   AddressClass classify(std::uint64_t address) const noexcept;
-  std::size_t live() const noexcept{return ranges_.size();}
+  std::size_t live() const noexcept{std::lock_guard lock(mutex_);return ranges_.size();}
 private:
+  mutable std::mutex mutex_;
   std::uint64_t base_=begin,limit_=end,next_=begin;
   bool configured_=false,issued_=false;
   std::size_t max_live_;
