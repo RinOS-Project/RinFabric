@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <cuda.h>
 #include <cstring>
+#include <cstdlib>
 #include <chrono>
 #include <thread>
 template<class Query> bool poll(Query query){
@@ -25,6 +26,16 @@ int main(){
  unsigned char pageable[4]{};
  if(cuMemcpyHtoDAsync(a,pageable,4,stream)!=CUDA_ERROR_INVALID_VALUE)return 4;
  if(cuMemcpyHtoDAsync(a,input,4096,stream)!=CUDA_SUCCESS||cuMemcpyDtoDAsync(b,a,4096,stream)!=CUDA_SUCCESS||cuMemcpyDtoHAsync(output,b,4096,stream)!=CUDA_SUCCESS)return 5;
+ // Opt-in worker mode: no explicit fence/query is issued. Only eventual
+ // release of the transfer's device/host leases proves idle retirement.
+#if defined(__linux__)
+ if(const char* enabled=std::getenv("RINFABRIC_IDLE_PROGRESS");enabled&&std::strcmp(enabled,"1")==0){
+   if(!poll([&]{return cuMemFree(a);}))return 15;
+   if(std::memcmp(input,output,4096)!=0||cuMemFree(b)!=CUDA_SUCCESS||cuStreamDestroy(stream)!=CUDA_SUCCESS||
+      cuMemFreeHost(input)!=CUDA_SUCCESS||cuMemFreeHost(output)!=CUDA_SUCCESS||cuCtxDestroy(c)!=CUDA_SUCCESS)return 16;
+   return 0;
+ }
+#endif
  if(cuMemFreeHost(input)!=CUDA_ERROR_NOT_READY||cuMemFree(a)!=CUDA_ERROR_NOT_READY||cuStreamDestroy(stream)!=CUDA_ERROR_NOT_READY||cuCtxDestroy(c)!=CUDA_ERROR_NOT_READY)return 6;
  if(!poll([&]{return cuStreamQuery(stream);})||std::memcmp(input,output,4096)!=0)return 7;
  if(cuMemcpyHtoDAsync(a,input,4096,nullptr)!=CUDA_SUCCESS||cuCtxSynchronize()!=CUDA_SUCCESS)return 8;

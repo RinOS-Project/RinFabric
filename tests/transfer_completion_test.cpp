@@ -165,6 +165,27 @@ int main(){
       third[0].remote!=130||third[1].remote!=3)return 92;
    if(ledger.confirm_context()!=65||!leases.empty())return 93;
  }
+ // Native background polling cannot observe a foreign PTDS, an uncertain
+ // submission, or a deferred remote download. Owner-thread polling can.
+ {
+   DeviceLeases leases;TransferCompletion ledger;
+   auto add=[&](CompletionStream stream,std::uint64_t base){
+     TransferCompletion::Resources res;res.source=leases.acquire(base,1,resolve);
+     return ledger.reserve(stream,std::move(res));
+   };
+   const auto own=CompletionStream::thread(10),foreign=CompletionStream::thread(20);
+   const auto explicit_stream=CompletionStream::object(99),legacy=CompletionStream::legacy();
+   auto a=add(own,4096),b=add(foreign,8192),c=add(explicit_stream,12288),d=add(legacy,16384),u=add(explicit_stream,20480);
+   if(!a||!b||!c||!d||!u||!ledger.submitted(*a)||!ledger.submitted(*b)||!ledger.submitted(*c)||!ledger.submitted(*d)||!ledger.uncertain(*u))return 94;
+   auto first=ledger.pollable_native_streams(1),second=ledger.pollable_native_streams(1);
+   if(first[0]!=explicit_stream||second[0]!=legacy)return 95;
+   if(ledger.confirm_polled_stream(explicit_stream)!=1||ledger.confirm_polled_stream(legacy)!=1||
+      !leases.busy(4096)||!leases.busy(8192)||!leases.busy(20480))return 96;
+   if(ledger.pollable_native_streams(8)[0].valid())return 97;
+   auto local=ledger.pollable_native_streams(8,10);
+   if(local[0]!=own||local[1].valid()||ledger.confirm_polled_stream(own)!=1||leases.busy(4096)||!leases.busy(8192))return 98;
+   if(ledger.confirm_context()!=2||!leases.empty())return 99;
+ }
  // The dedicated CTest environment supplies a small deterministic budget.
  if(DeferredDownload::used_bytes()!=0)return 73;
  const auto budget=DeferredDownload::configured_limit();

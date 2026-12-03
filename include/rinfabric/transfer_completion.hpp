@@ -99,7 +99,7 @@ private:
    std::size_t receipt_count=0,receipt_cursor=0;
  };
  std::array<Slot,capacity> slots_{};
- std::size_t poll_cursor_=0;
+ std::size_t poll_cursor_=0,native_poll_cursor_=0;
  struct Dependency {CompletionStream stream{};TicketSet tickets{};};
  std::array<Dependency,capacity> dependencies_{};
  void prune_dependencies()noexcept{
@@ -391,6 +391,22 @@ public:
      bool duplicate=false;
      for(std::size_t i=0;i<n;++i)if(result[i]==slot.stream){duplicate=true;break;}
      if(!duplicate)result[n++]=slot.stream;
+   }
+   return result;
+ }
+ // Native per-thread default streams can be queried only by their
+ // original submitting thread. Zero means no PTDS is eligible (idle worker).
+ std::array<CompletionStream,capacity> pollable_native_streams(std::size_t budget,std::uint64_t owner_thread=0)noexcept{
+   std::array<CompletionStream,capacity> result{};
+   std::size_t n=0;
+   for(std::size_t visited=0;visited<capacity&&n<budget;++visited){
+     const auto& slot=slots_[native_poll_cursor_++%capacity];
+     if(!slot.ticket.value||slot.phase!=Phase::submitted||slot.writeback||slot.receipts)continue;
+     const auto stream=slot.stream;
+     if(stream.kind==CompletionStream::Kind::per_thread&&stream.id!=owner_thread)continue;
+     bool duplicate=false;
+     for(std::size_t i=0;i<n;++i)if(result[i]==stream){duplicate=true;break;}
+     if(!duplicate)result[n++]=stream;
    }
    return result;
  }

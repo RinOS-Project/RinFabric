@@ -389,13 +389,13 @@ RF_EXPORT CUresult CUDAAPI cuDeviceGetAttribute(int* value,CUdevice_attribute at
     *value=static_cast<int>(v);return CUDA_SUCCESS;});
 }
 namespace {
-void poll_idle_remote(State& s,std::uintptr_t& cursor);
+void poll_idle_contexts(State& s,std::uintptr_t& cursor);
 void start_idle_progress(State& s){
 #if defined(__linux__)
   // Opt-in until latency, disconnect and process lifecycle are validated.
   const auto* enabled=env("RINFABRIC_IDLE_PROGRESS");
   if(enabled&&std::strcmp(enabled,"1")==0){
-    s.idle_progress.start(20ms,[&s,cursor=std::uintptr_t{0}]()mutable{poll_idle_remote(s,cursor);});
+    s.idle_progress.start(20ms,[&s,cursor=std::uintptr_t{0}]()mutable{poll_idle_contexts(s,cursor);});
   }
 #else
   // No DLL worker join under the Windows loader lock.
@@ -415,6 +415,7 @@ CUresult open_context(State& s,CUdevice dev,std::uintptr_t& id,bool primary=fals
     if(rc!=CUDA_SUCCESS)return rc;
     if(std::memcmp(uuid.bytes,route->info.uuid.data(),16)!=0)return CUDA_ERROR_INVALID_DEVICE;
     auto next=s.next_object++;candidate->id=next;candidate->device=dev;candidate->primary=primary;
+    if(s.native_driver->stream_query)start_idle_progress(s);
     s.contexts.emplace(next,std::move(candidate));id=next;return CUDA_SUCCESS;
   }
   auto slot=get_device(s,dev);if(!slot)return CUDA_ERROR_INVALID_DEVICE;
@@ -943,18 +944,51 @@ CUresult reap_remote_client_transfers(State& s,Context& c,TcpDeadline d,bool pre
   }
   return CUDA_SUCCESS;
 }
-// This callback owns a shared process gate and try-acquired context lock.
-// No thread-local CUDA context, native driver invocation or DtoH writeback.
-void poll_idle_remote(State& s,std::uintptr_t& cursor){
+// The context operation lock serializes queries with submissions and object
+// lifetime. NativeContext::invoke verifies restoration of the caller's stack
+// before any successful result is accepted. Never query another thread's PTDS.
+CUresult reap_native_client_transfers(State& s,Context& c,std::size_t budget,std::uint64_t owner_thread=0){
+  if(!c.native||!c.native->active()||!s.native_driver||!s.native_driver->stream_query)return CUDA_SUCCESS;
+  for(auto stream:c.transfers.pollable_native_streams(budget,owner_thread)){
+    if(!stream.valid())break;
+    CUstream native=nullptr;
+    switch(stream.kind){
+      case CompletionStream::Kind::legacy:native=CU_STREAM_LEGACY;break;
+      case CompletionStream::Kind::explicit_object:{
+        auto i=c.objects.find(static_cast<std::uintptr_t>(stream.id));
+        if(i==c.objects.end()||i->second.kind!=SyncKind::stream||!i->second.remote)continue;
+        native=reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(i->second.remote));
+        break;
+      }
+      case CompletionStream::Kind::per_thread:
+        if(!owner_thread||stream.id!=owner_thread||owner_thread!=client_thread)continue;
+        native=CU_STREAM_PER_THREAD;break;
+      default:continue;
+    }
+    auto rc=c.native->invoke([&](NativeDriver& d){return d.stream_query(native);});
+    if(rc==CUDA_ERROR_NOT_READY)continue;
+    std::lock_guard lock(s.host_lease_mutex);
+    if(rc!=CUDA_SUCCESS){c.transfers.mark_uncertain();return rc;}
+    c.transfers.confirm_polled_stream(stream);
+  }
+  return CUDA_SUCCESS;
+}
+// Shared process gate and try-acquired context lock; no public context stack
+// mutation, foreign PTDS query, remote stream fallback or deferred writeback.
+void poll_idle_contexts(State& s,std::uintptr_t& cursor){
   try_idle_context(s.gate,s.contexts,cursor,[&](Context& c){
     constexpr auto batch=feature_transfer_receipts|feature_transfer_query_batch;
-    if(c.native||!live(&c)||c.writeback_order_uncertain||(c.features&batch)!=batch||c.transfers.empty())return;
+    if(!live(&c)||c.transfers.empty())return;
+    if(!c.native&&(c.writeback_order_uncertain||(c.features&batch)!=batch))return;
     try{
-      // Exactly one bounded batch RPC at most per tick. A transport deadline
-      // failure follows the existing fail-closed connection/lease policy.
-      (void)reap_remote_client_transfers(s,c,std::chrono::steady_clock::now()+1s,false);
+      if(c.native){
+        // One native query per tick; owner_thread=0 excludes all PTDS.
+        (void)reap_native_client_transfers(s,c,1);
+      }else{
+        (void)reap_remote_client_transfers(s,c,std::chrono::steady_clock::now()+1s,false);
+      }
     }catch(...){
-      c.writeback_order_uncertain=true;
+      if(!c.native)c.writeback_order_uncertain=true;
       std::lock_guard lock(s.host_lease_mutex);c.transfers.mark_uncertain();
     }
   });
@@ -992,6 +1026,11 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
   if(!c->native&&(!free_tickets||((c->features&batch_features)==batch_features&&
       TransferCompletion::capacity-free_tickets>=proactive_threshold))){
     rc=reap_remote_client_transfers(s,*c,transfer_deadline);if(rc!=CUDA_SUCCESS)return rc;
+  }
+  if(c->native&&TransferCompletion::capacity-free_tickets>=proactive_threshold){
+    // At most eight native queries at a submission boundary. The calling
+    // thread's stable identity permits its own PTDS, never a foreign one.
+    rc=reap_native_client_transfers(s,*c,8,client_thread);if(rc!=CUDA_SUCCESS)return rc;
   }
   std::optional<TransferCompletion::CommandPlan> command;
   if(!c->native){command=c->transfers.prepare_command(identity);if(!command)return CUDA_ERROR_OUT_OF_MEMORY;}
