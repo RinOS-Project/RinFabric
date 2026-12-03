@@ -2,6 +2,7 @@
 #include <rinfabric/tls.hpp>
 #include <rinfabric/session.hpp>
 #include <future>
+#include <thread>
 #include <utility>
 using namespace rinfabric;
 using namespace std::chrono_literals;
@@ -36,5 +37,32 @@ int main(int argc,char** argv){
   if(!attempt(client,wrong,false)) return 3;
   wrong=server; wrong.ca_file=argv[6];
   if(!attempt(client,wrong,false)) return 4;
+  // Wait for maintenance rather than relying on a fixed client sleep.
+  auto pair=make_loopback_pair();
+  if(!pair.client||!pair.server)return 5;
+  auto deadline=std::chrono::steady_clock::now()+5s;
+  std::promise<void> maintained;
+  auto ready=maintained.get_future();
+  auto worker=std::async(std::launch::async,[&]{
+    IoStatus status;
+    auto stream=TlsStream::authenticate(std::move(pair.server),server,deadline,status);
+    if(!stream)return false;
+    const auto owner=std::this_thread::get_id();
+    unsigned calls=0;
+    stream->set_read_maintenance([&]{
+      if(std::this_thread::get_id()!=owner)return false;
+      if(++calls==1)maintained.set_value();
+      return true;
+    });
+    Frame frame{};
+    return read_frame(*stream,frame)==IoStatus::ok && calls>0 &&
+           frame.header.request_id==99 && frame.payload==std::vector<std::uint8_t>{7};
+  });
+  IoStatus status;
+  auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,status);
+  bool ok=stream && ready.wait_until(deadline)==std::future_status::ready;
+  if(ok)ok=write_frame(*stream,Frame{{1,99,3},{7}})==IoStatus::ok;
+  stream.reset();
+  if(!worker.get()||!ok)return 6;
   return 0;
 }
