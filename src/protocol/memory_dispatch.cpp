@@ -22,7 +22,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
   if(op==MemoryOp::module_image_load && !(caps_.features&feature_binary_module))return {};
   switch(op){
     case MemoryOp::module_image_load:if(b.size()<=4||b.size()-4>max_module_bytes)return {};break;
-    case MemoryOp::open:if(b.size()!=4)return {};break;
+    case MemoryOp::open:if(b.size()!=((caps_.features&feature_uuid_open)?20u:4u))return {};break;
     case MemoryOp::allocate:case MemoryOp::free:if(b.size()!=8)return {};break;
     case MemoryOp::upload:if(b.size()<16)return {};break;
     case MemoryOp::download:if(b.size()!=24||get(b,16)>caps_.frame_limit-4)return {};break;
@@ -40,10 +40,22 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
   last_id_=id;
   if(op==MemoryOp::open){
     if(session_)return reply(id,MemoryStatus::invalid);
+    std::optional<DeviceUuid> expected;
+    if(caps_.features&feature_uuid_open){
+      DeviceUuid uuid{};std::copy_n(b.begin()+4,16,uuid.begin());
+      if(!valid_uuid(uuid))return reply(id,MemoryStatus::invalid);
+      expected=uuid;
+    }
     MemoryStatus status=MemoryStatus::unavailable;
     auto backend=factory_?factory_(static_cast<std::uint32_t>(get(b,0,4)),status):nullptr;
     if(!backend)return reply(id,status==MemoryStatus::ok?MemoryStatus::driver_error:status);
     if(status!=MemoryStatus::ok)return reply(id,status);
+    if(expected){
+      DeviceUuid actual{};auto checked=backend->context_uuid(actual);
+      if(checked!=MemoryStatus::ok)return reply(id,checked);
+      if(actual!=*expected)return reply(id,MemoryStatus::invalid);
+    }
+    expected_uuid_=expected;
     session_=std::make_unique<MemorySession>(std::move(backend),bytes_,objects_);
     return reply(id,MemoryStatus::ok);
   }
@@ -51,6 +63,10 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
   switch(op){
     case MemoryOp::context_reset:{
       auto status=session_->reset_context();
+      if(status==MemoryStatus::ok&&expected_uuid_){
+        DeviceUuid actual{};status=session_->context_uuid(actual);
+        if(status==MemoryStatus::ok&&actual!=*expected_uuid_)status=MemoryStatus::invalid;
+      }
       if(status!=MemoryStatus::ok){session_.reset();closed_=true;return {};} // uncertain state: disconnect
       return reply(id,status);
     }

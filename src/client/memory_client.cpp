@@ -34,7 +34,13 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
 }
 MemoryReply RemoteMemory::reset_context(TcpDeadline d){return call(MemoryOp::context_reset,{},0,d);}
 MemoryReply RemoteMemory::memory_info(TcpDeadline d){return call(MemoryOp::memory_info,{},16,d);}
-MemoryReply RemoteMemory::open(std::uint32_t ordinal,TcpDeadline d){std::vector<std::uint8_t>b;put(b,ordinal,4);return call(MemoryOp::open,std::move(b),0,d);}
+MemoryReply RemoteMemory::open(std::uint32_t ordinal,TcpDeadline d){if(caps_.features&feature_uuid_open)return {IoStatus::ok,MemoryStatus::invalid};std::vector<std::uint8_t>b;put(b,ordinal,4);return call(MemoryOp::open,std::move(b),0,d);}
+MemoryReply RemoteMemory::open(std::uint32_t ordinal,const DeviceUuid& uuid,TcpDeadline d){
+  if(!(caps_.features&feature_uuid_open))return {IoStatus::ok,MemoryStatus::unavailable};
+  if(!valid_uuid(uuid))return {IoStatus::ok,MemoryStatus::invalid};
+  std::vector<std::uint8_t> b;put(b,ordinal,4);b.insert(b.end(),uuid.begin(),uuid.end());
+  return call(MemoryOp::open,std::move(b),0,d);
+}
 MemoryReply RemoteMemory::allocate(std::uint64_t n,TcpDeadline d){return call(MemoryOp::allocate,words({n}),8,d);}
 MemoryReply RemoteMemory::free(std::uint64_t h,TcpDeadline d){return call(MemoryOp::free,words({h}),0,d);}
 MemoryReply RemoteMemory::upload(std::uint64_t h,std::uint64_t offset,std::span<const std::uint8_t> data,TcpDeadline d){

@@ -13,6 +13,9 @@ using Create=int(RF_CUDA_CALL*)(Context*,unsigned,int);
 using Destroy=int(RF_CUDA_CALL*)(Context);
 using Push=int(RF_CUDA_CALL*)(Context);
 using Pop=int(RF_CUDA_CALL*)(Context*);
+struct NativeUuid {char bytes[16];};
+using Uuid=int(RF_CUDA_CALL*)(NativeUuid*,int);
+using CurrentDevice=int(RF_CUDA_CALL*)(int*);
 using MemInfo=int(RF_CUDA_CALL*)(std::size_t*,std::size_t*);
 using Alloc=int(RF_CUDA_CALL*)(DeviceAddress*,std::size_t);
 using Free=int(RF_CUDA_CALL*)(DeviceAddress);
@@ -35,6 +38,8 @@ public:
   Create create_context=nullptr;
   int device=0;
   Destroy destroy=nullptr; Push push=nullptr; Pop pop=nullptr;
+  Uuid uuid=nullptr;
+  CurrentDevice current_device=nullptr;
   MemInfo mem_info=nullptr;
   Alloc alloc=nullptr; Free release=nullptr; HtoD htd=nullptr; DtoH dth=nullptr; DtoD dtd=nullptr;
   ObjectCreate stream_create=nullptr,event_create=nullptr;
@@ -136,6 +141,15 @@ public:
       return kernel_launch(function,shape.grid[0],shape.grid[1],shape.grid[2],shape.block[0],shape.block[1],shape.block[2],shape.shared_bytes,reinterpret_cast<void*>(stream),pointers.data(),nullptr);
     });
   }
+  MemoryStatus context_uuid(DeviceUuid& out) override{
+    if(!uuid||!current_device)return MemoryStatus::unavailable;
+    NativeUuid native{};int actual=0;
+    auto status=invoke([&]{auto rc=current_device(&actual);return rc?rc:uuid(&native,actual);});
+    if(status!=MemoryStatus::ok)return status;
+    DeviceUuid result{};for(std::size_t i=0;i<result.size();++i)result[i]=static_cast<std::uint8_t>(native.bytes[i]);
+    if(!valid_uuid(result))return MemoryStatus::driver_error;
+    out=result;return MemoryStatus::ok;
+  }
   MemoryStatus reset_context() override{
     if(poisoned||!ctx||!create_context||std::this_thread::get_id()!=owner)return MemoryStatus::driver_error;
     // Synchronize before destroying the private server context. Do not create
@@ -171,6 +185,9 @@ std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStat
   auto create=b->lib.symbol<Create>("cuCtxCreate_v2");b->create_context=create;
   b->destroy=b->lib.symbol<Destroy>("cuCtxDestroy_v2");
   b->push=b->lib.symbol<Push>("cuCtxPushCurrent_v2");b->pop=b->lib.symbol<Pop>("cuCtxPopCurrent_v2");
+  b->uuid=b->lib.symbol<Uuid>("cuDeviceGetUuid_v2");
+  if(!b->uuid)b->uuid=b->lib.symbol<Uuid>("cuDeviceGetUuid");
+  b->current_device=b->lib.symbol<CurrentDevice>("cuCtxGetDevice");
   b->mem_info=b->lib.symbol<MemInfo>("cuMemGetInfo_v2");
   b->alloc=b->lib.symbol<Alloc>("cuMemAlloc_v2");b->release=b->lib.symbol<Free>("cuMemFree_v2");
   b->htd=b->lib.symbol<HtoD>("cuMemcpyHtoD_v2");b->dth=b->lib.symbol<DtoH>("cuMemcpyDtoH_v2");b->dtd=b->lib.symbol<DtoD>("cuMemcpyDtoD_v2");

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <rinfabric/session.hpp>
+#include <rinfabric/device.hpp>
 #include <rinfabric/module_image.hpp>
 #include <memory>
 #include <thread>
@@ -20,6 +21,7 @@ inline constexpr std::size_t max_kernel_args=64, max_ptx_bytes=512*1024;
 class MemoryBackend {
 public:
   virtual ~MemoryBackend()=default;
+  virtual MemoryStatus context_uuid(DeviceUuid&) {return MemoryStatus::unavailable;}
   virtual MemoryStatus reset_context() {return MemoryStatus::unavailable;}
   virtual MemoryStatus memory_info(MemoryInfo&) {return MemoryStatus::unavailable;}
   virtual MemoryStatus allocate(std::size_t,DeviceAddress&)=0;
@@ -50,6 +52,7 @@ public:
   MemorySession(const MemorySession&)=delete;
   MemorySession& operator=(const MemorySession&)=delete;
   MemoryStatus reset_context();
+  MemoryStatus context_uuid(DeviceUuid& out){return backend_?backend_->context_uuid(out):MemoryStatus::unavailable;}
   MemoryStatus memory_info(MemoryInfo&);
   AllocationResult allocate(std::uint64_t bytes);
   MemoryStatus free(std::uint64_t handle);

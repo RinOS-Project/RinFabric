@@ -36,7 +36,7 @@ IoStatus serve(std::unique_ptr<TcpStream> tcp,const Config& cfg){
  IoStatus status;
  auto tls=TlsStream::authenticate(std::move(tcp),cfg.tls,deadline,status);
  if(!tls)return status;
- const auto features=feature_device_list|feature_device_uuid|feature_memory|feature_memory_info|feature_context_reset|feature_sync|(cfg.kernels?(feature_kernel|feature_binary_module|feature_small_scalar|feature_param_info):0u);
+ const auto features=feature_device_list|feature_device_uuid|feature_uuid_open|feature_memory|feature_memory_info|feature_context_reset|feature_sync|(cfg.kernels?(feature_kernel|feature_binary_module|feature_small_scalar|feature_param_info):0u);
  auto n=negotiate_server(*tls,{1,features,1024*1024},feature_memory,deadline);
  if(n.status!=IoStatus::ok)return n.status;
  if(n.agreed.frame_limit<memory_min_frame)return IoStatus::invalid_frame;

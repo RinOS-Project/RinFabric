@@ -41,7 +41,8 @@
 - [ ] Untyped 64-bit pointer data-flow analysis or authoritative compiler metadata, CUBIN/fatbin metadata, standard pointer-only binary module loading, JIT options, aggregate packed parameters and proxy kernel integration tests; validate parameter metadata on real drivers.
 - [x] Configured multi-endpoint remote device enumeration and device-specific context/primary routing (implementation only).
 - [x] Negotiated GPU UUID discovery, duplicate UUID rejection, reconnect UUID comparison and CUDA UUID exports (implementation only).
-- [ ] Verify UUID API/ABI and MIG semantics on real drivers; bind OPEN to expected UUID, independent endpoint credentials, discovery expiry handling and multi-device integration tests.
+- [x] Bind OPEN and RESET to expected native context UUID (implementation only).
+- [ ] Verify UUID API/ABI and MIG semantics on real drivers; independent endpoint credentials, discovery expiry handling and multi-device integration tests.
 - [ ] CUDA Driver API proxy: collision-free local/remote device routing, full ABI versioning and symbol resolution.
 - [x] PTX module/function lifecycle, typed scalar/buffer argument translation and kernel launch RPC (implementation only, opt-in trusted CLI mode).
 - [x] Experimental standalone CUBIN/fatbin RPC loading with structural extent checks and negotiated 8/16-bit scalar argument support (implementation only).

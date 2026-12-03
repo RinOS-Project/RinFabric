@@ -112,7 +112,7 @@ bool owns(State& s){return live(bound(s));}
 }
 namespace {
 CUresult connect_discover(State& s,RemoteDevice& slot,TcpDeadline d){
-  const auto required=feature_memory|feature_device_list|feature_device_uuid;
+  const auto required=feature_memory|feature_device_list|feature_device_uuid|feature_uuid_open;
   auto tcp=connect_tcp(slot.endpoint.host,slot.endpoint.port,d);
   if(tcp.status!=IoStatus::ok)return CUDA_ERROR_UNKNOWN;
   IoStatus io;auto tls=TlsStream::authenticate(std::move(tcp.stream),slot.tls_config,d,io);
@@ -146,7 +146,7 @@ RF_EXPORT CUresult CUDAAPI cuInit(unsigned int flags){
       endpoints=parse_endpoints(std::string(host)+":"+port+"@"+peer);
     }
     if(!endpoints)return CUDA_ERROR_INVALID_VALUE;
-    s.requested_features=feature_memory|feature_device_list|feature_device_uuid|feature_memory_info|feature_context_reset|feature_sync|
+    s.requested_features=feature_memory|feature_device_list|feature_device_uuid|feature_uuid_open|feature_memory_info|feature_context_reset|feature_sync|
       (env("RINFABRIC_TRUSTED_KERNEL")&&std::strcmp(env("RINFABRIC_TRUSTED_KERNEL"),"1")==0?(feature_kernel|feature_small_scalar|feature_param_info|feature_binary_module):0u);
     std::vector<RemoteDevice> candidates;candidates.reserve(endpoints->size());
     auto d=deadline();
@@ -208,7 +208,7 @@ CUresult open_context(State& s,CUdevice dev,std::uintptr_t& id){
   auto candidate=std::make_unique<Context>();
   auto next=s.next_object++;
   auto remote=std::make_unique<RemoteMemory>(std::move(slot->pending),slot->pending_caps,3);
-  auto reply=remote->open(slot->info->ordinal,d);auto rc=status(reply.io,reply.status);
+  auto reply=remote->open(slot->info->ordinal,slot->info->uuid,d);auto rc=status(reply.io,reply.status);
   if(rc!=CUDA_SUCCESS)return rc;
   candidate->id=next;candidate->device=dev;candidate->features=slot->pending_caps.features;candidate->frame_limit=slot->pending_caps.frame_limit;
   candidate->pointers=std::make_unique<RemotePointers>(std::move(remote),s.addresses,next);
