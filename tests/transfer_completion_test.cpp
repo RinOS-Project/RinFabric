@@ -3,11 +3,14 @@
 #include <rinfabric/native_completion_events.hpp>
 #include <thread>
 #include <barrier>
+#include <memory>
 using namespace rinfabric;
 int main(){
  HostAllocations hosts;
  DeviceLeases devices;
- TransferCompletion tracker;
+ // Context ledgers contain large fixed dependency tables. Allocate them
+ // as production contexts do, instead of accumulating a Windows 1 MiB stack frame.
+ auto tracker_storage=std::make_unique<TransferCompletion>();auto& tracker=*tracker_storage;
  unsigned char buffer[32]{};
  auto entry=hosts.reserve(1,sizeof(buffer));if(!entry)return 1;entry->pointer=buffer;
  auto resolve=[](std::uint64_t p,std::uint64_t)->std::optional<std::uint64_t>{return p;};
@@ -94,7 +97,7 @@ int main(){
  // Unknown segment remains protected until destruction; use a separate
  // tracker for this test so normal cleanup checks remain meaningful.
  {
-   HostAllocations staging_hosts;DeviceLeases staging_devices;TransferCompletion staging_tracker;
+   HostAllocations staging_hosts;DeviceLeases staging_devices;auto staging_storage=std::make_unique<TransferCompletion>();auto& staging_tracker=*staging_storage;
    unsigned char target[24]{};
    auto host=staging_hosts.reserve(2,sizeof(target));if(!host)return 58;host->pointer=target;
    auto resolve=[](std::uint64_t p,std::uint64_t)->std::optional<std::uint64_t>{return p;};
@@ -109,7 +112,7 @@ int main(){
    if(!staging_hosts.release(*host)||!staging_devices.empty())return 66;
  }
  {
-   DeviceLeases leases;HostAllocations hosts;TransferCompletion ledger;
+   DeviceLeases leases;HostAllocations hosts;auto ledger_storage=std::make_unique<TransferCompletion>();auto& ledger=*ledger_storage;
    unsigned char data[16]{};
    auto host=hosts.reserve(3,sizeof(data));if(!host)return 67;host->pointer=data;
    auto resolve=[](std::uint64_t p,std::uint64_t)->std::optional<std::uint64_t>{return p;};
@@ -126,7 +129,7 @@ int main(){
  }
  // Exact remote receipts are aggregated per logical transfer, not per stream.
  {
-   DeviceLeases leases;TransferCompletion ledger;
+   DeviceLeases leases;auto ledger_storage=std::make_unique<TransferCompletion>();auto& ledger=*ledger_storage;
    auto stream=CompletionStream::object(99);
    auto reserve=[&](std::uint64_t base){
      TransferCompletion::Resources res;res.source=leases.acquire(base,1,resolve);
@@ -151,7 +154,7 @@ int main(){
  // A capped receipt snapshot must reach later slots and rotate chunks only
  // for visited transfers, rather than repeatedly polling the first slots.
  {
-   DeviceLeases leases;TransferCompletion ledger;
+   DeviceLeases leases;auto ledger_storage=std::make_unique<TransferCompletion>();auto& ledger=*ledger_storage;
    for(std::uint64_t i=1;i<=65;++i){
      TransferCompletion::Resources res;res.source=leases.acquire(4096,1,resolve);
      auto t=ledger.reserve(CompletionStream::object(99),std::move(res));
@@ -169,7 +172,7 @@ int main(){
  // Native background polling cannot observe a foreign PTDS, an uncertain
  // submission, or a deferred remote download. Owner-thread polling can.
  {
-   DeviceLeases leases;TransferCompletion ledger;
+   DeviceLeases leases;auto ledger_storage=std::make_unique<TransferCompletion>();auto& ledger=*ledger_storage;
    auto add=[&](CompletionStream stream,std::uint64_t base){
      TransferCompletion::Resources res;res.source=leases.acquire(base,1,resolve);
      return ledger.reserve(stream,std::move(res));
@@ -190,7 +193,7 @@ int main(){
  // Private event handles survive public fence retirement, and ambiguous
  // destroy results remain quarantined. A PTDS ticket needs no stream query.
  {
-   DeviceLeases leases;TransferCompletion ledger;NativeCompletionEvents events;
+   DeviceLeases leases;auto ledger_storage=std::make_unique<TransferCompletion>();auto& ledger=*ledger_storage;NativeCompletionEvents events;
    auto add=[&](CompletionStream stream,std::uint64_t base){
      TransferCompletion::Resources res;res.source=leases.acquire(base,1,resolve);
      return ledger.reserve(stream,std::move(res));
