@@ -74,7 +74,7 @@ public:
   MemoryReply parameter_info(std::uint64_t,std::uint64_t,TcpDeadline);
   MemoryReply launch(std::uint64_t,std::uint64_t,LaunchShape,std::span<const KernelArg>,TcpDeadline);
   // One absolute deadline for all chunks; completed counts acknowledged bytes.
-  TransferResult upload_async_all(std::uint64_t,std::uint64_t,std::span<const std::uint8_t>,std::uint64_t,TcpDeadline);
+  TransferResult upload_async_all(std::uint64_t,std::uint64_t,std::span<const std::uint8_t>,std::uint64_t,TcpDeadline,std::span<std::uint64_t> receipts={});
   TransferResult upload_all(std::uint64_t,std::uint64_t,std::span<const std::uint8_t>,TcpDeadline);
   TransferResult download_all(std::uint64_t,std::uint64_t,std::span<std::uint8_t>,TcpDeadline);
 private:

@@ -130,17 +130,28 @@ MemoryReply RemoteMemory::copy_async(std::uint64_t dst,std::uint64_t doff,std::u
   }
   return result;
 }
-TransferResult RemoteMemory::upload_async_all(std::uint64_t h,std::uint64_t offset,std::span<const std::uint8_t> data,std::uint64_t stream,TcpDeadline d){
+TransferResult RemoteMemory::upload_async_all(std::uint64_t h,std::uint64_t offset,std::span<const std::uint8_t> data,std::uint64_t stream,TcpDeadline d,std::span<std::uint64_t> receipts){
   auto chunk=async_upload_chunk_limit(caps_.frame_limit);
   constexpr auto flow=feature_transfer_credits|feature_staging_reserve;
   const bool streaming=(caps_.features&flow)==flow;
   if(!(streaming?async_stream_upload_fits(data.size(),chunk):async_upload_fits(data.size(),chunk))||data.size()>std::numeric_limits<std::uint64_t>::max()-offset)return {IoStatus::ok,MemoryStatus::invalid,0};
+  if(!receipts.empty()&&(!(caps_.features&feature_transfer_receipts)||receipts.size()!=async_chunk_count(data.size(),chunk)))
+    return {IoStatus::ok,MemoryStatus::invalid,0};
+  std::fill(receipts.begin(),receipts.end(),0);
+  std::size_t receipt_index=0;
   TransferResult result{IoStatus::ok,MemoryStatus::ok,0};
   auto submit=[&](std::uint64_t at,std::span<const std::uint8_t> part){
     if(std::chrono::steady_clock::now()>=d){result.status=MemoryStatus::limit;return false;}
     auto reply=upload_async(h,at,part,stream,d);
     result.io=reply.io;result.status=reply.status;
-    return reply.io==IoStatus::ok&&reply.status==MemoryStatus::ok;
+    if(reply.io!=IoStatus::ok||reply.status!=MemoryStatus::ok)return false;
+    if(!receipts.empty()){
+      if(!reply.handle||(receipt_index&&reply.handle<=receipts[receipt_index-1])){
+        result.io=IoStatus::invalid_frame;stream_.reset();return false;
+      }
+      receipts[receipt_index++]=reply.handle;
+    }
+    return true;
   };
   if(streaming){
     auto credit=[&]()->std::size_t{

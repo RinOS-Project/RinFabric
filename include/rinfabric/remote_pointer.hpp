@@ -16,6 +16,7 @@ public:
   MemoryReply memory_info(TcpDeadline);
   MemoryReply reserve_staging(bool download,std::uint64_t count,TcpDeadline);
   MemoryReply transfer_credits(TransferCredits&,TcpDeadline);
+  MemoryReply query_transfer(std::uint64_t receipt,TcpDeadline);
   PointerReply allocate(std::uint64_t,TcpDeadline);
   MemoryReply free(std::uint64_t,TcpDeadline);
   TransferResult upload(std::uint64_t,std::span<const std::uint8_t>,TcpDeadline);
@@ -23,7 +24,7 @@ public:
   MemoryReply copy(std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,TcpDeadline);
   MemoryReply download_async(std::uint64_t src,std::uint64_t bytes,std::uint64_t stream,TcpDeadline);
   MemoryReply collect_download(std::uint64_t ticket,std::uint64_t bytes,TcpDeadline);
-  TransferResult upload_async_all(std::uint64_t dst,std::span<const std::uint8_t>,std::uint64_t stream,TcpDeadline);
+  TransferResult upload_async_all(std::uint64_t dst,std::span<const std::uint8_t>,std::uint64_t stream,TcpDeadline,std::span<std::uint64_t> receipts={});
   MemoryReply upload_async(std::uint64_t dst,std::span<const std::uint8_t>,std::uint64_t stream,TcpDeadline);
   MemoryReply copy_async(std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,std::uint64_t stream,TcpDeadline);
   std::optional<KernelArg> buffer_arg(std::uint64_t) const;

@@ -113,6 +113,54 @@ bool staging_roundtrip(const TlsConfig& client,const TlsConfig& server,bool cont
   if(control)return trace.transient==4&&trace.limited==1&&trace.busy>1&&trace.cancelled==2;
   return trace.transient==3&&trace.limited==0&&trace.busy==0&&trace.cancelled==0;
 }
+bool receipt_chunks_roundtrip(const TlsConfig& client,const TlsConfig& server){
+  auto pair=make_loopback_pair();
+  if(!pair.client||!pair.server)return false;
+  constexpr auto features=feature_memory|feature_sync|feature_sync_query|feature_async_d2d|
+                          feature_async_h2d|feature_legacy_stream|feature_transfer_receipts;
+  auto deadline=std::chrono::steady_clock::now()+8s;
+  StagingTrace trace;
+  auto worker=std::async(std::launch::async,[&]{
+    IoStatus status;
+    auto stream=TlsStream::authenticate(std::move(pair.server),server,deadline,status);
+    if(!stream)return false;
+    auto agreed=negotiate_server(*stream,{1,features,1024},features,deadline);
+    if(agreed.status!=IoStatus::ok)return false;
+    return serve_memory_session(std::move(stream),agreed.agreed,[&](std::uint32_t,MemoryStatus& s){
+      s=MemoryStatus::ok;return std::make_unique<StagingBackend>(trace);
+    },8192,8,8s)==IoStatus::ok;
+  });
+  bool ok=false;
+  {
+    IoStatus status;
+    auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,status);
+    if(stream){
+      auto agreed=negotiate_client(*stream,{1,features,1024},features,deadline);
+      if(agreed.status==IoStatus::ok){
+        RemoteMemory remote(std::move(stream),agreed.agreed);
+        auto is=[](const MemoryReply& r,MemoryStatus s){return r.io==IoStatus::ok&&r.status==s;};
+        if(is(remote.open(0,deadline),MemoryStatus::ok)){
+          auto a=remote.allocate(2500,deadline);
+          std::array<std::uint8_t,2500> data{};
+          std::array<std::uint64_t,3> receipts{};
+          if(is(a,MemoryStatus::ok)){
+            auto bad=remote.upload_async_all(a.handle,0,data,0,deadline,std::span<std::uint64_t>(receipts).first(2));
+            auto result=remote.upload_async_all(a.handle,0,data,0,deadline,receipts);
+            ok=bad.io==IoStatus::ok&&bad.status==MemoryStatus::invalid&&!bad.completed&&
+               result.io==IoStatus::ok&&result.status==MemoryStatus::ok&&result.completed==data.size()&&
+               receipts[0]&&receipts[0]<receipts[1]&&receipts[1]<receipts[2];
+            for(auto id:receipts)ok=ok&&is(remote.query_transfer(id,deadline),MemoryStatus::not_ready);
+            ok=ok&&is(remote.context_sync(deadline),MemoryStatus::ok);
+            for(auto id:receipts)ok=ok&&is(remote.query_transfer(id,deadline),MemoryStatus::ok);
+            ok=ok&&is(remote.free(a.handle,deadline),MemoryStatus::ok);
+          }
+          const auto closed=remote.close(deadline);ok=ok&&is(closed,MemoryStatus::ok);
+        }
+      }
+    }
+  }
+  return worker.get()&&ok;
+}
 }
 int main(int argc,char** argv){
   if(argc!=7) return 1;
@@ -174,5 +222,6 @@ int main(int argc,char** argv){
   if(!worker.get()||!ok)return 6;
   if(!staging_roundtrip(client,server,true))return 7;
   if(!staging_roundtrip(client,server,false))return 8;
+  if(!receipt_chunks_roundtrip(client,server))return 9;
   return 0;
 }

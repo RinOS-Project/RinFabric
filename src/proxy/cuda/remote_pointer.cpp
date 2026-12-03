@@ -63,6 +63,11 @@ MemoryReply RemotePointers::transfer_credits(TransferCredits& out,TcpDeadline d)
   if(!remote_){out={};return invalid();}
   auto reply=remote_->transfer_credits(out,d);if(reply.io!=IoStatus::ok)invalidate();return reply;
 }
+MemoryReply RemotePointers::query_transfer(std::uint64_t receipt,TcpDeadline d){
+  if(!remote_)return invalid();
+  auto reply=remote_->query_transfer(receipt,d);
+  if(reply.io!=IoStatus::ok)invalidate();return reply;
+}
 MemoryReply RemotePointers::reserve_staging(bool download,std::uint64_t count,TcpDeadline d){
   if(!remote_)return invalid();
   auto reply=remote_->reserve_staging(download,count,d);
@@ -80,10 +85,10 @@ MemoryReply RemotePointers::collect_download(std::uint64_t ticket,std::uint64_t 
   auto reply=remote_->collect_download(ticket,bytes,d);
   if(reply.io!=IoStatus::ok)invalidate();return reply;
 }
-TransferResult RemotePointers::upload_async_all(std::uint64_t dst,std::span<const std::uint8_t> data,std::uint64_t stream,TcpDeadline d){
+TransferResult RemotePointers::upload_async_all(std::uint64_t dst,std::span<const std::uint8_t> data,std::uint64_t stream,TcpDeadline d,std::span<std::uint64_t> receipts){
   auto a=space_.resolve(session_,dst,data.size());
   if(!remote_||!a)return {IoStatus::ok,MemoryStatus::invalid,0};
-  auto result=remote_->upload_async_all(a->handle,a->offset,data,stream,d);
+  auto result=remote_->upload_async_all(a->handle,a->offset,data,stream,d,receipts);
   if(result.io!=IoStatus::ok)invalidate();return result;
 }
 MemoryReply RemotePointers::upload_async(std::uint64_t dst,std::span<const std::uint8_t> data,std::uint64_t stream,TcpDeadline d){

@@ -95,6 +95,8 @@ private:
    std::size_t segment_count=0;
    std::size_t staged_prefix=0;
    DeferredDownload staged;
+   std::unique_ptr<std::uint64_t[]> receipts;
+   std::size_t receipt_count=0,receipt_cursor=0;
  };
  std::array<Slot,capacity> slots_{};
  struct Dependency {CompletionStream stream{};TicketSet tickets{};};
@@ -274,8 +276,58 @@ public:
    for(const auto& s:slots_)if(s.ticket.value&&s.writeback)return true;
    return false;
  }
+ // Allocate the bounded receipt list before submission; no allocation is
+ // permitted when recording a successful remote acknowledgement.
+ std::span<std::uint64_t> prepare_receipts(Ticket t,std::size_t count)noexcept{
+   auto s=find(t);
+   if(!s||s->phase!=Phase::reserved||s->writeback||s->receipts||!count||count>async_stream_upload_max_chunks)return {};
+   s->receipts.reset(new(std::nothrow) std::uint64_t[count]{});
+   if(!s->receipts)return {};
+   s->receipt_count=count;
+   return {s->receipts.get(),count};
+ }
+ struct ReceiptPoll {Ticket local{};std::uint64_t remote=0;};
+ // At most one pending receipt per logical transfer in a snapshot.
+ // Rotate within a transfer, so a pending first receipt cannot hide others.
+ std::array<ReceiptPoll,capacity> pollable_receipts()noexcept{
+   std::array<ReceiptPoll,capacity> result{};
+   std::size_t n=0;
+   for(auto& s:slots_)if(s.ticket.value&&s.phase==Phase::submitted&&!s.writeback&&s.receipts){
+     for(std::size_t i=0;i<s.receipt_count;++i){
+       const auto j=s.receipt_cursor++%s.receipt_count;
+       if(s.receipts[j]){result[n++]={s.ticket,s.receipts[j]};break;}
+     }
+   }
+   return result;
+ }
+ // An invalid/evicted remote receipt is not proof of completion.
+ // Drop the receipt list only; keep the logical transfer and all leases.
+ bool forget_receipts(Ticket t)noexcept{
+   auto s=find(t);
+   if(!s||s->phase!=Phase::submitted||!s->receipts)return false;
+   s->receipts.reset();s->receipt_count=0;s->receipt_cursor=0;return true;
+ }
+ bool confirm_receipt(Ticket t,std::uint64_t remote)noexcept{
+   auto s=find(t);
+   if(!s||s->phase!=Phase::submitted||s->writeback||!s->receipts||!remote)return false;
+   bool found=false;
+   for(std::size_t i=0;i<s->receipt_count;++i)if(s->receipts[i]==remote){
+     if(found)return false; // duplicate receipts cannot establish completion
+     found=true;
+   }
+   if(!found)return false;
+   for(std::size_t i=0;i<s->receipt_count;++i)if(s->receipts[i]==remote)s->receipts[i]=0;
+   for(std::size_t i=0;i<s->receipt_count;++i)if(s->receipts[i])return true;
+   clear(*s);return true;
+ }
  bool submitted(Ticket t)noexcept{
    auto s=find(t);if(!s||s->phase!=Phase::reserved)return false;
+   if(s->receipts){
+     // The entire list must be filled with distinct increasing session IDs
+     // before it can become eligible for exact completion polling.
+     for(std::size_t i=0;i<s->receipt_count;++i)
+       if(!s->receipts[i]||(i&&s->receipts[i]<=s->receipts[i-1]))return false;
+   }
    s->phase=Phase::submitted;return true;
  }
  bool uncertain(Ticket t)noexcept{

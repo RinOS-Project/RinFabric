@@ -123,6 +123,30 @@ int main(){
    if(ledger.confirm_polled_stream(a)!=2||ledger.confirm_polled_stream(b)||leases.busy(4096)||leases.busy(8192)||!leases.busy(12288)||!leases.busy(16384)||!ledger.has_writebacks())return 71;
    if(!ledger.collect_writebacks(std::nullopt,[](auto,auto,auto){return true;})||ledger.confirm_context()!=2||!hosts.release(*host)||!leases.empty())return 72;
  }
+ // Exact remote receipts are aggregated per logical transfer, not per stream.
+ {
+   DeviceLeases leases;TransferCompletion ledger;
+   auto stream=CompletionStream::object(99);
+   auto reserve=[&](std::uint64_t base){
+     TransferCompletion::Resources res;res.source=leases.acquire(base,1,resolve);
+     return ledger.reserve(stream,std::move(res));
+   };
+   auto a=reserve(4096),b=reserve(8192),c=reserve(12288);
+   if(!a||!b||!c)return 79;
+   auto ids=ledger.prepare_receipts(*a,3),other=ledger.prepare_receipts(*b,1);
+   if(ids.size()!=3||other.size()!=1||!ledger.prepare_receipts(*c,async_stream_upload_max_chunks+1).empty())return 80;
+   ids[0]=10;ids[1]=12;other[0]=13;
+   if(ledger.submitted(*a)||ledger.confirm_receipt(*a,10))return 81;
+   ids[2]=12;if(ledger.submitted(*a))return 82;
+   ids[2]=14;
+   if(!ledger.submitted(*a)||!ledger.submitted(*b)||!ledger.uncertain(*c))return 83;
+   auto polls=ledger.pollable_receipts();
+   if(polls[0].local.value!=a->value||polls[0].remote!=10||polls[1].local.value!=b->value||polls[1].remote!=13||polls[2].local.value)return 84;
+   if(!ledger.confirm_receipt(*a,12)||ledger.confirm_receipt(*a,12)||!leases.busy(4096)||!leases.busy(8192))return 85;
+   if(!ledger.confirm_receipt(*a,10)||!leases.busy(4096)||!ledger.confirm_receipt(*a,14)||leases.busy(4096)||!leases.busy(8192))return 86;
+   if(!ledger.forget_receipts(*b)||ledger.confirm_receipt(*b,13)||!leases.busy(8192)||ledger.pollable_receipts()[0].local.value)return 87;
+   if(ledger.confirm_polled_stream(stream)!=1||leases.busy(8192)||!leases.busy(12288)||ledger.confirm_context()!=1||!leases.empty())return 88;
+ }
  // The dedicated CTest environment supplies a small deterministic budget.
  if(DeferredDownload::used_bytes()!=0)return 73;
  const auto budget=DeferredDownload::configured_limit();

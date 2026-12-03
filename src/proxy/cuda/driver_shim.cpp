@@ -277,7 +277,7 @@ RF_EXPORT CUresult CUDAAPI cuInit(unsigned int flags){
       reservation=NativeVaReservation::reserve(*va_bytes);
       if(!reservation)return CUDA_ERROR_NOT_SUPPORTED;
     }
-    s.requested_features=feature_memory|feature_device_list|feature_device_uuid|feature_uuid_open|feature_memory_info|feature_context_reset|feature_sync|feature_legacy_stream|feature_thread_streams|feature_sync_query|feature_async_d2d|feature_async_h2d|feature_async_d2h|feature_dependency_retire|feature_transfer_credits|feature_staging_reserve|feature_staging_control|
+    s.requested_features=feature_memory|feature_device_list|feature_device_uuid|feature_uuid_open|feature_memory_info|feature_context_reset|feature_sync|feature_legacy_stream|feature_thread_streams|feature_sync_query|feature_async_d2d|feature_async_h2d|feature_async_d2h|feature_dependency_retire|feature_transfer_credits|feature_staging_reserve|feature_staging_control|feature_transfer_receipts|
       (env("RINFABRIC_TRUSTED_KERNEL")&&std::strcmp(env("RINFABRIC_TRUSTED_KERNEL"),"1")==0?(feature_kernel|feature_small_scalar|feature_param_info|feature_binary_module):0u);
     std::vector<RemoteDevice> candidates;candidates.reserve(endpoints->size());
     auto d=deadline();
@@ -857,6 +857,27 @@ CUresult resolve_stream(State& s,CUstream stream,std::uint64_t& handle,Completio
 // new stream creation, context synchronization, or retry of failed queries.
 CUresult reap_remote_client_transfers(State& s,Context& c,TcpDeadline d){
   if(c.native||!(c.features&feature_sync_query)||c.writeback_order_uncertain)return CUDA_SUCCESS;
+  if(c.features&feature_transfer_receipts){
+    // A bounded first pass uses exact transfer IDs, even on a busy stream.
+    // The context gate serializes all RPCs; never hold the host ledger lock
+    // across network I/O. Evicted IDs retain leases and fall back to fences.
+    unsigned budget=32;
+    for(auto poll:c.transfers.pollable_receipts()){
+      if(!poll.local.value||!budget--)break;
+      if(std::chrono::steady_clock::now()>=d)return CUDA_ERROR_NOT_READY;
+      auto r=c.pointers->query_transfer(poll.remote,d);
+      if(r.io==IoStatus::ok&&r.status==MemoryStatus::not_ready)continue;
+      std::lock_guard lock(s.host_lease_mutex);
+      if(r.io==IoStatus::ok&&r.status==MemoryStatus::invalid){
+        c.transfers.forget_receipts(poll.local);continue;
+      }
+      if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok||!c.transfers.confirm_receipt(poll.local,poll.remote)){
+        c.writeback_order_uncertain=true;c.transfers.mark_uncertain();
+        auto rc=status(r.io,r.status);return rc==CUDA_SUCCESS?CUDA_ERROR_UNKNOWN:rc;
+      }
+      if(c.transfers.available())return CUDA_SUCCESS;
+    }
+  }
   for(auto stream:c.transfers.pollable_streams()){
     if(!stream.valid())break;
     std::optional<std::uint64_t> handle;
@@ -921,6 +942,7 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
   std::optional<TransferCompletion::CommandPlan> command;
   if(!c->native){command=c->transfers.prepare_command(identity);if(!command)return CUDA_ERROR_OUT_OF_MEMORY;}
   std::optional<TransferCompletion::Ticket> ticket;
+  std::span<std::uint64_t> receipts;
   {
     std::lock_guard lock(s.host_lease_mutex);
     TransferCompletion::Resources resources;
@@ -941,6 +963,11 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
     }
     ticket=c->transfers.reserve(identity,std::move(resources));
     if(!ticket)return CUDA_ERROR_OUT_OF_MEMORY;
+    if(!c->native&&(c->features&feature_transfer_receipts)&&kind!=AsyncCopyKind::download){
+      const auto count=kind==AsyncCopyKind::upload?async_chunk_count(bytes,async_upload_chunk_limit(c->frame_limit)):1;
+      receipts=c->transfers.prepare_receipts(*ticket,count);
+      if(receipts.empty()){c->transfers.cancel_unsubmitted(*ticket);return CUDA_ERROR_OUT_OF_MEMORY;}
+    }
     if(!c->native&&kind==AsyncCopyKind::download&&!c->transfers.prepare_writeback(*ticket,host_dst,bytes)){c->transfers.cancel_unsubmitted(*ticket);return CUDA_ERROR_INVALID_VALUE;}
   }
   // Reserve after full range/lease validation and before sending any data.
@@ -963,11 +990,12 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
     }
   }
   if(!c->native&&kind==AsyncCopyKind::upload){
-    auto result=c->pointers->upload_async_all(dst,{static_cast<const std::uint8_t*>(host_src),bytes},handle,transfer_deadline);
+    auto result=c->pointers->upload_async_all(dst,{static_cast<const std::uint8_t*>(host_src),bytes},handle,transfer_deadline,receipts);
     rc=status(result.io,result.status);
     std::lock_guard lock(s.host_lease_mutex);
     if(rc==CUDA_SUCCESS&&result.completed==bytes){
-      c->transfers.submitted(*ticket);c->transfers.publish_command(identity,*command);return CUDA_SUCCESS;
+      if(!c->transfers.submitted(*ticket)){c->transfers.uncertain(*ticket);c->writeback_order_uncertain=true;return CUDA_ERROR_UNKNOWN;}
+      c->transfers.publish_command(identity,*command);return CUDA_SUCCESS;
     }
     // Only cancel if the server definitively rejected the very first chunk.
     // Acknowledged bytes may already be in VRAM; no rollback or replay.
@@ -1049,7 +1077,12 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
     auto result=c->pointers->copy_async(dst,src,bytes,handle,transfer_deadline);rc=status(result.io,result.status);
     std::lock_guard lock(s.host_lease_mutex);
     if(rc==CUDA_SUCCESS){
-      c->transfers.submitted(*ticket);
+      if(!receipts.empty()){
+        // The only zero receipt allowed by RemoteMemory is a no-op copy.
+        if(!result.handle){c->transfers.cancel_unsubmitted(*ticket);return CUDA_SUCCESS;}
+        receipts[0]=result.handle;
+      }
+      if(!c->transfers.submitted(*ticket)){c->transfers.uncertain(*ticket);c->writeback_order_uncertain=true;return CUDA_ERROR_UNKNOWN;}
       c->transfers.publish_command(identity,*command);
     }
     else if(result.io==IoStatus::ok&&(result.status==MemoryStatus::invalid||result.status==MemoryStatus::limit||result.status==MemoryStatus::unavailable))c->transfers.cancel_unsubmitted(*ticket);
