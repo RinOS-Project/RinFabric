@@ -11,10 +11,12 @@
 - [ ] Execute negotiation integration test over TLS; owning session, dispatcher, actual GPU resource cleanup and global quotas.
 - [x] CUDA Driver API dynamic loading, local device probe and device-list RPC codec/dispatch (implementation only).
 - [ ] Run device discovery on real NVIDIA hardware and test RPC over authenticated LAN.
-- [ ] Owning client/server session and daemon with admission control.
+- [x] Single-connection authenticated CUDA memory smoke server/client (implementation only).
+- [ ] Production daemon with concurrent admission control and global quotas.
 - [x] Dedicated CUDA context and synchronous allocation/copy backend with connection-local memory session (implementation only).
 - [x] Memory RPC dispatcher, TLS client and owning server loop (implementation only).
-- [ ] Verify memory backend on NVIDIA hardware; TLS memory RPC integration tests, automatic chunking, global quotas and cleanup diagnostics.
+- [x] Automatic bounded upload/download chunking with acknowledged progress (implementation only).
+- [ ] Verify memory backend and smoke tools on NVIDIA hardware; TLS memory RPC integration tests, global quotas and cleanup diagnostics.
 - [ ] CUDA streams/events, cross-device copies and kernel launch.
 - [ ] CUDA Driver API proxy: local/remote device routing, ABI versioning and symbol resolution.
 - [ ] Remote module loading, pointer translation and error propagation.

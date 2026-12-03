@@ -20,10 +20,16 @@ private:
   std::size_t objects_;
   std::unique_ptr<MemorySession> session_;
   std::uint32_t last_id_=1;
+  bool closed_=false;
 };
 // Owns the authenticated stream for the duration of the session, including cleanup.
 // Caller must perform authentication and admission control first. One worker thread.
 IoStatus serve_memory_session(std::unique_ptr<TlsStream>,Capabilities,MemoryFactory,std::uint64_t,std::size_t,std::chrono::milliseconds idle_timeout);
+struct TransferResult {
+  IoStatus io=IoStatus::error;
+  MemoryStatus status=MemoryStatus::driver_error;
+  std::uint64_t completed=0;
+};
 class RemoteMemory {
 public:
   RemoteMemory(std::unique_ptr<TlsStream>,Capabilities);
@@ -34,6 +40,9 @@ public:
   MemoryReply download(std::uint64_t,std::uint64_t,std::uint64_t,TcpDeadline);
   MemoryReply copy(std::uint64_t,std::uint64_t,std::uint64_t,std::uint64_t,std::uint64_t,TcpDeadline);
   MemoryReply close(TcpDeadline);
+  // One absolute deadline for all chunks; completed counts acknowledged bytes.
+  TransferResult upload_all(std::uint64_t,std::uint64_t,std::span<const std::uint8_t>,TcpDeadline);
+  TransferResult download_all(std::uint64_t,std::uint64_t,std::span<std::uint8_t>,TcpDeadline);
 private:
   MemoryReply call(MemoryOp,std::vector<std::uint8_t>,std::size_t expected,TcpDeadline);
   std::unique_ptr<TlsStream> stream_;

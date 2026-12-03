@@ -15,6 +15,7 @@ IoStatus serve_memory_session(std::unique_ptr<TlsStream> stream,Capabilities cap
       if(!response)return IoStatus::invalid_frame;
       status=write_frame(*stream,*response,caps.frame_limit);
       if(status!=IoStatus::ok)return status;
+      if(request.header.opcode==static_cast<std::uint32_t>(MemoryOp::close))return IoStatus::ok;
     }
   }catch(...){return IoStatus::error;}
 }

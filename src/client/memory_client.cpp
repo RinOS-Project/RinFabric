@@ -2,6 +2,8 @@
 #include <rinfabric/memory_rpc.hpp>
 #include "../protocol/memory_wire.hpp"
 #include <utility>
+#include <algorithm>
+#include <limits>
 namespace rinfabric {
 using namespace memory_wire;
 RemoteMemory::RemoteMemory(std::unique_ptr<TlsStream> s,Capabilities c):stream_(std::move(s)),caps_(c){}
@@ -36,5 +38,30 @@ MemoryReply RemoteMemory::download(std::uint64_t h,std::uint64_t offset,std::uin
   return call(MemoryOp::download,words({h,offset,n}),static_cast<std::size_t>(n),d);
 }
 MemoryReply RemoteMemory::copy(std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t n,TcpDeadline d){return call(MemoryOp::copy,words({dst,doff,src,soff,n}),0,d);}
+TransferResult RemoteMemory::upload_all(std::uint64_t h,std::uint64_t offset,std::span<const std::uint8_t> data,TcpDeadline d){
+  if(!enabled(caps_)||data.size()>std::numeric_limits<std::uint64_t>::max()-offset)return {IoStatus::invalid_frame,MemoryStatus::invalid,0};
+  TransferResult result{IoStatus::ok,MemoryStatus::ok,0};
+  do {
+    auto n=std::min<std::size_t>(data.size(),caps_.frame_limit-16);
+    auto reply=upload(h,offset+result.completed,data.first(n),d);
+    result.io=reply.io;result.status=reply.status;
+    if(reply.io!=IoStatus::ok||reply.status!=MemoryStatus::ok)return result;
+    result.completed+=n;data=data.subspan(n);
+  }while(!data.empty());
+  return result;
+}
+TransferResult RemoteMemory::download_all(std::uint64_t h,std::uint64_t offset,std::span<std::uint8_t> data,TcpDeadline d){
+  if(!enabled(caps_)||data.size()>std::numeric_limits<std::uint64_t>::max()-offset)return {IoStatus::invalid_frame,MemoryStatus::invalid,0};
+  TransferResult result{IoStatus::ok,MemoryStatus::ok,0};
+  do {
+    auto n=std::min<std::size_t>(data.size(),caps_.frame_limit-4);
+    auto reply=download(h,offset+result.completed,n,d);
+    result.io=reply.io;result.status=reply.status;
+    if(reply.io!=IoStatus::ok||reply.status!=MemoryStatus::ok)return result;
+    std::copy(reply.data.begin(),reply.data.end(),data.begin());
+    result.completed+=n;data=data.subspan(n);
+  }while(!data.empty());
+  return result;
+}
 MemoryReply RemoteMemory::close(TcpDeadline d){auto r=call(MemoryOp::close,{},0,d);stream_.reset();return r;}
 }
