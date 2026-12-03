@@ -45,7 +45,13 @@ struct TlsStream::Impl {
       status=tcp->read_some(buf,n);
       tcp->set_deadline(deadline);
       if(status!=IoStatus::timeout||!read_maintenance||std::chrono::steady_clock::now()>=deadline)break;
-      if(!read_maintenance())return IoStatus::error;
+      // A maintenance callback must not unwind through the transport or leave
+      // a partially consumed TLS stream available for subsequent RPCs.
+      try {
+        if(!read_maintenance())return IoStatus::error;
+      } catch (...) {
+        return IoStatus::error;
+      }
     }
     // TCP EOF without TLS close_notify is a truncation error.
     if(status==IoStatus::closed) return IoStatus::error;
