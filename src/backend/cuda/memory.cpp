@@ -24,6 +24,7 @@ using Free=int(RF_CUDA_CALL*)(DeviceAddress);
 using HtoD=int(RF_CUDA_CALL*)(DeviceAddress,const void*,std::size_t);
 using DtoH=int(RF_CUDA_CALL*)(void*,DeviceAddress,std::size_t);
 using DtoD=int(RF_CUDA_CALL*)(DeviceAddress,DeviceAddress,std::size_t);
+using DtoHAsync=int(RF_CUDA_CALL*)(void*,DeviceAddress,std::size_t,void*);
 using HtoDAsync=int(RF_CUDA_CALL*)(DeviceAddress,const void*,std::size_t,void*);
 using DtoDAsync=int(RF_CUDA_CALL*)(DeviceAddress,DeviceAddress,std::size_t,void*);
 using ObjectCreate=int(RF_CUDA_CALL*)(void**,unsigned);
@@ -51,6 +52,7 @@ public:
   Alloc alloc=nullptr; Free release=nullptr; HtoD htd=nullptr; DtoH dth=nullptr; DtoD dtd=nullptr;
   DtoDAsync dtd_async=nullptr;
   HtoDAsync htd_async=nullptr;
+  DtoHAsync dth_async=nullptr;
   ObjectCreate stream_create=nullptr,event_create=nullptr;
   ObjectCall stream_destroy=nullptr,event_destroy=nullptr,stream_sync=nullptr,event_sync=nullptr,stream_query=nullptr,event_query=nullptr;
   ObjectPair event_record=nullptr;
@@ -68,6 +70,18 @@ public:
   PinnedStaging staging{staging_budget};
   struct UploadSlot {void* pointer=nullptr;void* event=nullptr;bool busy=false;bool quarantined=false;};
   std::array<UploadSlot,8> uploads{};
+  struct DownloadSlot {void* pointer=nullptr;void* event=nullptr;std::uint64_t ticket=0;std::size_t bytes=0;bool quarantined=false;};
+  std::array<DownloadSlot,8> downloads{};
+  bool release_downloads(){
+    bool ok=true;
+    for(auto& slot:downloads){
+      if(slot.quarantined){ok=false;continue;}
+      if(slot.event){if(invoke([&]{return event_destroy(slot.event);})!=MemoryStatus::ok){slot.quarantined=true;ok=false;continue;}slot.event=nullptr;}
+      if(slot.pointer){if(invoke([&]{return host_free(slot.pointer);})!=MemoryStatus::ok){slot.quarantined=true;ok=false;continue;}slot.pointer=nullptr;staging_budget.release();}
+      slot={};
+    }
+    return ok;
+  }
   // A failed free is never retried: driver may have freed before pop failed.
   bool release_uploads(){
     bool ok=true;
@@ -81,7 +95,7 @@ public:
   }
   ~CudaMemory() override {
     if(ctx&&destroy){
-      if(use_staging&&synchronize_context()==MemoryStatus::ok){release_uploads();release_staging();}
+      if(use_staging&&synchronize_context()==MemoryStatus::ok){release_downloads();release_uploads();release_staging();}
       destroy(ctx);
     }
   }
@@ -200,7 +214,7 @@ public:
     // Synchronize before destroying the private server context. Do not create
     // another context if teardown failed; caller must terminate this session.
     if(synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
-    if(use_staging&&(!release_uploads()||!release_staging()))return MemoryStatus::driver_error;
+    if(use_staging&&(!release_downloads()||!release_uploads()||!release_staging()))return MemoryStatus::driver_error;
     if(destroy(ctx)!=0){poisoned=true;return MemoryStatus::driver_error;}
     ctx=nullptr;
     if(create_context(&ctx,0,device)!=0){poisoned=true;return MemoryStatus::driver_error;}
@@ -246,6 +260,45 @@ public:
     return MemoryStatus::ok;
   }
   MemoryStatus copy(DeviceAddress d,DeviceAddress s,std::size_t n)override{return invoke([&]{return dtd(d,s,n);});}
+  MemoryStatus download_async(DeviceAddress src,std::size_t bytes,NativeObject stream,std::uint64_t ticket)override{
+    if(!use_staging||!dth_async||!host_alloc||!host_free||!event_query||!event_record||!event_create||!event_destroy)return MemoryStatus::unavailable;
+    if(!ticket||!bytes||bytes>PinnedBudget::chunk)return MemoryStatus::invalid;
+    for(auto& slot:downloads){
+      if(slot.quarantined||slot.ticket)continue;
+      if(!slot.pointer){
+        if(!staging_budget.reserve())continue;
+        auto rc=invoke([&]{return host_alloc(&slot.pointer,PinnedBudget::chunk,0);});
+        if(rc!=MemoryStatus::ok||!slot.pointer){
+          if(slot.pointer)slot.quarantined=true;else staging_budget.release();
+          return MemoryStatus::driver_error;
+        }
+      }
+      if(!slot.event){
+        auto rc=invoke([&]{return event_create(&slot.event,2u);});
+        if(rc!=MemoryStatus::ok||!slot.event){slot.quarantined=true;return MemoryStatus::driver_error;}
+      }
+      slot.ticket=ticket;slot.bytes=bytes;
+      auto rc=invoke([&]{return dth_async(slot.pointer,src,bytes,reinterpret_cast<void*>(stream));});
+      if(rc!=MemoryStatus::ok){slot.quarantined=true;return rc;}
+      rc=invoke([&]{return event_record(slot.event,reinterpret_cast<void*>(stream));});
+      if(rc!=MemoryStatus::ok)slot.quarantined=true;
+      return rc;
+    }
+    return MemoryStatus::limit;
+  }
+  MemoryStatus collect_download(std::uint64_t ticket,std::span<std::uint8_t> out)override{
+    for(auto& slot:downloads)if(slot.ticket==ticket&&ticket){
+      if(slot.quarantined)return MemoryStatus::driver_error;
+      if(out.size()!=slot.bytes)return MemoryStatus::invalid;
+      int result=-1;
+      auto rc=invoke([&]{result=event_query(slot.event);return result==600?0:result;});
+      if(rc!=MemoryStatus::ok){slot.quarantined=true;return rc;}
+      if(result==600)return MemoryStatus::not_ready;
+      std::memcpy(out.data(),slot.pointer,out.size());
+      slot.ticket=0;slot.bytes=0;return MemoryStatus::ok;
+    }
+    return MemoryStatus::invalid;
+  }
   MemoryStatus upload_async(DeviceAddress dst,std::span<const std::uint8_t> data,NativeObject stream)override{
     if(!use_staging||!htd_async||!host_alloc||!host_free||!event_query||!event_record||!event_create||!event_destroy)return MemoryStatus::unavailable;
     if(data.empty()||data.size()>PinnedBudget::chunk)return MemoryStatus::invalid;
@@ -306,6 +359,7 @@ std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStat
   b->htd=b->lib.symbol<HtoD>("cuMemcpyHtoD_v2");b->dth=b->lib.symbol<DtoH>("cuMemcpyDtoH_v2");b->dtd=b->lib.symbol<DtoD>("cuMemcpyDtoD_v2");
   b->dtd_async=b->lib.symbol<DtoDAsync>("cuMemcpyDtoDAsync_v2");
   b->htd_async=b->lib.symbol<HtoDAsync>("cuMemcpyHtoDAsync_v2");
+  b->dth_async=b->lib.symbol<DtoHAsync>("cuMemcpyDtoHAsync_v2");
   b->stream_create=b->lib.symbol<ObjectCreate>("cuStreamCreate");
   b->event_create=b->lib.symbol<ObjectCreate>("cuEventCreate");
   b->stream_destroy=b->lib.symbol<ObjectCall>("cuStreamDestroy_v2");

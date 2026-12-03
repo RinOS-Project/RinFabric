@@ -7,7 +7,7 @@ namespace rinfabric {
 MemorySession::MemorySession(std::unique_ptr<MemoryBackend> b,std::uint64_t bytes,std::size_t objects,bool legacy_stream):legacy_stream_(legacy_stream),backend_(std::move(b)),ledger_(bytes,objects){}
 MemorySession::~MemorySession(){
   if(backend_){
-    if(!async_transfers_.empty()||!sync_.empty()||!modules_.empty()){
+    if(!async_transfers_.empty()||!async_leases_.empty()||!sync_.empty()||!modules_.empty()){
       if(synchronize_context()!=MemoryStatus::ok)return; // leave cleanup to private context destruction
     }
     for(auto& [id,m]:modules_)backend_->unload_module(m);
@@ -17,9 +17,10 @@ MemorySession::~MemorySession(){
 }
 MemoryStatus MemorySession::reset_context(){
   if(!backend_)return MemoryStatus::unavailable;
-  if(!async_transfers_.empty()&&synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
+  if(!async_leases_.empty()&&synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
   auto status=backend_->reset_context();
   if(status==MemoryStatus::ok){
+    for(auto& download:downloads_)download=Download{};
     allocations_.clear();sync_.clear();modules_.clear();functions_.clear();ledger_.clear();
   }
   return status;
@@ -77,6 +78,32 @@ MemoryStatus MemorySession::copy(std::uint64_t dst,std::uint64_t d,std::uint64_t
   if(!n||*a==*b)return MemoryStatus::ok;
   if((*a>*b?*a-*b:*b-*a)<n)return MemoryStatus::invalid;
   return backend_->copy(*a,*b,static_cast<std::size_t>(n));
+}
+AllocationResult MemorySession::download_async(std::uint64_t id,std::uint64_t offset,std::uint64_t n,std::uint64_t stream){
+  auto src=resolve(id,offset,n),native=operation_stream(stream);
+  if(!src||!native||!n||n>1024*1024)return {MemoryStatus::invalid};
+  if(next_download_==std::numeric_limits<std::uint64_t>::max())return {MemoryStatus::limit};
+  for(auto& slot:downloads_)if(!slot.id){
+    auto identity=[](std::uint64_t handle,std::uint64_t)->std::optional<std::uint64_t>{return handle;};
+    auto lease=async_leases_.acquire(id,1,identity);
+    if(!lease)return {MemoryStatus::limit};
+    slot={next_download_++,n,std::move(lease)};
+    auto result=backend_->download_async(*src,static_cast<std::size_t>(n),*native,slot.id);
+    if(result==MemoryStatus::ok)return {result,slot.id};
+    if(result==MemoryStatus::limit||result==MemoryStatus::unavailable||result==MemoryStatus::invalid)slot=Download{};
+    // Uncertain submission retains the slot and lease until reset or teardown.
+    return {result};
+  }
+  return {MemoryStatus::limit};
+}
+MemoryStatus MemorySession::collect_download(std::uint64_t ticket,std::span<std::uint8_t> out){
+  for(auto& slot:downloads_)if(slot.id&&slot.id==ticket){
+    if(out.size()!=slot.bytes)return MemoryStatus::invalid;
+    auto result=backend_->collect_download(ticket,out);
+    if(result==MemoryStatus::ok)slot=Download{};
+    return result;
+  }
+  return MemoryStatus::invalid;
 }
 MemoryStatus MemorySession::upload_async(std::uint64_t id,std::uint64_t offset,std::span<const std::uint8_t> data,std::uint64_t stream){
   auto dst=resolve(id,offset,data.size()),native=operation_stream(stream);

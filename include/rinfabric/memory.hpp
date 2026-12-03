@@ -30,6 +30,8 @@ public:
   virtual MemoryStatus upload(DeviceAddress,std::span<const std::uint8_t>)=0;
   virtual MemoryStatus download(DeviceAddress,std::span<std::uint8_t>)=0;
   virtual MemoryStatus copy(DeviceAddress dst,DeviceAddress src,std::size_t)=0;
+  virtual MemoryStatus download_async(DeviceAddress,std::size_t,NativeObject,std::uint64_t) {return MemoryStatus::unavailable;}
+  virtual MemoryStatus collect_download(std::uint64_t,std::span<std::uint8_t>) {return MemoryStatus::unavailable;}
   virtual MemoryStatus upload_async(DeviceAddress,std::span<const std::uint8_t>,NativeObject) {return MemoryStatus::unavailable;}
   virtual MemoryStatus copy_async(DeviceAddress,DeviceAddress,std::size_t,NativeObject) {return MemoryStatus::unavailable;}
   virtual MemoryStatus create_sync(SyncKind,NativeObject&) {return MemoryStatus::unavailable;}
@@ -63,6 +65,8 @@ public:
   MemoryStatus upload(std::uint64_t handle,std::uint64_t offset,std::span<const std::uint8_t>);
   MemoryStatus download(std::uint64_t handle,std::uint64_t offset,std::span<std::uint8_t>);
   MemoryStatus copy(std::uint64_t dst,std::uint64_t dst_offset,std::uint64_t src,std::uint64_t src_offset,std::uint64_t bytes);
+  AllocationResult download_async(std::uint64_t handle,std::uint64_t offset,std::uint64_t bytes,std::uint64_t stream);
+  MemoryStatus collect_download(std::uint64_t ticket,std::span<std::uint8_t>);
   MemoryStatus upload_async(std::uint64_t handle,std::uint64_t offset,std::span<const std::uint8_t>,std::uint64_t stream);
   MemoryStatus copy_async(std::uint64_t dst,std::uint64_t dst_offset,std::uint64_t src,std::uint64_t src_offset,std::uint64_t bytes,std::uint64_t stream);
   AllocationResult create_sync(SyncKind);
@@ -84,7 +88,10 @@ private:
   struct Allocation {DeviceAddress address;std::uint64_t bytes;};
   std::optional<DeviceAddress> resolve(std::uint64_t,std::uint64_t,std::uint64_t) const;
   struct SyncObject {SyncKind kind;NativeObject native;std::optional<TransferCompletion::EventFence> fence{};};
+  struct Download {std::uint64_t id=0,bytes=0;DeviceLeases::Lease source;};
   DeviceLeases async_leases_;
+  std::array<Download,8> downloads_{};
+  std::uint64_t next_download_=1;
   TransferCompletion async_transfers_;
   void confirm_sync(SyncKind,std::uint64_t);
   static CompletionStream stream_identity(std::uint64_t id){return id?CompletionStream::object(id):CompletionStream::legacy();}

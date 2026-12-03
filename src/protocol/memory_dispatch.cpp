@@ -19,6 +19,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
   if(f.header.opcode>=40 && !(caps_.features&feature_sync))return {};
   if(f.header.opcode>=49 && f.header.opcode<=55 && (caps_.features&(feature_sync|feature_kernel))!=(feature_sync|feature_kernel))return {};
   if((op==MemoryOp::stream_query||op==MemoryOp::event_query)&&!(caps_.features&feature_sync_query))return {};
+  if((op==MemoryOp::download_async||op==MemoryOp::download_collect)&&(!(caps_.features&feature_async_d2h)||!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query)))return {};
   if(op==MemoryOp::upload_async&&(!(caps_.features&feature_async_h2d)||!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query)))return {};
   if(op==MemoryOp::copy_async&&(!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query)))return {};
   if(op==MemoryOp::function_param_info && !(caps_.features&feature_param_info))return {};
@@ -31,6 +32,8 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
     case MemoryOp::download:if(b.size()!=24||get(b,16)>caps_.frame_limit-4)return {};break;
     case MemoryOp::copy:if(b.size()!=40)return {};break;
     case MemoryOp::copy_async:if(b.size()!=48)return {};break;
+    case MemoryOp::download_async:if(b.size()!=32||!get(b,16)||get(b,16)>caps_.frame_limit-4||get(b,16)>1024*1024)return {};break;
+    case MemoryOp::download_collect:if(b.size()!=16||!get(b,8)||get(b,8)>caps_.frame_limit-4||get(b,8)>1024*1024)return {};break;
     case MemoryOp::upload_async:if(b.size()<=24||b.size()-24>1024*1024)return {};break;
     case MemoryOp::context_reset:case MemoryOp::memory_info:case MemoryOp::close:case MemoryOp::stream_create:case MemoryOp::event_create:case MemoryOp::context_sync:if(!b.empty())return {};break;
     case MemoryOp::stream_destroy:case MemoryOp::stream_sync:case MemoryOp::event_destroy:case MemoryOp::event_sync:case MemoryOp::stream_query:case MemoryOp::event_query:if(b.size()!=8)return {};break;
@@ -86,6 +89,8 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
       auto status=session_->download(get(b,0),get(b,8),data);return reply(id,status,std::move(data));
     }
     case MemoryOp::copy:return reply(id,session_->copy(get(b,0),get(b,8),get(b,16),get(b,24),get(b,32)));
+    case MemoryOp::download_async:{auto a=session_->download_async(get(b,0),get(b,8),get(b,16),get(b,24));return reply(id,a.status,words({a.handle}));}
+    case MemoryOp::download_collect:{std::vector<std::uint8_t> data(static_cast<std::size_t>(get(b,8)));auto rc=session_->collect_download(get(b,0),data);return reply(id,rc,std::move(data));}
     case MemoryOp::upload_async:return reply(id,session_->upload_async(get(b,0),get(b,8),std::span<const std::uint8_t>(b).subspan(24),get(b,16)));
     case MemoryOp::copy_async:return reply(id,session_->copy_async(get(b,0),get(b,8),get(b,16),get(b,24),get(b,32),get(b,40)));
     case MemoryOp::stream_create:case MemoryOp::event_create:{

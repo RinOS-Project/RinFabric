@@ -130,3 +130,6 @@
 
 - [x] Negotiated single-frame remote HtoD async enqueue, bounded per-session pinned DMA slots, private completion events and client/server leases (implementation only).
 - [ ] Multi-frame atomic/partial submission handling, remote DtoH collection, staging quarantine recovery and actual TLS/GPU validation.
+
+- [x] Remote DtoH async server DMA slots and negotiated enqueue/collect RPC, monotonic tickets, exact-size collection, source lease until collection, GPU-free dispatcher tests (transport layer only).
+- [ ] Connect DtoH RPC to CUDA proxy host destination writeback before successful stream/event/context fence; preserve ordering and lease lifetime on failed collection, handle overlapping host destinations; real hardware test.
