@@ -185,3 +185,5 @@
 - [ ] Owner-thread periodic idle reclamation even without incoming RPCs; reservation lifetime and fairness across sessions, synchronous staging cache reclamation, configurable thresholds and GPU-free regression coverage.
 - [ ] Full host-asynchronous scheduling, proactive bounded polling and exact completion IDs; preserve deferred DtoH visibility and uncertain lease protection.
 - [ ] Build and execute new CTests on supported platforms; real TLS/GPU throughput including >64 MiB transfers, fault injection and memory budget validation.
+
+- [x] TLS owner-thread idle maintenance regression: wait for callback before sending a frame and verify successful frame receipt (test added; execution pending).
