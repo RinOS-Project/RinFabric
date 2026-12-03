@@ -22,7 +22,8 @@
 - [x] Logical virtual address registry and remote pointer adapter with bounds and session invalidation (implementation only).
 - [ ] Collision-free native address reservation, thread-safe routing, unique session identity allocator and remote pointer TLS tests.
 - [x] Opt-in remote-only CUDA ABI shim for basic context and synchronous memory calls (implementation only).
-- [ ] Compile against supported CUDA Toolkit versions, verify exported ABI and remote memory round trip; actual remote device metadata and context lifecycle parity.
+- [x] Authenticated pre-context device discovery on the memory connection; proxy name, physical total memory and compute capability attributes (implementation only).
+- [ ] Compile against supported CUDA Toolkit versions, verify exported ABI and remote memory round trip; extended device attributes, quota-aware memory info and context lifecycle parity.
 - [x] Explicit stream/event/context synchronization exports and conservative CUDA symbol resolver (implementation only).
 - [ ] Validate CUDA ABI resolver versions/status semantics and exported symbols against real toolkit headers; proxy stream/event integration tests.
 - [x] PTX file/length-bearing module proxy, function handles and explicit parameter schema kernel launch (implementation only).

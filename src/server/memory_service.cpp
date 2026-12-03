@@ -3,9 +3,9 @@
 #include "../protocol/memory_wire.hpp"
 #include <utility>
 namespace rinfabric {
-IoStatus serve_memory_session(std::unique_ptr<TlsStream> stream,Capabilities caps,MemoryFactory factory,std::uint64_t bytes,std::size_t objects,std::chrono::milliseconds idle){
+IoStatus serve_memory_session(std::unique_ptr<TlsStream> stream,Capabilities caps,MemoryFactory factory,std::uint64_t bytes,std::size_t objects,std::chrono::milliseconds idle,DeviceBackend* devices){
   if(!stream||!memory_wire::enabled(caps)||idle<=std::chrono::milliseconds::zero()||idle>std::chrono::hours(1))return IoStatus::invalid_frame;
-  MemoryDispatcher dispatcher(caps,std::move(factory),bytes,objects);
+  MemoryDispatcher dispatcher(caps,std::move(factory),bytes,objects,devices);
   try {
     for(;;){
       stream->set_deadline(std::chrono::steady_clock::now()+idle);

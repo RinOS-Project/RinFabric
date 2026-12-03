@@ -6,7 +6,7 @@
 #include <limits>
 namespace rinfabric {
 using namespace memory_wire;
-RemoteMemory::RemoteMemory(std::unique_ptr<TlsStream> s,Capabilities c):stream_(std::move(s)),caps_(c){}
+RemoteMemory::RemoteMemory(std::unique_ptr<TlsStream> s,Capabilities c,std::uint32_t first_request):stream_(std::move(s)),caps_(c),next_(first_request>=2?first_request:0){}
 MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size_t expected,TcpDeadline deadline){
   MemoryReply r;
   if(!stream_||!enabled(caps_)||!next_||b.size()>caps_.frame_limit){r.io=IoStatus::invalid_frame;return r;}

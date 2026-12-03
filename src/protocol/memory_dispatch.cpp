@@ -4,10 +4,15 @@
 #include <utility>
 namespace rinfabric {
 using namespace memory_wire;
-MemoryDispatcher::MemoryDispatcher(Capabilities c,MemoryFactory f,std::uint64_t b,std::size_t n):caps_(c),factory_(std::move(f)),bytes_(b),objects_(n){}
+MemoryDispatcher::MemoryDispatcher(Capabilities c,MemoryFactory f,std::uint64_t b,std::size_t n,DeviceBackend* devices):devices_(devices),caps_(c),factory_(std::move(f)),bytes_(b),objects_(n){}
 std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
   const auto& b=f.payload;const auto id=f.header.request_id;
   if(closed_||!enabled(caps_)||id<=last_id_||f.header.payload_size!=b.size()||b.size()>caps_.frame_limit)return {};
+  if(f.header.opcode==list_devices_opcode){
+    if(!devices_||session_||!(caps_.features&feature_device_list)||!b.empty())return {};
+    last_id_=id;
+    return dispatch_device_request(f,caps_,*devices_);
+  }
   auto op=static_cast<MemoryOp>(f.header.opcode);
   if(f.header.opcode>=40 && !(caps_.features&feature_sync))return {};
   if(f.header.opcode>=49 && (caps_.features&(feature_sync|feature_kernel))!=(feature_sync|feature_kernel))return {};
