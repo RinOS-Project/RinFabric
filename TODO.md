@@ -180,4 +180,8 @@
 - [ ] Per-transfer client completion IDs, proactive bounded polling, native path reclamation, DtoH visibility/recovery and real GPU validation.
 
 - [x] Separate bounded streaming limits: HtoD 256 MiB/1024 chunks, DtoH 128 MiB/512 chunks, independent byte/request caps, no new enqueue after local deadline expiration, and 1024-chunk planner regression test.
-- [ ] Configurable memory budgets and deadline policy, full host-asynchronous scheduling, idle pinned-pool reclamation, TLS/GPU measurements including >64 MiB transfers.
+- [x] Configurable remote async transfer byte caps, enqueue deadline and process-wide deferred DtoH scratch budget; parser boundary assertions and concurrent budget CTest registered (implementation only; build/test pending).
+- [x] Completed CUDA staging buffer reclamation under 75% shared budget pressure and 30-second expiry on owner-thread credit queries (initial implementation only).
+- [ ] Owner-thread periodic idle reclamation even without incoming RPCs; reservation lifetime and fairness across sessions, synchronous staging cache reclamation, configurable thresholds and GPU-free regression coverage.
+- [ ] Full host-asynchronous scheduling, proactive bounded polling and exact completion IDs; preserve deferred DtoH visibility and uncertain lease protection.
+- [ ] Build and execute new CTests on supported platforms; real TLS/GPU throughput including >64 MiB transfers, fault injection and memory budget validation.
