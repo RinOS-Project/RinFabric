@@ -186,4 +186,4 @@
 - [ ] Full host-asynchronous scheduling, proactive bounded polling and exact completion IDs; preserve deferred DtoH visibility and uncertain lease protection.
 - [ ] Build and execute new CTests on supported platforms; real TLS/GPU throughput including >64 MiB transfers, fault injection and memory budget validation.
 
-- [x] TLS owner-thread idle maintenance regression: wait for callback before sending a frame and verify successful frame receipt (test added; execution pending).
+- [x] TLS owner-thread idle maintenance regression: wait for callback before sending a frame and verify successful frame receipt (Linux TLS-enabled GPU-free build: 41/41 CTests passed on source snapshot with regression applied; Windows and CUDA hardware pending).
