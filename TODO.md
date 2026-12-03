@@ -2,7 +2,7 @@
 
 - [x] Repository layout and protocol framing scaffold.
 - [x] Bounded frame codec and loopback TCP stream with I/O deadlines.
-- [x] GPU-free GitHub Actions core build/test matrix (Linux TLS on/off and Windows TLS off; results pending).
+- [x] GPU-free GitHub Actions core build/test matrix (Linux TLS on/off and Windows TLS off; run #4 passed, CUDA proxy excluded).
 - [ ] Verify CI results, Windows TLS and CUDA Toolkit-enabled builds on Ubuntu and Windows.
 - [x] Numeric IPv4 TCP connect/listen with bounded setup deadlines and explicit bind address.
 - [x] TLS 1.3 transport with mandatory mutual certificate and DNS SAN verification (implementation only).
@@ -53,7 +53,8 @@
 - [x] Standalone native allocation provenance and bounds registry rejecting overlap with remote reserved namespace (implementation only).
 - [x] Experimental opt-in hybrid explicit contexts and synchronous memory routing with native range validation (implementation only).
 - [x] Restricted native primary retain/release/state/flags with logical handles and one owned native retain (implementation only).
-- [ ] Verify hybrid build and hardware behavior; native primary reset/external ownership, stream/event/module/kernel forwarding, address collision tests, cross-device transfer, full ABI versioning and symbol resolution.
+- [x] Native explicit stream/event create/destroy, record/wait/synchronize via context-local logical handles (implementation only).
+- [ ] Verify hybrid build and hardware behavior; native primary reset/external ownership, primary resource teardown, module/kernel forwarding, address collision tests, cross-device transfer, full ABI versioning and symbol resolution.
 - [x] PTX module/function lifecycle, typed scalar/buffer argument translation and kernel launch RPC (implementation only, opt-in trusted CLI mode).
 - [x] Experimental standalone CUBIN/fatbin RPC loading with structural extent checks and negotiated 8/16-bit scalar argument support (implementation only).
 - [ ] Real CUBIN/fatbin compatibility tests, binary streaming above frame limit, comprehensive executable validation/isolation, aggregate argument ABI metadata, CUDA error mapping and real kernel smoke test execution.

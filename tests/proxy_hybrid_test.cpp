@@ -12,7 +12,7 @@ int main(){
  if(cuCtxCreate_v2(&remote,0,n-1)!=CUDA_SUCCESS||cuMemAlloc(&b,input.size())!=CUDA_SUCCESS)return 4;
  if(a==b||cuMemFree(a)==CUDA_SUCCESS||cuMemcpyHtoD(b,input.data(),input.size())!=CUDA_SUCCESS)return 5;
  if(cuCtxSetCurrent(local)!=CUDA_SUCCESS||cuMemFree(b)==CUDA_SUCCESS||cuMemcpyDtoH(output.data(),a,output.size())!=CUDA_SUCCESS||output!=input)return 6;
- CUstream stream=nullptr;if(cuStreamCreate(&stream,CU_STREAM_DEFAULT)!=CUDA_ERROR_NOT_SUPPORTED)return 7;
+ CUstream stream=nullptr;if(cuStreamCreate(&stream,CU_STREAM_DEFAULT)!=CUDA_SUCCESS||cuStreamSynchronize(stream)!=CUDA_SUCCESS||cuStreamDestroy(stream)!=CUDA_SUCCESS)return 7;
  if(cuMemFree(a)!=CUDA_SUCCESS||cuCtxDestroy(local)!=CUDA_SUCCESS||cuCtxSetCurrent(remote)!=CUDA_SUCCESS)return 8;
  if(cuMemcpyDtoH(output.data(),b,output.size())!=CUDA_SUCCESS||output!=input||cuMemFree(b)!=CUDA_SUCCESS||cuCtxDestroy(remote)!=CUDA_SUCCESS)return 9;
  return 0;

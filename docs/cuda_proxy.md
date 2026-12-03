@@ -39,3 +39,5 @@ Registry integration: initialization builds a frozen DeviceRegistry from authent
 Experimental hybrid opt-in is described in native_driver.md. Remote-only remains the default. Native explicit contexts support synchronous memory operations only, with required VMM reservation and provenance checks; all native primary and kernel-related operations remain unsupported. No PyTorch compatibility claim.
 
 Native primary retain/release/state/flags are now supported in the experimental hybrid subset; native primary reset remains explicitly unsupported. This supersedes the earlier native-primary limitation. Native streams, events, modules and kernels remain unsupported.
+
+Native streams and disable-timing events are now supported in the explicit-handle subset, superseding earlier limitations. Native modules and kernels remain unsupported. Native primary final release requires explicit stream/event destruction.

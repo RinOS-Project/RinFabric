@@ -37,6 +37,18 @@ public:
  PrimaryRelease primary_release=nullptr;
  PrimaryState primary_state=nullptr;
  PrimaryFlags primary_flags=nullptr;
+ using StreamCreate=CUresult(CUDAAPI*)(CUstream*,unsigned int);
+ using StreamCall=CUresult(CUDAAPI*)(CUstream);
+ using EventCreate=CUresult(CUDAAPI*)(CUevent*,unsigned int);
+ using EventCall=CUresult(CUDAAPI*)(CUevent);
+ using Record=CUresult(CUDAAPI*)(CUevent,CUstream);
+ using Wait=CUresult(CUDAAPI*)(CUstream,CUevent,unsigned int);
+ StreamCreate stream_create=nullptr;
+ StreamCall stream_destroy=nullptr,stream_sync=nullptr;
+ EventCreate event_create=nullptr;
+ EventCall event_destroy=nullptr,event_sync=nullptr;
+ Record event_record=nullptr;
+ Wait stream_wait=nullptr;
  Create create=nullptr;
  Destroy destroy=nullptr;
  Push push=nullptr;
