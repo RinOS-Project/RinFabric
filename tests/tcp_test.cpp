@@ -3,6 +3,14 @@
 using namespace rinfabric;
 using namespace std::chrono_literals;
 int main(){
+  auto now=std::chrono::steady_clock::now();
+  if(TcpListener::bind_ipv4("0.0.0.0",0)) return 7;
+  if(connect_tcp("not-an-ip",1,now+1s).status!=IoStatus::error) return 8;
+  if(connect_tcp("127.0.0.1",0,now+1s).status!=IoStatus::error) return 9;
+  if(connect_tcp("127.0.0.1",1,now).status!=IoStatus::timeout) return 10;
+  auto listener=TcpListener::bind_ipv4("127.0.0.1",0);
+  if(!listener || !listener->port()) return 11;
+  if(listener->accept_until(std::chrono::steady_clock::now()+20ms).status!=IoStatus::timeout) return 12;
   auto p=make_loopback_pair(); if(!p.client || !p.server) return 1;
   auto deadline=std::chrono::steady_clock::now()+5s;
   p.client->set_deadline(deadline); p.server->set_deadline(deadline);

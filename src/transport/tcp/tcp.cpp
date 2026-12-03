@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <climits>
 #include <utility>
+#include <string>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -11,6 +12,7 @@
 #else
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <cerrno>
@@ -21,6 +23,7 @@ namespace {
 using Sock = SOCKET;
 constexpr Sock invalid = INVALID_SOCKET;
 void close_sock(Sock s) { closesocket(s); }
+bool connecting() { auto e=WSAGetLastError(); return e==WSAEWOULDBLOCK || e==WSAEINPROGRESS || e==WSAEALREADY; }
 bool retry() { auto e=WSAGetLastError(); return e==WSAEWOULDBLOCK || e==WSAEINTR; }
 bool nonblock(Sock s) { u_long v=1; return ioctlsocket(s,FIONBIO,&v)==0; }
 struct Network { bool ok; Network(){ WSADATA d{}; ok=WSAStartup(MAKEWORD(2,2),&d)==0; } ~Network(){if(ok) WSACleanup();} };
@@ -28,6 +31,7 @@ struct Network { bool ok; Network(){ WSADATA d{}; ok=WSAStartup(MAKEWORD(2,2),&d
 using Sock = int;
 constexpr Sock invalid = -1;
 void close_sock(Sock s) { close(s); }
+bool connecting() { return errno==EINPROGRESS || errno==EALREADY || errno==EINTR; }
 bool retry() { return errno==EAGAIN || errno==EWOULDBLOCK || errno==EINTR; }
 bool nonblock(Sock s) { int f=fcntl(s,F_GETFL,0); return f>=0 && fcntl(s,F_SETFL,f|O_NONBLOCK)==0; }
 struct Network { bool ok=true; };
@@ -48,11 +52,11 @@ IoStatus wait_ready(Sock s,bool writing,Clock::time_point deadline) {
     auto us=std::chrono::duration_cast<std::chrono::microseconds>(deadline-now).count();
     us=std::clamp<decltype(us)>(us,1,1000000);
     timeval tv{static_cast<long>(us/1000000),static_cast<long>(us%1000000)};
-    fd_set f; FD_ZERO(&f); FD_SET(s,&f);
+    fd_set f, errors; FD_ZERO(&f); FD_ZERO(&errors); FD_SET(s,&f); FD_SET(s,&errors);
 #ifdef _WIN32
-    int n=select(0,writing?nullptr:&f,writing?&f:nullptr,nullptr,&tv);
+    int n=select(0,writing?nullptr:&f,writing?&f:nullptr,&errors,&tv);
 #else
-    int n=select(s+1,writing?nullptr:&f,writing?&f:nullptr,nullptr,&tv);
+    int n=select(s+1,writing?nullptr:&f,writing?&f:nullptr,&errors,&tv);
 #endif
     if(n>0) return IoStatus::ok;
     if(n<0 && !retry()) return IoStatus::error;
@@ -94,26 +98,90 @@ IoStatus TcpStream::write_exact(std::span<const std::uint8_t> b){
   }
   return IoStatus::ok;
 }
-TcpPair make_loopback_pair(){
-  auto net=std::make_shared<Network>(); if(!net->ok) return {};
-  Handle listener{socket(AF_INET,SOCK_STREAM,IPPROTO_TCP)};
-  if(listener.s==invalid) return {};
-  sockaddr_in addr{}; addr.sin_family=AF_INET; addr.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
-  if(bind(listener.s,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))!=0 || listen(listener.s,1)!=0) return {};
+namespace {
+bool parse_address(std::string_view address, std::uint16_t port, sockaddr_in& out) {
+  if(address.empty() || address.size()>15 || address.find('\0')!=std::string_view::npos) return false;
+  std::string text(address);
+  out={}; out.sin_family=AF_INET; out.sin_port=htons(port);
+  if(inet_pton(AF_INET,text.c_str(),&out.sin_addr)!=1) return false;
+  const auto ip=ntohl(out.sin_addr.s_addr);
+  return ip!=0 && ip!=0xffffffffu && (ip>>28)!=0xe && (ip>>28)!=0xf;
+}
+std::unique_ptr<TcpStream> wrap_socket(Handle& h, const std::shared_ptr<Network>& net, TcpDeadline deadline) {
+  auto p=std::make_unique<TcpStream::Impl>();
+  p->network=net; p->handle.s=h.release(); p->deadline=deadline;
+  return std::make_unique<TcpStream>(std::move(p));
+}
+}
+struct TcpListener::Impl {
+  std::shared_ptr<Network> network;
+  Handle handle;
+  std::uint16_t port=0;
+};
+TcpListener::TcpListener(std::unique_ptr<Impl> p):impl_(std::move(p)){}
+TcpListener::~TcpListener()=default;
+std::uint16_t TcpListener::port() const noexcept { return impl_->port; }
+std::unique_ptr<TcpListener> TcpListener::bind_ipv4(std::string_view address,std::uint16_t port) {
+  auto p=std::make_unique<Impl>();
+  p->network=std::make_shared<Network>();
+  if(!p->network->ok) return {};
+  sockaddr_in addr{};
+  if(!parse_address(address,port,addr)) return {};
+  p->handle.s=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
+  if(p->handle.s==invalid || !nonblock(p->handle.s)) return {};
+#ifdef _WIN32
+  BOOL exclusive=TRUE;
+  if(setsockopt(p->handle.s,SOL_SOCKET,SO_EXCLUSIVEADDRUSE,reinterpret_cast<const char*>(&exclusive),sizeof(exclusive))!=0) return {};
+#endif
+  if(bind(p->handle.s,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))!=0 || listen(p->handle.s,16)!=0) return {};
 #ifdef _WIN32
   int len=sizeof(addr);
 #else
   socklen_t len=sizeof(addr);
 #endif
-  if(getsockname(listener.s,reinterpret_cast<sockaddr*>(&addr),&len)!=0) return {};
-  Handle client{socket(AF_INET,SOCK_STREAM,IPPROTO_TCP)};
-  if(client.s==invalid || connect(client.s,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))!=0) return {};
-  Handle server{accept(listener.s,nullptr,nullptr)};
-  if(server.s==invalid || !nonblock(client.s) || !nonblock(server.s)) return {};
-  auto wrap=[&](Handle& h){
-    auto p=std::make_unique<TcpStream::Impl>(); p->network=net; p->handle.s=h.release();
-    return std::make_unique<TcpStream>(std::move(p));
-  };
-  return {wrap(client),wrap(server)};
+  if(getsockname(p->handle.s,reinterpret_cast<sockaddr*>(&addr),&len)!=0) return {};
+  p->port=ntohs(addr.sin_port);
+  return std::unique_ptr<TcpListener>(new TcpListener(std::move(p)));
+}
+TcpConnectResult TcpListener::accept_until(TcpDeadline deadline) {
+  for(;;){
+    auto status=wait_ready(impl_->handle.s,false,deadline);
+    if(status!=IoStatus::ok) return {status,{}};
+    Handle h{accept(impl_->handle.s,nullptr,nullptr)};
+    if(h.s==invalid){if(retry()) continue; return {IoStatus::error,{}};}
+    if(!nonblock(h.s)) return {IoStatus::error,{}};
+    return {IoStatus::ok,wrap_socket(h,impl_->network,deadline)};
+  }
+}
+TcpConnectResult connect_tcp(std::string_view address,std::uint16_t port,TcpDeadline deadline){
+  auto net=std::make_shared<Network>();
+  sockaddr_in addr{};
+  if(!net->ok || !port || !parse_address(address,port,addr)) return {IoStatus::error,{}};
+  if(Clock::now()>=deadline) return {IoStatus::timeout,{}};
+  Handle h{socket(AF_INET,SOCK_STREAM,IPPROTO_TCP)};
+  if(h.s==invalid || !nonblock(h.s)) return {IoStatus::error,{}};
+  if(connect(h.s,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))!=0){
+    if(!connecting()) return {IoStatus::error,{}};
+    auto status=wait_ready(h.s,true,deadline);
+    if(status!=IoStatus::ok) return {status,{}};
+    int error=0;
+#ifdef _WIN32
+    int len=sizeof(error);
+#else
+    socklen_t len=sizeof(error);
+#endif
+    if(getsockopt(h.s,SOL_SOCKET,SO_ERROR,reinterpret_cast<char*>(&error),&len)!=0 || error!=0) return {IoStatus::error,{}};
+  }
+  return {IoStatus::ok,wrap_socket(h,net,deadline)};
+}
+TcpPair make_loopback_pair(){
+  auto listener=TcpListener::bind_ipv4("127.0.0.1",0);
+  if(!listener) return {};
+  auto deadline=Clock::now()+std::chrono::seconds(5);
+  auto client=connect_tcp("127.0.0.1",listener->port(),deadline);
+  if(client.status!=IoStatus::ok) return {};
+  auto server=listener->accept_until(deadline);
+  if(server.status!=IoStatus::ok) return {};
+  return {std::move(client.stream),std::move(server.stream)};
 }
 }
