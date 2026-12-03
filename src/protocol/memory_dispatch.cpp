@@ -20,6 +20,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
   if(f.header.opcode>=49 && f.header.opcode<=55 && (caps_.features&(feature_sync|feature_kernel))!=(feature_sync|feature_kernel))return {};
   if((op==MemoryOp::stream_query||op==MemoryOp::event_query)&&!(caps_.features&feature_sync_query))return {};
   if((op==MemoryOp::download_async||op==MemoryOp::download_collect)&&(!(caps_.features&feature_async_d2h)||!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query)))return {};
+  if(op==MemoryOp::staging_reserve&&(!(caps_.features&feature_staging_reserve)||!(caps_.features&feature_transfer_credits)||!(caps_.features&feature_sync_query)||!(caps_.features&feature_async_d2d)))return {};
   if(op==MemoryOp::transfer_credits&&(!(caps_.features&feature_transfer_credits)||!(caps_.features&feature_sync_query)||!(caps_.features&feature_async_d2d)||!(caps_.features&(feature_async_h2d|feature_async_d2h))))return {};
   if(op==MemoryOp::upload_async&&(!(caps_.features&feature_async_h2d)||!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query)))return {};
   if(op==MemoryOp::copy_async&&(!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query)))return {};
@@ -32,6 +33,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
     case MemoryOp::upload:if(b.size()<16)return {};break;
     case MemoryOp::download:if(b.size()!=24||get(b,16)>caps_.frame_limit-4)return {};break;
     case MemoryOp::copy:if(b.size()!=40)return {};break;
+    case MemoryOp::staging_reserve:if(b.size()!=16||get(b,0)>1||!get(b,8)||get(b,8)>8)return {};break;
     case MemoryOp::copy_async:if(b.size()!=48)return {};break;
     case MemoryOp::download_async:if(b.size()!=32||!get(b,16)||get(b,16)>caps_.frame_limit-4||get(b,16)>1024*1024)return {};break;
     case MemoryOp::download_collect:if(b.size()!=16||!get(b,8)||get(b,8)>caps_.frame_limit-4||get(b,8)>1024*1024)return {};break;
@@ -79,6 +81,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
       if(status!=MemoryStatus::ok){session_.reset();closed_=true;return {};} // uncertain state: disconnect
       return reply(id,status);
     }
+    case MemoryOp::staging_reserve:{bool download=get(b,0)!=0;if(!(caps_.features&(download?feature_async_d2h:feature_async_h2d)))return reply(id,MemoryStatus::unavailable);return reply(id,session_->reserve_staging(download,get(b,8)));}
     case MemoryOp::transfer_credits:{TransferCredits credits{};auto status=session_->transfer_credits(credits);if(!(caps_.features&feature_async_h2d))credits.upload=0;if(!(caps_.features&feature_async_d2h))credits.download=0;return reply(id,status,words({credits.upload,credits.download}));}
     case MemoryOp::memory_info:{MemoryInfo info{};auto status=session_->memory_info(info);return reply(id,status,words({info.free_bytes,info.total_bytes}));}
     case MemoryOp::allocate:{

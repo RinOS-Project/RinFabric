@@ -118,6 +118,13 @@ MemoryStatus MemorySession::collect_download(std::uint64_t ticket,std::span<std:
   }
   return MemoryStatus::invalid;
 }
+MemoryStatus MemorySession::reserve_staging(bool download,std::uint64_t count){
+  if(!count||count>8)return MemoryStatus::invalid;
+  TransferCredits credits{};
+  auto rc=transfer_credits(credits);if(rc!=MemoryStatus::ok)return rc;
+  if(count>(download?credits.download:credits.upload))return MemoryStatus::limit;
+  return backend_->reserve_staging(download,count);
+}
 MemoryStatus MemorySession::transfer_credits(TransferCredits& out){
   out={};
   if(!backend_)return MemoryStatus::unavailable;

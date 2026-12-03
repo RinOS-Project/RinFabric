@@ -263,20 +263,12 @@ public:
   MemoryStatus download_async(DeviceAddress src,std::size_t bytes,NativeObject stream,std::uint64_t ticket)override{
     if(!use_staging||!dth_async||!host_alloc||!host_free||!event_query||!event_record||!event_create||!event_destroy)return MemoryStatus::unavailable;
     if(!ticket||!bytes||bytes>PinnedBudget::chunk)return MemoryStatus::invalid;
-    for(auto& slot:downloads){
+    for(bool existing:{true,false})for(auto& slot:downloads){
+      if(bool(slot.pointer)!=existing)continue;
       if(slot.quarantined||slot.ticket)continue;
-      if(!slot.pointer){
-        if(!staging_budget.reserve())continue;
-        auto rc=invoke([&]{return host_alloc(&slot.pointer,PinnedBudget::chunk,0);});
-        if(rc!=MemoryStatus::ok||!slot.pointer){
-          if(slot.pointer)slot.quarantined=true;else staging_budget.release();
-          return MemoryStatus::driver_error;
-        }
-      }
-      if(!slot.event){
-        auto rc=invoke([&]{return event_create(&slot.event,2u);});
-        if(rc!=MemoryStatus::ok||!slot.event){slot.quarantined=true;return MemoryStatus::driver_error;}
-      }
+      auto prepared=materialize_staging(slot);
+      if(prepared==MemoryStatus::limit)continue;
+      if(prepared!=MemoryStatus::ok)return prepared;
       slot.ticket=ticket;slot.bytes=bytes;
       auto rc=invoke([&]{return dth_async(slot.pointer,src,bytes,reinterpret_cast<void*>(stream));});
       if(rc!=MemoryStatus::ok){slot.quarantined=true;return rc;}
@@ -298,6 +290,41 @@ public:
       slot.ticket=0;slot.bytes=0;return MemoryStatus::ok;
     }
     return MemoryStatus::invalid;
+  }
+  template<class Slot> MemoryStatus materialize_staging(Slot& slot){
+    if(!slot.pointer){
+      if(!staging_budget.reserve())return MemoryStatus::limit;
+      auto rc=invoke([&]{return host_alloc(&slot.pointer,PinnedBudget::chunk,0);});
+      if(rc!=MemoryStatus::ok||!slot.pointer){
+        if(slot.pointer)slot.quarantined=true;else staging_budget.release();
+        return MemoryStatus::driver_error;
+      }
+    }
+    if(!slot.event){
+      auto rc=invoke([&]{return event_create(&slot.event,2u);});
+      if(rc!=MemoryStatus::ok||!slot.event){slot.quarantined=true;return MemoryStatus::driver_error;}
+    }
+    return MemoryStatus::ok;
+  }
+  MemoryStatus reserve_staging(bool download,std::uint64_t count)override{
+    if(!count||count>8)return MemoryStatus::invalid;
+    TransferCredits observed{};
+    auto rc=transfer_credits(observed);if(rc!=MemoryStatus::ok)return rc;
+    if(count>(download?observed.download:observed.upload))return MemoryStatus::limit;
+    // Allocate only idle slots, preferring already materialized slots. The
+    // global atomic budget is charged before each allocation. Other sessions
+    // cannot steal a successfully materialized buffer. No DMA occurs here.
+    std::uint64_t ready=0;
+    auto prepare=[&](auto& slots,auto idle){
+      for(bool existing:{true,false})for(auto& slot:slots){
+        if(!idle(slot)||bool(slot.pointer)!=existing)continue;
+        auto status=materialize_staging(slot);if(status!=MemoryStatus::ok)return status;
+        if(++ready==count)return MemoryStatus::ok;
+      }
+      return MemoryStatus::limit;
+    };
+    if(download)return prepare(downloads,[](const auto& slot){return !slot.quarantined&&!slot.ticket;});
+    return prepare(uploads,[](const auto& slot){return !slot.quarantined&&!slot.busy;});
   }
   MemoryStatus transfer_credits(TransferCredits& out)override{
     out={};
@@ -330,7 +357,8 @@ public:
   MemoryStatus upload_async(DeviceAddress dst,std::span<const std::uint8_t> data,NativeObject stream)override{
     if(!use_staging||!htd_async||!host_alloc||!host_free||!event_query||!event_record||!event_create||!event_destroy)return MemoryStatus::unavailable;
     if(data.empty()||data.size()>PinnedBudget::chunk)return MemoryStatus::invalid;
-    for(auto& slot:uploads){
+    for(bool existing:{true,false})for(auto& slot:uploads){
+      if(bool(slot.pointer)!=existing)continue;
       if(slot.quarantined)continue;
       if(slot.busy){
         int result=-1;
@@ -339,18 +367,9 @@ public:
         if(result==600)continue;
         slot.busy=false;
       }
-      if(!slot.pointer){
-        if(!staging_budget.reserve())continue;
-        auto rc=invoke([&]{return host_alloc(&slot.pointer,PinnedBudget::chunk,0);});
-        if(rc!=MemoryStatus::ok||!slot.pointer){
-          if(slot.pointer)slot.quarantined=true;else staging_budget.release();
-          return MemoryStatus::driver_error;
-        }
-      }
-      if(!slot.event){
-        auto rc=invoke([&]{return event_create(&slot.event,2u);});
-        if(rc!=MemoryStatus::ok||!slot.event){slot.quarantined=true;return MemoryStatus::driver_error;}
-      }
+      auto prepared=materialize_staging(slot);
+      if(prepared==MemoryStatus::limit)continue;
+      if(prepared!=MemoryStatus::ok)return prepared;
       std::memcpy(slot.pointer,data.data(),data.size());
       slot.busy=true;
       auto rc=invoke([&]{return htd_async(dst,slot.pointer,data.size(),reinterpret_cast<void*>(stream));});

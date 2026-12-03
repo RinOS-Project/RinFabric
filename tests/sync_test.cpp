@@ -15,6 +15,8 @@ struct Fake final:MemoryBackend{
   std::uint64_t pending_download=0;bool ready=false;
   MemoryStatus download_async(DeviceAddress,std::size_t,NativeObject,std::uint64_t t)override{pending_download=t;ready=false;return MemoryStatus::ok;}
   MemoryStatus collect_download(std::uint64_t t,std::span<std::uint8_t> b)override{if(t!=pending_download)return MemoryStatus::invalid;if(!ready){ready=true;return MemoryStatus::not_ready;}for(auto& byte:b)byte=0x5a;pending_download=0;return MemoryStatus::ok;}
+  unsigned reserved_upload=0,reserved_download=0;
+  MemoryStatus reserve_staging(bool download,std::uint64_t count)override{(download?reserved_download:reserved_upload)=static_cast<unsigned>(count);return MemoryStatus::ok;}
   MemoryStatus transfer_credits(TransferCredits& c)override{c={8,8};return MemoryStatus::ok;}
   MemoryStatus upload_async(DeviceAddress,std::span<const std::uint8_t>,NativeObject)override{return MemoryStatus::ok;}
   MemoryStatus copy_async(DeviceAddress,DeviceAddress,std::size_t,NativeObject)override{return MemoryStatus::ok;}
@@ -76,7 +78,7 @@ int main(){
     if(!is(send(MemoryOp::close),MemoryStatus::ok))return 23;
   }
   if(destroyed!=8)return 24;
-  MemoryDispatcher d({1,feature_memory|feature_sync|feature_sync_query|feature_async_d2d|feature_async_h2d|feature_async_d2h|feature_dependency_retire|feature_transfer_credits|feature_legacy_stream,64},[&](std::uint32_t,MemoryStatus& s){s=MemoryStatus::ok;return std::make_unique<Fake>(destroyed);},64,8);
+  MemoryDispatcher d({1,feature_memory|feature_sync|feature_sync_query|feature_async_d2d|feature_async_h2d|feature_async_d2h|feature_dependency_retire|feature_transfer_credits|feature_staging_reserve|feature_legacy_stream,64},[&](std::uint32_t,MemoryStatus& s){s=MemoryStatus::ok;return std::make_unique<Fake>(destroyed);},64,8);
   std::uint32_t id=2;
   auto send=[&](MemoryOp op,std::vector<std::uint8_t> b={}){return d.dispatch({{static_cast<std::uint32_t>(op),id++,static_cast<std::uint32_t>(b.size())},std::move(b)});};
   auto is=[](const std::optional<Frame>& r,MemoryStatus s){return r&&r->payload.size()>=4&&get(r->payload,0,4)==static_cast<unsigned>(s);};
@@ -94,6 +96,7 @@ int main(){
   auto upload=words({th,0,0});upload.insert(upload.end(),16,0x5a);
   if(!is(send(MemoryOp::upload_async,upload),MemoryStatus::ok)||!is(send(MemoryOp::free,words({th})),MemoryStatus::not_ready))return 34;
   if(!is(send(MemoryOp::context_sync),MemoryStatus::ok)||!is(send(MemoryOp::free,words({th})),MemoryStatus::ok))return 35;
+  if(!is(send(MemoryOp::staging_reserve,words({0,8})),MemoryStatus::ok)||!is(send(MemoryOp::staging_reserve,words({1,8})),MemoryStatus::ok))return 52;
   auto credits=send(MemoryOp::transfer_credits);
   if(!is(credits,MemoryStatus::ok)||credits->payload.size()!=20||get(credits->payload,4)!=8||get(credits->payload,12)!=8)return 49;
   auto source=send(MemoryOp::allocate,words({16}));if(!is(source,MemoryStatus::ok))return 36;
@@ -102,6 +105,7 @@ int main(){
   if(!is(enqueue,MemoryStatus::ok)||enqueue->payload.size()!=12)return 37;
   auto ticket=get(enqueue->payload,4);
   credits=send(MemoryOp::transfer_credits);if(!is(credits,MemoryStatus::ok)||get(credits->payload,12)!=7)return 50;
+  if(!is(send(MemoryOp::staging_reserve,words({1,8})),MemoryStatus::limit)||!is(send(MemoryOp::staging_reserve,words({1,7})),MemoryStatus::ok))return 53;
   if(!is(send(MemoryOp::free,words({dh})),MemoryStatus::not_ready)||!is(send(MemoryOp::download_collect,words({ticket,15})),MemoryStatus::invalid))return 38;
   if(!is(send(MemoryOp::download_collect,words({ticket,16})),MemoryStatus::not_ready))return 39;
   auto result=send(MemoryOp::download_collect,words({ticket,16}));
@@ -120,6 +124,7 @@ int main(){
   if(!is(send(MemoryOp::upload_async,pending),MemoryStatus::ok))return 47;
   auto synchronous=words({target2h,0});synchronous.insert(synchronous.end(),16,0x7a);
   if(!is(send(MemoryOp::upload,synchronous),MemoryStatus::ok)||!is(send(MemoryOp::free,words({target2h})),MemoryStatus::ok))return 48;
+  if(send(MemoryOp::staging_reserve,words({2,1}))||send(MemoryOp::staging_reserve,words({0,9})))return 54;
   if(!is(send(MemoryOp::close),MemoryStatus::ok))return 32;
   return 0;
 }

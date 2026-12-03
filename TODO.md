@@ -157,3 +157,6 @@
 
 - [x] Negotiated transfer-credit observation RPC, reusable upload slots and download collection capacity, tracker/global pinned-budget limits, validated client response (initial implementation).
 - [ ] Actual credit reservations/backpressure, client integration and streaming transfers beyond eight chunks; credit observations are advisory, not grants.
+
+- [x] Negotiated staging reservation RPC materializes session-owned idle pinned buffers and private events under atomic global budget; enqueue prefers existing allocations, validates session capacity (initial preallocation phase).
+- [ ] Client-side reservation integration, stream-aware transfer credit consumption and backpressure, larger-than-eight-chunk streaming and idle pool reclamation.
