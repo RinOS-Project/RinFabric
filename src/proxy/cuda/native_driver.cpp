@@ -4,7 +4,7 @@ namespace rinfabric {
 std::unique_ptr<NativeDriver> NativeDriver::load(){
  auto d=std::unique_ptr<NativeDriver>(new NativeDriver);
  if(!d->library_)return {};
-#define RF_LOAD(member,symbol) d->member=d->library_.symbol<decltype(d->member)>(symbol);if(!d->member)return {};
+#define RF_LOAD(member,entry_name) d->member=d->library_.symbol<decltype(d->member)>(entry_name);if(!d->member)return {};
  RF_LOAD(init,"cuInit")
  RF_LOAD(count,"cuDeviceGetCount")
  RF_LOAD(get,"cuDeviceGet")
