@@ -109,3 +109,6 @@
 
 - [x] Native HtoD/DtoH/DtoD async v2 enqueue with typed optional driver symbols, full-range validation, pre-reserved leases, completion fences and conservative uncertain submission retention (implementation only).
 - [ ] Native async integration hardware test, event/query retirement, standard free semantics, remote async staging/protocol, pageable host handling and poisoned context recovery.
+
+- [x] Event record snapshots of stream/ticket prefix, successful event synchronize retires only covered leases, failed record invalidates snapshot, re-record and later-submission tests (implementation only).
+- [ ] Native stream/event query APIs and hardware validation; transitive event-wait dependencies and remote async completion semantics remain pending.

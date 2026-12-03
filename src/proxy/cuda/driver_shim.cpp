@@ -69,7 +69,7 @@ struct Context {
   std::uintptr_t id=0;
   CUdevice device=0;
   bool primary=false;
-  struct Object {SyncKind kind;std::uint64_t remote;};
+  struct Object {SyncKind kind;std::uint64_t remote;std::optional<TransferCompletion::EventFence> fence{};};
   std::unordered_map<std::uintptr_t,Object> objects;
   struct Function {std::uint64_t remote;std::uintptr_t module;std::vector<ArgKind> schema;bool registered=false;std::vector<ParameterInfo> layout;};
   std::unordered_map<std::uintptr_t,std::uint64_t> modules;
@@ -879,10 +879,36 @@ RF_EXPORT CUresult CUDAAPI cuEventCreate(CUevent* out,unsigned int flags){
 }
 RF_EXPORT CUresult CUDAAPI cuEventDestroy_v2(CUevent event){return guarded_context([&](State& s){return destroy_object(s,event,SyncKind::event);});}
 RF_EXPORT CUresult CUDAAPI cuEventSynchronize(CUevent event){
-  return guarded_context([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;auto h=lookup(s,event,SyncKind::event);if(!h)return CUDA_ERROR_INVALID_HANDLE;if(auto c=bound(s);c->native)return c->native->invoke([&](NativeDriver& d){return d.event_sync(reinterpret_cast<CUevent>(static_cast<std::uintptr_t>(*h)));});auto r=bound(s)->pointers->event_sync(*h,deadline());return status(r.io,r.status);});
+  return guarded_context([&](State& s){
+    if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
+    auto c=bound(s);auto i=c->objects.find(reinterpret_cast<std::uintptr_t>(event));
+    if(i==c->objects.end()||i->second.kind!=SyncKind::event)return CUDA_ERROR_INVALID_HANDLE;
+    auto h=i->second.remote;CUresult rc;
+    if(c->native)rc=c->native->invoke([&](NativeDriver& d){return d.event_sync(reinterpret_cast<CUevent>(static_cast<std::uintptr_t>(h)));});
+    else{auto r=c->pointers->event_sync(h,deadline());rc=status(r.io,r.status);}
+    std::lock_guard lock(s.host_lease_mutex);
+    if(rc==CUDA_SUCCESS){if(i->second.fence)c->transfers.confirm_event(*i->second.fence);}
+    else c->transfers.mark_uncertain();
+    return rc;
+  });
 }
 RF_EXPORT CUresult CUDAAPI cuEventRecord(CUevent event,CUstream stream){
-  return guarded_context([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;auto e=lookup(s,event,SyncKind::event);if(!e)return CUDA_ERROR_INVALID_HANDLE;std::uint64_t t=0;auto rc=resolve_stream(s,stream,t);if(rc!=CUDA_SUCCESS)return rc;if(auto c=bound(s);c->native)return c->native->invoke([&](NativeDriver& d){return d.event_record(reinterpret_cast<CUevent>(static_cast<std::uintptr_t>(*e)),reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(t)));});auto r=bound(s)->pointers->event_record(*e,t,deadline());return status(r.io,r.status);});
+  return guarded_context([&](State& s){
+    if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
+    auto c=bound(s);auto i=c->objects.find(reinterpret_cast<std::uintptr_t>(event));
+    if(i==c->objects.end()||i->second.kind!=SyncKind::event)return CUDA_ERROR_INVALID_HANDLE;
+    auto e=i->second.remote;std::uint64_t t=0;CompletionStream identity;
+    auto rc=resolve_stream(s,stream,t,&identity);if(rc!=CUDA_SUCCESS)return rc;
+    auto fence=c->transfers.snapshot(identity);
+    // Once record is attempted, an old snapshot is no longer trustworthy:
+    // the backend may have replaced the event before returning an error.
+    i->second.fence.reset();
+    if(c->native)rc=c->native->invoke([&](NativeDriver& d){return d.event_record(reinterpret_cast<CUevent>(static_cast<std::uintptr_t>(e)),reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(t)));});
+    else{auto r=c->pointers->event_record(e,t,deadline());rc=status(r.io,r.status);}
+    if(rc==CUDA_SUCCESS)i->second.fence=fence;
+    else{std::lock_guard lock(s.host_lease_mutex);c->transfers.mark_uncertain();}
+    return rc;
+  });
 }
 RF_EXPORT CUresult CUDAAPI cuStreamWaitEvent(CUstream stream,CUevent event,unsigned int flags){
   return guarded_context([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(flags)return CUDA_ERROR_NOT_SUPPORTED;auto e=lookup(s,event,SyncKind::event);if(!e)return CUDA_ERROR_INVALID_HANDLE;std::uint64_t t=0;auto rc=resolve_stream(s,stream,t);if(rc!=CUDA_SUCCESS)return rc;if(auto c=bound(s);c->native)return c->native->invoke([&](NativeDriver& d){return d.stream_wait(reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(t)),reinterpret_cast<CUevent>(static_cast<std::uintptr_t>(*e)),0);});auto r=bound(s)->pointers->stream_wait_event(t,*e,deadline());return status(r.io,r.status);});

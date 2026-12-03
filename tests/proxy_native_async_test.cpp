@@ -17,6 +17,12 @@ int main(){
  if(cuMemFreeHost(input)!=CUDA_ERROR_NOT_READY||cuMemFree(a)!=CUDA_ERROR_NOT_READY||cuStreamDestroy(stream)!=CUDA_ERROR_NOT_READY||cuCtxDestroy(c)!=CUDA_ERROR_NOT_READY)return 6;
  if(cuStreamSynchronize(stream)!=CUDA_SUCCESS||std::memcmp(input,output,4096)!=0)return 7;
  if(cuMemcpyHtoDAsync(a,input,4096,nullptr)!=CUDA_SUCCESS||cuCtxSynchronize()!=CUDA_SUCCESS)return 8;
+ CUevent event=nullptr;
+ if(cuEventCreate(&event,CU_EVENT_DISABLE_TIMING)!=CUDA_SUCCESS)return 10;
+ if(cuMemcpyHtoDAsync(a,input,4096,stream)!=CUDA_SUCCESS||cuEventRecord(event,stream)!=CUDA_SUCCESS||cuMemcpyHtoDAsync(b,input,4096,stream)!=CUDA_SUCCESS)return 11;
+ if(cuEventSynchronize(event)!=CUDA_SUCCESS||cuMemFree(a)!=CUDA_SUCCESS||cuMemFree(b)!=CUDA_ERROR_NOT_READY)return 12;
+ a=0;if(cuMemAlloc(&a,4096)!=CUDA_SUCCESS)return 13;
+ if(cuEventRecord(event,stream)!=CUDA_SUCCESS||cuEventSynchronize(event)!=CUDA_SUCCESS||cuEventDestroy(event)!=CUDA_SUCCESS)return 14;
  if(cuStreamDestroy(stream)!=CUDA_SUCCESS||cuMemFree(a)!=CUDA_SUCCESS||cuMemFree(b)!=CUDA_SUCCESS||cuMemFreeHost(input)!=CUDA_SUCCESS||cuMemFreeHost(output)!=CUDA_SUCCESS||cuCtxDestroy(c)!=CUDA_SUCCESS)return 9;
  return 0;
 }

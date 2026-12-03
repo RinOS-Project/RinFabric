@@ -35,6 +35,19 @@ int main(){
  if(tracker.confirm_stream(CompletionStream::legacy())!=1||tracker.confirm_context()!=1)return 18;
  auto invalid=make(4096);if(tracker.reserve(CompletionStream{},std::move(invalid)))return 19;
  invalid.source.reset();invalid.host.reset();
+ auto stream=CompletionStream::object(11),other=CompletionStream::object(12);
+ auto before=tracker.reserve(stream,make(4096));if(!before||!tracker.submitted(*before))return 20;
+ auto fence=tracker.snapshot(stream);
+ auto after=tracker.reserve(stream,make(8192)),independent=tracker.reserve(other,make(12288));
+ if(!after||!independent||!tracker.submitted(*after)||!tracker.uncertain(*independent))return 21;
+ if(tracker.confirm_event(fence)!=1||devices.busy(4096)||!devices.busy(8192)||!devices.busy(12288))return 22;
+ if(tracker.confirm_event(fence)!=0)return 23;
+ // Re-record on another stream must not retire the old stream's later work.
+ fence=tracker.snapshot(other);
+ if(tracker.confirm_event(fence)!=1||!devices.busy(8192)||devices.busy(12288))return 24;
+ auto reserved=tracker.reserve(stream,make(4096));if(!reserved)return 25;
+ if(tracker.confirm_event(tracker.snapshot(stream))!=1||!devices.busy(4096))return 26;
+ if(!tracker.cancel_unsubmitted(*reserved)||!tracker.empty())return 27;
  if(!devices.empty()||!hosts.release(*entry))return 15;
  return 0;
 }

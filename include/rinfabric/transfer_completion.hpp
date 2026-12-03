@@ -29,6 +29,7 @@ public:
    DeviceLeases::Lease source,destination;
  };
  struct Ticket {std::uint64_t value=0;};
+ struct EventFence {CompletionStream stream{};std::uint64_t through=0;};
  static constexpr std::size_t capacity=128;
 private:
  struct Slot {
@@ -84,6 +85,16 @@ public:
  std::size_t confirm_stream(CompletionStream stream)noexcept{
    std::size_t n=0;
    for(auto& s:slots_)if(s.ticket.value&&s.stream==stream&&s.phase!=Phase::reserved){clear(s);++n;}
+   return n;
+ }
+ // Capture while holding the context lock, before recording the backend event.
+ // Only publish the snapshot after successful record. Later submissions have
+ // strictly greater tickets; re-record replaces the previous snapshot.
+ EventFence snapshot(CompletionStream stream)const noexcept{return {stream,next_-1};}
+ std::size_t confirm_event(EventFence fence)noexcept{
+   if(!fence.stream.valid())return 0;
+   std::size_t n=0;
+   for(auto& s:slots_)if(s.ticket.value&&s.ticket.value<=fence.through&&s.stream==fence.stream&&s.phase!=Phase::reserved){clear(s);++n;}
    return n;
  }
  // A successful context-wide fence covers all submitted/uncertain work.
