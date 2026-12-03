@@ -8,6 +8,8 @@
 #include <optional>
 #include <utility>
 #include <atomic>
+#include <cstdlib>
+#include <rinfabric/async_upload_chunks.hpp>
 #include <memory>
 #include <new>
 #include <cstring>
@@ -33,6 +35,12 @@ class DeferredDownload {
  std::size_t size_=0;
 public:
  static constexpr std::size_t limit=256ull*1024*1024;
+ // Immutable process-wide cap; invalid settings disable scratch allocation.
+ static std::size_t configured_limit()noexcept{
+   static const auto value=parse_async_byte_limit(std::getenv("RINFABRIC_ASYNC_DOWNLOAD_BUDGET_BYTES"),limit);
+   return value;
+ }
+ static std::size_t used_bytes()noexcept{return used_.load();}
  DeferredDownload()=default;
  DeferredDownload(const DeferredDownload&)=delete;
  DeferredDownload& operator=(const DeferredDownload&)=delete;
@@ -43,9 +51,10 @@ public:
  ~DeferredDownload(){reset();}
  void reset()noexcept{data_.reset();if(size_)used_.fetch_sub(std::exchange(size_,0));}
  bool allocate(std::size_t n)noexcept{
-   if(!n||n>limit||size_)return false;
+   const auto budget=configured_limit();
+   if(!n||n>budget||size_)return false;
    auto used=used_.load();
-   while(used<=limit-n){
+   while(used<=budget-n){
      if(used_.compare_exchange_weak(used,used+n)){
        data_.reset(new(std::nothrow) unsigned char[n]);
        if(!data_){used_.fetch_sub(n);return false;}
