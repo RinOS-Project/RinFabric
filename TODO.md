@@ -1,8 +1,9 @@
 # Roadmap
 
 - [x] Repository layout and protocol framing scaffold.
+- [x] Bounded frame codec and loopback TCP stream with I/O deadlines.
 - [ ] Build and test on Ubuntu and Windows.
-- [ ] TCP transport with bounded framing, deadlines, authentication and TLS.
+- [ ] Remote TCP connect/listen with bounded setup deadlines, authentication and TLS.
 - [ ] Session ownership, device enumeration, quotas and cleanup.
 - [ ] CUDA backend: context, allocation, copies, streams/events and kernel launch.
 - [ ] CUDA Driver API proxy: local/remote device routing, ABI versioning and symbol resolution.

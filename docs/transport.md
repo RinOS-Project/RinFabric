@@ -1,0 +1,3 @@
+# Transport development
+
+The TCP implementation currently exposes only a temporary loopback pair for testing. It does not provide a remote listener or CUDA RPC. Connected sockets use nonblocking I/O and a caller-supplied absolute deadline shared across header and payload. Loopback connection setup itself is blocking. A failed frame operation invalidates stream framing; callers must discard the connection. Frame sizes are checked before allocating payload memory. Session quotas, authenticated TLS, peer authorization, cancellation and remote connection establishment remain pending. Do not expose the test listener outside loopback.
