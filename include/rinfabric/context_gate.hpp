@@ -12,6 +12,7 @@ public:
  using Shared=std::shared_lock<std::shared_mutex>;
  [[nodiscard]] Exclusive exclusive(){return Exclusive(gate_);}
  [[nodiscard]] Shared shared(){return Shared(gate_);}
+ [[nodiscard]] Shared try_shared(){return Shared(gate_,std::try_to_lock);}
 };
 // Acquire two distinct context mutexes without order inversion; a same-context
 // operation acquires the mutex only once. Caller pins both contexts with the gate.

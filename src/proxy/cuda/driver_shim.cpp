@@ -11,6 +11,7 @@
 #include <rinfabric/thread_streams.hpp>
 #include <rinfabric/staged_copy.hpp>
 #include <rinfabric/context_gate.hpp>
+#include <rinfabric/idle_progress.hpp>
 #include <rinfabric/host_allocations.hpp>
 #include <rinfabric/locked_host.hpp>
 #include <rinfabric/device_leases.hpp>
@@ -114,6 +115,8 @@ struct State {
   std::uint64_t next_thread=1;
   bool remote_locked_host=false;
   bool initialized=false;
+  // Last member: stop and join before destroying contexts or their ledgers.
+  IdleProgress idle_progress;
 };
 const RoutedDevice* route_device(const State& s,CUdevice d){
   return d>=0?s.registry.get(static_cast<std::uint32_t>(d)):nullptr;
@@ -386,6 +389,19 @@ RF_EXPORT CUresult CUDAAPI cuDeviceGetAttribute(int* value,CUdevice_attribute at
     *value=static_cast<int>(v);return CUDA_SUCCESS;});
 }
 namespace {
+void poll_idle_remote(State& s,std::uintptr_t& cursor);
+void start_idle_progress(State& s){
+#if defined(__linux__)
+  // Opt-in until latency, disconnect and process lifecycle are validated.
+  const auto* enabled=env("RINFABRIC_IDLE_PROGRESS");
+  if(enabled&&std::strcmp(enabled,"1")==0){
+    s.idle_progress.start(20ms,[&s,cursor=std::uintptr_t{0}]()mutable{poll_idle_remote(s,cursor);});
+  }
+#else
+  // No DLL worker join under the Windows loader lock.
+  (void)s;
+#endif
+}
 CUresult open_context(State& s,CUdevice dev,std::uintptr_t& id,bool primary=false){
   if(s.contexts.size()>=64||s.next_object>=std::numeric_limits<std::uintptr_t>::max())return CUDA_ERROR_OUT_OF_MEMORY;
   auto d=deadline();
@@ -411,6 +427,8 @@ CUresult open_context(State& s,CUdevice dev,std::uintptr_t& id,bool primary=fals
   if(rc!=CUDA_SUCCESS)return rc;
   candidate->id=next;candidate->device=dev;candidate->features=slot->pending_caps.features;candidate->frame_limit=slot->pending_caps.frame_limit;
   candidate->pointers=std::make_unique<RemotePointers>(std::move(remote),s.addresses,next);
+  constexpr auto batch=feature_transfer_receipts|feature_transfer_query_batch;
+  if((candidate->features&batch)==batch)start_idle_progress(s);
   s.contexts.emplace(next,std::move(candidate));id=next;return CUDA_SUCCESS;
 }
 CUresult close_context(State& s,std::uintptr_t id){
@@ -420,10 +438,13 @@ CUresult close_context(State& s,std::uintptr_t id){
   if(i->second->native){
     if(i->second->primary&&(!i->second->objects.empty()||!i->second->modules.empty()||s.native_ranges.has_owner(id)))return CUDA_ERROR_NOT_SUPPORTED;
     auto rc=i->second->native->close();if(rc!=CUDA_SUCCESS)return rc;
-    s.native_ranges.invalidate(id);s.contexts.erase(i);std::erase(context_stack,token(id));return CUDA_SUCCESS;
+    s.native_ranges.invalidate(id);s.contexts.erase(i);
+    if(s.contexts.empty())s.idle_progress.stop();
+    std::erase(context_stack,token(id));return CUDA_SUCCESS;
   }
   auto reply=i->second->pointers->close(deadline());
   s.contexts.erase(i);
+  if(s.contexts.empty())s.idle_progress.stop();
   std::erase(context_stack,token(id));
   return status(reply.io,reply.status);
 }
@@ -852,9 +873,9 @@ CUresult resolve_stream(State& s,CUstream stream,std::uint64_t& handle,Completio
   if(!c->thread_streams.publish(client_thread,r.handle))return CUDA_ERROR_UNKNOWN;
   handle=r.handle;return CUDA_SUCCESS;
 }
-// Cooperative progress at submission boundaries. Public fences alone publish
-// DtoH host writes. No capacity waits, background threads or context fences.
-CUresult reap_remote_client_transfers(State& s,Context& c,TcpDeadline d){
+// Cooperative or idle progress; public fences alone publish DtoH host writes.
+// Idle calls must never use stream fallback or wait for capacity.
+CUresult reap_remote_client_transfers(State& s,Context& c,TcpDeadline d,bool pressure_fallback=true){
   if(c.native||!(c.features&feature_sync_query)||c.writeback_order_uncertain)return CUDA_SUCCESS;
   if(c.features&feature_transfer_receipts){
     constexpr auto max_batch=MemorySession::transfer_query_batch_limit;
@@ -890,7 +911,7 @@ CUresult reap_remote_client_transfers(State& s,Context& c,TcpDeadline d){
     }
   }
   // Proactive passes never query entire streams while capacity is available.
-  if(c.transfers.available())return CUDA_SUCCESS;
+  if(!pressure_fallback||c.transfers.available())return CUDA_SUCCESS;
   for(auto stream:c.transfers.pollable_streams()){
     if(!stream.valid())break;
     std::optional<std::uint64_t> handle;
@@ -921,6 +942,22 @@ CUresult reap_remote_client_transfers(State& s,Context& c,TcpDeadline d){
     if(c.transfers.available())break;
   }
   return CUDA_SUCCESS;
+}
+// This callback owns a shared process gate and try-acquired context lock.
+// No thread-local CUDA context, native driver invocation or DtoH writeback.
+void poll_idle_remote(State& s,std::uintptr_t& cursor){
+  try_idle_context(s.gate,s.contexts,cursor,[&](Context& c){
+    constexpr auto batch=feature_transfer_receipts|feature_transfer_query_batch;
+    if(c.native||!live(&c)||c.writeback_order_uncertain||(c.features&batch)!=batch||c.transfers.empty())return;
+    try{
+      // Exactly one bounded batch RPC at most per tick. A transport deadline
+      // failure follows the existing fail-closed connection/lease policy.
+      (void)reap_remote_client_transfers(s,c,std::chrono::steady_clock::now()+1s,false);
+    }catch(...){
+      c.writeback_order_uncertain=true;
+      std::lock_guard lock(s.host_lease_mutex);c.transfers.mark_uncertain();
+    }
+  });
 }
 // Native submission is serialized with the owning context. Reserve all leases
 // before invoking the driver. Any error after entering the driver callback is
