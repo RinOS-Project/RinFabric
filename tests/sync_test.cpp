@@ -109,6 +109,12 @@ int main(){
   auto a2h=get(a2->payload,4),b2h=get(b2->payload,4),s2h=get(s2->payload,4),s3h=get(s3->payload,4);
   if(!is(send(MemoryOp::copy_async,words({b2h,0,a2h,0,16,s2h})),MemoryStatus::ok)||!is(send(MemoryOp::event_record,words({eh,s2h})),MemoryStatus::ok)||!is(send(MemoryOp::stream_wait_event,words({s3h,eh})),MemoryStatus::ok))return 44;
   if(!is(send(MemoryOp::stream_sync,words({s3h})),MemoryStatus::ok)||!is(send(MemoryOp::free,words({a2h})),MemoryStatus::ok)||!is(send(MemoryOp::free,words({b2h})),MemoryStatus::ok))return 45;
+  auto target2=send(MemoryOp::allocate,words({16}));if(!is(target2,MemoryStatus::ok))return 46;
+  auto target2h=get(target2->payload,4);
+  auto pending=words({target2h,0,0});pending.insert(pending.end(),16,0x3c);
+  if(!is(send(MemoryOp::upload_async,pending),MemoryStatus::ok))return 47;
+  auto synchronous=words({target2h,0});synchronous.insert(synchronous.end(),16,0x7a);
+  if(!is(send(MemoryOp::upload,synchronous),MemoryStatus::ok)||!is(send(MemoryOp::free,words({target2h})),MemoryStatus::ok))return 48;
   if(!is(send(MemoryOp::close),MemoryStatus::ok))return 32;
   return 0;
 }

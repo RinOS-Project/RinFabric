@@ -145,3 +145,6 @@
 
 - [x] Fix GCC nested TicketSet default-argument build failure; negotiated server/client transitive lease retirement, exact ticket sets, command dependency publication and partial fence uncertainty guard (implementation only).
 - [ ] Verify real GPU/TLS transitive retirement, sync-copy restrictions, multi-frame async and uncertain disconnect recovery.
+
+- [x] Remote synchronous HtoD/DtoH/DtoD conservatively drain pending tracked work and host writebacks before copy, post-copy context fence, negotiated server fence and single client deadline (implementation only).
+- [ ] Optimize synchronous ordering to stream-scoped fences where safe; multi-frame async transfer, network/hardware validation and disconnect recovery.

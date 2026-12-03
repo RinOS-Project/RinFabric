@@ -66,18 +66,29 @@ std::optional<DeviceAddress> MemorySession::resolve(std::uint64_t id,std::uint64
 }
 MemoryStatus MemorySession::upload(std::uint64_t id,std::uint64_t offset,std::span<const std::uint8_t> b){
   auto p=resolve(id,offset,b.size());if(!p)return MemoryStatus::invalid;
-  return b.empty()?MemoryStatus::ok:backend_->upload(*p,b);
+  if(b.empty())return MemoryStatus::ok;
+  if(!dependency_retire_)return backend_->upload(*p,b);
+  if(!async_leases_.empty()||ordering_uncertain_){auto rc=synchronize_context();if(rc!=MemoryStatus::ok)return rc;}
+  auto rc=backend_->upload(*p,b);if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return rc;}
+  return synchronize_context();
 }
 MemoryStatus MemorySession::download(std::uint64_t id,std::uint64_t offset,std::span<std::uint8_t> b){
   auto p=resolve(id,offset,b.size());if(!p)return MemoryStatus::invalid;
-  return b.empty()?MemoryStatus::ok:backend_->download(*p,b);
+  if(b.empty())return MemoryStatus::ok;
+  if(!dependency_retire_)return backend_->download(*p,b);
+  if(!async_leases_.empty()||ordering_uncertain_){auto rc=synchronize_context();if(rc!=MemoryStatus::ok)return rc;}
+  auto rc=backend_->download(*p,b);if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return rc;}
+  return synchronize_context();
 }
 MemoryStatus MemorySession::copy(std::uint64_t dst,std::uint64_t d,std::uint64_t src,std::uint64_t s,std::uint64_t n){
   auto a=resolve(dst,d,n),b=resolve(src,s,n);
   if(!a||!b||n>std::numeric_limits<std::size_t>::max())return MemoryStatus::invalid;
   if(!n||*a==*b)return MemoryStatus::ok;
   if((*a>*b?*a-*b:*b-*a)<n)return MemoryStatus::invalid;
-  return backend_->copy(*a,*b,static_cast<std::size_t>(n));
+  if(!dependency_retire_)return backend_->copy(*a,*b,static_cast<std::size_t>(n));
+  if(!async_leases_.empty()||ordering_uncertain_){auto rc=synchronize_context();if(rc!=MemoryStatus::ok)return rc;}
+  auto rc=backend_->copy(*a,*b,static_cast<std::size_t>(n));if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return rc;}
+  return synchronize_context();
 }
 AllocationResult MemorySession::download_async(std::uint64_t id,std::uint64_t offset,std::uint64_t n,std::uint64_t stream){
   auto src=resolve(id,offset,n),native=operation_stream(stream);

@@ -656,17 +656,34 @@ RF_EXPORT CUresult CUDAAPI cuMemFree_v2(CUdeviceptr ptr){
     }
     auto r=bound(s)->pointers->free(ptr,deadline());return status(r.io,r.status);});
 }
+namespace { CUresult sync_context(Context&,TcpDeadline); }
 RF_EXPORT CUresult CUDAAPI cuMemcpyHtoD_v2(CUdeviceptr dst,const void* src,std::size_t bytes){
   return guarded_context([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(!src&&bytes)return CUDA_ERROR_INVALID_VALUE;
     if(auto c=bound(s);c->native){if(!s.native_ranges.contains(c->id,dst,bytes))return CUDA_ERROR_INVALID_VALUE;return c->native->invoke([&](NativeDriver& d){return d.upload(dst,src,bytes);});}
-    if(bound(s)->transfers.has_writebacks())return CUDA_ERROR_NOT_SUPPORTED;
-    auto r=bound(s)->pointers->upload(dst,{static_cast<const std::uint8_t*>(src),bytes},deadline());return status(r.io,r.status);});
+    auto c=bound(s);if(!s.addresses.resolve(c->id,dst,bytes))return CUDA_ERROR_INVALID_VALUE;
+    if(!bytes)return CUDA_SUCCESS;
+    auto d=deadline();
+    // Resolve all deferred host writes before reading or overwriting host data.
+    if(!c->transfers.empty()||c->writeback_order_uncertain){
+      auto rc=sync_context(*c,d);if(rc!=CUDA_SUCCESS)return rc;
+    }
+    auto r=c->pointers->upload(dst,{static_cast<const std::uint8_t*>(src),bytes},d);auto rc=status(r.io,r.status);
+    if(rc!=CUDA_SUCCESS){c->writeback_order_uncertain=true;return rc;}
+    return (c->features&feature_dependency_retire)?CUDA_SUCCESS:sync_context(*c,d);});
 }
 RF_EXPORT CUresult CUDAAPI cuMemcpyDtoH_v2(void* dst,CUdeviceptr src,std::size_t bytes){
   return guarded_context([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(!dst&&bytes)return CUDA_ERROR_INVALID_VALUE;
     if(auto c=bound(s);c->native){if(!s.native_ranges.contains(c->id,src,bytes))return CUDA_ERROR_INVALID_VALUE;return c->native->invoke([&](NativeDriver& d){return d.download(dst,src,bytes);});}
-    if(bound(s)->transfers.has_writebacks())return CUDA_ERROR_NOT_SUPPORTED;
-    auto r=bound(s)->pointers->download(src,{static_cast<std::uint8_t*>(dst),bytes},deadline());return status(r.io,r.status);});
+    auto c=bound(s);if(!s.addresses.resolve(c->id,src,bytes))return CUDA_ERROR_INVALID_VALUE;
+    if(!bytes)return CUDA_SUCCESS;
+    auto d=deadline();
+    // Resolve all deferred host writes before reading or overwriting host data.
+    if(!c->transfers.empty()||c->writeback_order_uncertain){
+      auto rc=sync_context(*c,d);if(rc!=CUDA_SUCCESS)return rc;
+    }
+    auto r=c->pointers->download(src,{static_cast<std::uint8_t*>(dst),bytes},d);auto rc=status(r.io,r.status);
+    if(rc!=CUDA_SUCCESS){c->writeback_order_uncertain=true;return rc;}
+    return (c->features&feature_dependency_retire)?CUDA_SUCCESS:sync_context(*c,d);});
 }
 namespace {
 // For future queued transfers. The caller holds the context operation lock
@@ -754,8 +771,17 @@ RF_EXPORT CUresult CUDAAPI cuMemcpyPeer(CUdeviceptr dst,CUcontext dst_ctx,CUdevi
 RF_EXPORT CUresult CUDAAPI cuMemcpyDtoD_v2(CUdeviceptr dst,CUdeviceptr src,std::size_t bytes){
   return guarded_context([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
     if(auto c=bound(s);c->native){if(!s.native_ranges.contains(c->id,dst,bytes)||!s.native_ranges.contains(c->id,src,bytes))return CUDA_ERROR_INVALID_VALUE;return c->native->invoke([&](NativeDriver& d){return d.copy(dst,src,bytes);});}
-    if(bound(s)->transfers.has_writebacks())return CUDA_ERROR_NOT_SUPPORTED;
-    auto r=bound(s)->pointers->copy(dst,src,bytes,deadline());return status(r.io,r.status);});
+    auto c=bound(s);if(!s.addresses.resolve(c->id,dst,bytes)||!s.addresses.resolve(c->id,src,bytes))return CUDA_ERROR_INVALID_VALUE;
+    if(!bytes)return CUDA_SUCCESS;
+    if(dst!=src&&(dst>src?dst-src:src-dst)<bytes)return CUDA_ERROR_INVALID_VALUE;
+    auto d=deadline();
+    // Resolve all deferred host writes before reading or overwriting host data.
+    if(!c->transfers.empty()||c->writeback_order_uncertain){
+      auto rc=sync_context(*c,d);if(rc!=CUDA_SUCCESS)return rc;
+    }
+    auto r=c->pointers->copy(dst,src,bytes,d);auto rc=status(r.io,r.status);
+    if(rc!=CUDA_SUCCESS){c->writeback_order_uncertain=true;return rc;}
+    return (c->features&feature_dependency_retire)?CUDA_SUCCESS:sync_context(*c,d);});
 }
 
 namespace {
