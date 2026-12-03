@@ -277,7 +277,7 @@ RF_EXPORT CUresult CUDAAPI cuInit(unsigned int flags){
       reservation=NativeVaReservation::reserve(*va_bytes);
       if(!reservation)return CUDA_ERROR_NOT_SUPPORTED;
     }
-    s.requested_features=feature_memory|feature_device_list|feature_device_uuid|feature_uuid_open|feature_memory_info|feature_context_reset|feature_sync|feature_legacy_stream|feature_thread_streams|feature_sync_query|feature_async_d2d|feature_async_h2d|feature_async_d2h|feature_dependency_retire|feature_transfer_credits|feature_staging_reserve|feature_staging_control|feature_transfer_receipts|
+    s.requested_features=feature_memory|feature_device_list|feature_device_uuid|feature_uuid_open|feature_memory_info|feature_context_reset|feature_sync|feature_legacy_stream|feature_thread_streams|feature_sync_query|feature_async_d2d|feature_async_h2d|feature_async_d2h|feature_dependency_retire|feature_transfer_credits|feature_staging_reserve|feature_staging_control|feature_transfer_receipts|feature_transfer_query_batch|
       (env("RINFABRIC_TRUSTED_KERNEL")&&std::strcmp(env("RINFABRIC_TRUSTED_KERNEL"),"1")==0?(feature_kernel|feature_small_scalar|feature_param_info|feature_binary_module):0u);
     std::vector<RemoteDevice> candidates;candidates.reserve(endpoints->size());
     auto d=deadline();
@@ -852,32 +852,45 @@ CUresult resolve_stream(State& s,CUstream stream,std::uint64_t& handle,Completio
   if(!c->thread_streams.publish(client_thread,r.handle))return CUDA_ERROR_UNKNOWN;
   handle=r.handle;return CUDA_SUCCESS;
 }
-// Opportunistically retire exact-stream HtoD/DtoD work only when capacity
-// is exhausted. Public fences alone publish DtoH host writes. No waiting,
-// new stream creation, context synchronization, or retry of failed queries.
+// Cooperative progress at submission boundaries. Public fences alone publish
+// DtoH host writes. No capacity waits, background threads or context fences.
 CUresult reap_remote_client_transfers(State& s,Context& c,TcpDeadline d){
   if(c.native||!(c.features&feature_sync_query)||c.writeback_order_uncertain)return CUDA_SUCCESS;
   if(c.features&feature_transfer_receipts){
-    // A bounded first pass uses exact transfer IDs, even on a busy stream.
-    // The context gate serializes all RPCs; never hold the host ledger lock
-    // across network I/O. Evicted IDs retain leases and fall back to fences.
-    unsigned budget=32;
-    for(auto poll:c.transfers.pollable_receipts()){
-      if(!poll.local.value||!budget--)break;
-      if(std::chrono::steady_clock::now()>=d)return CUDA_ERROR_NOT_READY;
-      auto r=c.pointers->query_transfer(poll.remote,d);
-      if(r.io==IoStatus::ok&&r.status==MemoryStatus::not_ready)continue;
+    constexpr auto max_batch=MemorySession::transfer_query_batch_limit;
+    const bool batch=(c.features&feature_transfer_query_batch)!=0;
+    const auto budget=batch?std::min<std::size_t>(max_batch,c.frame_limit/8):max_batch;
+    auto polls=c.transfers.pollable_receipts(budget);
+    std::array<std::uint64_t,max_batch> ids{};
+    std::array<MemoryStatus,max_batch> results{};
+    std::size_t count=0;
+    while(count<budget&&polls[count].local.value){ids[count]=polls[count].remote;++count;}
+    auto fail=[&](IoStatus io,MemoryStatus st){
+      c.writeback_order_uncertain=true;
+      std::lock_guard lock(s.host_lease_mutex);c.transfers.mark_uncertain();
+      auto rc=status(io,st);return rc==CUDA_SUCCESS?CUDA_ERROR_UNKNOWN:rc;
+    };
+    auto apply=[&](std::size_t i,MemoryStatus st){
+      if(st==MemoryStatus::not_ready)return true;
       std::lock_guard lock(s.host_lease_mutex);
-      if(r.io==IoStatus::ok&&r.status==MemoryStatus::invalid){
-        c.transfers.forget_receipts(poll.local);continue;
-      }
-      if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok||!c.transfers.confirm_receipt(poll.local,poll.remote)){
-        c.writeback_order_uncertain=true;c.transfers.mark_uncertain();
-        auto rc=status(r.io,r.status);return rc==CUDA_SUCCESS?CUDA_ERROR_UNKNOWN:rc;
-      }
-      if(c.transfers.available())return CUDA_SUCCESS;
+      if(st==MemoryStatus::invalid)return c.transfers.forget_receipts(polls[i].local);
+      return st==MemoryStatus::ok&&c.transfers.confirm_receipt(polls[i].local,polls[i].remote);
+    };
+    if(count&&batch){
+      if(std::chrono::steady_clock::now()>=d)return CUDA_ERROR_NOT_READY;
+      auto r=c.pointers->query_transfers(std::span(ids).first(count),std::span(results).first(count),d);
+      if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok)return fail(r.io,r.status);
+      for(std::size_t i=0;i<count;++i)
+        if(!apply(i,results[i]))return fail(IoStatus::ok,MemoryStatus::driver_error);
+    }else for(std::size_t i=0;i<count;++i){
+      if(std::chrono::steady_clock::now()>=d)return CUDA_ERROR_NOT_READY;
+      auto r=c.pointers->query_transfer(ids[i],d);
+      if(r.io!=IoStatus::ok||!apply(i,r.status))return fail(r.io,r.status);
+      if(c.transfers.available())break;
     }
   }
+  // Proactive passes never query entire streams while capacity is available.
+  if(c.transfers.available())return CUDA_SUCCESS;
   for(auto stream:c.transfers.pollable_streams()){
     if(!stream.valid())break;
     std::optional<std::uint64_t> handle;
@@ -936,7 +949,11 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
   const auto timeout=c->native?std::size_t{60000}:async_timeout_ms();
   if(!timeout)return CUDA_ERROR_INVALID_VALUE;
   auto transfer_deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout);
-  if(!c->native&&!c->transfers.available()){
+  const auto free_tickets=c->transfers.available();
+  constexpr auto proactive_threshold=32u;
+  constexpr auto batch_features=feature_transfer_receipts|feature_transfer_query_batch;
+  if(!c->native&&(!free_tickets||((c->features&batch_features)==batch_features&&
+      TransferCompletion::capacity-free_tickets>=proactive_threshold))){
     rc=reap_remote_client_transfers(s,*c,transfer_deadline);if(rc!=CUDA_SUCCESS)return rc;
   }
   std::optional<TransferCompletion::CommandPlan> command;

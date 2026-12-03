@@ -24,7 +24,8 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
   if((op==MemoryOp::staging_reserve||op==MemoryOp::staging_cancel)&&(!(caps_.features&feature_staging_reserve)||!(caps_.features&feature_transfer_credits)||!(caps_.features&feature_sync_query)||!(caps_.features&feature_async_d2d)))return {};
   if(op==MemoryOp::transfer_credits&&(!(caps_.features&feature_transfer_credits)||!(caps_.features&feature_sync_query)||!(caps_.features&feature_async_d2d)||!(caps_.features&(feature_async_h2d|feature_async_d2h))))return {};
   if(op==MemoryOp::upload_async&&(!(caps_.features&feature_async_h2d)||!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query)))return {};
-  if(op==MemoryOp::transfer_query&&(!(caps_.features&feature_transfer_receipts)||!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query)))return {};
+  if(op==MemoryOp::transfer_query_batch&&!(caps_.features&feature_transfer_query_batch))return {};
+  if((op==MemoryOp::transfer_query||op==MemoryOp::transfer_query_batch)&&(!(caps_.features&feature_transfer_receipts)||!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query)))return {};
   if(op==MemoryOp::copy_async&&(!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query)))return {};
   if(op==MemoryOp::function_param_info && !(caps_.features&feature_param_info))return {};
   if(op==MemoryOp::module_image_load && !(caps_.features&feature_binary_module))return {};
@@ -37,6 +38,10 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
     case MemoryOp::copy:if(b.size()!=40)return {};break;
     case MemoryOp::staging_reserve:if(b.size()!=16||get(b,0)>1||!get(b,8)||get(b,8)>8)return {};break;
     case MemoryOp::transfer_query:if(b.size()!=8||!get(b,0))return {};break;
+    case MemoryOp::transfer_query_batch:
+      if(b.empty()||b.size()%8||b.size()/8>MemorySession::transfer_query_batch_limit||4+b.size()/2>caps_.frame_limit)return {};
+      for(std::size_t i=0;i<b.size();i+=8)if(!get(b,i))return {};
+      break;
     case MemoryOp::copy_async:if(b.size()!=48)return {};break;
     case MemoryOp::download_async:if(b.size()!=32||!get(b,16)||get(b,16)>caps_.frame_limit-4||get(b,16)>1024*1024)return {};break;
     case MemoryOp::download_collect:if(b.size()!=16||!get(b,8)||get(b,8)>caps_.frame_limit-4||get(b,8)>1024*1024)return {};break;
@@ -109,6 +114,16 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
     case MemoryOp::download_async:{auto a=session_->download_async(get(b,0),get(b,8),get(b,16),get(b,24));return reply(id,a.status,words({a.handle}));}
     case MemoryOp::download_collect:{std::vector<std::uint8_t> data(static_cast<std::size_t>(get(b,8)));auto rc=session_->collect_download(get(b,0),data);return reply(id,rc,std::move(data));}
     case MemoryOp::transfer_query:return reply(id,session_->query_transfer(get(b,0)));
+    case MemoryOp::transfer_query_batch:{
+      std::array<std::uint64_t,MemorySession::transfer_query_batch_limit> ids{};
+      std::array<MemoryStatus,MemorySession::transfer_query_batch_limit> results{};
+      const auto count=b.size()/8;
+      for(std::size_t i=0;i<count;++i)ids[i]=get(b,i*8);
+      auto rc=session_->query_transfers(std::span(ids).first(count),std::span(results).first(count));
+      std::vector<std::uint8_t> data;
+      if(rc==MemoryStatus::ok)for(std::size_t i=0;i<count;++i)put(data,static_cast<std::uint32_t>(results[i]),4);
+      return reply(id,rc,std::move(data));
+    }
     case MemoryOp::upload_async:{
       std::uint64_t receipt=0;const bool tracked=(caps_.features&feature_transfer_receipts)!=0;
       auto status=session_->upload_async(get(b,0),get(b,8),std::span<const std::uint8_t>(b).subspan(24),get(b,16),tracked?&receipt:nullptr);

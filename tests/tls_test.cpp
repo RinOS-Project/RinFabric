@@ -96,7 +96,10 @@ bool staging_roundtrip(const TlsConfig& client,const TlsConfig& server,bool cont
                  is(remote.query_transfer(copy.handle,deadline),MemoryStatus::ok)&&
                  is(remote.query_transfer(copy.handle+1,deadline),MemoryStatus::invalid);
             }else if(ok){
+              std::array<std::uint64_t,1> ids{1};
+              std::array<MemoryStatus,1> states{};
               ok=!upload.handle&&!copy.handle&&
+                 is(remote.query_transfers(ids,states,deadline),MemoryStatus::unavailable)&&
                  is(remote.query_transfer(1,deadline),MemoryStatus::unavailable)&&
                  is(remote.context_sync(deadline),MemoryStatus::ok);
             }
@@ -117,7 +120,7 @@ bool receipt_chunks_roundtrip(const TlsConfig& client,const TlsConfig& server){
   auto pair=make_loopback_pair();
   if(!pair.client||!pair.server)return false;
   constexpr auto features=feature_memory|feature_sync|feature_sync_query|feature_async_d2d|
-                          feature_async_h2d|feature_legacy_stream|feature_transfer_receipts;
+                          feature_async_h2d|feature_legacy_stream|feature_transfer_receipts|feature_transfer_query_batch;
   auto deadline=std::chrono::steady_clock::now()+8s;
   StagingTrace trace;
   auto worker=std::async(std::launch::async,[&]{
@@ -149,8 +152,14 @@ bool receipt_chunks_roundtrip(const TlsConfig& client,const TlsConfig& server){
             ok=bad.io==IoStatus::ok&&bad.status==MemoryStatus::invalid&&!bad.completed&&
                result.io==IoStatus::ok&&result.status==MemoryStatus::ok&&result.completed==data.size()&&
                receipts[0]&&receipts[0]<receipts[1]&&receipts[1]<receipts[2];
-            for(auto id:receipts)ok=ok&&is(remote.query_transfer(id,deadline),MemoryStatus::not_ready);
-            ok=ok&&is(remote.context_sync(deadline),MemoryStatus::ok);
+            std::array<std::uint64_t,4> ids{receipts[0],receipts[1],receipts[2],receipts[2]+1};
+            std::array<MemoryStatus,4> states{};
+            auto malformed=remote.query_transfers(ids,std::span(states).first(3),deadline);
+            ok=ok&&is(malformed,MemoryStatus::invalid)&&is(remote.query_transfers(ids,states,deadline),MemoryStatus::ok)&&
+               states[0]==MemoryStatus::not_ready&&states[1]==MemoryStatus::not_ready&&states[2]==MemoryStatus::not_ready&&states[3]==MemoryStatus::invalid;
+            ok=ok&&is(remote.context_sync(deadline),MemoryStatus::ok)&&
+               is(remote.query_transfers(ids,states,deadline),MemoryStatus::ok)&&
+               states[0]==MemoryStatus::ok&&states[1]==MemoryStatus::ok&&states[2]==MemoryStatus::ok&&states[3]==MemoryStatus::invalid;
             for(auto id:receipts)ok=ok&&is(remote.query_transfer(id,deadline),MemoryStatus::ok);
             ok=ok&&is(remote.free(a.handle,deadline),MemoryStatus::ok);
           }

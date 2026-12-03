@@ -166,14 +166,32 @@ MemoryStatus MemorySession::transfer_credits(TransferCredits& out){
   out.download=std::min<std::uint64_t>({observed.download,free_downloads,8});
   return MemoryStatus::ok;
 }
-MemoryStatus MemorySession::query_transfer(std::uint64_t receipt){
+MemoryStatus MemorySession::query_transfers(std::span<const std::uint64_t> ids,std::span<MemoryStatus> out){
+  std::fill(out.begin(),out.end(),MemoryStatus::invalid);
+  if(ids.empty()||ids.size()>transfer_query_batch_limit||ids.size()!=out.size())return MemoryStatus::invalid;
   if(!backend_)return MemoryStatus::unavailable;
-  if(!receipt||completion_receipts_[receipt%completion_receipts_.size()]!=receipt)return MemoryStatus::invalid;
-  const TransferCompletion::Ticket ticket{receipt};
-  if(!async_transfers_.pending(ticket))return MemoryStatus::ok;
-  auto rc=reap_uploads();if(rc!=MemoryStatus::ok)return rc;
-  rc=reap_copies();if(rc!=MemoryStatus::ok)return rc;
-  return async_transfers_.pending(ticket)?MemoryStatus::not_ready:MemoryStatus::ok;
+  bool pending=false;
+  for(auto id:ids){
+    if(!id||completion_receipts_[id%completion_receipts_.size()]!=id)continue;
+    pending=pending||async_transfers_.pending(TransferCompletion::Ticket{id});
+  }
+  // Reap once per batch, not once per receipt. On any backend error, return
+  // no per-receipt evidence; already confirmed server retirements stay valid.
+  if(pending){
+    auto rc=reap_uploads();if(rc!=MemoryStatus::ok)return rc;
+    rc=reap_copies();if(rc!=MemoryStatus::ok)return rc;
+  }
+  for(std::size_t i=0;i<ids.size();++i){
+    auto id=ids[i];
+    if(id&&completion_receipts_[id%completion_receipts_.size()]==id)
+      out[i]=async_transfers_.pending(TransferCompletion::Ticket{id})?MemoryStatus::not_ready:MemoryStatus::ok;
+  }
+  return MemoryStatus::ok;
+}
+MemoryStatus MemorySession::query_transfer(std::uint64_t receipt){
+  MemoryStatus result=MemoryStatus::invalid;
+  auto rc=query_transfers(std::span<const std::uint64_t>(&receipt,1),std::span<MemoryStatus>(&result,1));
+  return rc==MemoryStatus::ok?result:rc;
 }
 MemoryStatus MemorySession::upload_async(std::uint64_t id,std::uint64_t offset,std::span<const std::uint8_t> data,std::uint64_t stream,std::uint64_t* receipt){
   if(receipt)*receipt=0;

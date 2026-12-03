@@ -240,7 +240,7 @@ int main(){
     constexpr auto base=feature_memory|feature_sync|feature_sync_query|feature_async_d2d|
                         feature_async_h2d|feature_legacy_stream|feature_dependency_retire;
     for(bool receipts:{false,true}){
-      MemoryDispatcher dispatcher({1,base|(receipts?feature_transfer_receipts:0u),64},
+      MemoryDispatcher dispatcher({1,base|(receipts?(feature_transfer_receipts|feature_transfer_query_batch):0u),64},
         [&](std::uint32_t,MemoryStatus& status){
           status=MemoryStatus::ok;auto b=std::make_unique<Fake>(destroyed);
           fake=b.get();fake->auto_reap=true;fake->copy_ready=false;return b;
@@ -264,6 +264,15 @@ int main(){
       if(receipts){
         auto ct=get(copy->payload,4),ut=get(upload->payload,4);
         if(!ct||!ut||ct==ut)return 93;
+        auto batch=send(MemoryOp::transfer_query_batch,words({ct,ut,ut+1,ut}));
+        if(!is(batch,MemoryStatus::ok,20)||
+           get(batch->payload,4,4)!=static_cast<unsigned>(MemoryStatus::not_ready)||
+           get(batch->payload,8,4)!=static_cast<unsigned>(MemoryStatus::ok)||
+           get(batch->payload,12,4)!=static_cast<unsigned>(MemoryStatus::invalid)||
+           get(batch->payload,16,4)!=static_cast<unsigned>(MemoryStatus::ok))return 106;
+        if(send(MemoryOp::transfer_query_batch)||send(MemoryOp::transfer_query_batch,{1})||
+           send(MemoryOp::transfer_query_batch,words({0}))||
+           send(MemoryOp::transfer_query_batch,std::vector<std::uint8_t>(72,1)))return 107;
         if(!is(send(MemoryOp::transfer_query,words({ut})),MemoryStatus::ok)||
            !is(send(MemoryOp::transfer_query,words({ct})),MemoryStatus::not_ready))return 94;
         if(!is(send(MemoryOp::free,words({ch})),MemoryStatus::ok)||
@@ -271,13 +280,14 @@ int main(){
         if(!is(send(MemoryOp::transfer_query,words({ut+1})),MemoryStatus::invalid)||
            send(MemoryOp::transfer_query,words({0}))||send(MemoryOp::transfer_query,{1}))return 96;
         fake->copy_query_error=true;
+        if(!is(send(MemoryOp::transfer_query_batch,words({ut,ct})),MemoryStatus::driver_error))return 108;
         if(!is(send(MemoryOp::transfer_query,words({ct})),MemoryStatus::driver_error))return 97;
         fake->copy_query_error=false;fake->copy_ready=true;
         if(!is(send(MemoryOp::transfer_query,words({ct})),MemoryStatus::ok)||
            !is(send(MemoryOp::transfer_query,words({ct})),MemoryStatus::ok))return 98;
         auto noop=send(MemoryOp::copy_async,words({bh,0,bh,0,16,0}));
         if(!is(noop,MemoryStatus::ok,12)||get(noop->payload,4))return 99;
-      }else if(send(MemoryOp::transfer_query,words({1})))return 100;
+      }else if(send(MemoryOp::transfer_query,words({1}))||send(MemoryOp::transfer_query_batch,words({1})))return 100;
       if(!is(send(MemoryOp::close),MemoryStatus::ok))return 101;
     }
   }

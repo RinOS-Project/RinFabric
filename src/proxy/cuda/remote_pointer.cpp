@@ -68,6 +68,11 @@ MemoryReply RemotePointers::query_transfer(std::uint64_t receipt,TcpDeadline d){
   auto reply=remote_->query_transfer(receipt,d);
   if(reply.io!=IoStatus::ok)invalidate();return reply;
 }
+MemoryReply RemotePointers::query_transfers(std::span<const std::uint64_t> ids,std::span<MemoryStatus> out,TcpDeadline d){
+  if(!remote_){std::fill(out.begin(),out.end(),MemoryStatus::invalid);return invalid();}
+  auto r=remote_->query_transfers(ids,out,d);
+  if(r.io!=IoStatus::ok)invalidate();return r;
+}
 MemoryReply RemotePointers::reserve_staging(bool download,std::uint64_t count,TcpDeadline d){
   if(!remote_)return invalid();
   auto reply=remote_->reserve_staging(download,count,d);

@@ -17,6 +17,7 @@ public:
   MemoryReply reserve_staging(bool download,std::uint64_t count,TcpDeadline);
   MemoryReply transfer_credits(TransferCredits&,TcpDeadline);
   MemoryReply query_transfer(std::uint64_t receipt,TcpDeadline);
+  MemoryReply query_transfers(std::span<const std::uint64_t>,std::span<MemoryStatus>,TcpDeadline);
   PointerReply allocate(std::uint64_t,TcpDeadline);
   MemoryReply free(std::uint64_t,TcpDeadline);
   TransferResult upload(std::uint64_t,std::span<const std::uint8_t>,TcpDeadline);

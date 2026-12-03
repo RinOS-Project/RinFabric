@@ -92,6 +92,8 @@ public:
   MemoryStatus copy_async(std::uint64_t dst,std::uint64_t dst_offset,std::uint64_t src,std::uint64_t src_offset,std::uint64_t bytes,std::uint64_t stream,std::uint64_t* receipt=nullptr);
   static constexpr std::size_t completion_receipt_capacity=512;
   MemoryStatus query_transfer(std::uint64_t receipt);
+  static constexpr std::size_t transfer_query_batch_limit=32;
+  MemoryStatus query_transfers(std::span<const std::uint64_t>,std::span<MemoryStatus>);
   AllocationResult create_sync(SyncKind);
   MemoryStatus destroy_sync(SyncKind,std::uint64_t);
   MemoryStatus synchronize(SyncKind,std::uint64_t);

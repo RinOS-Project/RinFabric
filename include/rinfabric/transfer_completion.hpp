@@ -99,6 +99,7 @@ private:
    std::size_t receipt_count=0,receipt_cursor=0;
  };
  std::array<Slot,capacity> slots_{};
+ std::size_t poll_cursor_=0;
  struct Dependency {CompletionStream stream{};TicketSet tickets{};};
  std::array<Dependency,capacity> dependencies_{};
  void prune_dependencies()noexcept{
@@ -289,10 +290,12 @@ public:
  struct ReceiptPoll {Ticket local{};std::uint64_t remote=0;};
  // At most one pending receipt per logical transfer in a snapshot.
  // Rotate within a transfer, so a pending first receipt cannot hide others.
- std::array<ReceiptPoll,capacity> pollable_receipts()noexcept{
+ std::array<ReceiptPoll,capacity> pollable_receipts(std::size_t budget=capacity)noexcept{
    std::array<ReceiptPoll,capacity> result{};
    std::size_t n=0;
-   for(auto& s:slots_)if(s.ticket.value&&s.phase==Phase::submitted&&!s.writeback&&s.receipts){
+   for(std::size_t visited=0;visited<capacity&&n<budget;++visited){
+     auto& s=slots_[poll_cursor_++%capacity];
+     if(!s.ticket.value||s.phase!=Phase::submitted||s.writeback||!s.receipts)continue;
      for(std::size_t i=0;i<s.receipt_count;++i){
        const auto j=s.receipt_cursor++%s.receipt_count;
        if(s.receipts[j]){result[n++]={s.ticket,s.receipts[j]};break;}

@@ -147,6 +147,24 @@ int main(){
    if(!ledger.forget_receipts(*b)||ledger.confirm_receipt(*b,13)||!leases.busy(8192)||ledger.pollable_receipts()[0].local.value)return 87;
    if(ledger.confirm_polled_stream(stream)!=1||leases.busy(8192)||!leases.busy(12288)||ledger.confirm_context()!=1||!leases.empty())return 88;
  }
+ // A capped receipt snapshot must reach later slots and rotate chunks only
+ // for visited transfers, rather than repeatedly polling the first slots.
+ {
+   DeviceLeases leases;TransferCompletion ledger;
+   for(std::uint64_t i=1;i<=65;++i){
+     TransferCompletion::Resources res;res.source=leases.acquire(4096,1,resolve);
+     auto t=ledger.reserve(CompletionStream::object(99),std::move(res));
+     if(!t)return 89;
+     auto ids=ledger.prepare_receipts(*t,2);if(ids.size()!=2)return 90;
+     ids[0]=2*i;ids[1]=2*i+1;
+     if(!ledger.submitted(*t))return 91;
+   }
+   auto first=ledger.pollable_receipts(32),second=ledger.pollable_receipts(32),third=ledger.pollable_receipts(32);
+   if(first[0].remote!=2||first[31].remote!=64||first[32].local.value||
+      second[0].remote!=66||second[31].remote!=128||
+      third[0].remote!=130||third[1].remote!=3)return 92;
+   if(ledger.confirm_context()!=65||!leases.empty())return 93;
+ }
  // The dedicated CTest environment supplies a small deterministic budget.
  if(DeferredDownload::used_bytes()!=0)return 73;
  const auto budget=DeferredDownload::configured_limit();

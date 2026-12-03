@@ -21,7 +21,8 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
   if((op==MemoryOp::staging_reserve||op==MemoryOp::staging_cancel)&&(!(caps_.features&feature_staging_reserve)||!(caps_.features&feature_transfer_credits)||!(caps_.features&feature_sync_query)||!(caps_.features&feature_async_d2d))){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if(op==MemoryOp::transfer_credits&&(!(caps_.features&feature_transfer_credits)||!(caps_.features&feature_sync_query)||!(caps_.features&feature_async_d2d)||!(caps_.features&(feature_async_h2d|feature_async_d2h)))){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if(op==MemoryOp::upload_async&&(!(caps_.features&feature_async_h2d)||!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query))){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
-  if(op==MemoryOp::transfer_query&&(!(caps_.features&feature_transfer_receipts)||!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query))){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
+  if(op==MemoryOp::transfer_query_batch&&!(caps_.features&feature_transfer_query_batch)){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
+  if((op==MemoryOp::transfer_query||op==MemoryOp::transfer_query_batch)&&(!(caps_.features&feature_transfer_receipts)||!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query))){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if(op==MemoryOp::copy_async&&(!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query))){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if(static_cast<std::uint32_t>(op)>=40 && !(caps_.features&feature_sync)){r.io=IoStatus::invalid_frame;return r;}
   if(static_cast<std::uint32_t>(op)>=49 && static_cast<std::uint32_t>(op)<=55 && (caps_.features&(feature_sync|feature_kernel))!=(feature_sync|feature_kernel)){r.io=IoStatus::invalid_frame;return r;}
@@ -44,7 +45,7 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
       r.handle=get(f.payload,4);
       if(op==MemoryOp::upload_async&&!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}
     }else if(op==MemoryOp::download_async||op==MemoryOp::allocate||op==MemoryOp::stream_create||op==MemoryOp::event_create||op==MemoryOp::module_load||op==MemoryOp::function_get||op==MemoryOp::module_image_load){r.handle=get(f.payload,4);if(!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}}
-    else if(op==MemoryOp::download_collect||op==MemoryOp::download||op==MemoryOp::function_param_info||op==MemoryOp::memory_info||op==MemoryOp::transfer_credits)r.data.assign(f.payload.begin()+4,f.payload.end());
+    else if(op==MemoryOp::download_collect||op==MemoryOp::download||op==MemoryOp::function_param_info||op==MemoryOp::memory_info||op==MemoryOp::transfer_credits||op==MemoryOp::transfer_query_batch)r.data.assign(f.payload.begin()+4,f.payload.end());
   }
   return r;
 }
@@ -53,6 +54,25 @@ MemoryReply RemoteMemory::cancel_staging_wait(TcpDeadline d){return call(MemoryO
 MemoryReply RemoteMemory::query_transfer(std::uint64_t receipt,TcpDeadline d){
   if(!receipt)return {IoStatus::ok,MemoryStatus::invalid};
   return call(MemoryOp::transfer_query,words({receipt}),0,d);
+}
+MemoryReply RemoteMemory::query_transfers(std::span<const std::uint64_t> ids,std::span<MemoryStatus> out,TcpDeadline d){
+  std::fill(out.begin(),out.end(),MemoryStatus::invalid);
+  if(ids.empty()||ids.size()>MemorySession::transfer_query_batch_limit||ids.size()!=out.size()||
+     ids.size()*8>caps_.frame_limit||4+ids.size()*4>caps_.frame_limit)
+    return {IoStatus::ok,MemoryStatus::invalid};
+  std::vector<std::uint8_t> payload;
+  for(auto id:ids){if(!id)return {IoStatus::ok,MemoryStatus::invalid};put(payload,id);}
+  auto r=call(MemoryOp::transfer_query_batch,std::move(payload),ids.size()*4,d);
+  if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok)return r;
+  // Validate the entire response before publishing any completion evidence.
+  for(std::size_t i=0;i<ids.size();++i){
+    auto value=get(r.data,i*4,4);
+    if(value!=static_cast<unsigned>(MemoryStatus::ok)&&value!=static_cast<unsigned>(MemoryStatus::not_ready)&&value!=static_cast<unsigned>(MemoryStatus::invalid)){
+      r.io=IoStatus::invalid_frame;stream_.reset();return r;
+    }
+  }
+  for(std::size_t i=0;i<ids.size();++i)out[i]=static_cast<MemoryStatus>(get(r.data,i*4,4));
+  return r;
 }
 MemoryReply RemoteMemory::reserve_staging(bool download,std::uint64_t count,TcpDeadline d){
   if(!count||count>8)return {IoStatus::ok,MemoryStatus::invalid};
