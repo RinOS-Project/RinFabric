@@ -53,7 +53,9 @@ MemoryReply RemoteMemory::reserve_staging(bool download,std::uint64_t count,TcpD
   const bool control=(caps_.features&feature_staging_control)!=0;
   const auto retry_status=control?MemoryStatus::staging_busy:MemoryStatus::limit;
   for(;;){
-    auto result=call(MemoryOp::staging_reserve,words({download?1u:0u,count}),0,stop);
+    // The retry window controls admission of new attempts, not the lifetime
+    // of an already transmitted RPC. Only the caller's deadline may abort it.
+    auto result=call(MemoryOp::staging_reserve,words({download?1u:0u,count}),0,d);
     if(result.io!=IoStatus::ok||result.status!=retry_status)return result;
     if(std::chrono::steady_clock::now()<stop)
       std::this_thread::sleep_until(std::min(stop,std::chrono::steady_clock::now()+std::chrono::milliseconds(5)));

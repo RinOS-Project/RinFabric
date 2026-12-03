@@ -1,11 +1,90 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/tls.hpp>
 #include <rinfabric/session.hpp>
+#include <rinfabric/memory_rpc.hpp>
 #include <future>
 #include <thread>
 #include <utility>
 using namespace rinfabric;
 using namespace std::chrono_literals;
+namespace {
+struct StagingTrace {
+  unsigned transient=0,limited=0,busy=0,cancelled=0;
+  bool waiting=false;
+};
+struct StagingBackend final:MemoryBackend {
+  StagingTrace& trace;
+  explicit StagingBackend(StagingTrace& t):trace(t){}
+  MemoryStatus allocate(std::size_t,DeviceAddress&)override{return MemoryStatus::unavailable;}
+  MemoryStatus free(DeviceAddress)override{return MemoryStatus::unavailable;}
+  MemoryStatus upload(DeviceAddress,std::span<const std::uint8_t>)override{return MemoryStatus::unavailable;}
+  MemoryStatus download(DeviceAddress,std::span<std::uint8_t>)override{return MemoryStatus::unavailable;}
+  MemoryStatus copy(DeviceAddress,DeviceAddress,std::size_t)override{return MemoryStatus::unavailable;}
+  MemoryStatus transfer_credits(TransferCredits& out)override{out={8,0};return MemoryStatus::ok;}
+  MemoryStatus reserve_staging(bool download,std::uint64_t count)override{
+    if(download)return MemoryStatus::unavailable;
+    switch(count){
+      case 1:
+        trace.waiting=++trace.transient<=2;
+        return trace.waiting?MemoryStatus::staging_busy:MemoryStatus::ok;
+      case 2:
+        ++trace.limited;trace.waiting=false;return MemoryStatus::limit;
+      case 3:
+        ++trace.busy;trace.waiting=true;return MemoryStatus::staging_busy;
+      default:return MemoryStatus::invalid;
+    }
+  }
+  void cancel_staging_wait()noexcept override{++trace.cancelled;trace.waiting=false;}
+};
+bool staging_roundtrip(const TlsConfig& client,const TlsConfig& server,bool control){
+  auto pair=make_loopback_pair();
+  if(!pair.client||!pair.server)return false;
+  constexpr auto base=feature_memory|feature_sync|feature_sync_query|feature_async_d2d|
+                      feature_async_h2d|feature_transfer_credits|feature_staging_reserve;
+  const auto requested=base|feature_staging_control;
+  const auto offered=base|(control?feature_staging_control:0u);
+  auto deadline=std::chrono::steady_clock::now()+8s;
+  StagingTrace trace;
+  auto worker=std::async(std::launch::async,[&]{
+    IoStatus status;
+    auto stream=TlsStream::authenticate(std::move(pair.server),server,deadline,status);
+    if(!stream)return false;
+    auto negotiated=negotiate_server(*stream,{1,offered,1024},base,deadline);
+    if(negotiated.status!=IoStatus::ok||negotiated.agreed.features!=offered)return false;
+    return serve_memory_session(std::move(stream),negotiated.agreed,[&](std::uint32_t,MemoryStatus& s){
+      s=MemoryStatus::ok;return std::make_unique<StagingBackend>(trace);
+    },64,8,8s)==IoStatus::ok;
+  });
+  bool ok=false;
+  {
+    IoStatus status;
+    auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,status);
+    if(stream){
+      auto negotiated=negotiate_client(*stream,{1,requested,1024},base,deadline);
+      if(negotiated.status==IoStatus::ok&&negotiated.agreed.features==offered){
+        RemoteMemory remote(std::move(stream),negotiated.agreed);
+        auto is=[](const MemoryReply& r,MemoryStatus expected){return r.io==IoStatus::ok&&r.status==expected;};
+        ok=is(remote.open(0,deadline),MemoryStatus::ok)&&
+           is(remote.reserve_staging(false,1,deadline),MemoryStatus::ok);
+        if(ok&&control){
+          ok=is(remote.reserve_staging(false,2,deadline),MemoryStatus::limit)&&
+             is(remote.reserve_staging(false,3,deadline),MemoryStatus::staging_busy);
+          if(ok)ok=is(remote.cancel_staging_wait(deadline),MemoryStatus::ok)&&
+                   is(remote.reserve_staging(false,1,deadline),MemoryStatus::ok);
+        }else if(ok){
+          ok=is(remote.cancel_staging_wait(deadline),MemoryStatus::unavailable);
+        }
+        const auto closed=remote.close(deadline);
+        ok=ok&&is(closed,MemoryStatus::ok);
+      }
+    }
+  }
+  const bool served=worker.get();
+  if(!served||!ok||trace.waiting)return false;
+  if(control)return trace.transient==4&&trace.limited==1&&trace.busy>1&&trace.cancelled==2;
+  return trace.transient==3&&trace.limited==0&&trace.busy==0&&trace.cancelled==0;
+}
+}
 int main(int argc,char** argv){
   if(argc!=7) return 1;
   TlsConfig client{TlsRole::client,argv[1],argv[2],argv[3],"server.rinfabric.test"};
@@ -64,5 +143,7 @@ int main(int argc,char** argv){
   if(ok)ok=write_frame(*stream,Frame{{3,99,1},{7}})==IoStatus::ok;
   stream.reset();
   if(!worker.get()||!ok)return 6;
+  if(!staging_roundtrip(client,server,true))return 7;
+  if(!staging_roundtrip(client,server,false))return 8;
   return 0;
 }
