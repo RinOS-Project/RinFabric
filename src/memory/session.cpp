@@ -125,10 +125,21 @@ MemoryStatus MemorySession::reserve_staging(bool download,std::uint64_t count){
   if(count>(download?credits.download:credits.upload))return MemoryStatus::limit;
   return backend_->reserve_staging(download,count);
 }
+MemoryStatus MemorySession::reap_uploads(){
+  if(!backend_)return MemoryStatus::unavailable;
+  std::array<std::uint64_t,8> ids{};
+  auto rc=backend_->reap_uploads(ids);
+  // Consume positively confirmed prefix even if a later slot query failed.
+  // Tickets are monotonic and never reused, so old fence-retired IDs are safe.
+  for(auto id:ids)if(id)async_transfers_.confirm(TransferCompletion::Ticket{id});
+  if(rc!=MemoryStatus::ok)ordering_uncertain_=true;
+  return rc;
+}
 MemoryStatus MemorySession::transfer_credits(TransferCredits& out){
   out={};
   if(!backend_)return MemoryStatus::unavailable;
   if(ordering_uncertain_)return MemoryStatus::unavailable;
+  auto reaped=reap_uploads();if(reaped!=MemoryStatus::ok)return reaped;
   TransferCredits observed{};
   auto rc=backend_->transfer_credits(observed);if(rc!=MemoryStatus::ok)return rc;
   std::uint64_t free_downloads=0;for(const auto& slot:downloads_)if(!slot.id)++free_downloads;
@@ -139,6 +150,7 @@ MemoryStatus MemorySession::transfer_credits(TransferCredits& out){
 MemoryStatus MemorySession::upload_async(std::uint64_t id,std::uint64_t offset,std::span<const std::uint8_t> data,std::uint64_t stream){
   auto dst=resolve(id,offset,data.size()),native=operation_stream(stream);
   if(!dst||!native||data.empty()||data.size()>1024*1024)return MemoryStatus::invalid;
+  auto reaped=reap_uploads();if(reaped!=MemoryStatus::ok)return reaped;
   auto plan=async_transfers_.prepare_command(stream_identity(stream));if(!plan)return MemoryStatus::limit;
   TransferCompletion::Resources resources;
   auto identity=[](std::uint64_t h,std::uint64_t)->std::optional<std::uint64_t>{return h;};
@@ -146,7 +158,7 @@ MemoryStatus MemorySession::upload_async(std::uint64_t id,std::uint64_t offset,s
   if(!resources.destination)return MemoryStatus::limit;
   auto ticket=async_transfers_.reserve(stream_identity(stream),std::move(resources));
   if(!ticket)return MemoryStatus::limit;
-  auto result=backend_->upload_async(*dst,data,*native);
+  auto result=backend_->upload_tracked(*dst,data,*native,ticket->value);
   if(result==MemoryStatus::ok){async_transfers_.submitted(*ticket);async_transfers_.publish_command(stream_identity(stream),*plan);}
   else if(result==MemoryStatus::unavailable||result==MemoryStatus::limit||result==MemoryStatus::invalid)async_transfers_.cancel_unsubmitted(*ticket);
   else{async_transfers_.uncertain(*ticket);ordering_uncertain_=true;}

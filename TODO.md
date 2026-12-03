@@ -166,3 +166,6 @@
 
 - [x] Credit-driven bounded HtoD upload waves with per-wave staging reservation, deadline-bounded credit polling, up to 64 chunks per API call (initial streaming implementation).
 - [ ] Server ledger reclamation without context fences, DtoH streaming beyond eight chunks, fair idle staging reclamation and real GPU/TLS throughput tests.
+
+- [x] Server HtoD private-event completion reaps exact tracker tickets before slot reuse, restores upload credits without a context-wide fence, and ignores previously fence-retired IDs; GPU-free >128 submission test.
+- [ ] DtoD private completion reclamation, DtoH streaming and client-side logical ticket reclamation, actual TLS/GPU performance and fault testing.

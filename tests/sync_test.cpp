@@ -15,6 +15,12 @@ struct Fake final:MemoryBackend{
   std::uint64_t pending_download=0;bool ready=false;
   MemoryStatus download_async(DeviceAddress,std::size_t,NativeObject,std::uint64_t t)override{pending_download=t;ready=false;return MemoryStatus::ok;}
   MemoryStatus collect_download(std::uint64_t t,std::span<std::uint8_t> b)override{if(t!=pending_download)return MemoryStatus::invalid;if(!ready){ready=true;return MemoryStatus::not_ready;}for(auto& byte:b)byte=0x5a;pending_download=0;return MemoryStatus::ok;}
+  bool auto_reap=false;
+  std::uint64_t tracked_upload=0;
+  MemoryStatus upload_tracked(DeviceAddress p,std::span<const std::uint8_t> b,NativeObject stream,std::uint64_t ticket)override{
+    auto rc=upload_async(p,b,stream);if(auto_reap&&rc==MemoryStatus::ok)tracked_upload=ticket;return rc;
+  }
+  MemoryStatus reap_uploads(std::array<std::uint64_t,8>& ids)override{ids={};if(auto_reap){ids[0]=tracked_upload;tracked_upload=0;}return MemoryStatus::ok;}
   unsigned reserved_upload=0,reserved_download=0;
   MemoryStatus reserve_staging(bool download,std::uint64_t count)override{(download?reserved_download:reserved_upload)=static_cast<unsigned>(count);return MemoryStatus::ok;}
   MemoryStatus transfer_credits(TransferCredits& c)override{c={8,8};return MemoryStatus::ok;}
@@ -126,5 +132,22 @@ int main(){
   if(!is(send(MemoryOp::upload,synchronous),MemoryStatus::ok)||!is(send(MemoryOp::free,words({target2h})),MemoryStatus::ok))return 48;
   if(send(MemoryOp::staging_reserve,words({2,1}))||send(MemoryOp::staging_reserve,words({0,9})))return 54;
   if(!is(send(MemoryOp::close),MemoryStatus::ok))return 32;
+  {
+    auto backend=std::make_unique<Fake>(destroyed);auto* fake=backend.get();fake->auto_reap=true;
+    MemorySession session(std::move(backend),64,8,true,true);
+    auto a=session.allocate(16);if(a.status!=MemoryStatus::ok)return 55;
+    std::array<std::uint8_t,16> bytes{};
+    // Exceed the 128-ticket tracker limit without any context fence.
+    for(unsigned i=0;i<300;++i)if(session.upload_async(a.handle,0,bytes,0)!=MemoryStatus::ok)return 56;
+    if(session.free(a.handle)!=MemoryStatus::not_ready)return 57;
+    TransferCredits credits{};
+    if(session.transfer_credits(credits)!=MemoryStatus::ok||credits.upload!=8||session.free(a.handle)!=MemoryStatus::ok)return 58;
+    // An event/fence can retire a ticket before the private event is reaped.
+    // Its stale completion must not retire a subsequent allocation.
+    auto b=session.allocate(16);if(b.status!=MemoryStatus::ok)return 59;
+    if(session.upload_async(b.handle,0,bytes,0)!=MemoryStatus::ok||session.synchronize_context()!=MemoryStatus::ok)return 60;
+    if(session.upload_async(b.handle,0,bytes,0)!=MemoryStatus::ok||session.free(b.handle)!=MemoryStatus::not_ready)return 61;
+    if(session.transfer_credits(credits)!=MemoryStatus::ok||session.free(b.handle)!=MemoryStatus::ok)return 62;
+  }
   return 0;
 }

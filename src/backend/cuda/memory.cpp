@@ -68,7 +68,7 @@ public:
   bool use_staging=false;
   HostAlloc host_alloc=nullptr;HostFree host_free=nullptr;
   PinnedStaging staging{staging_budget};
-  struct UploadSlot {void* pointer=nullptr;void* event=nullptr;bool busy=false;bool quarantined=false;};
+  struct UploadSlot {void* pointer=nullptr;void* event=nullptr;bool busy=false;bool quarantined=false;std::uint64_t tracker_ticket=0;};
   std::array<UploadSlot,8> uploads{};
   struct DownloadSlot {void* pointer=nullptr;void* event=nullptr;std::uint64_t ticket=0;std::size_t bytes=0;bool quarantined=false;};
   std::array<DownloadSlot,8> downloads{};
@@ -89,7 +89,7 @@ public:
       if(slot.quarantined){ok=false;continue;}
       if(slot.event){if(invoke([&]{return event_destroy(slot.event);})!=MemoryStatus::ok){slot.quarantined=true;ok=false;continue;}slot.event=nullptr;}
       if(slot.pointer){if(invoke([&]{return host_free(slot.pointer);})!=MemoryStatus::ok){slot.quarantined=true;ok=false;continue;}slot.pointer=nullptr;staging_budget.release();}
-      slot.busy=false;
+      slot.busy=false;slot.tracker_ticket=0;
     }
     return ok;
   }
@@ -326,6 +326,22 @@ public:
     if(download)return prepare(downloads,[](const auto& slot){return !slot.quarantined&&!slot.ticket;});
     return prepare(uploads,[](const auto& slot){return !slot.quarantined&&!slot.busy;});
   }
+  MemoryStatus reap_uploads(std::array<std::uint64_t,8>& ids)override{
+    ids={};
+    std::size_t count=0;
+    if(!use_staging)return MemoryStatus::ok;
+    if(poisoned)return MemoryStatus::driver_error;
+    for(auto& slot:uploads){
+      if(slot.quarantined||!slot.busy)continue;
+      int result=-1;
+      auto rc=invoke([&]{result=event_query(slot.event);return result==600?0:result;});
+      if(rc!=MemoryStatus::ok){slot.quarantined=true;return rc;}
+      if(result==600)continue;
+      if(slot.tracker_ticket)ids[count++]=slot.tracker_ticket;
+      slot.tracker_ticket=0;slot.busy=false;
+    }
+    return MemoryStatus::ok;
+  }
   MemoryStatus transfer_credits(TransferCredits& out)override{
     out={};
     if(!use_staging||!host_alloc||!host_free||!event_query||!event_record||!event_create||!event_destroy)return MemoryStatus::unavailable;
@@ -335,13 +351,7 @@ public:
     std::uint64_t upload_ready=0,download_ready=0,upload_new=0,download_new=0;
     if(htd_async)for(auto& slot:uploads){
       if(slot.quarantined)continue;
-      if(slot.busy){
-        int result=-1;
-        auto rc=invoke([&]{result=event_query(slot.event);return result==600?0:result;});
-        if(rc!=MemoryStatus::ok){slot.quarantined=true;return rc;}
-        if(result==600)continue;
-        slot.busy=false;
-      }
+      if(slot.busy)continue;
       if(slot.pointer)++upload_ready;else ++upload_new;
     }
     if(dth_async)for(const auto& slot:downloads){
@@ -354,24 +364,19 @@ public:
     out.download=download_ready+std::min<std::uint64_t>(download_new,free);
     return MemoryStatus::ok;
   }
-  MemoryStatus upload_async(DeviceAddress dst,std::span<const std::uint8_t> data,NativeObject stream)override{
+  MemoryStatus upload_async(DeviceAddress dst,std::span<const std::uint8_t> data,NativeObject stream)override{return upload_tracked(dst,data,stream,0);}
+  MemoryStatus upload_tracked(DeviceAddress dst,std::span<const std::uint8_t> data,NativeObject stream,std::uint64_t tracker_ticket)override{
     if(!use_staging||!htd_async||!host_alloc||!host_free||!event_query||!event_record||!event_create||!event_destroy)return MemoryStatus::unavailable;
     if(data.empty()||data.size()>PinnedBudget::chunk)return MemoryStatus::invalid;
     for(bool existing:{true,false})for(auto& slot:uploads){
       if(bool(slot.pointer)!=existing)continue;
       if(slot.quarantined)continue;
-      if(slot.busy){
-        int result=-1;
-        auto rc=invoke([&]{result=event_query(slot.event);return result==600?0:result;});
-        if(rc!=MemoryStatus::ok){slot.quarantined=true;continue;}
-        if(result==600)continue;
-        slot.busy=false;
-      }
+      if(slot.busy)continue;
       auto prepared=materialize_staging(slot);
       if(prepared==MemoryStatus::limit)continue;
       if(prepared!=MemoryStatus::ok)return prepared;
       std::memcpy(slot.pointer,data.data(),data.size());
-      slot.busy=true;
+      slot.busy=true;slot.tracker_ticket=tracker_ticket;
       auto rc=invoke([&]{return htd_async(dst,slot.pointer,data.size(),reinterpret_cast<void*>(stream));});
       if(rc!=MemoryStatus::ok){slot.quarantined=true;return rc;}
       rc=invoke([&]{return event_record(slot.event,reinterpret_cast<void*>(stream));});

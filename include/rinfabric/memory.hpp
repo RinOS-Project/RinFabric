@@ -36,6 +36,9 @@ public:
   virtual MemoryStatus reserve_staging(bool,std::uint64_t) {return MemoryStatus::unavailable;}
   virtual MemoryStatus transfer_credits(TransferCredits&) {return MemoryStatus::unavailable;}
   virtual MemoryStatus upload_async(DeviceAddress,std::span<const std::uint8_t>,NativeObject) {return MemoryStatus::unavailable;}
+  virtual MemoryStatus upload_tracked(DeviceAddress dst,std::span<const std::uint8_t> data,NativeObject stream,std::uint64_t){return upload_async(dst,data,stream);}
+  // Positive private-event completion only. At most eight pending upload IDs.
+  virtual MemoryStatus reap_uploads(std::array<std::uint64_t,8>& ids){ids={};return MemoryStatus::ok;}
   virtual MemoryStatus copy_async(DeviceAddress,DeviceAddress,std::size_t,NativeObject) {return MemoryStatus::unavailable;}
   virtual MemoryStatus create_sync(SyncKind,NativeObject&) {return MemoryStatus::unavailable;}
   virtual MemoryStatus destroy_sync(SyncKind,NativeObject) {return MemoryStatus::unavailable;}
@@ -98,6 +101,7 @@ private:
   std::array<Download,8> downloads_{};
   std::uint64_t next_download_=1;
   TransferCompletion async_transfers_;
+  MemoryStatus reap_uploads();
   void confirm_sync(SyncKind,std::uint64_t);
   static CompletionStream stream_identity(std::uint64_t id){return id?CompletionStream::object(id):CompletionStream::legacy();}
   std::optional<NativeObject> sync_object(SyncKind,std::uint64_t) const;
