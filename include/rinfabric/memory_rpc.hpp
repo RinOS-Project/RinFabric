@@ -12,6 +12,7 @@ struct MemoryReply { IoStatus io=IoStatus::error; MemoryStatus status=MemoryStat
 using MemoryFactory=std::function<std::unique_ptr<MemoryBackend>(std::uint32_t,MemoryStatus&)>;
 class MemoryDispatcher {
 public:
+  MemoryStatus maintain_idle_staging(){return session_?session_->maintain_idle_staging():MemoryStatus::ok;}
   MemoryDispatcher(Capabilities,MemoryFactory,std::uint64_t byte_limit,std::size_t object_limit,DeviceBackend* devices=nullptr);
   std::optional<Frame> dispatch(const Frame&);
 private:
