@@ -335,6 +335,7 @@ public:
       slot.quarantined=true;return;
     }
     slot.pointer=nullptr;
+    slot.idle_since={};
     session_budget.release();
   }
   template<class Slot> MemoryStatus materialize_staging(Slot& slot){
