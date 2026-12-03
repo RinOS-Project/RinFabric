@@ -105,5 +105,21 @@ int main(){
    for(unsigned i=0;i<24;++i)if(target[i]!=1+i/8)return 65;
    if(!staging_hosts.release(*host)||!staging_devices.empty())return 66;
  }
+ {
+   DeviceLeases leases;HostAllocations hosts;TransferCompletion ledger;
+   unsigned char data[16]{};
+   auto host=hosts.reserve(3,sizeof(data));if(!host)return 67;host->pointer=data;
+   auto resolve=[](std::uint64_t p,std::uint64_t)->std::optional<std::uint64_t>{return p;};
+   auto a=CompletionStream::object(100),b=CompletionStream::object(101);
+   auto reserve=[&](CompletionStream stream,std::uint64_t base){TransferCompletion::Resources res;res.source=leases.acquire(base,1,resolve);return ledger.reserve(stream,std::move(res));};
+   auto upload=reserve(a,4096),copy=reserve(a,8192),uncertain=reserve(b,12288);
+   if(!upload||!copy||!uncertain||!ledger.submitted(*upload)||!ledger.submitted(*copy)||!ledger.uncertain(*uncertain))return 68;
+   TransferCompletion::Resources res;res.host=hosts.acquire(3,data,sizeof(data));res.source=leases.acquire(16384,1,resolve);
+   auto download=ledger.reserve(a,std::move(res));
+   if(!download||!ledger.prepare_writeback(*download,data,sizeof(data))||!ledger.set_remote_ticket(*download,1)||!ledger.submitted(*download))return 69;
+   auto streams=ledger.pollable_streams();if(streams[0]!=a||streams[1].valid())return 70;
+   if(ledger.confirm_polled_stream(a)!=2||ledger.confirm_polled_stream(b)||leases.busy(4096)||leases.busy(8192)||!leases.busy(12288)||!leases.busy(16384)||!ledger.has_writebacks())return 71;
+   if(!ledger.collect_writebacks(std::nullopt,[](auto,auto,auto){return true;})||ledger.confirm_context()!=2||!hosts.release(*host)||!leases.empty())return 72;
+ }
  return 0;
 }

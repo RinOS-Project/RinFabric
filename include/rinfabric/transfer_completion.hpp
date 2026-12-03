@@ -313,6 +313,23 @@ public:
    for(const auto& s:slots_)if(s.ticket.value&&s.stream==stream)return true;
    return false;
  }
+ // Internal polling may not publish deferred host bytes or retire uncertain
+ // submissions. The stream list is a bounded snapshot under context lock.
+ std::array<CompletionStream,capacity> pollable_streams()const noexcept{
+   std::array<CompletionStream,capacity> result{};
+   std::size_t n=0;
+   for(const auto& slot:slots_)if(slot.ticket.value&&slot.phase==Phase::submitted&&!slot.writeback){
+     bool duplicate=false;
+     for(std::size_t i=0;i<n;++i)if(result[i]==slot.stream){duplicate=true;break;}
+     if(!duplicate)result[n++]=slot.stream;
+   }
+   return result;
+ }
+ std::size_t confirm_polled_stream(CompletionStream stream)noexcept{
+   std::size_t n=0;
+   for(auto& slot:slots_)if(slot.ticket.value&&slot.stream==stream&&slot.phase==Phase::submitted&&!slot.writeback){clear(slot);++n;}
+   return n;
+ }
  std::size_t available()const noexcept{
    std::size_t n=0;for(const auto& s:slots_)if(!s.ticket.value)++n;return n;
  }

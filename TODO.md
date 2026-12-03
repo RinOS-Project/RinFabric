@@ -175,3 +175,6 @@
 
 - [x] Credit-driven DtoH streaming up to 64 chunks, early private-ticket collection into bounded client scratch, deferred host visibility and whole-range lease protection (initial implementation).
 - [ ] Client logical ticket reclamation, larger transfer caps, full asynchronous host progress, idle pool reclamation, real GPU/TLS and failure testing.
+
+- [x] Remote client tracker-pressure reclamation via nonblocking exact-stream query; retire submitted non-writeback tickets only, preserve uncertain and deferred DtoH leases, share submission deadline.
+- [ ] Per-transfer client completion IDs, proactive bounded polling, native path reclamation, DtoH visibility/recovery and real GPU validation.

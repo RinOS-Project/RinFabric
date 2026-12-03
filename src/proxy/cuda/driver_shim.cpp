@@ -831,6 +831,42 @@ CUresult resolve_stream(State& s,CUstream stream,std::uint64_t& handle,Completio
   if(!c->thread_streams.publish(client_thread,r.handle))return CUDA_ERROR_UNKNOWN;
   handle=r.handle;return CUDA_SUCCESS;
 }
+// Opportunistically retire exact-stream HtoD/DtoD work only when capacity
+// is exhausted. Public fences alone publish DtoH host writes. No waiting,
+// new stream creation, context synchronization, or retry of failed queries.
+CUresult reap_remote_client_transfers(State& s,Context& c,TcpDeadline d){
+  if(c.native||!(c.features&feature_sync_query)||c.writeback_order_uncertain)return CUDA_SUCCESS;
+  for(auto stream:c.transfers.pollable_streams()){
+    if(!stream.valid())break;
+    std::optional<std::uint64_t> handle;
+    switch(stream.kind){
+      case CompletionStream::Kind::legacy:if(c.features&feature_legacy_stream)handle=0;break;
+      case CompletionStream::Kind::explicit_object:{
+        auto i=c.objects.find(static_cast<std::uintptr_t>(stream.id));
+        if(i!=c.objects.end()&&i->second.kind==SyncKind::stream)handle=i->second.remote;
+        break;
+      }
+      case CompletionStream::Kind::per_thread:handle=c.thread_streams.find(stream.id);break;
+      default:break;
+    }
+    if(!handle)continue;
+    if(std::chrono::steady_clock::now()>=d)return CUDA_ERROR_NOT_READY;
+    auto r=c.pointers->stream_query(*handle,d);
+    auto rc=status(r.io,r.status);
+    if(rc==CUDA_ERROR_NOT_READY)continue;
+    if(rc!=CUDA_SUCCESS){
+      c.writeback_order_uncertain=true;
+      std::lock_guard lock(s.host_lease_mutex);c.transfers.mark_uncertain();return rc;
+    }
+    {
+      std::lock_guard lock(s.host_lease_mutex);
+      c.transfers.confirm_polled_stream(stream);
+    }
+    // One free slot suffices for the caller. Keep network work bounded.
+    if(c.transfers.available())break;
+  }
+  return CUDA_SUCCESS;
+}
 // Native submission is serialized with the owning context. Reserve all leases
 // before invoking the driver. Any error after entering the driver callback is
 // conservatively uncertain (CUDA may return a previous asynchronous error).
@@ -853,6 +889,10 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
   std::uint64_t handle=0;CompletionStream identity;
   auto rc=resolve_stream(s,stream,handle,&identity);if(rc!=CUDA_SUCCESS)return rc;
   if(!bytes)return CUDA_SUCCESS;
+  auto transfer_deadline=deadline();
+  if(!c->native&&!c->transfers.available()){
+    rc=reap_remote_client_transfers(s,*c,transfer_deadline);if(rc!=CUDA_SUCCESS)return rc;
+  }
   std::optional<TransferCompletion::CommandPlan> command;
   if(!c->native){command=c->transfers.prepare_command(identity);if(!command)return CUDA_ERROR_OUT_OF_MEMORY;}
   std::optional<TransferCompletion::Ticket> ticket;
@@ -881,7 +921,6 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
   // Reserve after full range/lease validation and before sending any data.
   // Reservation never enqueues DMA, so even a lost reservation reply can
   // cancel this local ticket. Connection invalidation still happens in RPC.
-  auto transfer_deadline=deadline();
   constexpr auto reservation_features=feature_transfer_credits|feature_staging_reserve;
   const bool streamed_download=!c->native&&kind==AsyncCopyKind::download&&(c->features&reservation_features)==reservation_features&&async_chunk_count(bytes,async_download_chunk_limit(c->frame_limit))>async_upload_max_chunks;
   if(streamed_download&&!c->transfers.prepare_streaming_writeback(*ticket)){
