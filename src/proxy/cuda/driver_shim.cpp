@@ -288,6 +288,50 @@ RF_EXPORT CUresult CUDAAPI cuDeviceGetUuid(CUuuid* out,CUdevice dev){
 #if CUDA_VERSION >= 11040
 RF_EXPORT CUresult CUDAAPI cuDeviceGetUuid_v2(CUuuid* out,CUdevice dev){return cuDeviceGetUuid(out,dev);}
 #endif
+// Staged copies are not direct peer memory access. Even native pairs are
+// deliberately reported as unavailable until cross-context pointer ownership
+// and native peer enable/disable lifetime are supported.
+RF_EXPORT CUresult CUDAAPI cuDeviceCanAccessPeer(int* out,CUdevice dev,CUdevice peer){
+  return guarded([&](State& s){
+    if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;
+    if(!route_device(s,dev)||!route_device(s,peer))return CUDA_ERROR_INVALID_DEVICE;
+    if(!out)return CUDA_ERROR_INVALID_VALUE;
+    *out=0;return CUDA_SUCCESS;
+  });
+}
+RF_EXPORT CUresult CUDAAPI cuDeviceGetP2PAttribute(int* out,CUdevice_P2PAttribute attr,CUdevice src,CUdevice dst){
+  return guarded([&](State& s){
+    if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;
+    if(src==dst||!route_device(s,src)||!route_device(s,dst))return CUDA_ERROR_INVALID_DEVICE;
+    if(!out)return CUDA_ERROR_INVALID_VALUE;
+    switch(attr){
+      case CU_DEVICE_P2P_ATTRIBUTE_ACCESS_SUPPORTED:
+      case CU_DEVICE_P2P_ATTRIBUTE_NATIVE_ATOMIC_SUPPORTED:
+      case CU_DEVICE_P2P_ATTRIBUTE_CUDA_ARRAY_ACCESS_SUPPORTED:
+        *out=0;return CUDA_SUCCESS;
+      case CU_DEVICE_P2P_ATTRIBUTE_PERFORMANCE_RANK:
+        return CUDA_ERROR_NOT_SUPPORTED;
+      default:return CUDA_ERROR_INVALID_VALUE;
+    }
+  });
+}
+RF_EXPORT CUresult CUDAAPI cuCtxEnablePeerAccess(CUcontext peer,unsigned int flags){
+  return guarded([&](State& s){
+    if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;
+    if(flags)return CUDA_ERROR_INVALID_VALUE;
+    auto current=bound(s),target=find_context(s,peer);
+    if(!live(current)||!live(target)||current==target)return CUDA_ERROR_INVALID_CONTEXT;
+    return CUDA_ERROR_PEER_ACCESS_UNSUPPORTED;
+  });
+}
+RF_EXPORT CUresult CUDAAPI cuCtxDisablePeerAccess(CUcontext peer){
+  return guarded([&](State& s){
+    if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;
+    auto current=bound(s),target=find_context(s,peer);
+    if(!live(current)||!live(target)||current==target)return CUDA_ERROR_INVALID_CONTEXT;
+    return CUDA_ERROR_PEER_ACCESS_NOT_ENABLED;
+  });
+}
 RF_EXPORT CUresult CUDAAPI cuDeviceGetAttribute(int* value,CUdevice_attribute attr,CUdevice dev){
   return guarded([&](State& s){if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;auto device=route_device(s,dev);if(!device)return CUDA_ERROR_INVALID_DEVICE;if(!value)return CUDA_ERROR_INVALID_VALUE;
     std::uint32_t v=0;
@@ -995,6 +1039,8 @@ const Symbol symbols[]={
  RF_ALIAS("cuCtxCreate",cuCtxCreate_v2,3020),RF_ALIAS("cuCtxDestroy",cuCtxDestroy_v2,4000),
  RF_SYM(cuCtxGetCurrent,4000),RF_ALIAS("cuMemGetInfo",cuMemGetInfo_v2,3020),RF_ALIAS("cuMemAlloc",cuMemAlloc_v2,3020),RF_ALIAS("cuMemFree",cuMemFree_v2,3020),
  RF_ALIAS("cuMemcpyHtoD",cuMemcpyHtoD_v2,3020),RF_ALIAS("cuMemcpyDtoH",cuMemcpyDtoH_v2,3020),RF_ALIAS("cuMemcpyDtoD",cuMemcpyDtoD_v2,3020),
+ RF_SYM(cuDeviceCanAccessPeer,4000),RF_SYM(cuCtxEnablePeerAccess,4000),RF_SYM(cuCtxDisablePeerAccess,4000),
+ RF_SYM(cuDeviceGetP2PAttribute,8000),
  RF_SYM(cuStreamCreate,2000),RF_ALIAS("cuStreamDestroy",cuStreamDestroy_v2,4000),RF_SYM(cuStreamSynchronize,2000),
  RF_SYM(cuEventCreate,2000),RF_ALIAS("cuEventDestroy",cuEventDestroy_v2,4000),RF_SYM(cuEventSynchronize,2000),
  RF_SYM(cuEventRecord,2000),RF_SYM(cuStreamWaitEvent,3020),RF_SYM(cuCtxSynchronize,2000),

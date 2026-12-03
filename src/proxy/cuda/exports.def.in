@@ -8,6 +8,10 @@ EXPORTS
     cuDeviceTotalMem_v2
     cuDeviceGetUuid
     cuDeviceGetAttribute
+    cuDeviceCanAccessPeer
+    cuDeviceGetP2PAttribute
+    cuCtxEnablePeerAccess
+    cuCtxDisablePeerAccess
     cuCtxCreate_v2
     cuCtxDestroy_v2
     cuDevicePrimaryCtxRetain

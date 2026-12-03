@@ -71,7 +71,8 @@
 - [ ] PyTorch integration: allocator, autograd, training and inference validation.
 - [ ] CUDA Graph capture/replay, batching and asynchronous transfer.
 - [x] Synchronous explicit-context cuMemcpyPeer staged transfer across native/remote routes with full-range validation and bounded host buffer (implementation only).
-- [ ] Validate peer transfers on real GPUs, CUDA peer capability/enable APIs, resolver ABI, asynchronous peer copy and direct transport.
+- [x] Conservative CUDA direct-peer capability query and enable/disable rejection, distinct from host-staged copies; export/resolver and uninitialized tests (implementation only).
+- [ ] Validate peer transfers and queries on real GPUs, implement actual direct-peer access with ownership and lifecycle validation, async peer copy and direct transport.
 - [x] Shared/exclusive process gate and per-context native synchronization lock; independent native context sync can overlap (implementation only).
 - [x] Internally serialized remote VA registry; independent native/remote context synchronization under shared process gate and context mutex (implementation only).
 - [x] Context-local parallel memory info, allocation/free and synchronous HtoD/DtoH/DtoD with internally synchronized native ranges and serialized native allocation lifecycle (implementation only).
