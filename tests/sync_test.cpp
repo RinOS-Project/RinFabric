@@ -12,6 +12,7 @@ struct Fake final:MemoryBackend{
   MemoryStatus upload(DeviceAddress,std::span<const std::uint8_t>)override{return MemoryStatus::ok;}
   MemoryStatus download(DeviceAddress,std::span<std::uint8_t>)override{return MemoryStatus::ok;}
   MemoryStatus copy(DeviceAddress,DeviceAddress,std::size_t)override{return MemoryStatus::ok;}
+  MemoryStatus upload_async(DeviceAddress,std::span<const std::uint8_t>,NativeObject)override{return MemoryStatus::ok;}
   MemoryStatus copy_async(DeviceAddress,DeviceAddress,std::size_t,NativeObject)override{return MemoryStatus::ok;}
   MemoryStatus create_sync(SyncKind,NativeObject& o)override{o=next++;return MemoryStatus::ok;}
   MemoryStatus destroy_sync(SyncKind,NativeObject)override{++destroyed;return MemoryStatus::ok;}
@@ -71,7 +72,7 @@ int main(){
     if(!is(send(MemoryOp::close),MemoryStatus::ok))return 23;
   }
   if(destroyed!=8)return 24;
-  MemoryDispatcher d({1,feature_memory|feature_sync|feature_sync_query|feature_async_d2d|feature_legacy_stream,64},[&](std::uint32_t,MemoryStatus& s){s=MemoryStatus::ok;return std::make_unique<Fake>(destroyed);},64,8);
+  MemoryDispatcher d({1,feature_memory|feature_sync|feature_sync_query|feature_async_d2d|feature_async_h2d|feature_legacy_stream,64},[&](std::uint32_t,MemoryStatus& s){s=MemoryStatus::ok;return std::make_unique<Fake>(destroyed);},64,8);
   std::uint32_t id=2;
   auto send=[&](MemoryOp op,std::vector<std::uint8_t> b={}){return d.dispatch({{static_cast<std::uint32_t>(op),id++,static_cast<std::uint32_t>(b.size())},std::move(b)});};
   auto is=[](const std::optional<Frame>& r,MemoryStatus s){return r&&r->payload.size()>=4&&get(r->payload,0,4)==static_cast<unsigned>(s);};
@@ -84,6 +85,11 @@ int main(){
   if(!is(send(MemoryOp::free,words({ah})),MemoryStatus::not_ready)||!is(send(MemoryOp::stream_destroy,words({sh})),MemoryStatus::not_ready))return 29;
   if(!is(send(MemoryOp::stream_query,words({sh})),MemoryStatus::not_ready)||!is(send(MemoryOp::event_record,words({eh,sh})),MemoryStatus::ok)||!is(send(MemoryOp::event_query,words({eh})),MemoryStatus::ok))return 30;
   if(!is(send(MemoryOp::free,words({ah})),MemoryStatus::ok)||!is(send(MemoryOp::free,words({bh})),MemoryStatus::ok)||!is(send(MemoryOp::stream_destroy,words({sh})),MemoryStatus::ok))return 31;
+  auto target=send(MemoryOp::allocate,words({16}));if(!is(target,MemoryStatus::ok))return 33;
+  auto th=get(target->payload,4);
+  auto upload=words({th,0,0});upload.insert(upload.end(),16,0x5a);
+  if(!is(send(MemoryOp::upload_async,upload),MemoryStatus::ok)||!is(send(MemoryOp::free,words({th})),MemoryStatus::not_ready))return 34;
+  if(!is(send(MemoryOp::context_sync),MemoryStatus::ok)||!is(send(MemoryOp::free,words({th})),MemoryStatus::ok))return 35;
   if(!is(send(MemoryOp::close),MemoryStatus::ok))return 32;
   return 0;
 }

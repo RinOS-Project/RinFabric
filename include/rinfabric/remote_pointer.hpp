@@ -19,6 +19,7 @@ public:
   TransferResult upload(std::uint64_t,std::span<const std::uint8_t>,TcpDeadline);
   TransferResult download(std::uint64_t,std::span<std::uint8_t>,TcpDeadline);
   MemoryReply copy(std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,TcpDeadline);
+  MemoryReply upload_async(std::uint64_t dst,std::span<const std::uint8_t>,std::uint64_t stream,TcpDeadline);
   MemoryReply copy_async(std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,std::uint64_t stream,TcpDeadline);
   std::optional<KernelArg> buffer_arg(std::uint64_t) const;
   bool active() const noexcept{return bool(remote_);}

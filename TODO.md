@@ -127,3 +127,6 @@
 
 - [x] Negotiated remote DtoD async enqueue opcode, typed native CUDA dispatch, bounded server and client lease tracking, query/event/context retirement and free/stream guards (implementation only).
 - [ ] Real GPU/TLS DtoD async test, disconnect and uncertain completion recovery, remote HtoD/DtoH staging protocol and server-side host lifetime management.
+
+- [x] Negotiated single-frame remote HtoD async enqueue, bounded per-session pinned DMA slots, private completion events and client/server leases (implementation only).
+- [ ] Multi-frame atomic/partial submission handling, remote DtoH collection, staging quarantine recovery and actual TLS/GPU validation.

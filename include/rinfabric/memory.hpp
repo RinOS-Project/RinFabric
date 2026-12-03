@@ -30,6 +30,7 @@ public:
   virtual MemoryStatus upload(DeviceAddress,std::span<const std::uint8_t>)=0;
   virtual MemoryStatus download(DeviceAddress,std::span<std::uint8_t>)=0;
   virtual MemoryStatus copy(DeviceAddress dst,DeviceAddress src,std::size_t)=0;
+  virtual MemoryStatus upload_async(DeviceAddress,std::span<const std::uint8_t>,NativeObject) {return MemoryStatus::unavailable;}
   virtual MemoryStatus copy_async(DeviceAddress,DeviceAddress,std::size_t,NativeObject) {return MemoryStatus::unavailable;}
   virtual MemoryStatus create_sync(SyncKind,NativeObject&) {return MemoryStatus::unavailable;}
   virtual MemoryStatus destroy_sync(SyncKind,NativeObject) {return MemoryStatus::unavailable;}
@@ -62,6 +63,7 @@ public:
   MemoryStatus upload(std::uint64_t handle,std::uint64_t offset,std::span<const std::uint8_t>);
   MemoryStatus download(std::uint64_t handle,std::uint64_t offset,std::span<std::uint8_t>);
   MemoryStatus copy(std::uint64_t dst,std::uint64_t dst_offset,std::uint64_t src,std::uint64_t src_offset,std::uint64_t bytes);
+  MemoryStatus upload_async(std::uint64_t handle,std::uint64_t offset,std::span<const std::uint8_t>,std::uint64_t stream);
   MemoryStatus copy_async(std::uint64_t dst,std::uint64_t dst_offset,std::uint64_t src,std::uint64_t src_offset,std::uint64_t bytes,std::uint64_t stream);
   AllocationResult create_sync(SyncKind);
   MemoryStatus destroy_sync(SyncKind,std::uint64_t);

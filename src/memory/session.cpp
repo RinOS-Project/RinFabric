@@ -78,6 +78,21 @@ MemoryStatus MemorySession::copy(std::uint64_t dst,std::uint64_t d,std::uint64_t
   if((*a>*b?*a-*b:*b-*a)<n)return MemoryStatus::invalid;
   return backend_->copy(*a,*b,static_cast<std::size_t>(n));
 }
+MemoryStatus MemorySession::upload_async(std::uint64_t id,std::uint64_t offset,std::span<const std::uint8_t> data,std::uint64_t stream){
+  auto dst=resolve(id,offset,data.size()),native=operation_stream(stream);
+  if(!dst||!native||data.empty()||data.size()>1024*1024)return MemoryStatus::invalid;
+  TransferCompletion::Resources resources;
+  auto identity=[](std::uint64_t h,std::uint64_t)->std::optional<std::uint64_t>{return h;};
+  resources.destination=async_leases_.acquire(id,1,identity);
+  if(!resources.destination)return MemoryStatus::limit;
+  auto ticket=async_transfers_.reserve(stream_identity(stream),std::move(resources));
+  if(!ticket)return MemoryStatus::limit;
+  auto result=backend_->upload_async(*dst,data,*native);
+  if(result==MemoryStatus::ok)async_transfers_.submitted(*ticket);
+  else if(result==MemoryStatus::unavailable||result==MemoryStatus::limit||result==MemoryStatus::invalid)async_transfers_.cancel_unsubmitted(*ticket);
+  else async_transfers_.uncertain(*ticket);
+  return result;
+}
 MemoryStatus MemorySession::copy_async(std::uint64_t dst,std::uint64_t d,std::uint64_t src,std::uint64_t s,std::uint64_t n,std::uint64_t stream){
   auto a=resolve(dst,d,n),b=resolve(src,s,n),native=operation_stream(stream);
   if(!a||!b||!native||n>std::numeric_limits<std::size_t>::max())return MemoryStatus::invalid;
