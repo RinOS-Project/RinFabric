@@ -47,7 +47,8 @@
 - [ ] Verify UUID API/ABI and MIG semantics on real drivers; independent endpoint credentials, discovery expiry handling and multi-device integration tests.
 - [x] Standalone typed native CUDA driver dispatch table and local memory round-trip smoke executable (implementation only).
 - [x] Immutable unified device registry with native/remote route metadata, stable logical indices and cross-route UUID duplicate rejection (standalone implementation).
-- [ ] CUDA Driver API proxy: integrate native dispatch and device registry, context-scoped forwarding, collision-free local/remote device routing, full ABI versioning and symbol resolution.
+- [x] Use frozen device registry for remote-only proxy discovery, metadata queries and endpoint/UUID-bound context routing (implementation only).
+- [ ] CUDA Driver API proxy: integrate native dispatch and native device entries, context-scoped forwarding, collision-free local/remote device routing, full ABI versioning and symbol resolution.
 - [x] PTX module/function lifecycle, typed scalar/buffer argument translation and kernel launch RPC (implementation only, opt-in trusted CLI mode).
 - [x] Experimental standalone CUBIN/fatbin RPC loading with structural extent checks and negotiated 8/16-bit scalar argument support (implementation only).
 - [ ] Real CUBIN/fatbin compatibility tests, binary streaming above frame limit, comprehensive executable validation/isolation, aggregate argument ABI metadata, CUDA error mapping and real kernel smoke test execution.

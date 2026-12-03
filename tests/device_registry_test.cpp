@@ -18,5 +18,11 @@ int main(){
  if(bad.build(local,{})!=RegistryError::duplicate_route)return 7;
  std::vector<DeviceInfo> many(17,gpu(0,8));
  DeviceRegistry capped;if(capped.build({},many)!=RegistryError::limit)return 8;
+ DeviceRegistry remote_only;
+ std::array configured{gpu(7,10),gpu(2,11)};
+ if(remote_only.build({},configured)!=RegistryError::ok)return 9;
+ if(remote_only.get(0)->endpoint!=0||remote_only.get(0)->info.ordinal!=7||remote_only.get(1)->endpoint!=1||remote_only.get(1)->info.ordinal!=2)return 10;
+ configured[0].uuid[0]=99;
+ if(remote_only.get(0)->info.uuid[0]!=10)return 11;
  return 0;
 }
