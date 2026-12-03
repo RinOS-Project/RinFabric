@@ -25,7 +25,8 @@
 - [x] Authenticated pre-context device discovery on the memory connection; proxy name, physical total memory and compute capability attributes (implementation only).
 - [x] Quota-aware CUDA memory info RPC and cuMemGetInfo_v2 proxy (implementation only).
 - [x] Restricted primary context retain/release, state query, current context and owner-thread stack APIs (implementation only).
-- [ ] Compile against supported CUDA Toolkit versions, verify exported ABI and remote memory round trip; primary reset/reopen, full context stack semantics, multi-thread and multi-context support, extended device attributes and global quota accounting.
+- [x] Serialized cross-thread access to one remote context with independent thread-local context stacks and lazy stale-binding invalidation (implementation only).
+- [ ] Compile against supported CUDA Toolkit versions, verify exported ABI and remote memory round trip; primary reset/reopen, full context stack semantics, parallel RPC and multi-context support, extended device attributes and global quota accounting.
 - [x] Explicit stream/event/context synchronization exports and conservative CUDA symbol resolver (implementation only).
 - [ ] Validate CUDA ABI resolver versions/status semantics and exported symbols against real toolkit headers; proxy stream/event integration tests.
 - [x] PTX file/length-bearing module proxy, function handles and explicit parameter schema kernel launch (implementation only).

@@ -4,7 +4,8 @@
 #include <rinfabric/memory_rpc.hpp>
 namespace rinfabric {
 struct PointerReply {IoStatus io;MemoryStatus status;std::uint64_t pointer=0;};
-// Single-owner adapter. Owns one connection and invalidates its tokens at destruction.
+// Externally serialized adapter. Owns one connection and invalidates its tokens at destruction.
+// Calls may originate on different threads only when protected by a common mutex.
 class RemotePointers {
 public:
   RemotePointers(std::unique_ptr<RemoteMemory>,VirtualAddressSpace&,std::uint64_t session);
