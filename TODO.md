@@ -4,7 +4,9 @@
 - [x] Bounded frame codec and loopback TCP stream with I/O deadlines.
 - [x] GPU-free GitHub Actions core build/test matrix (Linux TLS on/off and Windows TLS off; run #4 passed, CUDA proxy excluded).
 - [x] Linux CUDA Toolkit 12.8.1 GPU-free proxy build/test workflow, including manual integration executable compilation and direct driver dependency check (workflow added; results pending).
-- [ ] Verify CUDA proxy CI results, Windows TLS and CUDA Toolkit-enabled Windows build; expand supported Toolkit versions.
+- [x] Linux CUDA 12.8.1 proxy CI #3: all targets compiled and linked, 34/34 GPU-free CTests passed, no direct vendor driver/runtime dependency.
+- [x] Windows CUDA 12.8.1 proxy CI with OpenSSL, Debug build and PE dependency inspection (workflow added; results pending).
+- [ ] Verify Windows CUDA proxy CI results, TLS test registration and expand supported Toolkit versions.
 - [x] Numeric IPv4 TCP connect/listen with bounded setup deadlines and explicit bind address.
 - [x] TLS 1.3 transport with mandatory mutual certificate and DNS SAN verification (implementation only).
 - [ ] Execute TLS integration tests on Ubuntu and Windows; real LAN interoperability and IPv6.
