@@ -29,6 +29,14 @@ public:
  using MemInfo=CUresult(CUDAAPI*)(std::size_t*,std::size_t*);
  Uuid uuid=nullptr;
  MemInfo mem_info=nullptr;
+ using PrimaryRetain=CUresult(CUDAAPI*)(CUcontext*,CUdevice);
+ using PrimaryRelease=CUresult(CUDAAPI*)(CUdevice);
+ using PrimaryState=CUresult(CUDAAPI*)(CUdevice,unsigned int*,int*);
+ using PrimaryFlags=CUresult(CUDAAPI*)(CUdevice,unsigned int);
+ PrimaryRetain primary_retain=nullptr;
+ PrimaryRelease primary_release=nullptr;
+ PrimaryState primary_state=nullptr;
+ PrimaryFlags primary_flags=nullptr;
  Create create=nullptr;
  Destroy destroy=nullptr;
  Push push=nullptr;

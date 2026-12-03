@@ -12,6 +12,8 @@ public:
  NativeContext(const NativeContext&)=delete;
  NativeContext& operator=(const NativeContext&)=delete;
  CUresult open(CUdevice);
+ CUresult retain_primary(CUdevice);
+ bool primary() const noexcept{return primary_;}
  CUresult close();
  bool active() const noexcept{return context_&&!poisoned_;}
  template<class F> CUresult invoke(F&& operation){
@@ -33,5 +35,7 @@ private:
  NativeDriver& driver_;
  CUcontext context_=nullptr;
  bool poisoned_=false;
+ bool primary_=false;
+ CUdevice primary_device_=0;
 };
 }
