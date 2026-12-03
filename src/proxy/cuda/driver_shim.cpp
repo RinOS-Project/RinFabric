@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Experimental remote-only ABI subset. No vendor driver forwarding.
 #include <rinfabric/remote_pointer.hpp>
+#include <rinfabric/endpoints.hpp>
 #include <cuda.h>
 #include <rinfabric/proxy_launch.hpp>
 #include <fstream>
@@ -42,6 +43,7 @@ using namespace std::chrono_literals;
 struct Context {
   std::unique_ptr<RemotePointers> pointers;
   std::uintptr_t id=0;
+  CUdevice device=0;
   struct Object {SyncKind kind;std::uint64_t remote;};
   std::unordered_map<std::uintptr_t,Object> objects;
   struct Function {std::uint64_t remote;std::uintptr_t module;std::vector<ArgKind> schema;bool registered=false;std::vector<ParameterInfo> layout;};
@@ -50,22 +52,27 @@ struct Context {
   std::unordered_map<std::uintptr_t,Function> functions;
   std::uint32_t features=0,frame_limit=0;
 };
+struct RemoteDevice {
+  Endpoint endpoint;
+  TlsConfig tls_config{};
+  std::unique_ptr<TlsStream> pending;
+  Capabilities pending_caps{};
+  std::optional<DeviceInfo> info;
+  std::uintptr_t primary_id=0;
+  unsigned int retains=0;
+};
 struct State {
   std::mutex mutex;
   VirtualAddressSpace addresses;
   std::unordered_map<std::uintptr_t,std::unique_ptr<Context>> contexts;
-  std::string host;
-  std::uint16_t port=0;
-  TlsConfig tls_config{};
+  std::vector<RemoteDevice> devices;
   std::uint32_t requested_features=0;
   std::uintptr_t next_object=2;
-  std::unique_ptr<TlsStream> pending;
-  Capabilities pending_caps{};
-  std::optional<DeviceInfo> device;
   bool initialized=false;
-  std::uintptr_t primary_id=0;
-  unsigned int retains=0;
 };
+RemoteDevice* get_device(State& s,CUdevice d){
+  return d>=0&&static_cast<std::size_t>(d)<s.devices.size()?&s.devices[static_cast<std::size_t>(d)]:nullptr;
+}
 State& state(){static State s;return s;}
 // Each calling thread has an independent current-context stack.
 // Context and resource tokens share one process-wide monotonic namespace.
@@ -103,11 +110,11 @@ bool number(const char* p,std::uint16_t& out){
 bool owns(State& s){return live(bound(s));}
 }
 namespace {
-CUresult connect_discover(State& s,TcpDeadline d){
+CUresult connect_discover(State& s,RemoteDevice& slot,TcpDeadline d){
   const auto required=feature_memory|feature_device_list;
-  auto tcp=connect_tcp(s.host,s.port,d);
+  auto tcp=connect_tcp(slot.endpoint.host,slot.endpoint.port,d);
   if(tcp.status!=IoStatus::ok)return CUDA_ERROR_UNKNOWN;
-  IoStatus io;auto tls=TlsStream::authenticate(std::move(tcp.stream),s.tls_config,d,io);
+  IoStatus io;auto tls=TlsStream::authenticate(std::move(tcp.stream),slot.tls_config,d,io);
   if(!tls)return CUDA_ERROR_UNKNOWN;
   auto n=negotiate_client(*tls,{1,s.requested_features,1024*1024},required,d);
   if(n.status!=IoStatus::ok||n.agreed.frame_limit<memory_min_frame)return CUDA_ERROR_UNKNOWN;
@@ -116,65 +123,79 @@ CUresult connect_discover(State& s,TcpDeadline d){
   if(info.list.devices.empty())return CUDA_ERROR_NO_DEVICE;
   if(info.list.devices.size()!=1)return CUDA_ERROR_NOT_SUPPORTED;
   const auto& found=info.list.devices.front();
-  if(s.device&&(s.device->ordinal!=found.ordinal||s.device->name!=found.name||
-     s.device->major!=found.major||s.device->minor!=found.minor||
-     s.device->total_bytes!=found.total_bytes))return CUDA_ERROR_INVALID_DEVICE;
-  if(!s.device)s.device=found;
-  s.pending=std::move(tls);s.pending_caps=n.agreed;return CUDA_SUCCESS;
+  if(slot.info&&(slot.info->ordinal!=found.ordinal||slot.info->name!=found.name||
+     slot.info->major!=found.major||slot.info->minor!=found.minor||
+     slot.info->total_bytes!=found.total_bytes))return CUDA_ERROR_INVALID_DEVICE;
+  if(!slot.info)slot.info=found;
+  slot.pending=std::move(tls);slot.pending_caps=n.agreed;return CUDA_SUCCESS;
 }
 }
 RF_EXPORT CUresult CUDAAPI cuInit(unsigned int flags){
   return guarded([&](State& s){
     if(flags)return CUDA_ERROR_INVALID_VALUE;
     if(s.initialized)return CUDA_SUCCESS;
-    std::uint16_t port=0;auto host=env("RINFABRIC_HOST"),ca=env("RINFABRIC_CA"),cert=env("RINFABRIC_CERT"),key=env("RINFABRIC_KEY"),peer=env("RINFABRIC_PEER");
-    if(!host||!ca||!cert||!key||!peer||!number(env("RINFABRIC_PORT"),port))return CUDA_ERROR_NOT_INITIALIZED;
-    s.host=host;s.port=port;s.tls_config={TlsRole::client,ca,cert,key,peer};
+    auto ca=env("RINFABRIC_CA"),cert=env("RINFABRIC_CERT"),key=env("RINFABRIC_KEY");
+    if(!ca||!cert||!key)return CUDA_ERROR_NOT_INITIALIZED;
+    std::optional<std::vector<Endpoint>> endpoints;
+    if(auto list=env("RINFABRIC_ENDPOINTS"))endpoints=parse_endpoints(list);
+    else{
+      auto host=env("RINFABRIC_HOST"),port=env("RINFABRIC_PORT"),peer=env("RINFABRIC_PEER");
+      if(!host||!port||!peer)return CUDA_ERROR_NOT_INITIALIZED;
+      endpoints=parse_endpoints(std::string(host)+":"+port+"@"+peer);
+    }
+    if(!endpoints)return CUDA_ERROR_INVALID_VALUE;
     s.requested_features=feature_memory|feature_device_list|feature_memory_info|feature_context_reset|feature_sync|
       (env("RINFABRIC_TRUSTED_KERNEL")&&std::strcmp(env("RINFABRIC_TRUSTED_KERNEL"),"1")==0?(feature_kernel|feature_small_scalar|feature_param_info|feature_binary_module):0u);
-    auto rc=connect_discover(s,deadline());
-    if(rc==CUDA_SUCCESS)s.initialized=true;
-    return rc;
+    std::vector<RemoteDevice> candidates;candidates.reserve(endpoints->size());
+    auto d=deadline();
+    for(auto& endpoint:*endpoints){
+      RemoteDevice slot;
+      slot.endpoint=std::move(endpoint);slot.tls_config={TlsRole::client,ca,cert,key,slot.endpoint.peer};
+      auto rc=connect_discover(s,slot,d);if(rc!=CUDA_SUCCESS)return rc;
+      candidates.push_back(std::move(slot));
+    }
+    s.devices=std::move(candidates);s.initialized=true;return CUDA_SUCCESS;
   });
 }
 RF_EXPORT CUresult CUDAAPI cuDeviceGetCount(int* count){
-  return guarded([&](State& s){if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;if(!count)return CUDA_ERROR_INVALID_VALUE;*count=s.device?1:0;return CUDA_SUCCESS;});
+  return guarded([&](State& s){if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;if(!count)return CUDA_ERROR_INVALID_VALUE;*count=static_cast<int>(s.devices.size());return CUDA_SUCCESS;});
 }
 RF_EXPORT CUresult CUDAAPI cuDeviceGet(CUdevice* device,int ordinal){
   return guarded([&](State& s){if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;if(!device)return CUDA_ERROR_INVALID_VALUE;
-    if(ordinal!=0||!s.device)return CUDA_ERROR_INVALID_DEVICE;*device=0;return CUDA_SUCCESS;});
+    if(!get_device(s,ordinal))return CUDA_ERROR_INVALID_DEVICE;*device=ordinal;return CUDA_SUCCESS;});
 }
 RF_EXPORT CUresult CUDAAPI cuDeviceGetName(char* name,int len,CUdevice dev){
-  return guarded([&](State& s){if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;if(dev!=0||!s.device)return CUDA_ERROR_INVALID_DEVICE;
+  return guarded([&](State& s){if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;auto device=get_device(s,dev);if(!device||!device->info)return CUDA_ERROR_INVALID_DEVICE;
     if(!name||len<=0)return CUDA_ERROR_INVALID_VALUE;
-    auto n=std::min<std::size_t>(s.device->name.size(),static_cast<std::size_t>(len-1));
-    std::memcpy(name,s.device->name.data(),n);name[n]=0;return CUDA_SUCCESS;});
+    auto n=std::min<std::size_t>(device->info->name.size(),static_cast<std::size_t>(len-1));
+    std::memcpy(name,device->info->name.data(),n);name[n]=0;return CUDA_SUCCESS;});
 }
 RF_EXPORT CUresult CUDAAPI cuDeviceTotalMem_v2(std::size_t* bytes,CUdevice dev){
-  return guarded([&](State& s){if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;if(dev!=0||!s.device)return CUDA_ERROR_INVALID_DEVICE;
-    if(!bytes||s.device->total_bytes>std::numeric_limits<std::size_t>::max())return CUDA_ERROR_INVALID_VALUE;
-    *bytes=static_cast<std::size_t>(s.device->total_bytes);return CUDA_SUCCESS;});
+  return guarded([&](State& s){if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;auto device=get_device(s,dev);if(!device||!device->info)return CUDA_ERROR_INVALID_DEVICE;
+    if(!bytes||device->info->total_bytes>std::numeric_limits<std::size_t>::max())return CUDA_ERROR_INVALID_VALUE;
+    *bytes=static_cast<std::size_t>(device->info->total_bytes);return CUDA_SUCCESS;});
 }
 RF_EXPORT CUresult CUDAAPI cuDeviceGetAttribute(int* value,CUdevice_attribute attr,CUdevice dev){
-  return guarded([&](State& s){if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;if(dev!=0||!s.device)return CUDA_ERROR_INVALID_DEVICE;if(!value)return CUDA_ERROR_INVALID_VALUE;
+  return guarded([&](State& s){if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;auto device=get_device(s,dev);if(!device||!device->info)return CUDA_ERROR_INVALID_DEVICE;if(!value)return CUDA_ERROR_INVALID_VALUE;
     std::uint32_t v=0;
-    if(attr==CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)v=s.device->major;
-    else if(attr==CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)v=s.device->minor;
+    if(attr==CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)v=device->info->major;
+    else if(attr==CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)v=device->info->minor;
     else return CUDA_ERROR_NOT_SUPPORTED;
     if(v>static_cast<std::uint32_t>(std::numeric_limits<int>::max()))return CUDA_ERROR_UNKNOWN;
     *value=static_cast<int>(v);return CUDA_SUCCESS;});
 }
 namespace {
-CUresult open_context(State& s,std::uintptr_t& id){
+CUresult open_context(State& s,CUdevice dev,std::uintptr_t& id){
   if(s.contexts.size()>=64||s.next_object>=std::numeric_limits<std::uintptr_t>::max())return CUDA_ERROR_OUT_OF_MEMORY;
   auto d=deadline();
-  if(!s.pending){auto rc=connect_discover(s,d);if(rc!=CUDA_SUCCESS)return rc;}
+  auto slot=get_device(s,dev);if(!slot)return CUDA_ERROR_INVALID_DEVICE;
+  if(!slot->pending){auto rc=connect_discover(s,*slot,d);if(rc!=CUDA_SUCCESS)return rc;}
   auto candidate=std::make_unique<Context>();
   auto next=s.next_object++;
-  auto remote=std::make_unique<RemoteMemory>(std::move(s.pending),s.pending_caps,3);
-  auto reply=remote->open(s.device->ordinal,d);auto rc=status(reply.io,reply.status);
+  auto remote=std::make_unique<RemoteMemory>(std::move(slot->pending),slot->pending_caps,3);
+  auto reply=remote->open(slot->info->ordinal,d);auto rc=status(reply.io,reply.status);
   if(rc!=CUDA_SUCCESS)return rc;
-  candidate->id=next;candidate->features=s.pending_caps.features;candidate->frame_limit=s.pending_caps.frame_limit;
+  candidate->id=next;candidate->device=dev;candidate->features=slot->pending_caps.features;candidate->frame_limit=slot->pending_caps.frame_limit;
   candidate->pointers=std::make_unique<RemotePointers>(std::move(remote),s.addresses,next);
   s.contexts.emplace(next,std::move(candidate));id=next;return CUDA_SUCCESS;
 }
@@ -187,7 +208,7 @@ CUresult close_context(State& s,std::uintptr_t id){
 }
 CUresult check_device(State& s,CUdevice device){
   if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;
-  return device==0&&s.device?CUDA_SUCCESS:CUDA_ERROR_INVALID_DEVICE;
+  return get_device(s,device)?CUDA_SUCCESS:CUDA_ERROR_INVALID_DEVICE;
 }
 }
 RF_EXPORT CUresult CUDAAPI cuCtxCreate_v2(CUcontext* out,unsigned int flags,CUdevice device){
@@ -197,7 +218,7 @@ RF_EXPORT CUresult CUDAAPI cuCtxCreate_v2(CUcontext* out,unsigned int flags,CUde
     *out=nullptr;
     if(context_stack.size()>=1024)return CUDA_ERROR_OUT_OF_MEMORY;
     context_stack.reserve(context_stack.size()+1);
-    std::uintptr_t id=0;rc=open_context(s,id);if(rc!=CUDA_SUCCESS)return rc;
+    std::uintptr_t id=0;rc=open_context(s,device,id);if(rc!=CUDA_SUCCESS)return rc;
     context_stack.push_back(token(id));*out=token(id);return CUDA_SUCCESS;
   });
 }
@@ -205,49 +226,54 @@ RF_EXPORT CUresult CUDAAPI cuCtxDestroy_v2(CUcontext ctx){
   return guarded([&](State& s){
     if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;
     auto id=reinterpret_cast<std::uintptr_t>(ctx);
-    if(!id||id==s.primary_id)return CUDA_ERROR_INVALID_CONTEXT;
+    if(!id||std::any_of(s.devices.begin(),s.devices.end(),[&](const RemoteDevice& d){return d.primary_id==id;}))return CUDA_ERROR_INVALID_CONTEXT;
     return close_context(s,id);
   });
 }
 RF_EXPORT CUresult CUDAAPI cuDevicePrimaryCtxRetain(CUcontext* out,CUdevice dev){
   return guarded([&](State& s){
     auto rc=check_device(s,dev);if(rc!=CUDA_SUCCESS)return rc;
+    auto& slot=*get_device(s,dev);
     if(!out)return CUDA_ERROR_INVALID_VALUE;*out=nullptr;
-    if(s.primary_id){
-      if(!live(find_context(s,token(s.primary_id))))return CUDA_ERROR_INVALID_CONTEXT;
-    }else{rc=open_context(s,s.primary_id);if(rc!=CUDA_SUCCESS)return rc;}
-    if(s.retains==std::numeric_limits<unsigned int>::max())return CUDA_ERROR_OUT_OF_MEMORY;
-    ++s.retains;*out=token(s.primary_id);return CUDA_SUCCESS;
+    if(slot.primary_id){
+      if(!live(find_context(s,token(slot.primary_id))))return CUDA_ERROR_INVALID_CONTEXT;
+    }else{rc=open_context(s,dev,slot.primary_id);if(rc!=CUDA_SUCCESS)return rc;}
+    if(slot.retains==std::numeric_limits<unsigned int>::max())return CUDA_ERROR_OUT_OF_MEMORY;
+    ++slot.retains;*out=token(slot.primary_id);return CUDA_SUCCESS;
   });
 }
 RF_EXPORT CUresult CUDAAPI cuDevicePrimaryCtxRelease_v2(CUdevice dev){
   return guarded([&](State& s){
     auto rc=check_device(s,dev);if(rc!=CUDA_SUCCESS)return rc;
-    if(!s.primary_id||!s.retains)return CUDA_ERROR_INVALID_CONTEXT;
-    if(--s.retains)return CUDA_SUCCESS;
-    auto id=std::exchange(s.primary_id,0);return close_context(s,id);
+    auto& slot=*get_device(s,dev);
+    if(!slot.primary_id||!slot.retains)return CUDA_ERROR_INVALID_CONTEXT;
+    if(--slot.retains)return CUDA_SUCCESS;
+    auto id=std::exchange(slot.primary_id,0);return close_context(s,id);
   });
 }
 RF_EXPORT CUresult CUDAAPI cuDevicePrimaryCtxGetState(CUdevice dev,unsigned int* flags,int* active){
   return guarded([&](State& s){
     auto rc=check_device(s,dev);if(rc!=CUDA_SUCCESS)return rc;
+    auto& slot=*get_device(s,dev);
     if(!flags||!active)return CUDA_ERROR_INVALID_VALUE;
-    *flags=0;*active=s.retains&&live(find_context(s,token(s.primary_id)))?1:0;return CUDA_SUCCESS;
+    *flags=0;*active=slot.retains&&live(find_context(s,token(slot.primary_id)))?1:0;return CUDA_SUCCESS;
   });
 }
 RF_EXPORT CUresult CUDAAPI cuDevicePrimaryCtxSetFlags_v2(CUdevice dev,unsigned int flags){
   return guarded([&](State& s){
     auto rc=check_device(s,dev);if(rc!=CUDA_SUCCESS)return rc;
+    auto& slot=*get_device(s,dev);
     if(flags)return CUDA_ERROR_NOT_SUPPORTED;
-    if(s.primary_id&&s.retains)return CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE;
+    if(slot.primary_id&&slot.retains)return CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE;
     return CUDA_SUCCESS;
   });
 }
 RF_EXPORT CUresult CUDAAPI cuDevicePrimaryCtxReset_v2(CUdevice dev){
   return guarded([&](State& s){
     auto rc=check_device(s,dev);if(rc!=CUDA_SUCCESS)return rc;
-    if(!s.primary_id)return CUDA_SUCCESS;
-    auto ctx=find_context(s,token(s.primary_id));
+    auto& slot=*get_device(s,dev);
+    if(!slot.primary_id)return CUDA_SUCCESS;
+    auto ctx=find_context(s,token(slot.primary_id));
     if(!live(ctx))return CUDA_ERROR_INVALID_CONTEXT;
     if(!(ctx->features&feature_context_reset))return CUDA_ERROR_NOT_SUPPORTED;
     auto reply=ctx->pointers->reset_context(deadline());rc=status(reply.io,reply.status);
@@ -287,7 +313,7 @@ RF_EXPORT CUresult CUDAAPI cuCtxPopCurrent_v2(CUcontext* out){
   });
 }
 RF_EXPORT CUresult CUDAAPI cuCtxGetDevice(CUdevice* out){
-  return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(!out)return CUDA_ERROR_INVALID_VALUE;*out=0;return CUDA_SUCCESS;});
+  return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(!out)return CUDA_ERROR_INVALID_VALUE;*out=bound(s)->device;return CUDA_SUCCESS;});
 }
 RF_EXPORT CUresult CUDAAPI cuMemGetInfo_v2(std::size_t* free,std::size_t* total){
   return guarded([&](State& s){

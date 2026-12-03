@@ -39,6 +39,8 @@
 - [x] Conservative PTX entry declaration schema inference with remote width/count validation (implementation only).
 - [x] CUDA launch extra packed buffer support for validated scalar/pointer schemas with cached remote offsets and bounds checks (implementation only).
 - [ ] Untyped 64-bit pointer data-flow analysis or authoritative compiler metadata, CUBIN/fatbin metadata, standard pointer-only binary module loading, JIT options, aggregate packed parameters and proxy kernel integration tests; validate parameter metadata on real drivers.
+- [x] Configured multi-endpoint remote device enumeration and device-specific context/primary routing (implementation only).
+- [ ] GPU UUID identity, deduplication, independent endpoint credentials, discovery expiry handling and multi-device integration tests.
 - [ ] CUDA Driver API proxy: collision-free local/remote device routing, full ABI versioning and symbol resolution.
 - [x] PTX module/function lifecycle, typed scalar/buffer argument translation and kernel launch RPC (implementation only, opt-in trusted CLI mode).
 - [x] Experimental standalone CUBIN/fatbin RPC loading with structural extent checks and negotiated 8/16-bit scalar argument support (implementation only).
