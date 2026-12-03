@@ -1,0 +1,15 @@
+# Roadmap
+
+- [x] Repository layout and protocol framing scaffold.
+- [ ] Build and test on Ubuntu and Windows.
+- [ ] TCP transport with bounded framing, deadlines, authentication and TLS.
+- [ ] Session ownership, device enumeration, quotas and cleanup.
+- [ ] CUDA backend: context, allocation, copies, streams/events and kernel launch.
+- [ ] CUDA Driver API proxy: local/remote device routing, ABI versioning and symbol resolution.
+- [ ] Remote module loading, pointer translation and error propagation.
+- [ ] PyTorch integration: allocator, autograd, training and inference validation.
+- [ ] CUDA Graph capture/replay, batching and asynchronous transfer.
+- [ ] Multi-GPU model/pipeline parallelism; NCCL interoperability.
+- [ ] RDMA and GPUDirect capability detection, fallback and benchmarks.
+- [ ] NVML proxy; Windows packaging; optional kernel modules only when justified.
+- [ ] HIP and Level Zero backends; security audit and license review.
