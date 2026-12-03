@@ -373,6 +373,11 @@ public:
  void mark_uncertain()noexcept{
    for(auto& s:slots_)if(s.ticket.value)s.phase=Phase::uncertain;
  }
+ bool submitted_pending(Ticket ticket)const noexcept{
+   if(!ticket.value)return false;
+   for(const auto& slot:slots_)if(slot.ticket.value==ticket.value)return slot.phase==Phase::submitted&&!slot.writeback;
+   return false;
+ }
  bool pending(Ticket ticket)const noexcept{
    if(!ticket.value)return false;
    for(const auto& slot:slots_)if(slot.ticket.value==ticket.value)return true;

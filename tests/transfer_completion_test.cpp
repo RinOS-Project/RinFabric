@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/transfer_completion.hpp>
+#include <rinfabric/native_completion_events.hpp>
 #include <thread>
 #include <barrier>
 using namespace rinfabric;
@@ -185,6 +186,34 @@ int main(){
    auto local=ledger.pollable_native_streams(8,10);
    if(local[0]!=own||local[1].valid()||ledger.confirm_polled_stream(own)!=1||leases.busy(4096)||!leases.busy(8192))return 98;
    if(ledger.confirm_context()!=2||!leases.empty())return 99;
+ }
+ // Private event handles survive public fence retirement, and ambiguous
+ // destroy results remain quarantined. A PTDS ticket needs no stream query.
+ {
+   DeviceLeases leases;TransferCompletion ledger;NativeCompletionEvents events;
+   auto add=[&](CompletionStream stream,std::uint64_t base){
+     TransferCompletion::Resources res;res.source=leases.acquire(base,1,resolve);
+     return ledger.reserve(stream,std::move(res));
+   };
+   auto a=add(CompletionStream::thread(10),4096),b=add(CompletionStream::thread(20),8192),c=add(CompletionStream::legacy(),12288);
+   if(!a||!b||!c)return 100;
+   auto ea=events.reserve(*a),eb=events.reserve(*b),ec=events.reserve(*c);
+   if(!ea||!eb||!ec||events.reserve(*a))return 101;
+   ea->handle=1;eb->handle=2;ec->handle=3;ea->recorded=eb->recorded=true;
+   if(events.next_poll(ledger)||!ledger.submitted(*a)||!ledger.submitted(*b)||!ledger.uncertain(*c))return 102;
+   if(events.next_poll(ledger)!=ea||events.next_poll(ledger)!=eb)return 103;
+   if(!ledger.confirm(*a)||!leases.busy(8192)||!leases.busy(12288)||events.retired(ledger)!=ea)return 104;
+   events.finish_destroy(*ea,false);
+   if(!events.quarantined()||events.retired(ledger))return 105;
+   if(ledger.confirm_context()!=2||!leases.empty()||events.retired(ledger)!=eb)return 106;
+   events.finish_destroy(*eb,true);
+   if(events.retired(ledger)!=ec)return 107;
+   events.finish_destroy(*ec,true);
+   if(events.empty()||events.retired(ledger)||events.next_poll(ledger))return 108;
+   // A quarantined slot consumes capacity even after the ticket is retired.
+   for(std::size_t i=1;i<NativeCompletionEvents::capacity;++i)
+     if(!events.reserve({1000+i}))return 109;
+   if(events.reserve({9999}))return 110;
  }
  // The dedicated CTest environment supplies a small deterministic budget.
  if(DeferredDownload::used_bytes()!=0)return 73;

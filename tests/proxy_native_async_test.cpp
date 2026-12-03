@@ -30,8 +30,14 @@ int main(){
  // release of the transfer's device/host leases proves idle retirement.
 #if defined(__linux__)
  if(const char* enabled=std::getenv("RINFABRIC_IDLE_PROGRESS");enabled&&std::strcmp(enabled,"1")==0){
-   if(!poll([&]{return cuMemFree(a);}))return 15;
-   if(std::memcmp(input,output,4096)!=0||cuMemFree(b)!=CUDA_SUCCESS||cuStreamDestroy(stream)!=CUDA_SUCCESS||
+   if(!poll([&]{return cuMemFree(a);})||!poll([&]{return cuMemFree(b);}))return 15;
+   // Exact receipts can retire a before the later DtoH finishes.
+   if(const char* private_events=std::getenv("RINFABRIC_NATIVE_PRIVATE_EVENTS");private_events&&std::strcmp(private_events,"1")==0){
+     CUdeviceptr p=0;
+     if(cuMemAlloc(&p,4096)!=CUDA_SUCCESS||cuMemcpyHtoDAsync(p,input,4096,CU_STREAM_PER_THREAD)!=CUDA_SUCCESS||
+        !poll([&]{return cuMemFree(p);}))return 17;
+   }
+   if(std::memcmp(input,output,4096)!=0||cuStreamDestroy(stream)!=CUDA_SUCCESS||
       cuMemFreeHost(input)!=CUDA_SUCCESS||cuMemFreeHost(output)!=CUDA_SUCCESS||cuCtxDestroy(c)!=CUDA_SUCCESS)return 16;
    return 0;
  }

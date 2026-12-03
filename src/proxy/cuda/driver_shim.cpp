@@ -16,6 +16,7 @@
 #include <rinfabric/locked_host.hpp>
 #include <rinfabric/device_leases.hpp>
 #include <rinfabric/transfer_completion.hpp>
+#include <rinfabric/native_completion_events.hpp>
 #include <rinfabric/async_upload_chunks.hpp>
 #include <thread>
 #include <chrono>
@@ -68,6 +69,8 @@ struct Context {
   DeviceLeases device_leases;
   // Destroy completion resources before their context-owned device ledger.
   TransferCompletion transfers;
+  NativeCompletionEvents native_events;
+  bool native_private_events=false;
   std::unique_ptr<RemotePointers> pointers;
   ThreadStreams thread_streams;
   std::unique_ptr<NativeContext> native;
@@ -415,7 +418,9 @@ CUresult open_context(State& s,CUdevice dev,std::uintptr_t& id,bool primary=fals
     if(rc!=CUDA_SUCCESS)return rc;
     if(std::memcmp(uuid.bytes,route->info.uuid.data(),16)!=0)return CUDA_ERROR_INVALID_DEVICE;
     auto next=s.next_object++;candidate->id=next;candidate->device=dev;candidate->primary=primary;
-    if(s.native_driver->stream_query)start_idle_progress(s);
+    const auto* private_events=env("RINFABRIC_NATIVE_PRIVATE_EVENTS");
+    candidate->native_private_events=private_events&&std::strcmp(private_events,"1")==0&&s.native_driver->event_query;
+    if(s.native_driver->stream_query||candidate->native_private_events)start_idle_progress(s);
     s.contexts.emplace(next,std::move(candidate));id=next;return CUDA_SUCCESS;
   }
   auto slot=get_device(s,dev);if(!slot)return CUDA_ERROR_INVALID_DEVICE;
@@ -432,13 +437,32 @@ CUresult open_context(State& s,CUdevice dev,std::uintptr_t& id,bool primary=fals
   if((candidate->features&batch)==batch)start_idle_progress(s);
   s.contexts.emplace(next,std::move(candidate));id=next;return CUDA_SUCCESS;
 }
+// Called with exclusive lifecycle ownership or the context operation lock.
+// An event whose destroy result is ambiguous is never reused or destroyed twice.
+CUresult reclaim_native_events(Context& c,std::size_t budget){
+  for(std::size_t i=0;i<budget;++i){
+    auto* e=c.native_events.retired(c.transfers);if(!e)break;
+    if(!e->handle){c.native_events.finish_destroy(*e,true);continue;}
+    auto event=reinterpret_cast<CUevent>(e->handle);
+    auto rc=c.native->invoke([&](NativeDriver& d){return d.event_destroy(event);});
+    c.native_events.finish_destroy(*e,rc==CUDA_SUCCESS);
+    if(rc!=CUDA_SUCCESS)return rc;
+  }
+  return CUDA_SUCCESS;
+}
 CUresult close_context(State& s,std::uintptr_t id){
   auto i=s.contexts.find(id);if(i==s.contexts.end())return CUDA_ERROR_INVALID_CONTEXT;
   if(!i->second->transfers.empty()||!i->second->device_leases.empty())return CUDA_ERROR_NOT_READY;
   if(s.host_allocations.has_owner(id))return CUDA_ERROR_NOT_SUPPORTED;
   if(i->second->native){
     if(i->second->primary&&(!i->second->objects.empty()||!i->second->modules.empty()||s.native_ranges.has_owner(id)))return CUDA_ERROR_NOT_SUPPORTED;
-    auto rc=i->second->native->close();if(rc!=CUDA_SUCCESS)return rc;
+    auto& c=*i->second;
+    auto cleanup=reclaim_native_events(c,NativeCompletionEvents::capacity);
+    if(cleanup!=CUDA_SUCCESS)return cleanup;
+    // A dedicated native context owns its remaining quarantined handles.
+    // A shared primary context is not ours to destroy: refuse ambiguous cleanup.
+    if(c.primary&&!c.native_events.empty())return CUDA_ERROR_UNKNOWN;
+    auto rc=c.native->close();if(rc!=CUDA_SUCCESS)return rc;
     s.native_ranges.invalidate(id);s.contexts.erase(i);
     if(s.contexts.empty())s.idle_progress.stop();
     std::erase(context_stack,token(id));return CUDA_SUCCESS;
@@ -948,7 +972,29 @@ CUresult reap_remote_client_transfers(State& s,Context& c,TcpDeadline d,bool pre
 // lifetime. NativeContext::invoke verifies restoration of the caller's stack
 // before any successful result is accepted. Never query another thread's PTDS.
 CUresult reap_native_client_transfers(State& s,Context& c,std::size_t budget,std::uint64_t owner_thread=0){
-  if(!c.native||!c.native->active()||!s.native_driver||!s.native_driver->stream_query)return CUDA_SUCCESS;
+  if(!c.native||!c.native->active()||!s.native_driver)return CUDA_SUCCESS;
+  if(c.native_private_events){
+    auto rc=reclaim_native_events(c,budget);if(rc!=CUDA_SUCCESS)return rc;
+    // A recorded private event is independent of the polling thread's PTDS.
+    // Retire only this ticket, and only after context restoration succeeds.
+    for(std::size_t i=0;i<budget;++i){
+      auto* entry=c.native_events.next_poll(c.transfers);if(!entry)break;
+      auto event=reinterpret_cast<CUevent>(entry->handle);
+      rc=c.native->invoke([&](NativeDriver& d){return d.event_query(event);});
+      if(rc==CUDA_ERROR_NOT_READY)continue;
+      {
+        std::lock_guard lock(s.host_lease_mutex);
+        if(rc!=CUDA_SUCCESS){c.transfers.mark_uncertain();return rc;}
+        if(!c.transfers.confirm(entry->ticket)){c.transfers.mark_uncertain();return CUDA_ERROR_UNKNOWN;}
+      }
+      // Cleanup is deliberately separate from completion evidence.
+      rc=reclaim_native_events(c,1);if(rc!=CUDA_SUCCESS)return rc;
+    }
+    // Every private-mode submission has its own event. Uncertain tickets
+    // require an explicit positive public fence, never a speculative query.
+    return CUDA_SUCCESS;
+  }
+  if(!s.native_driver->stream_query)return CUDA_SUCCESS;
   for(auto stream:c.transfers.pollable_native_streams(budget,owner_thread)){
     if(!stream.valid())break;
     CUstream native=nullptr;
@@ -978,7 +1024,7 @@ CUresult reap_native_client_transfers(State& s,Context& c,std::size_t budget,std
 void poll_idle_contexts(State& s,std::uintptr_t& cursor){
   try_idle_context(s.gate,s.contexts,cursor,[&](Context& c){
     constexpr auto batch=feature_transfer_receipts|feature_transfer_query_batch;
-    if(!live(&c)||c.transfers.empty())return;
+    if(!live(&c)||(c.transfers.empty()&&(!c.native_private_events||c.native_events.empty())))return;
     if(!c.native&&(c.writeback_order_uncertain||(c.features&batch)!=batch))return;
     try{
       if(c.native){
@@ -1020,6 +1066,9 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
   const auto timeout=c->native?std::size_t{60000}:async_timeout_ms();
   if(!timeout)return CUDA_ERROR_INVALID_VALUE;
   auto transfer_deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout);
+  if(c->native_private_events){
+    rc=reclaim_native_events(*c,8);if(rc!=CUDA_SUCCESS)return rc;
+  }
   const auto free_tickets=c->transfers.available();
   constexpr auto proactive_threshold=32u;
   constexpr auto batch_features=feature_transfer_receipts|feature_transfer_query_batch;
@@ -1182,23 +1231,48 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
     else{c->transfers.uncertain(*ticket);c->writeback_order_uncertain=true;}
     return rc;
   }
+  NativeCompletionEvents::Entry* private_event=nullptr;
+  if(c->native_private_events){
+    private_event=c->native_events.reserve(*ticket);
+    if(!private_event){
+      std::lock_guard lock(s.host_lease_mutex);c->transfers.cancel_unsubmitted(*ticket);return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+  }
   bool entered=false;
   rc=c->native->invoke([&](NativeDriver& driver){
-    entered=true;
     auto native_stream=reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(handle));
-    switch(kind){
-      case AsyncCopyKind::upload:return driver.upload_async(dst,host_src,bytes,native_stream);
-      case AsyncCopyKind::download:return driver.download_async(host_dst,src,bytes,native_stream);
-      case AsyncCopyKind::device:return driver.copy_async(dst,src,bytes,native_stream);
+    if(private_event){
+      CUevent event=nullptr;
+      auto result=driver.event_create(&event,CU_EVENT_DISABLE_TIMING);
+      private_event->handle=reinterpret_cast<std::uintptr_t>(event);
+      if(result!=CUDA_SUCCESS||!event){
+        // A non-null handle on failure is not a known valid object.
+        private_event->quarantined=event!=nullptr;
+        return result==CUDA_SUCCESS?CUDA_ERROR_UNKNOWN:result;
+      }
     }
-    return CUDA_ERROR_UNKNOWN;
+    entered=true;
+    CUresult result=CUDA_ERROR_UNKNOWN;
+    switch(kind){
+      case AsyncCopyKind::upload:result=driver.upload_async(dst,host_src,bytes,native_stream);break;
+      case AsyncCopyKind::download:result=driver.download_async(host_dst,src,bytes,native_stream);break;
+      case AsyncCopyKind::device:result=driver.copy_async(dst,src,bytes,native_stream);break;
+    }
+    if(result!=CUDA_SUCCESS||!private_event)return result;
+    // Record on the submitting thread, on exactly the stream used for DMA.
+    return driver.event_record(reinterpret_cast<CUevent>(private_event->handle),native_stream);
   });
   {
     std::lock_guard lock(s.host_lease_mutex);
-    if(rc==CUDA_SUCCESS)c->transfers.submitted(*ticket);
-    else if(entered)c->transfers.uncertain(*ticket);
+    if(rc==CUDA_SUCCESS){
+      if(private_event)private_event->recorded=true;
+      c->transfers.submitted(*ticket);
+    }else if(entered)c->transfers.uncertain(*ticket);
     else c->transfers.cancel_unsubmitted(*ticket);
   }
+  // If create succeeded but context restoration failed, do not issue
+  // another driver call on the poisoned context. Keep the handle quarantined.
+  if(private_event&&!c->native->active()&&private_event->handle)private_event->quarantined=true;
   return rc;
 }
 template<class T> CUresult create_object(State& s,T* out,SyncKind kind){
