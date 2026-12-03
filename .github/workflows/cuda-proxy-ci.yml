@@ -94,7 +94,16 @@ jobs:
           $exports = & $dumpbin.FullName /exports build-cuda/Debug/rinfabric_cuda_proxy.dll
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $exports | Write-Host
-          foreach ($symbol in @('cuInit','cuMemAlloc_v2','cuLaunchKernel','cuGetProcAddress','cuGetProcAddress_v2','rinfabricRegisterKernelParams')) {
-            if (!($exports -match ("\\s" + [regex]::Escape($symbol) + "\\s*$"))) { throw "Missing DLL export: $symbol" }
-          }
+          # Debug dumpbin may append an incremental-link thunk annotation.
+          $actual = @($exports | ForEach-Object {
+            if ($_ -cmatch '^\s*\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+([A-Za-z_]\w*)(?:\s+=\s+.*)?\s*$') { $Matches[1] }
+          })
+          $expected = @(Get-Content build-cuda/rinfabric_cuda_proxy.def | ForEach-Object {
+            if ($_ -cmatch '^\s+([A-Za-z_]\w*)\s*$') { $Matches[1] }
+          })
+          if ($expected.Count -lt 40) { throw "Incomplete expected export list" }
+          $missing = @($expected | Where-Object { $_ -cnotin $actual })
+          $unexpected = @($actual | Where-Object { $_ -cnotin $expected })
+          if ($missing.Count -or $unexpected.Count) { throw "DLL export mismatch: missing=$($missing -join ', '); unexpected=$($unexpected -join ', ')" }
+          Write-Host "Verified $($expected.Count) named DLL exports"
           if ($imports -match '(?i)^\s*(nvcuda|cudart[^\s]*)\.dll\s*$') { throw "Unexpected direct CUDA dependency" }

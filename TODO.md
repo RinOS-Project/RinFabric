@@ -85,3 +85,6 @@
 - [x] Replace failing Windows CUDA network installer with official versioned redistributable archives, SHA-256 verification and header/compiler checks (CI verification pending).
 
 - [x] Windows CUDA archive setup and CMake configuration verified in CI #5; fix MSVC C2375 by using an explicit version-aware module-definition export list (rebuild pending).
+
+- [x] Windows CUDA 12.8.1 CI #6 compiled and linked all targets and passed 34/34 GPU-free CTests; final export check falsely rejected Debug incremental-link annotations.
+- [x] Correct Windows dumpbin export parsing and compare full generated DEF export set (CI rerun pending).
