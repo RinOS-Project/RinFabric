@@ -7,6 +7,22 @@
 using namespace rinfabric;
 int main(){
  PinnedBudget b;
+ if(PinnedSessionBudget::adaptive()){
+   PinnedSessionBudget first(b);
+   if(first.effective_limit()!=PinnedBudget::limit)return 19;
+   for(unsigned i=0;i<64;++i)if(!first.reserve())return 20;
+   {
+     PinnedSessionBudget second(b);
+     if(first.effective_limit()!=32*PinnedBudget::chunk||first.available()!=0||second.reserve())return 21;
+     for(unsigned i=0;i<32;++i)first.release();
+     for(unsigned i=0;i<32;++i)if(!second.reserve())return 22;
+     if(second.reserve()||first.reserve())return 23;
+     for(unsigned i=0;i<32;++i)second.release();
+   }
+   if(first.available()!=32*PinnedBudget::chunk)return 24;
+   for(unsigned i=0;i<32;++i)first.release();
+   return b.used()?25:0;
+ }
  for(unsigned i=0;i<64;++i)if(!b.reserve())return 1;
  if(b.reserve()||b.used()!=PinnedBudget::limit)return 2;
  for(unsigned i=0;i<64;++i)b.release();
