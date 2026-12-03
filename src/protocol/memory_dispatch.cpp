@@ -56,7 +56,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
       if(actual!=*expected)return reply(id,MemoryStatus::invalid);
     }
     expected_uuid_=expected;
-    session_=std::make_unique<MemorySession>(std::move(backend),bytes_,objects_);
+    session_=std::make_unique<MemorySession>(std::move(backend),bytes_,objects_,(caps_.features&feature_legacy_stream)!=0);
     return reply(id,MemoryStatus::ok);
   }
   if(!session_)return reply(id,MemoryStatus::invalid);

@@ -47,7 +47,7 @@ std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStat
 struct AllocationResult { MemoryStatus status; std::uint64_t handle=0; };
 class MemorySession {
 public:
-  MemorySession(std::unique_ptr<MemoryBackend>,std::uint64_t bytes,std::size_t objects);
+  MemorySession(std::unique_ptr<MemoryBackend>,std::uint64_t bytes,std::size_t objects,bool legacy_stream=false);
   ~MemorySession();
   MemorySession(const MemorySession&)=delete;
   MemorySession& operator=(const MemorySession&)=delete;
@@ -78,6 +78,8 @@ private:
   std::optional<DeviceAddress> resolve(std::uint64_t,std::uint64_t,std::uint64_t) const;
   struct SyncObject {SyncKind kind;NativeObject native;};
   std::optional<NativeObject> sync_object(SyncKind,std::uint64_t) const;
+  bool legacy_stream_=false;
+  std::optional<NativeObject> operation_stream(std::uint64_t) const;
   std::unique_ptr<MemoryBackend> backend_;
   ResourceLedger ledger_;
   std::unordered_map<std::uint64_t,Allocation> allocations_;

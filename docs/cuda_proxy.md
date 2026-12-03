@@ -47,3 +47,5 @@ Native module and function lifecycle is now supported in the bounded image subse
 Native kernel launch and explicit schema registration are now implemented for the restricted scalar/pointer subset, superseding earlier limitations. Native launches require validated parameter metadata and explicit stream handles. No arbitrary pointer inference or kernel sandbox is provided.
 
 Native implicit, legacy and explicit per-thread default stream handles are supported for the restricted operation subset. Remote special streams and PTDS ABI aliases are not yet implemented. Logical object IDs start at 3.
+
+Remote legacy default stream: feature_legacy_stream (bit 11) negotiates support for wire stream handle zero in stream_sync, event_record, stream_wait_event and kernel_launch only. The server maps zero to the native legacy null stream in its dedicated context. No ledger object is allocated or destroyed. Old peers retain explicit-stream behavior; unsupported clients reject before RPC. Implicit and CU_STREAM_LEGACY map to zero, while CU_STREAM_PER_THREAD remains unsupported remotely. No PTDS ABI alias support. Real CUDA ordering and kernel integration remain unverified.

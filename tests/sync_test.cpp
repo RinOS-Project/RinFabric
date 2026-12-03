@@ -37,5 +37,18 @@ int main(){
     if(!is(send(MemoryOp::close),MemoryStatus::ok))return 8;
     if(send(MemoryOp::open,{0,0,0,0}))return 9;
   }
-  return destroyed==2?0:10;
+  if(destroyed!=2)return 10;
+  for(bool enabled:{false,true}){
+    MemoryDispatcher d({1,feature_memory|feature_sync|(enabled?feature_legacy_stream:0u),64},[&](std::uint32_t,MemoryStatus& s){s=MemoryStatus::ok;return std::make_unique<Fake>(destroyed);},16,1);
+    std::uint32_t id=2;
+    auto send=[&](MemoryOp op,std::vector<std::uint8_t> b={}){return d.dispatch({{static_cast<std::uint32_t>(op),id++,static_cast<std::uint32_t>(b.size())},std::move(b)});};
+    auto is=[](const std::optional<Frame>& r,MemoryStatus s){return r&&r->payload.size()>=4&&get(r->payload,0,4)==static_cast<unsigned>(s);};
+    if(!is(send(MemoryOp::open,{0,0,0,0}),MemoryStatus::ok))return 11;
+    auto e=send(MemoryOp::event_create);if(!is(e,MemoryStatus::ok))return 12;
+    auto eh=get(e->payload,4);auto expected=enabled?MemoryStatus::ok:MemoryStatus::invalid;
+    if(!is(send(MemoryOp::stream_sync,words({0})),expected)||!is(send(MemoryOp::event_record,words({eh,0})),expected)||!is(send(MemoryOp::stream_wait_event,words({0,eh})),expected))return 13;
+    if(!is(send(MemoryOp::stream_destroy,words({0})),MemoryStatus::invalid)||!is(send(MemoryOp::event_sync,words({0})),MemoryStatus::invalid))return 14;
+    if(!is(send(MemoryOp::close),MemoryStatus::ok))return 15;
+  }
+  return destroyed==4?0:16;
 }

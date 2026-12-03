@@ -80,12 +80,12 @@ TransferResult RemoteMemory::download_all(std::uint64_t h,std::uint64_t offset,s
 MemoryReply RemoteMemory::close(TcpDeadline d){auto r=call(MemoryOp::close,{},0,d);stream_.reset();return r;}
 MemoryReply RemoteMemory::stream_create(TcpDeadline d){return call(MemoryOp::stream_create,{},8,d);}
 MemoryReply RemoteMemory::stream_destroy(std::uint64_t a,TcpDeadline d){return call(MemoryOp::stream_destroy,words({a}),0,d);}
-MemoryReply RemoteMemory::stream_sync(std::uint64_t a,TcpDeadline d){return call(MemoryOp::stream_sync,words({a}),0,d);}
+MemoryReply RemoteMemory::stream_sync(std::uint64_t a,TcpDeadline d){if(!a&&!(caps_.features&feature_legacy_stream))return {IoStatus::ok,MemoryStatus::unavailable};return call(MemoryOp::stream_sync,words({a}),0,d);}
 MemoryReply RemoteMemory::event_create(TcpDeadline d){return call(MemoryOp::event_create,{},8,d);}
 MemoryReply RemoteMemory::event_destroy(std::uint64_t a,TcpDeadline d){return call(MemoryOp::event_destroy,words({a}),0,d);}
-MemoryReply RemoteMemory::event_record(std::uint64_t a,std::uint64_t b,TcpDeadline d){return call(MemoryOp::event_record,words({a,b}),0,d);}
+MemoryReply RemoteMemory::event_record(std::uint64_t a,std::uint64_t b,TcpDeadline d){if(!b&&!(caps_.features&feature_legacy_stream))return {IoStatus::ok,MemoryStatus::unavailable};return call(MemoryOp::event_record,words({a,b}),0,d);}
 MemoryReply RemoteMemory::event_sync(std::uint64_t a,TcpDeadline d){return call(MemoryOp::event_sync,words({a}),0,d);}
-MemoryReply RemoteMemory::stream_wait_event(std::uint64_t a,std::uint64_t b,TcpDeadline d){return call(MemoryOp::stream_wait_event,words({a,b}),0,d);}
+MemoryReply RemoteMemory::stream_wait_event(std::uint64_t a,std::uint64_t b,TcpDeadline d){if(!a&&!(caps_.features&feature_legacy_stream))return {IoStatus::ok,MemoryStatus::unavailable};return call(MemoryOp::stream_wait_event,words({a,b}),0,d);}
 MemoryReply RemoteMemory::context_sync(TcpDeadline d){return call(MemoryOp::context_sync,{},0,d);}
 MemoryReply RemoteMemory::load_ptx(std::string_view p,TcpDeadline d){
   if(p.empty()||p.size()>max_ptx_bytes||p.size()>caps_.frame_limit)return {IoStatus::invalid_frame};
@@ -106,7 +106,7 @@ MemoryReply RemoteMemory::parameter_info(std::uint64_t f,std::uint64_t index,Tcp
   return call(MemoryOp::function_param_info,words({f,index}),16,d);
 }
 MemoryReply RemoteMemory::release_function(std::uint64_t f,TcpDeadline d){return call(MemoryOp::function_release,words({f}),0,d);}
-MemoryReply RemoteMemory::launch(std::uint64_t f,std::uint64_t s,LaunchShape shape,std::span<const KernelArg> args,TcpDeadline d){
+MemoryReply RemoteMemory::launch(std::uint64_t f,std::uint64_t s,LaunchShape shape,std::span<const KernelArg> args,TcpDeadline d){if(!s&&!(caps_.features&feature_legacy_stream))return {IoStatus::ok,MemoryStatus::unavailable};
   if(args.size()>max_kernel_args)return {IoStatus::invalid_frame};
   for(auto a:args)if((a.kind==ArgKind::u8||a.kind==ArgKind::u16)&&!(caps_.features&feature_small_scalar))return {IoStatus::invalid_frame};
   auto b=words({f,s});for(auto v:shape.grid)put(b,v,4);for(auto v:shape.block)put(b,v,4);

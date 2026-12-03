@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <utility>
 namespace rinfabric {
-MemorySession::MemorySession(std::unique_ptr<MemoryBackend> b,std::uint64_t bytes,std::size_t objects):backend_(std::move(b)),ledger_(bytes,objects){}
+MemorySession::MemorySession(std::unique_ptr<MemoryBackend> b,std::uint64_t bytes,std::size_t objects,bool legacy_stream):legacy_stream_(legacy_stream),backend_(std::move(b)),ledger_(bytes,objects){}
 MemorySession::~MemorySession(){
   if(backend_){
     if(!sync_.empty()||!modules_.empty())backend_->synchronize_context();
@@ -91,6 +91,11 @@ std::optional<NativeObject> MemorySession::sync_object(SyncKind kind,std::uint64
   auto i=sync_.find(id);if(i==sync_.end()||i->second.kind!=kind)return {};
   return i->second.native;
 }
+std::optional<NativeObject> MemorySession::operation_stream(std::uint64_t id) const{
+  // Wire zero is reserved, never a ledger object. Native null is legacy stream.
+  if(!id&&legacy_stream_&&backend_)return NativeObject{0};
+  return sync_object(SyncKind::stream,id);
+}
 MemoryStatus MemorySession::destroy_sync(SyncKind kind,std::uint64_t id){
   auto object=sync_object(kind,id);if(!object)return MemoryStatus::invalid;
   auto status=backend_->destroy_sync(kind,*object);
@@ -98,14 +103,14 @@ MemoryStatus MemorySession::destroy_sync(SyncKind kind,std::uint64_t id){
   return status;
 }
 MemoryStatus MemorySession::synchronize(SyncKind kind,std::uint64_t id){
-  auto object=sync_object(kind,id);return object?backend_->synchronize(kind,*object):MemoryStatus::invalid;
+  auto object=kind==SyncKind::stream?operation_stream(id):sync_object(kind,id);return object?backend_->synchronize(kind,*object):MemoryStatus::invalid;
 }
 MemoryStatus MemorySession::record(std::uint64_t e,std::uint64_t s){
-  auto event=sync_object(SyncKind::event,e),stream=sync_object(SyncKind::stream,s);
+  auto event=sync_object(SyncKind::event,e),stream=operation_stream(s);
   return event&&stream?backend_->record(*event,*stream):MemoryStatus::invalid;
 }
 MemoryStatus MemorySession::wait_event(std::uint64_t s,std::uint64_t e){
-  auto stream=sync_object(SyncKind::stream,s),event=sync_object(SyncKind::event,e);
+  auto stream=operation_stream(s),event=sync_object(SyncKind::event,e);
   return stream&&event?backend_->wait_event(*stream,*event):MemoryStatus::invalid;
 }
 MemoryStatus MemorySession::synchronize_context(){return backend_?backend_->synchronize_context():MemoryStatus::unavailable;}
@@ -156,7 +161,7 @@ MemoryStatus MemorySession::parameter_info(std::uint64_t fn,std::size_t index,Pa
   return MemoryStatus::ok;
 }
 MemoryStatus MemorySession::launch(std::uint64_t fn,std::uint64_t stream,LaunchShape shape,std::span<const KernelArg> args){
-  auto f=functions_.find(fn);auto s=sync_object(SyncKind::stream,stream);
+  auto f=functions_.find(fn);auto s=operation_stream(stream);
   if(f==functions_.end()||!s||args.size()>max_kernel_args||shape.shared_bytes>98304)return MemoryStatus::invalid;
   std::uint64_t threads=1;
   for(unsigned i=0;i<3;++i){if(!shape.grid[i]||!shape.block[i]||shape.block[i]>1024||threads>1024/shape.block[i])return MemoryStatus::invalid;threads*=shape.block[i];}
