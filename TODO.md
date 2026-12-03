@@ -67,6 +67,8 @@
 - [x] Opt-in remote vector addition smoke CLI with exact result verification (implementation only).
 - [ ] PyTorch integration: allocator, autograd, training and inference validation.
 - [ ] CUDA Graph capture/replay, batching and asynchronous transfer.
+- [x] Synchronous explicit-context cuMemcpyPeer staged transfer across native/remote routes with full-range validation and bounded host buffer (implementation only).
+- [ ] Validate peer transfers on real GPUs, CUDA peer capability/enable APIs, resolver ABI, asynchronous peer copy and direct transport.
 - [ ] Multi-GPU model/pipeline parallelism; NCCL interoperability.
 - [ ] RDMA and GPUDirect capability detection, fallback and benchmarks.
 - [ ] NVML proxy; Windows packaging; optional kernel modules only when justified.

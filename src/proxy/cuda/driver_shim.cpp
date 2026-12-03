@@ -9,6 +9,7 @@
 #include <rinfabric/native_launch.hpp>
 #include <rinfabric/stream_tokens.hpp>
 #include <rinfabric/thread_streams.hpp>
+#include <rinfabric/staged_copy.hpp>
 #include "native_context.hpp"
 #include <cuda.h>
 #include <rinfabric/proxy_launch.hpp>
@@ -493,6 +494,49 @@ RF_EXPORT CUresult CUDAAPI cuMemcpyDtoH_v2(void* dst,CUdeviceptr src,std::size_t
   return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(!dst&&bytes)return CUDA_ERROR_INVALID_VALUE;
     if(auto c=bound(s);c->native){if(!s.native_ranges.contains(c->id,src,bytes))return CUDA_ERROR_INVALID_VALUE;return c->native->invoke([&](NativeDriver& d){return d.download(dst,src,bytes);});}
     auto r=bound(s)->pointers->download(src,{static_cast<std::uint8_t*>(dst),bytes},deadline());return status(r.io,r.status);});
+}
+namespace {
+bool valid_range(State& s,Context& c,CUdeviceptr p,std::size_t bytes){
+  return c.native?s.native_ranges.contains(c.id,p,bytes):s.addresses.resolve(c.id,p,bytes).has_value();
+}
+CUresult sync_context(Context& c,TcpDeadline d){
+  if(c.native)return c.native->invoke([](NativeDriver& driver){return driver.sync();});
+  auto r=c.pointers->context_sync(d);return status(r.io,r.status);
+}
+}
+RF_EXPORT CUresult CUDAAPI cuMemcpyPeer(CUdeviceptr dst,CUcontext dst_ctx,CUdeviceptr src,CUcontext src_ctx,std::size_t bytes){
+  return guarded([&](State& s){
+    if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;
+    auto a=find_context(s,dst_ctx),b=find_context(s,src_ctx);
+    if(!live(a)||!live(b))return CUDA_ERROR_INVALID_CONTEXT;
+    if(!valid_range(s,*a,dst,bytes)||!valid_range(s,*b,src,bytes))return CUDA_ERROR_INVALID_VALUE;
+    if(!bytes)return CUDA_SUCCESS;
+    auto d=deadline();
+    auto rc=sync_context(*b,d);if(rc!=CUDA_SUCCESS)return rc;
+    if(a!=b){rc=sync_context(*a,d);if(rc!=CUDA_SUCCESS)return rc;}
+    if(a==b){
+      if(dst==src)return CUDA_SUCCESS;
+      if((dst>src?dst-src:src-dst)<bytes)return CUDA_ERROR_INVALID_VALUE;
+      if(a->native)return a->native->invoke([&](NativeDriver& driver){return driver.copy(dst,src,bytes);});
+      auto reply=a->pointers->copy(dst,src,bytes,d);return status(reply.io,reply.status);
+    }
+    auto result=staged_copy(dst,src,bytes,
+      [&](std::uint64_t address,std::span<std::uint8_t> chunk){
+        if(std::chrono::steady_clock::now()>=d){rc=CUDA_ERROR_UNKNOWN;return false;}
+        if(b->native)rc=b->native->invoke([&](NativeDriver& driver){return driver.download(chunk.data(),address,chunk.size());});
+        else{auto reply=b->pointers->download(address,chunk,d);rc=status(reply.io,reply.status);if(rc==CUDA_SUCCESS&&reply.completed!=chunk.size())rc=CUDA_ERROR_UNKNOWN;}
+        return rc==CUDA_SUCCESS;
+      },
+      [&](std::uint64_t address,std::span<const std::uint8_t> chunk){
+        if(std::chrono::steady_clock::now()>=d){rc=CUDA_ERROR_UNKNOWN;return false;}
+        if(a->native)rc=a->native->invoke([&](NativeDriver& driver){return driver.upload(address,chunk.data(),chunk.size());});
+        else{auto reply=a->pointers->upload(address,chunk,d);rc=status(reply.io,reply.status);if(rc==CUDA_SUCCESS&&reply.completed!=chunk.size())rc=CUDA_ERROR_UNKNOWN;}
+        return rc==CUDA_SUCCESS;
+      });
+    if(result.status==StagedStatus::invalid)return CUDA_ERROR_INVALID_VALUE;
+    if(result.status!=StagedStatus::ok)return rc==CUDA_SUCCESS?CUDA_ERROR_UNKNOWN:rc;
+    return sync_context(*a,d);
+  });
 }
 RF_EXPORT CUresult CUDAAPI cuMemcpyDtoD_v2(CUdeviceptr dst,CUdeviceptr src,std::size_t bytes){
   return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
