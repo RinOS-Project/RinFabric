@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/tls.hpp>
+#include <rinfabric/session.hpp>
 #include <future>
 #include <utility>
 using namespace rinfabric;
@@ -15,12 +16,16 @@ int main(int argc,char** argv){
       IoStatus status; auto stream=TlsStream::authenticate(std::move(pair.server),s,deadline,status);
       if(!stream) return !success;
       if(!success) return false;
+      auto negotiated=negotiate_server(*stream,{1,3,1024},1,deadline);
+      if(negotiated.status!=IoStatus::ok || negotiated.agreed.features!=3 || negotiated.agreed.frame_limit!=1024) return false;
       Frame frame{}; return read_frame(*stream,frame)==IoStatus::ok && frame.payload==std::vector<std::uint8_t>{1,2,3} && write_frame(*stream,frame)==IoStatus::ok;
     });
     IoStatus status; auto stream=TlsStream::authenticate(std::move(pair.client),c,deadline,status);
     bool ok=false;
     if(success && stream){
-      Frame f{{1,42,3},{1,2,3}}, reply{};
+      auto negotiated=negotiate_client(*stream,{1,7,4096},1,deadline);
+      if(negotiated.status!=IoStatus::ok || negotiated.agreed.features!=3 || negotiated.agreed.frame_limit!=1024){stream.reset();future.get();return false;}
+      Frame f{{3,42,3},{1,2,3}}, reply{};
       ok=write_frame(*stream,f)==IoStatus::ok && read_frame(*stream,reply)==IoStatus::ok && reply.header.request_id==42 && reply.payload==f.payload;
     }else if(!success){ok=true;}
     stream.reset();

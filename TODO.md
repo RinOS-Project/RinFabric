@@ -7,7 +7,9 @@
 - [x] TLS 1.3 transport with mandatory mutual certificate and DNS SAN verification (implementation only).
 - [ ] Execute TLS integration tests on Ubuntu and Windows; real LAN interoperability and IPv6.
 - [ ] Certificate lifecycle, graceful TLS shutdown and multi-peer authorization.
-- [ ] Session ownership, device enumeration, quotas and cleanup.
+- [x] HELLO/WELCOME negotiation codec, authenticated TLS negotiation and connection-local quota ledger (implementation only).
+- [ ] Execute negotiation integration test over TLS; owning session, dispatcher, actual GPU resource cleanup and global quotas.
+- [ ] Device enumeration.
 - [ ] CUDA backend: context, allocation, copies, streams/events and kernel launch.
 - [ ] CUDA Driver API proxy: local/remote device routing, ABI versioning and symbol resolution.
 - [ ] Remote module loading, pointer translation and error propagation.
