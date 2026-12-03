@@ -75,7 +75,7 @@ int main(){
     if(!is(send(MemoryOp::close),MemoryStatus::ok))return 23;
   }
   if(destroyed!=8)return 24;
-  MemoryDispatcher d({1,feature_memory|feature_sync|feature_sync_query|feature_async_d2d|feature_async_h2d|feature_async_d2h|feature_legacy_stream,64},[&](std::uint32_t,MemoryStatus& s){s=MemoryStatus::ok;return std::make_unique<Fake>(destroyed);},64,8);
+  MemoryDispatcher d({1,feature_memory|feature_sync|feature_sync_query|feature_async_d2d|feature_async_h2d|feature_async_d2h|feature_dependency_retire|feature_legacy_stream,64},[&](std::uint32_t,MemoryStatus& s){s=MemoryStatus::ok;return std::make_unique<Fake>(destroyed);},64,8);
   std::uint32_t id=2;
   auto send=[&](MemoryOp op,std::vector<std::uint8_t> b={}){return d.dispatch({{static_cast<std::uint32_t>(op),id++,static_cast<std::uint32_t>(b.size())},std::move(b)});};
   auto is=[](const std::optional<Frame>& r,MemoryStatus s){return r&&r->payload.size()>=4&&get(r->payload,0,4)==static_cast<unsigned>(s);};
@@ -104,6 +104,11 @@ int main(){
   if(!is(result,MemoryStatus::ok)||result->payload.size()!=20)return 40;
   for(unsigned i=4;i<20;++i)if(result->payload[i]!=0x5a)return 41;
   if(!is(send(MemoryOp::download_collect,words({ticket,16})),MemoryStatus::invalid)||!is(send(MemoryOp::free,words({dh})),MemoryStatus::ok))return 42;
+  auto a2=send(MemoryOp::allocate,words({16})),b2=send(MemoryOp::allocate,words({16})),s2=send(MemoryOp::stream_create),s3=send(MemoryOp::stream_create);
+  if(!is(a2,MemoryStatus::ok)||!is(b2,MemoryStatus::ok)||!is(s2,MemoryStatus::ok)||!is(s3,MemoryStatus::ok))return 43;
+  auto a2h=get(a2->payload,4),b2h=get(b2->payload,4),s2h=get(s2->payload,4),s3h=get(s3->payload,4);
+  if(!is(send(MemoryOp::copy_async,words({b2h,0,a2h,0,16,s2h})),MemoryStatus::ok)||!is(send(MemoryOp::event_record,words({eh,s2h})),MemoryStatus::ok)||!is(send(MemoryOp::stream_wait_event,words({s3h,eh})),MemoryStatus::ok))return 44;
+  if(!is(send(MemoryOp::stream_sync,words({s3h})),MemoryStatus::ok)||!is(send(MemoryOp::free,words({a2h})),MemoryStatus::ok)||!is(send(MemoryOp::free,words({b2h})),MemoryStatus::ok))return 45;
   if(!is(send(MemoryOp::close),MemoryStatus::ok))return 32;
   return 0;
 }

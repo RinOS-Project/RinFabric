@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <utility>
 namespace rinfabric {
-MemorySession::MemorySession(std::unique_ptr<MemoryBackend> b,std::uint64_t bytes,std::size_t objects,bool legacy_stream):legacy_stream_(legacy_stream),backend_(std::move(b)),ledger_(bytes,objects){}
+MemorySession::MemorySession(std::unique_ptr<MemoryBackend> b,std::uint64_t bytes,std::size_t objects,bool legacy_stream,bool dependency_retire):legacy_stream_(legacy_stream),dependency_retire_(dependency_retire),backend_(std::move(b)),ledger_(bytes,objects){}
 MemorySession::~MemorySession(){
   if(backend_){
     if(!async_transfers_.empty()||!async_leases_.empty()||!sync_.empty()||!modules_.empty()){
@@ -83,14 +83,16 @@ AllocationResult MemorySession::download_async(std::uint64_t id,std::uint64_t of
   auto src=resolve(id,offset,n),native=operation_stream(stream);
   if(!src||!native||!n||n>1024*1024)return {MemoryStatus::invalid};
   if(next_download_==std::numeric_limits<std::uint64_t>::max())return {MemoryStatus::limit};
+  auto plan=async_transfers_.prepare_command(stream_identity(stream));if(!plan)return {MemoryStatus::limit};
   for(auto& slot:downloads_)if(!slot.id){
     auto identity=[](std::uint64_t handle,std::uint64_t)->std::optional<std::uint64_t>{return handle;};
     auto lease=async_leases_.acquire(id,1,identity);
     if(!lease)return {MemoryStatus::limit};
     slot={next_download_++,n,stream,std::move(lease)};
     auto result=backend_->download_async(*src,static_cast<std::size_t>(n),*native,slot.id);
-    if(result==MemoryStatus::ok)return {result,slot.id};
+    if(result==MemoryStatus::ok){async_transfers_.publish_command(stream_identity(stream),*plan);return {result,slot.id};}
     if(result==MemoryStatus::limit||result==MemoryStatus::unavailable||result==MemoryStatus::invalid)slot=Download{};
+    else ordering_uncertain_=true;
     // Uncertain submission retains the slot and lease until reset or teardown.
     return {result};
   }
@@ -108,6 +110,7 @@ MemoryStatus MemorySession::collect_download(std::uint64_t ticket,std::span<std:
 MemoryStatus MemorySession::upload_async(std::uint64_t id,std::uint64_t offset,std::span<const std::uint8_t> data,std::uint64_t stream){
   auto dst=resolve(id,offset,data.size()),native=operation_stream(stream);
   if(!dst||!native||data.empty()||data.size()>1024*1024)return MemoryStatus::invalid;
+  auto plan=async_transfers_.prepare_command(stream_identity(stream));if(!plan)return MemoryStatus::limit;
   TransferCompletion::Resources resources;
   auto identity=[](std::uint64_t h,std::uint64_t)->std::optional<std::uint64_t>{return h;};
   resources.destination=async_leases_.acquire(id,1,identity);
@@ -115,9 +118,9 @@ MemoryStatus MemorySession::upload_async(std::uint64_t id,std::uint64_t offset,s
   auto ticket=async_transfers_.reserve(stream_identity(stream),std::move(resources));
   if(!ticket)return MemoryStatus::limit;
   auto result=backend_->upload_async(*dst,data,*native);
-  if(result==MemoryStatus::ok)async_transfers_.submitted(*ticket);
+  if(result==MemoryStatus::ok){async_transfers_.submitted(*ticket);async_transfers_.publish_command(stream_identity(stream),*plan);}
   else if(result==MemoryStatus::unavailable||result==MemoryStatus::limit||result==MemoryStatus::invalid)async_transfers_.cancel_unsubmitted(*ticket);
-  else async_transfers_.uncertain(*ticket);
+  else{async_transfers_.uncertain(*ticket);ordering_uncertain_=true;}
   return result;
 }
 MemoryStatus MemorySession::copy_async(std::uint64_t dst,std::uint64_t d,std::uint64_t src,std::uint64_t s,std::uint64_t n,std::uint64_t stream){
@@ -125,6 +128,7 @@ MemoryStatus MemorySession::copy_async(std::uint64_t dst,std::uint64_t d,std::ui
   if(!a||!b||!native||n>std::numeric_limits<std::size_t>::max())return MemoryStatus::invalid;
   if(!n||*a==*b)return MemoryStatus::ok;
   if((*a>*b?*a-*b:*b-*a)<n)return MemoryStatus::invalid;
+  auto plan=async_transfers_.prepare_command(stream_identity(stream));if(!plan)return MemoryStatus::limit;
   TransferCompletion::Resources resources;
   // Both wire allocation handles were range-checked above. Use those handles
   // as the ledger identities, independent of potentially reused native VAs.
@@ -135,9 +139,9 @@ MemoryStatus MemorySession::copy_async(std::uint64_t dst,std::uint64_t d,std::ui
   auto ticket=async_transfers_.reserve(stream_identity(stream),std::move(resources));
   if(!ticket)return MemoryStatus::limit;
   auto result=backend_->copy_async(*a,*b,static_cast<std::size_t>(n),*native);
-  if(result==MemoryStatus::ok)async_transfers_.submitted(*ticket);
-  else if(result==MemoryStatus::unavailable)async_transfers_.cancel_unsubmitted(*ticket);
-  else async_transfers_.uncertain(*ticket);
+  if(result==MemoryStatus::ok){async_transfers_.submitted(*ticket);async_transfers_.publish_command(stream_identity(stream),*plan);}
+  else if(result==MemoryStatus::unavailable||result==MemoryStatus::limit||result==MemoryStatus::invalid)async_transfers_.cancel_unsubmitted(*ticket);
+  else{async_transfers_.uncertain(*ticket);ordering_uncertain_=true;}
   return result;
 }
 AllocationResult MemorySession::create_sync(SyncKind kind){
@@ -175,32 +179,44 @@ MemoryStatus MemorySession::destroy_sync(SyncKind kind,std::uint64_t id){
 MemoryStatus MemorySession::synchronize(SyncKind kind,std::uint64_t id){
   auto object=kind==SyncKind::stream?operation_stream(id):sync_object(kind,id);
   if(!object)return MemoryStatus::invalid;
+  if(dependency_retire_&&ordering_uncertain_&&!async_transfers_.empty())return MemoryStatus::unavailable;
   auto result=backend_->synchronize(kind,*object);if(result==MemoryStatus::ok)confirm_sync(kind,id);else async_transfers_.mark_uncertain();return result;
 }
 MemoryStatus MemorySession::query(SyncKind kind,std::uint64_t id){
   auto object=kind==SyncKind::stream?operation_stream(id):sync_object(kind,id);
   if(!object)return MemoryStatus::invalid;
+  if(dependency_retire_&&ordering_uncertain_&&!async_transfers_.empty())return MemoryStatus::unavailable;
   auto result=backend_->query(kind,*object);if(result==MemoryStatus::ok)confirm_sync(kind,id);else if(result!=MemoryStatus::not_ready)async_transfers_.mark_uncertain();return result;
 }
 MemoryStatus MemorySession::record(std::uint64_t e,std::uint64_t s){
   auto event=sync_object(SyncKind::event,e),stream=operation_stream(s);
   if(!event||!stream)return MemoryStatus::invalid;
-  auto& object=sync_.at(e);object.fence.reset();
-  auto fence=async_transfers_.snapshot(stream_identity(s));
+  auto identity=stream_identity(s);
+  auto plan=async_transfers_.prepare_command(identity);if(!plan)return MemoryStatus::limit;
+  auto& object=sync_.at(e);object.fence.reset();object.dependencies={};object.record_uncertain=true;
+  auto fence=async_transfers_.snapshot(identity);
   auto result=backend_->record(*event,*stream);
-  if(result==MemoryStatus::ok)object.fence=fence;else async_transfers_.mark_uncertain();return result;
+  if(result==MemoryStatus::ok){async_transfers_.publish_command(identity,*plan);object.fence=fence;object.dependencies=async_transfers_.snapshot_dependencies(identity);object.record_uncertain=false;}
+  else{ordering_uncertain_=true;async_transfers_.mark_uncertain();}return result;
 }
 MemoryStatus MemorySession::wait_event(std::uint64_t s,std::uint64_t e){
   auto stream=operation_stream(s),event=sync_object(SyncKind::event,e);
-  return stream&&event?backend_->wait_event(*stream,*event):MemoryStatus::invalid;
+  if(!stream||!event)return MemoryStatus::invalid;
+  auto& object=sync_.at(e);if(dependency_retire_&&object.record_uncertain)return MemoryStatus::unavailable;
+  auto identity=stream_identity(s);auto plan=async_transfers_.prepare_command(identity,object.dependencies);if(!plan)return MemoryStatus::limit;
+  auto result=backend_->wait_event(*stream,*event);
+  if(result==MemoryStatus::ok)async_transfers_.publish_command(identity,*plan);else ordering_uncertain_=true;return result;
 }
 void MemorySession::confirm_sync(SyncKind kind,std::uint64_t id){
-  if(kind==SyncKind::stream)async_transfers_.confirm_stream(stream_identity(id));
+  if(dependency_retire_&&!ordering_uncertain_){
+    if(kind==SyncKind::stream)async_transfers_.confirm_dependencies(async_transfers_.snapshot_dependencies(stream_identity(id)));
+    else if(!sync_.at(id).record_uncertain)async_transfers_.confirm_dependencies(sync_.at(id).dependencies);
+  }else if(kind==SyncKind::stream)async_transfers_.confirm_stream(stream_identity(id));
   else if(auto& fence=sync_.at(id).fence;fence)async_transfers_.confirm_event(*fence);
 }
 MemoryStatus MemorySession::synchronize_context(){
   if(!backend_)return MemoryStatus::unavailable;
-  auto result=backend_->synchronize_context();if(result==MemoryStatus::ok)async_transfers_.confirm_context();else async_transfers_.mark_uncertain();return result;
+  auto result=backend_->synchronize_context();if(result==MemoryStatus::ok){async_transfers_.confirm_context();ordering_uncertain_=false;}else{async_transfers_.mark_uncertain();ordering_uncertain_=true;}return result;
 }
 AllocationResult MemorySession::load_ptx(std::string_view text){
   if(!backend_)return {MemoryStatus::unavailable};
@@ -263,6 +279,9 @@ MemoryStatus MemorySession::launch(std::uint64_t fn,std::uint64_t stream,LaunchS
     else return MemoryStatus::invalid;
     native.push_back(a);
   }
-  return backend_->launch(f->second.native,*s,shape,native);
+  auto identity=stream_identity(stream);auto plan=async_transfers_.prepare_command(identity);if(!plan)return MemoryStatus::limit;
+  auto result=backend_->launch(f->second.native,*s,shape,native);
+  if(result==MemoryStatus::ok)async_transfers_.publish_command(identity,*plan);else ordering_uncertain_=true;
+  return result;
 }
 }

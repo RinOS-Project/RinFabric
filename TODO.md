@@ -142,3 +142,6 @@
 
 - [x] Submission-time implicit legacy/blocking stream dependency snapshots for remote async copies, event record/wait and kernel launch, with conservative ambiguous-fence guards (initial implementation).
 - [ ] Verify legacy stream fence semantics on hardware; remove untracked mixed-fence and synchronous-copy restrictions, retire transitive device leases on both peers, multi-frame async transfers.
+
+- [x] Fix GCC nested TicketSet default-argument build failure; negotiated server/client transitive lease retirement, exact ticket sets, command dependency publication and partial fence uncertainty guard (implementation only).
+- [ ] Verify real GPU/TLS transitive retirement, sync-copy restrictions, multi-frame async and uncertain disconnect recovery.

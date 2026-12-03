@@ -53,7 +53,7 @@ std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStat
 struct AllocationResult { MemoryStatus status; std::uint64_t handle=0; };
 class MemorySession {
 public:
-  MemorySession(std::unique_ptr<MemoryBackend>,std::uint64_t bytes,std::size_t objects,bool legacy_stream=false);
+  MemorySession(std::unique_ptr<MemoryBackend>,std::uint64_t bytes,std::size_t objects,bool legacy_stream=false,bool dependency_retire=false);
   ~MemorySession();
   MemorySession(const MemorySession&)=delete;
   MemorySession& operator=(const MemorySession&)=delete;
@@ -87,7 +87,7 @@ public:
 private:
   struct Allocation {DeviceAddress address;std::uint64_t bytes;};
   std::optional<DeviceAddress> resolve(std::uint64_t,std::uint64_t,std::uint64_t) const;
-  struct SyncObject {SyncKind kind;NativeObject native;std::optional<TransferCompletion::EventFence> fence{};};
+  struct SyncObject {SyncKind kind;NativeObject native;std::optional<TransferCompletion::EventFence> fence{};TransferCompletion::TicketSet dependencies{};bool record_uncertain=false;};
   struct Download {std::uint64_t id=0,bytes=0,stream=0;DeviceLeases::Lease source;};
   DeviceLeases async_leases_;
   std::array<Download,8> downloads_{};
@@ -96,7 +96,7 @@ private:
   void confirm_sync(SyncKind,std::uint64_t);
   static CompletionStream stream_identity(std::uint64_t id){return id?CompletionStream::object(id):CompletionStream::legacy();}
   std::optional<NativeObject> sync_object(SyncKind,std::uint64_t) const;
-  bool legacy_stream_=false;
+  bool legacy_stream_=false,dependency_retire_=false,ordering_uncertain_=false;
   std::optional<NativeObject> operation_stream(std::uint64_t) const;
   std::unique_ptr<MemoryBackend> backend_;
   ResourceLedger ledger_;

@@ -116,7 +116,7 @@ public:
    for(auto id:tickets.ids)if(id&&find(Ticket{id}))d.tickets.add(id);
  }
  struct CommandPlan {std::optional<std::size_t> index;TicketSet tickets;};
- std::optional<CommandPlan> prepare_command(CompletionStream stream,const TicketSet& extra={})noexcept{
+ std::optional<CommandPlan> prepare_command(CompletionStream stream,const TicketSet& extra)noexcept{
    if(!stream.valid())return {};
    auto tickets=implicit_dependencies(stream);
    // Event snapshots may contain dead IDs; never allow them to fill the set.
@@ -125,6 +125,7 @@ public:
    auto index=prepare_wait(stream);if(!index)return {};
    return CommandPlan{index,tickets};
  }
+ std::optional<CommandPlan> prepare_command(CompletionStream stream)noexcept{return prepare_command(stream,TicketSet{});}
  void publish_command(CompletionStream stream,const CommandPlan& plan)noexcept{
    if(plan.index)publish_wait(*plan.index,stream,plan.tickets);
  }
@@ -135,9 +136,10 @@ public:
    }
    return true;
  }
- // Do not retire dependency device leases yet: server tracking is still
- // stream-local. Only the host writeback is collected across dependencies.
- // The original stream or context fence retires remaining device leases.
+ // Retire exact ticket identities only after a proven fence and writeback.
+ std::size_t confirm_dependencies(const TicketSet& tickets)noexcept{
+   std::size_t n=0;for(auto& slot:slots_)if(slot.ticket.value&&tickets.contains(slot.ticket.value)&&slot.phase!=Phase::reserved&&!slot.writeback){clear(slot);++n;}return n;
+ }
  // Reject overlapping outstanding destinations, and HtoD reads of pending
  // destinations. Until a fence collects them, their CPU bytes are stale.
  bool overlaps_writeback(const void* pointer,std::size_t bytes)const noexcept{
