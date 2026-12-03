@@ -56,6 +56,8 @@
 - [x] Native explicit stream/event create/destroy, record/wait/synchronize via context-local logical handles (implementation only).
 - [x] Native PTX and bounded binary module loading, context-local function handles, unload invalidation and optional parameter metadata forwarding (implementation only).
 - [x] Native kernel launch with explicit or conservative PTX schema, native parameter metadata and context-owned pointer argument checks (implementation only).
+- [x] Reserve CUDA special stream token namespace and support native implicit/legacy/per-thread stream handles in synchronization, event record/wait and kernel launch (implementation only).
+- [ ] Negotiate remote legacy default stream semantics; design client-thread-aware PTDS RPC and ABI resolver variants.
 - [ ] Verify hybrid build and hardware behavior; native primary reset/external ownership, primary resource teardown, default streams, address collision tests, cross-device transfer, full ABI versioning and symbol resolution.
 - [x] PTX module/function lifecycle, typed scalar/buffer argument translation and kernel launch RPC (implementation only, opt-in trusted CLI mode).
 - [x] Experimental standalone CUBIN/fatbin RPC loading with structural extent checks and negotiated 8/16-bit scalar argument support (implementation only).

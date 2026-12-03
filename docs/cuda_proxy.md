@@ -45,3 +45,5 @@ Native streams and disable-timing events are now supported in the explicit-handl
 Native module and function lifecycle is now supported in the bounded image subset; native launch and registration remain unsupported. See native_driver.md. No change to remote kernel trust requirements.
 
 Native kernel launch and explicit schema registration are now implemented for the restricted scalar/pointer subset, superseding earlier limitations. Native launches require validated parameter metadata and explicit stream handles. No arbitrary pointer inference or kernel sandbox is provided.
+
+Native implicit, legacy and explicit per-thread default stream handles are supported for the restricted operation subset. Remote special streams and PTDS ABI aliases are not yet implemented. Logical object IDs start at 3.

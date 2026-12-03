@@ -2,6 +2,7 @@
 #include <cuda.h>
 #include <cstdlib>
 #include <cstdint>
+#include <initializer_list>
 int main(){
  if(!std::getenv("RINFABRIC_EXPERIMENTAL_HYBRID"))return 77;
  if(cuInit(0)!=CUDA_SUCCESS)return 1;
@@ -24,6 +25,10 @@ ret;
  std::uint32_t value=42,output=0;void* bad[]={&b,&value};void* params[]={&a,&value};
  if(cuLaunchKernel(fn,1,1,1,1,1,1,0,stream,bad,nullptr)!=CUDA_ERROR_INVALID_VALUE)return 5;
  if(cuLaunchKernel(fn,1,1,1,1,1,1,0,stream,params,nullptr)!=CUDA_SUCCESS||cuStreamSynchronize(stream)!=CUDA_SUCCESS||cuMemcpyDtoH(&output,a,4)!=CUDA_SUCCESS||output!=value)return 6;
+ for(CUstream def:{static_cast<CUstream>(nullptr),CU_STREAM_LEGACY,CU_STREAM_PER_THREAD}){
+   ++value;output=0;
+   if(cuLaunchKernel(fn,1,1,1,1,1,1,0,def,params,nullptr)!=CUDA_SUCCESS||cuStreamSynchronize(def)!=CUDA_SUCCESS||cuMemcpyDtoH(&output,a,4)!=CUDA_SUCCESS||output!=value)return 9;
+ }
  if(cuModuleUnload(module)!=CUDA_SUCCESS||cuStreamDestroy(stream)!=CUDA_SUCCESS||cuMemFree(a)!=CUDA_SUCCESS||cuCtxDestroy(local)!=CUDA_SUCCESS)return 7;
  if(cuCtxSetCurrent(remote)!=CUDA_SUCCESS||cuMemFree(b)!=CUDA_SUCCESS||cuCtxDestroy(remote)!=CUDA_SUCCESS)return 8;
  return 0;
