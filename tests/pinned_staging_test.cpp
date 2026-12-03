@@ -14,5 +14,24 @@ int main(){
  s.confirm_idle();if(!s.close([](void*){return true;})||b.used())return 6;
  if(s.ensure([&](void** p){*p=data.get();return false;})||b.used()!=PinnedBudget::chunk||!s.bytes().empty())return 7;
  s.confirm_idle();if(!s.close([](void*){return true;})||b.used())return 8;
+ PinnedSessionBudget first(b),second(b),third(b),fourth(b),fifth(b);
+ for(auto* q:{&first,&second,&third,&fourth}){
+   for(unsigned i=0;i<16;++i)if(!q->reserve())return 9;
+   if(q->reserve()||q->used()!=PinnedSessionBudget::limit)return 10;
+ }
+ if(fifth.reserve()||fifth.used()||b.used()!=PinnedBudget::limit)return 11;
+ first.release();
+ if(!fifth.reserve()||b.used()!=PinnedBudget::limit)return 12;
+ fifth.release();
+ for(unsigned i=0;i<15;++i)first.release();
+ for(auto* q:{&second,&third,&fourth})for(unsigned i=0;i<16;++i)q->release();
+ if(b.used())return 13;
+ PinnedStaging<PinnedSessionBudget> local(first);
+ if(!local.ensure([&](void** p){*p=data.get();return true;}))return 14;
+ if(first.used()!=PinnedBudget::chunk||b.used()!=PinnedBudget::chunk)return 15;
+ local.mark_uncertain();
+ if(local.close([](void*){return true;})||first.used()!=PinnedBudget::chunk)return 16;
+ local.confirm_idle();
+ if(!local.close([](void*){return true;})||first.used()||b.used())return 17;
  return 0;
 }
