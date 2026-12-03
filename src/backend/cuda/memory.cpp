@@ -36,6 +36,20 @@ using ContextSync=int(RF_CUDA_CALL*)();
 using HostAlloc=int(RF_CUDA_CALL*)(void**,std::size_t,unsigned);
 using HostFree=int(RF_CUDA_CALL*)(void*);
 PinnedBudget staging_budget;
+std::size_t staging_setting(const char* name,std::size_t fallback,std::size_t maximum){
+  const auto* raw=std::getenv(name);
+  if(!raw||!*raw)return fallback;
+  const auto value=parse_async_byte_limit(raw,maximum);
+  return value?value:fallback;
+}
+std::chrono::seconds staging_idle_timeout(){
+  static const auto value=staging_setting("RINFABRIC_PINNED_IDLE_SECONDS",30,3600);
+  return std::chrono::seconds(value);
+}
+std::size_t staging_pressure_bytes(){
+  static const auto percent=staging_setting("RINFABRIC_PINNED_PRESSURE_PERCENT",75,100);
+  return PinnedBudget::limit*percent/100;
+}
 using ModuleLoad=int(RF_CUDA_CALL*)(void**,const void*);
 using FunctionGet=int(RF_CUDA_CALL*)(void**,void*,const char*);
 using ParamInfo=int(RF_CUDA_CALL*)(void*,std::size_t,std::size_t*,std::size_t*);
@@ -315,7 +329,7 @@ public:
   // or an unexpired reservation awaiting its first submission. Keep events for reuse.
   template<class Slot> void reclaim_completed_staging(Slot& slot,bool expired=false){
     if(slot.quarantined||!slot.pointer)return;
-    if(!expired&&staging_budget.used()<PinnedBudget::limit-PinnedBudget::limit/4)return;
+    if(!expired&&staging_budget.used()<staging_pressure_bytes())return;
     if(invoke([&]{return host_free(slot.pointer);})!=MemoryStatus::ok){
       // The driver may have freed before a failed context pop. Never retry.
       slot.quarantined=true;return;
@@ -385,10 +399,10 @@ public:
     // Only completed or never-submitted reservations have idle timestamps.
     // Active submission clears the timestamp before touching DMA.
     const auto now=StagingClock::now();
-    auto expired=[&](const auto& slot){return slot.idle_since!=StagingClock::time_point{}&&now-slot.idle_since>=std::chrono::seconds(30);};
+    auto expired=[&](const auto& slot){return slot.idle_since!=StagingClock::time_point{}&&now-slot.idle_since>=staging_idle_timeout();};
     for(auto& slot:uploads)if(!slot.busy&&expired(slot))reclaim_completed_staging(slot,true);
     for(auto& slot:downloads)if(!slot.ticket&&expired(slot))reclaim_completed_staging(slot,true);
-    if(sync_idle_since!=StagingClock::time_point{}&&now-sync_idle_since>=std::chrono::seconds(30)){
+    if(sync_idle_since!=StagingClock::time_point{}&&now-sync_idle_since>=staging_idle_timeout()){
       sync_idle_since={};
       if(!staging.close([&](void* p){return invoke([&]{return host_free(p);})==MemoryStatus::ok;}))return MemoryStatus::driver_error;
     }
