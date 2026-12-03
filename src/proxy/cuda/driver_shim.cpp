@@ -194,15 +194,7 @@ template<class F> CUresult guarded_pair(CUcontext dst,CUcontext src,F&& f) noexc
 const char* env(const char* key){auto p=std::getenv(key);return p&&*p?p:nullptr;}
  // Read once per process; invalid or overflowing settings fail closed.
  std::size_t transfer_byte_limit(const char* key,std::size_t maximum){
-    const char* p=env(key);if(!p)return maximum;
-    std::size_t value=0;
-    for(;*p;++p){
-      if(*p<'0'||*p>'9')return 0;
-      const auto digit=static_cast<std::size_t>(*p-'0');
-      if(value>maximum/10||(value==maximum/10&&digit>maximum%10))return 0;
-      value=value*10+digit;
-    }
-    return value;
+    return rinfabric::parse_async_byte_limit(env(key),maximum);
  }
  std::size_t upload_byte_limit(){
     static const auto limit=transfer_byte_limit("RINFABRIC_ASYNC_UPLOAD_MAX_BYTES",rinfabric::async_stream_upload_max_bytes);
