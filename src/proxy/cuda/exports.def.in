@@ -40,9 +40,11 @@ EXPORTS
     cuStreamCreate
     cuStreamDestroy_v2
     cuStreamSynchronize
+    cuStreamQuery
     cuEventCreate
     cuEventDestroy_v2
     cuEventSynchronize
+    cuEventQuery
     cuEventRecord
     cuStreamWaitEvent
     cuCtxSynchronize

@@ -874,6 +874,22 @@ RF_EXPORT CUresult CUDAAPI cuStreamSynchronize(CUstream stream){
     return rc;
   });
 }
+RF_EXPORT CUresult CUDAAPI cuStreamQuery(CUstream stream){
+  return guarded_context([&](State& s){
+    auto c=bound(s);
+    // Do not replace a query with a blocking remote synchronization.
+    if(!c->native||!s.native_driver->stream_query)return CUDA_ERROR_NOT_SUPPORTED;
+    std::uint64_t h=0;CompletionStream identity;
+    auto rc=resolve_stream(s,stream,h,&identity);if(rc!=CUDA_SUCCESS)return rc;
+    rc=c->native->invoke([&](NativeDriver& d){return d.stream_query(reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(h)));});
+    if(rc!=CUDA_ERROR_NOT_READY){
+      std::lock_guard lock(s.host_lease_mutex);
+      if(rc==CUDA_SUCCESS)c->transfers.confirm_stream(identity);
+      else c->transfers.mark_uncertain();
+    }
+    return rc;
+  });
+}
 RF_EXPORT CUresult CUDAAPI cuEventCreate(CUevent* out,unsigned int flags){
   return guarded_context([&](State& s){if(flags!=CU_EVENT_DISABLE_TIMING)return CUDA_ERROR_NOT_SUPPORTED;return create_object(s,out,SyncKind::event);});
 }
@@ -889,6 +905,21 @@ RF_EXPORT CUresult CUDAAPI cuEventSynchronize(CUevent event){
     std::lock_guard lock(s.host_lease_mutex);
     if(rc==CUDA_SUCCESS){if(i->second.fence)c->transfers.confirm_event(*i->second.fence);}
     else c->transfers.mark_uncertain();
+    return rc;
+  });
+}
+RF_EXPORT CUresult CUDAAPI cuEventQuery(CUevent event){
+  return guarded_context([&](State& s){
+    auto c=bound(s);auto i=c->objects.find(reinterpret_cast<std::uintptr_t>(event));
+    if(i==c->objects.end()||i->second.kind!=SyncKind::event)return CUDA_ERROR_INVALID_HANDLE;
+    if(!c->native||!s.native_driver->event_query)return CUDA_ERROR_NOT_SUPPORTED;
+    auto h=i->second.remote;
+    auto rc=c->native->invoke([&](NativeDriver& d){return d.event_query(reinterpret_cast<CUevent>(static_cast<std::uintptr_t>(h)));});
+    if(rc!=CUDA_ERROR_NOT_READY){
+      std::lock_guard lock(s.host_lease_mutex);
+      if(rc==CUDA_SUCCESS){if(i->second.fence)c->transfers.confirm_event(*i->second.fence);}
+      else c->transfers.mark_uncertain();
+    }
     return rc;
   });
 }
@@ -1232,8 +1263,8 @@ const Symbol symbols[]={
  RF_SYM(cuDeviceCanAccessPeer,4000),RF_SYM(cuCtxEnablePeerAccess,4000),RF_SYM(cuCtxDisablePeerAccess,4000),
  RF_SYM(cuDeviceGetP2PAttribute,8000),
  RF_SYM(cuMemHostAlloc,2020),RF_ALIAS("cuMemAllocHost",cuMemAllocHost_v2,3020),RF_SYM(cuMemFreeHost,2000),
- RF_SYM(cuStreamCreate,2000),RF_ALIAS("cuStreamDestroy",cuStreamDestroy_v2,4000),RF_SYM(cuStreamSynchronize,2000),
- RF_SYM(cuEventCreate,2000),RF_ALIAS("cuEventDestroy",cuEventDestroy_v2,4000),RF_SYM(cuEventSynchronize,2000),
+ RF_SYM(cuStreamCreate,2000),RF_ALIAS("cuStreamDestroy",cuStreamDestroy_v2,4000),RF_SYM(cuStreamSynchronize,2000),RF_SYM(cuStreamQuery,2000),
+ RF_SYM(cuEventCreate,2000),RF_ALIAS("cuEventDestroy",cuEventDestroy_v2,4000),RF_SYM(cuEventSynchronize,2000),RF_SYM(cuEventQuery,2000),
  RF_SYM(cuEventRecord,2000),RF_SYM(cuStreamWaitEvent,3020),RF_SYM(cuCtxSynchronize,2000),
  RF_SYM(cuModuleLoad,2000),RF_SYM(cuModuleLoadData,2000),RF_SYM(cuModuleLoadDataEx,2010),RF_SYM(cuModuleUnload,2000),RF_SYM(cuModuleGetFunction,2000),RF_SYM(cuLaunchKernel,4000)
 };

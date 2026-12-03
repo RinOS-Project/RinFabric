@@ -23,6 +23,8 @@ int main(){
  if(cuMemcpyHtoDAsync(0,nullptr,1,nullptr)!=CUDA_ERROR_INVALID_CONTEXT)return 15;
  if(cuMemcpyDtoHAsync(nullptr,0,1,nullptr)!=CUDA_ERROR_INVALID_CONTEXT)return 16;
  if(cuMemcpyDtoDAsync(0,0,1,nullptr)!=CUDA_ERROR_INVALID_CONTEXT)return 17;
+ if(cuStreamQuery(nullptr)!=CUDA_ERROR_INVALID_CONTEXT)return 18;
+ if(cuEventQuery(nullptr)!=CUDA_ERROR_INVALID_CONTEXT)return 19;
  std::atomic<int> failures{0};
  auto test=[&]{CUcontext local=nullptr;if(cuCtxGetCurrent(&local)!=CUDA_ERROR_NOT_INITIALIZED)++failures;if(cuCtxSetCurrent(nullptr)!=CUDA_ERROR_NOT_INITIALIZED)++failures;};
  std::thread a(test),b(test);a.join();b.join();

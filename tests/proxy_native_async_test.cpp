@@ -1,6 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <cuda.h>
 #include <cstring>
+#include <chrono>
+#include <thread>
+template<class Query> bool poll(Query query){
+ const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+ do{
+   auto rc=query();if(rc==CUDA_SUCCESS)return true;
+   if(rc!=CUDA_ERROR_NOT_READY)return false;
+   std::this_thread::yield();
+ }while(std::chrono::steady_clock::now()<deadline);
+ return false;
+}
 int main(){
  if(cuInit(0)!=CUDA_SUCCESS)return 77;
  CUcontext c=nullptr;if(cuCtxCreate_v2(&c,0,0)!=CUDA_SUCCESS)return 1;
@@ -15,12 +26,12 @@ int main(){
  if(cuMemcpyHtoDAsync(a,pageable,4,stream)!=CUDA_ERROR_INVALID_VALUE)return 4;
  if(cuMemcpyHtoDAsync(a,input,4096,stream)!=CUDA_SUCCESS||cuMemcpyDtoDAsync(b,a,4096,stream)!=CUDA_SUCCESS||cuMemcpyDtoHAsync(output,b,4096,stream)!=CUDA_SUCCESS)return 5;
  if(cuMemFreeHost(input)!=CUDA_ERROR_NOT_READY||cuMemFree(a)!=CUDA_ERROR_NOT_READY||cuStreamDestroy(stream)!=CUDA_ERROR_NOT_READY||cuCtxDestroy(c)!=CUDA_ERROR_NOT_READY)return 6;
- if(cuStreamSynchronize(stream)!=CUDA_SUCCESS||std::memcmp(input,output,4096)!=0)return 7;
+ if(!poll([&]{return cuStreamQuery(stream);})||std::memcmp(input,output,4096)!=0)return 7;
  if(cuMemcpyHtoDAsync(a,input,4096,nullptr)!=CUDA_SUCCESS||cuCtxSynchronize()!=CUDA_SUCCESS)return 8;
  CUevent event=nullptr;
  if(cuEventCreate(&event,CU_EVENT_DISABLE_TIMING)!=CUDA_SUCCESS)return 10;
  if(cuMemcpyHtoDAsync(a,input,4096,stream)!=CUDA_SUCCESS||cuEventRecord(event,stream)!=CUDA_SUCCESS||cuMemcpyHtoDAsync(b,input,4096,stream)!=CUDA_SUCCESS)return 11;
- if(cuEventSynchronize(event)!=CUDA_SUCCESS||cuMemFree(a)!=CUDA_SUCCESS||cuMemFree(b)!=CUDA_ERROR_NOT_READY)return 12;
+ if(!poll([&]{return cuEventQuery(event);})||cuMemFree(a)!=CUDA_SUCCESS||cuMemFree(b)!=CUDA_ERROR_NOT_READY)return 12;
  a=0;if(cuMemAlloc(&a,4096)!=CUDA_SUCCESS)return 13;
  if(cuEventRecord(event,stream)!=CUDA_SUCCESS||cuEventSynchronize(event)!=CUDA_SUCCESS||cuEventDestroy(event)!=CUDA_SUCCESS)return 14;
  if(cuStreamDestroy(stream)!=CUDA_SUCCESS||cuMemFree(a)!=CUDA_SUCCESS||cuMemFree(b)!=CUDA_SUCCESS||cuMemFreeHost(input)!=CUDA_SUCCESS||cuMemFreeHost(output)!=CUDA_SUCCESS||cuCtxDestroy(c)!=CUDA_SUCCESS)return 9;

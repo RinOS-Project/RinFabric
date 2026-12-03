@@ -112,3 +112,6 @@
 
 - [x] Event record snapshots of stream/ticket prefix, successful event synchronize retires only covered leases, failed record invalidates snapshot, re-record and later-submission tests (implementation only).
 - [ ] Native stream/event query APIs and hardware validation; transitive event-wait dependencies and remote async completion semantics remain pending.
+
+- [x] Native cuStreamQuery/cuEventQuery via optional driver symbols; successful queries retire covered leases, NOT_READY retains state, other errors quarantine; resolver and manual polling tests (implementation only).
+- [ ] Remote nonblocking query RPC and status mapping, actual hardware query validation and async remote transfers.

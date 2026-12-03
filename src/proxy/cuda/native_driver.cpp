@@ -23,9 +23,11 @@ std::unique_ptr<NativeDriver> NativeDriver::load(){
  RF_LOAD(stream_create,"cuStreamCreate")
  RF_LOAD(stream_destroy,"cuStreamDestroy_v2")
  RF_LOAD(stream_sync,"cuStreamSynchronize")
+ d->stream_query=d->library_.symbol<StreamCall>("cuStreamQuery");
  RF_LOAD(event_create,"cuEventCreate")
  RF_LOAD(event_destroy,"cuEventDestroy_v2")
  RF_LOAD(event_sync,"cuEventSynchronize")
+ d->event_query=d->library_.symbol<EventCall>("cuEventQuery");
  RF_LOAD(event_record,"cuEventRecord")
  RF_LOAD(stream_wait,"cuStreamWaitEvent")
  RF_LOAD(module_load,"cuModuleLoadData")

@@ -48,9 +48,9 @@ public:
  using Record=CUresult(CUDAAPI*)(CUevent,CUstream);
  using Wait=CUresult(CUDAAPI*)(CUstream,CUevent,unsigned int);
  StreamCreate stream_create=nullptr;
- StreamCall stream_destroy=nullptr,stream_sync=nullptr;
+ StreamCall stream_destroy=nullptr,stream_sync=nullptr,stream_query=nullptr;
  EventCreate event_create=nullptr;
- EventCall event_destroy=nullptr,event_sync=nullptr;
+ EventCall event_destroy=nullptr,event_sync=nullptr,event_query=nullptr;
  Record event_record=nullptr;
  Wait stream_wait=nullptr;
  using ModuleLoad=CUresult(CUDAAPI*)(CUmodule*,const void*);

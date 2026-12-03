@@ -17,5 +17,7 @@ int main(){
   if(cuGetProcAddress("cuMemcpyHtoDAsync",&p,3020,0)!=CUDA_SUCCESS||!p)return 11;
   if(cuGetProcAddress("cuMemcpyDtoHAsync",&p,3020,0)!=CUDA_SUCCESS||!p)return 12;
   if(cuGetProcAddress("cuMemcpyDtoDAsync",&p,3020,0)!=CUDA_SUCCESS||!p)return 13;
+  if(cuGetProcAddress("cuStreamQuery",&p,2000,0)!=CUDA_SUCCESS||!p)return 14;
+  if(cuGetProcAddress("cuEventQuery",&p,2000,0)!=CUDA_SUCCESS||!p)return 15;
   return 0;
 }
