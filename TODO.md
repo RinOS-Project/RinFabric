@@ -12,7 +12,9 @@
 - [x] CUDA Driver API dynamic loading, local device probe and device-list RPC codec/dispatch (implementation only).
 - [ ] Run device discovery on real NVIDIA hardware and test RPC over authenticated LAN.
 - [ ] Owning client/server session and daemon with admission control.
-- [ ] CUDA backend: context, allocation, copies, streams/events and kernel launch.
+- [x] Dedicated CUDA context and synchronous allocation/copy backend with connection-local memory session (implementation only).
+- [ ] Verify memory backend on NVIDIA hardware; memory RPC, disconnect integration, global quotas and cleanup diagnostics.
+- [ ] CUDA streams/events, cross-device copies and kernel launch.
 - [ ] CUDA Driver API proxy: local/remote device routing, ABI versioning and symbol resolution.
 - [ ] Remote module loading, pointer translation and error propagation.
 - [ ] PyTorch integration: allocator, autograd, training and inference validation.
