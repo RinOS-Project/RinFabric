@@ -564,6 +564,7 @@ RF_EXPORT CUresult CUDAAPI cuMemFreeHost(void* pointer){
     if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;
     auto entry=s.host_allocations.find(pointer);if(!entry)return CUDA_ERROR_INVALID_VALUE;
     auto c=bound(s);if(!live(c)||c->id!=entry->owner||!c->native)return CUDA_ERROR_INVALID_CONTEXT;
+    if(entry->leases)return CUDA_ERROR_NOT_READY;
     return c->native->invoke([&](NativeDriver& d){
       auto rc=d.host_free(pointer);
       if(rc==CUDA_SUCCESS)s.host_allocations.release(*entry);

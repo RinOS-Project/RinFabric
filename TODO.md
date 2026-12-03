@@ -94,3 +94,6 @@
 
 - [x] Native CUDA page-locked host allocation/free with exact base and context ownership, pre-reserved quota, exports and tests (implementation only).
 - [ ] Remote-only pinned staging and server-side DMA registration; host register/unregister, portable/mapped flags, async transfer leases and completion tracking; recover uncertain native allocation on poisoned context and test actual hardware.
+
+- [x] Move-only host allocation leases with checked owner/range, reference accounting and free rejection while leased; GPU-free lifetime tests (foundation only).
+- [ ] Integrate host and device leases into real async submissions and completion, including failed/uncertain completion quarantine; serialize ledger access for shared-gate submissions.
