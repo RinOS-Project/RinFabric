@@ -25,14 +25,13 @@ ret;
 )";
  struct Work{CUcontext ctx;CUmodule mod=nullptr;CUfunction fn=nullptr;CUdeviceptr ptr=0;};
  Work x{a},y{b};
- for(auto w:{&x,&y}){
-   if(cuCtxSetCurrent(w->ctx)!=CUDA_SUCCESS||cuMemAlloc(&w->ptr,4)!=CUDA_SUCCESS||cuModuleLoadData(&w->mod,ptx)!=CUDA_SUCCESS||cuModuleGetFunction(&w->fn,w->mod,"store")!=CUDA_SUCCESS)return 3;
- }
- std::atomic<bool> ok{true};std::barrier start(2);
+  std::atomic<bool> ok{true};std::barrier start(2);
  auto run=[&](Work& w,std::uint32_t value){
    auto rc=cuCtxSetCurrent(w.ctx);start.arrive_and_wait();
    if(rc!=CUDA_SUCCESS){ok=false;return;}
+   if(cuMemAlloc(&w.ptr,4)!=CUDA_SUCCESS){ok=false;return;}
    for(unsigned i=0;i<8;++i){
+     if(cuModuleLoadData(&w.mod,ptx)!=CUDA_SUCCESS||cuModuleGetFunction(&w.fn,w.mod,"store")!=CUDA_SUCCESS){ok=false;break;}
      CUstream stream=nullptr;CUevent event=nullptr;std::uint32_t output=0;
      ++value;void* params[]={&w.ptr,&value};
      if(cuStreamCreate(&stream,CU_STREAM_DEFAULT)!=CUDA_SUCCESS||
@@ -40,13 +39,16 @@ ret;
         cuLaunchKernel(w.fn,1,1,1,1,1,1,0,stream,params,nullptr)!=CUDA_SUCCESS||
         cuEventRecord(event,stream)!=CUDA_SUCCESS||cuEventSynchronize(event)!=CUDA_SUCCESS||
         cuMemcpyDtoH(&output,w.ptr,4)!=CUDA_SUCCESS||output!=value||
-        cuEventDestroy(event)!=CUDA_SUCCESS||cuStreamDestroy(stream)!=CUDA_SUCCESS){ok=false;break;}
+        cuEventDestroy(event)!=CUDA_SUCCESS||cuStreamDestroy(stream)!=CUDA_SUCCESS||cuModuleUnload(w.mod)!=CUDA_SUCCESS){ok=false;break;}
+     if(cuLaunchKernel(w.fn,1,1,1,1,1,1,0,nullptr,params,nullptr)!=CUDA_ERROR_INVALID_HANDLE){ok=false;break;}
+     w.mod=nullptr;w.fn=nullptr;
    }
-   if(cuCtxSetCurrent(nullptr)!=CUDA_SUCCESS)ok=false;
+   if(w.mod&&cuModuleUnload(w.mod)!=CUDA_SUCCESS)ok=false;
+   if(cuMemFree(w.ptr)!=CUDA_SUCCESS||cuCtxSetCurrent(nullptr)!=CUDA_SUCCESS)ok=false;
  };
  std::thread t(run,std::ref(x),100),u(run,std::ref(y),200);t.join();u.join();
  for(auto w:{&x,&y}){
-   if(cuCtxSetCurrent(w->ctx)!=CUDA_SUCCESS||cuModuleUnload(w->mod)!=CUDA_SUCCESS||cuMemFree(w->ptr)!=CUDA_SUCCESS||cuCtxDestroy(w->ctx)!=CUDA_SUCCESS)return 4;
+   if(cuCtxDestroy(w->ctx)!=CUDA_SUCCESS)return 4;
  }
  return ok?0:5;
 }

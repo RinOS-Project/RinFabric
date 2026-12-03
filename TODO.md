@@ -77,7 +77,8 @@
 - [x] Context-local parallel memory info, allocation/free and synchronous HtoD/DtoH/DtoD with internally synchronized native ranges and serialized native allocation lifecycle (implementation only).
 - [x] Context-local stream/event lifecycle and kernel launch parallel dispatch with short token allocator lock (implementation only).
 - [x] Shared process gate and deadlock-avoiding two-context locking for staged peer transfers; same-context path locks once (implementation only).
-- [ ] Verify concurrent memory, sync, launch and peer copies over TLS, fault isolation, and extend lock split to module/context lifetime management.
+- [x] Context-local module loading/unloading, function lookup, parameter query and schema registration under shared gate and token allocator lock (implementation only).
+- [ ] Verify concurrent memory, sync, launch, module lifecycle and peer copies over TLS, fault isolation; audit context lifecycle lock scope.
 - [ ] Multi-GPU model/pipeline parallelism; NCCL interoperability.
 - [ ] RDMA and GPUDirect capability detection, fallback and benchmarks.
 - [ ] NVML proxy; Windows packaging; optional kernel modules only when justified.

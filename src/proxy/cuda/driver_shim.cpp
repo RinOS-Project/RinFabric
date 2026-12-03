@@ -687,19 +687,21 @@ RF_EXPORT CUresult CUDAAPI cuCtxSynchronize(){
 namespace {
 bool kernel_enabled(const State& s){return (bound(s)->features&(feature_kernel|feature_sync))==(feature_kernel|feature_sync);}
 std::optional<std::uintptr_t> new_token(State& s){
-  if(s.next_object>=std::numeric_limits<std::uintptr_t>::max())return {};
+  std::lock_guard lock(s.token_mutex);
+  if(!s.next_object||s.next_object>=std::numeric_limits<std::uintptr_t>::max())return {};
   return s.next_object++;
 }
-CUresult load_native_module(State& s,CUmodule* out,const void* image){
+CUresult load_native_module(State& s,CUmodule* out,const void* image,std::string_view ptx={}){
   auto c=bound(s);
   auto id=new_token(s);if(!id)return CUDA_ERROR_OUT_OF_MEMORY;
   auto [i,inserted]=c->modules.emplace(*id,0);if(!inserted)return CUDA_ERROR_UNKNOWN;
+  try{if(!ptx.empty())c->ptx_sources.emplace(*id,std::string(ptx));}catch(...){c->modules.erase(i);throw;}
   auto rc=c->native->invoke([&](NativeDriver& d){
     CUmodule module=nullptr;auto result=d.module_load(&module,image);
     if(result==CUDA_SUCCESS)i->second=reinterpret_cast<std::uintptr_t>(module);
     return result;
   });
-  if(rc!=CUDA_SUCCESS){if(!i->second)c->modules.erase(i);return rc;}
+  if(rc!=CUDA_SUCCESS){if(!i->second){c->modules.erase(i);c->ptx_sources.erase(*id);}return rc;}
   *out=reinterpret_cast<CUmodule>(*id);return CUDA_SUCCESS;
 }
 CUresult load_text(State& s,CUmodule* out,std::string_view text){
@@ -710,9 +712,7 @@ CUresult load_text(State& s,CUmodule* out,std::string_view text){
   if(text.empty()||text.size()>max_ptx_bytes||text.find('\0')!=std::string_view::npos)return CUDA_ERROR_INVALID_VALUE;
   if(bound(s)->native){
     std::string terminated(text);
-    auto rc=load_native_module(s,out,terminated.c_str());
-    if(rc==CUDA_SUCCESS)bound(s)->ptx_sources.emplace(reinterpret_cast<std::uintptr_t>(*out),std::move(terminated));
-    return rc;
+    return load_native_module(s,out,terminated.c_str(),terminated);
   }
   if(text.size()>bound(s)->frame_limit)return CUDA_ERROR_INVALID_VALUE;
   auto id=new_token(s);if(!id)return CUDA_ERROR_OUT_OF_MEMORY;
@@ -746,10 +746,10 @@ CUresult load_bytes(State& s,CUmodule* out,std::span<const std::uint8_t> image){
 }
 // Length-bearing extension: standard cuModuleLoadData lacks an image length.
 RF_EXPORT CUresult CUDAAPI rinfabricModuleLoadPtx(CUmodule* out,const char* text,std::size_t bytes){
-  return guarded([&](State& s){if(!text||!bytes||bytes>max_ptx_bytes)return CUDA_ERROR_INVALID_VALUE;return load_text(s,out,{text,bytes});});
+  return guarded_context([&](State& s){if(!text||!bytes||bytes>max_ptx_bytes)return CUDA_ERROR_INVALID_VALUE;return load_text(s,out,{text,bytes});});
 }
 RF_EXPORT CUresult CUDAAPI rinfabricModuleLoadImage(CUmodule* out,const void* data,std::size_t bytes){
-  return guarded([&](State& s){
+  return guarded_context([&](State& s){
     if(!data||!bytes||bytes>max_module_bytes)return CUDA_ERROR_INVALID_VALUE;
     return load_bytes(s,out,{static_cast<const std::uint8_t*>(data),bytes});
   });
@@ -757,7 +757,7 @@ RF_EXPORT CUresult CUDAAPI rinfabricModuleLoadImage(CUmodule* out,const void* da
 // The standard pointer-only API cannot safely determine arbitrary binary extent.
 // Accept NUL-terminated PTX only; reject binary inputs before scanning.
 RF_EXPORT CUresult CUDAAPI cuModuleLoadData(CUmodule* out,const void* image){
-  return guarded([&](State& s){
+  return guarded_context([&](State& s){
     if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
     if(!out||!image)return CUDA_ERROR_INVALID_VALUE;
     *out=nullptr;if(!bound(s)->native&&!kernel_enabled(s))return CUDA_ERROR_NOT_SUPPORTED;
@@ -776,7 +776,7 @@ RF_EXPORT CUresult CUDAAPI cuModuleLoadDataEx(CUmodule* out,const void* image,un
   return cuModuleLoadData(out,image);
 }
 RF_EXPORT CUresult CUDAAPI cuModuleLoad(CUmodule* out,const char* filename){
-  return guarded([&](State& s){
+  return guarded_context([&](State& s){
     if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
     if(!out||!filename)return CUDA_ERROR_INVALID_VALUE;
     *out=nullptr;if(!bound(s)->native&&!kernel_enabled(s))return CUDA_ERROR_NOT_SUPPORTED;
@@ -792,7 +792,7 @@ namespace {
 CUresult validate_schema(State&,std::uint64_t,std::span<const ArgKind>,std::vector<ParameterInfo>&,TcpDeadline);
 }
 RF_EXPORT CUresult CUDAAPI cuModuleGetFunction(CUfunction* out,CUmodule module,const char* name){
-  return guarded([&](State& s){
+  return guarded_context([&](State& s){
     if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
     if(!out||!name)return CUDA_ERROR_INVALID_VALUE;
     *out=nullptr;
@@ -835,7 +835,7 @@ RF_EXPORT CUresult CUDAAPI cuModuleGetFunction(CUfunction* out,CUmodule module,c
   });
 }
 RF_EXPORT CUresult CUDAAPI cuModuleUnload(CUmodule module){
-  return guarded([&](State& s){
+  return guarded_context([&](State& s){
     if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
     auto key=reinterpret_cast<std::uintptr_t>(module);auto m=bound(s)->modules.find(key);
     if(m==bound(s)->modules.end())return CUDA_ERROR_INVALID_HANDLE;
@@ -903,7 +903,7 @@ CUresult validate_schema(State& s,std::uint64_t fn,std::span<const ArgKind> sche
 }
 }
 RF_EXPORT CUresult CUDAAPI cuFuncGetParamInfo(CUfunction fn,std::size_t index,std::size_t* offset,std::size_t* size){
-  return guarded([&](State& s){
+  return guarded_context([&](State& s){
     if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
     if(!offset||!size)return CUDA_ERROR_INVALID_VALUE;
     auto i=bound(s)->functions.find(reinterpret_cast<std::uintptr_t>(fn));if(i==bound(s)->functions.end())return CUDA_ERROR_INVALID_HANDLE;
@@ -919,7 +919,7 @@ RF_EXPORT CUresult CUDAAPI cuFuncGetParamInfo(CUfunction fn,std::size_t index,st
 }
 // Explicit type registration, not CUDA ABI inference. Codes match ArgKind.
 RF_EXPORT CUresult CUDAAPI rinfabricRegisterKernelParams(CUfunction fn,const unsigned int* kinds,std::size_t count){
-  return guarded([&](State& s){
+  return guarded_context([&](State& s){
     if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
     auto i=bound(s)->functions.find(reinterpret_cast<std::uintptr_t>(fn));if(i==bound(s)->functions.end())return CUDA_ERROR_INVALID_HANDLE;
     if(count>max_kernel_args||(!kinds&&count))return CUDA_ERROR_INVALID_VALUE;
