@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <rinfabric/session.hpp>
+#include <rinfabric/module_image.hpp>
 #include <memory>
 #include <thread>
 #include <array>
@@ -11,7 +12,7 @@ using DeviceAddress=std::uint64_t;
 using NativeObject=std::uintptr_t;
 enum class SyncKind { stream, event };
 struct LaunchShape {std::array<std::uint32_t,3> grid,block;std::uint32_t shared_bytes=0;};
-enum class ArgKind:std::uint32_t { u32=1,u64=2,buffer=3 };
+enum class ArgKind:std::uint32_t { u32=1,u64=2,buffer=3,u8=4,u16=5 };
 struct KernelArg {ArgKind kind;std::uint64_t value;std::uint64_t offset=0;};
 inline constexpr std::size_t max_kernel_args=64, max_ptx_bytes=512*1024;
 class MemoryBackend {
@@ -28,6 +29,7 @@ public:
   virtual MemoryStatus record(NativeObject,NativeObject) {return MemoryStatus::unavailable;}
   virtual MemoryStatus wait_event(NativeObject,NativeObject) {return MemoryStatus::unavailable;}
   virtual MemoryStatus load_ptx(std::string_view,NativeObject&) {return MemoryStatus::unavailable;}
+  virtual MemoryStatus load_image(ImageKind,std::span<const std::uint8_t>,NativeObject&) {return MemoryStatus::unavailable;}
   virtual MemoryStatus unload_module(NativeObject) {return MemoryStatus::unavailable;}
   virtual MemoryStatus get_function(NativeObject,std::string_view,NativeObject&) {return MemoryStatus::unavailable;}
   virtual MemoryStatus launch(NativeObject,NativeObject,LaunchShape,std::span<const KernelArg>) {return MemoryStatus::unavailable;}
@@ -54,6 +56,7 @@ public:
   MemoryStatus wait_event(std::uint64_t stream,std::uint64_t event);
   MemoryStatus synchronize_context();
   AllocationResult load_ptx(std::string_view);
+  AllocationResult load_image(ImageKind,std::span<const std::uint8_t>);
   MemoryStatus unload_module(std::uint64_t);
   AllocationResult get_function(std::uint64_t,std::string_view);
   MemoryStatus release_function(std::uint64_t);

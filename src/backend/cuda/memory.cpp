@@ -82,6 +82,13 @@ public:
     auto s=invoke([&]{return module_load(&m,terminated.c_str());});
     out=reinterpret_cast<NativeObject>(m);return s;
   }
+  MemoryStatus load_image(ImageKind kind,std::span<const std::uint8_t> image,NativeObject& out) override{
+    if(!valid_module_image(kind,image))return MemoryStatus::invalid;
+    if(!module_load||!module_unload||!function_get||!param_info||!kernel_launch)return MemoryStatus::unavailable;
+    void* m=nullptr;
+    auto s=invoke([&]{return module_load(&m,image.data());});
+    out=reinterpret_cast<NativeObject>(m);return s;
+  }
   MemoryStatus unload_module(NativeObject m) override{
     return module_unload?invoke([&]{return module_unload(reinterpret_cast<void*>(m));}):MemoryStatus::unavailable;
   }
@@ -93,6 +100,8 @@ public:
   }
   MemoryStatus launch(NativeObject fn,NativeObject stream,LaunchShape shape,std::span<const KernelArg> args) override{
     if(!param_info||!kernel_launch||args.size()>max_kernel_args)return MemoryStatus::unavailable;
+    std::array<std::uint8_t,max_kernel_args> byte{};
+    std::array<std::uint16_t,max_kernel_args> half{};
     std::array<std::uint64_t,max_kernel_args> wide{};
     std::array<std::uint32_t,max_kernel_args> narrow{};
     std::array<void*,max_kernel_args> pointers{};
@@ -102,7 +111,9 @@ public:
       for(std::size_t i=0;i<args.size();++i){
         std::size_t offset=0,size=0;
         if(param_info(function,i,&offset,&size)!=0)return 1;
-        if(args[i].kind==ArgKind::u32){if(size!=4)return 1;narrow[i]=static_cast<std::uint32_t>(args[i].value);pointers[i]=&narrow[i];}
+        if(args[i].kind==ArgKind::u8){if(size!=1)return 1;byte[i]=static_cast<std::uint8_t>(args[i].value);pointers[i]=&byte[i];}
+        else if(args[i].kind==ArgKind::u16){if(size!=2)return 1;half[i]=static_cast<std::uint16_t>(args[i].value);pointers[i]=&half[i];}
+        else if(args[i].kind==ArgKind::u32){if(size!=4)return 1;narrow[i]=static_cast<std::uint32_t>(args[i].value);pointers[i]=&narrow[i];}
         else {if(size!=8)return 1;wide[i]=args[i].value;pointers[i]=&wide[i];}
       }
       std::size_t offset=0,size=0;

@@ -11,7 +11,9 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
   auto op=static_cast<MemoryOp>(f.header.opcode);
   if(f.header.opcode>=40 && !(caps_.features&feature_sync))return {};
   if(f.header.opcode>=49 && (caps_.features&(feature_sync|feature_kernel))!=(feature_sync|feature_kernel))return {};
+  if(op==MemoryOp::module_image_load && !(caps_.features&feature_binary_module))return {};
   switch(op){
+    case MemoryOp::module_image_load:if(b.size()<=4||b.size()-4>max_module_bytes)return {};break;
     case MemoryOp::open:if(b.size()!=4)return {};break;
     case MemoryOp::allocate:case MemoryOp::free:if(b.size()!=8)return {};break;
     case MemoryOp::upload:if(b.size()<16)return {};break;
@@ -59,6 +61,9 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
     case MemoryOp::event_record:return reply(id,session_->record(get(b,0),get(b,8)));
     case MemoryOp::stream_wait_event:return reply(id,session_->wait_event(get(b,0),get(b,8)));
     case MemoryOp::context_sync:return reply(id,session_->synchronize_context());
+    case MemoryOp::module_image_load:{
+      auto a=session_->load_image(static_cast<ImageKind>(get(b,0,4)),std::span<const std::uint8_t>(b).subspan(4));return reply(id,a.status,words({a.handle}));
+    }
     case MemoryOp::module_load:{
       auto a=session_->load_ptx({reinterpret_cast<const char*>(b.data()),b.size()});return reply(id,a.status,words({a.handle}));
     }
@@ -72,6 +77,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
       shape.shared_bytes=static_cast<std::uint32_t>(get(b,40,4));
       std::vector<KernelArg> args;
       for(std::size_t pos=48;pos<b.size();pos+=20)args.push_back({static_cast<ArgKind>(get(b,pos,4)),get(b,pos+4),get(b,pos+12)});
+      for(auto a:args)if((a.kind==ArgKind::u8||a.kind==ArgKind::u16)&&!(caps_.features&feature_small_scalar))return {};
       return reply(id,session_->launch(get(b,0),get(b,8),shape,args));
     }
     case MemoryOp::close:session_.reset();closed_=true;return reply(id,MemoryStatus::ok);

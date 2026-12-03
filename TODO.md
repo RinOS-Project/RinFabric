@@ -21,7 +21,8 @@
 - [ ] Real CUDA stream/event tests and TLS integration; async transfers, pinned staging, event query/timing, cross-device copies and kernel launch.
 - [ ] CUDA Driver API proxy: local/remote device routing, ABI versioning and symbol resolution.
 - [x] PTX module/function lifecycle, typed scalar/buffer argument translation and kernel launch RPC (implementation only, opt-in trusted CLI mode).
-- [ ] CUBIN/fatbin loading, complete ABI metadata, CUDA error mapping, trusted execution isolation and real kernel smoke test execution.
+- [x] Experimental standalone CUBIN/fatbin RPC loading with structural extent checks and negotiated 8/16-bit scalar argument support (implementation only).
+- [ ] Real CUBIN/fatbin compatibility tests, binary streaming above frame limit, comprehensive executable validation/isolation, aggregate argument ABI metadata, CUDA error mapping and real kernel smoke test execution.
 - [x] Opt-in remote vector addition smoke CLI with exact result verification (implementation only).
 - [ ] PyTorch integration: allocator, autograd, training and inference validation.
 - [ ] CUDA Graph capture/replay, batching and asynchronous transfer.

@@ -99,6 +99,15 @@ AllocationResult MemorySession::load_ptx(std::string_view text){
   if(s!=MemoryStatus::ok||!m){if(m)backend_->unload_module(m);modules_.erase(*id);ledger_.release(*id);return {s==MemoryStatus::ok?MemoryStatus::driver_error:s};}
   return {MemoryStatus::ok,*id};
 }
+AllocationResult MemorySession::load_image(ImageKind kind,std::span<const std::uint8_t> image){
+  if(!backend_)return {MemoryStatus::unavailable};
+  if(!valid_module_image(kind,image))return {MemoryStatus::invalid};
+  auto id=ledger_.reserve(image.size());if(!id)return {MemoryStatus::limit};
+  try{modules_.emplace(*id,0);}catch(...){ledger_.release(*id);throw;}
+  auto& m=modules_.at(*id);auto s=backend_->load_image(kind,image,m);
+  if(s!=MemoryStatus::ok||!m){if(m)backend_->unload_module(m);modules_.erase(*id);ledger_.release(*id);return {s==MemoryStatus::ok?MemoryStatus::driver_error:s};}
+  return {MemoryStatus::ok,*id};
+}
 MemoryStatus MemorySession::unload_module(std::uint64_t id){
   auto i=modules_.find(id);if(i==modules_.end())return MemoryStatus::invalid;
   for(const auto& [h,f]:functions_)if(f.module==id)return MemoryStatus::invalid;
@@ -126,6 +135,8 @@ MemoryStatus MemorySession::launch(std::uint64_t fn,std::uint64_t stream,LaunchS
   std::vector<KernelArg> native;native.reserve(args.size());
   for(auto a:args){
     if(a.kind==ArgKind::buffer){auto address=resolve(a.value,a.offset,1);if(!address)return MemoryStatus::invalid;a.value=*address;a.offset=0;}
+    else if(a.kind==ArgKind::u8){if(a.offset||a.value>0xffu)return MemoryStatus::invalid;}
+    else if(a.kind==ArgKind::u16){if(a.offset||a.value>0xffffu)return MemoryStatus::invalid;}
     else if(a.kind==ArgKind::u32){if(a.offset||a.value>0xffffffffu)return MemoryStatus::invalid;}
     else if(a.kind==ArgKind::u64){if(a.offset)return MemoryStatus::invalid;}
     else return MemoryStatus::invalid;
