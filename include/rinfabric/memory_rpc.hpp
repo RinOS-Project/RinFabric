@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include <rinfabric/memory.hpp>
+#include <functional>
+namespace rinfabric {
+inline constexpr std::uint32_t feature_memory=2u;
+enum class MemoryOp:std::uint32_t { open=32, allocate=33, free=34, upload=35, download=36, copy=37, close=38 };
+inline constexpr std::uint32_t memory_reply_opcode=39;
+inline constexpr std::uint32_t memory_min_frame=40;
+struct MemoryReply { IoStatus io=IoStatus::error; MemoryStatus status=MemoryStatus::driver_error; std::uint64_t handle=0; std::vector<std::uint8_t> data; };
+using MemoryFactory=std::function<std::unique_ptr<MemoryBackend>(std::uint32_t,MemoryStatus&)>;
+class MemoryDispatcher {
+public:
+  MemoryDispatcher(Capabilities,MemoryFactory,std::uint64_t byte_limit,std::size_t object_limit);
+  std::optional<Frame> dispatch(const Frame&);
+private:
+  Capabilities caps_;
+  MemoryFactory factory_;
+  std::uint64_t bytes_;
+  std::size_t objects_;
+  std::unique_ptr<MemorySession> session_;
+  std::uint32_t last_id_=1;
+};
+// Owns the authenticated stream for the duration of the session, including cleanup.
+// Caller must perform authentication and admission control first. One worker thread.
+IoStatus serve_memory_session(std::unique_ptr<TlsStream>,Capabilities,MemoryFactory,std::uint64_t,std::size_t,std::chrono::milliseconds idle_timeout);
+class RemoteMemory {
+public:
+  RemoteMemory(std::unique_ptr<TlsStream>,Capabilities);
+  MemoryReply open(std::uint32_t ordinal,TcpDeadline);
+  MemoryReply allocate(std::uint64_t,TcpDeadline);
+  MemoryReply free(std::uint64_t,TcpDeadline);
+  MemoryReply upload(std::uint64_t,std::uint64_t,std::span<const std::uint8_t>,TcpDeadline);
+  MemoryReply download(std::uint64_t,std::uint64_t,std::uint64_t,TcpDeadline);
+  MemoryReply copy(std::uint64_t,std::uint64_t,std::uint64_t,std::uint64_t,std::uint64_t,TcpDeadline);
+  MemoryReply close(TcpDeadline);
+private:
+  MemoryReply call(MemoryOp,std::vector<std::uint8_t>,std::size_t expected,TcpDeadline);
+  std::unique_ptr<TlsStream> stream_;
+  Capabilities caps_;
+  std::uint32_t next_=2;
+};
+}

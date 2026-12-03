@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <rinfabric/memory_rpc.hpp>
+#include "../protocol/memory_wire.hpp"
+#include <utility>
+namespace rinfabric {
+IoStatus serve_memory_session(std::unique_ptr<TlsStream> stream,Capabilities caps,MemoryFactory factory,std::uint64_t bytes,std::size_t objects,std::chrono::milliseconds idle){
+  if(!stream||!memory_wire::enabled(caps)||idle<=std::chrono::milliseconds::zero()||idle>std::chrono::hours(1))return IoStatus::invalid_frame;
+  MemoryDispatcher dispatcher(caps,std::move(factory),bytes,objects);
+  try {
+    for(;;){
+      stream->set_deadline(std::chrono::steady_clock::now()+idle);
+      Frame request{};auto status=read_frame(*stream,request,caps.frame_limit);
+      if(status!=IoStatus::ok)return status;
+      auto response=dispatcher.dispatch(request);
+      if(!response)return IoStatus::invalid_frame;
+      status=write_frame(*stream,*response,caps.frame_limit);
+      if(status!=IoStatus::ok)return status;
+    }
+  }catch(...){return IoStatus::error;}
+}
+}

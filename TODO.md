@@ -13,7 +13,8 @@
 - [ ] Run device discovery on real NVIDIA hardware and test RPC over authenticated LAN.
 - [ ] Owning client/server session and daemon with admission control.
 - [x] Dedicated CUDA context and synchronous allocation/copy backend with connection-local memory session (implementation only).
-- [ ] Verify memory backend on NVIDIA hardware; memory RPC, disconnect integration, global quotas and cleanup diagnostics.
+- [x] Memory RPC dispatcher, TLS client and owning server loop (implementation only).
+- [ ] Verify memory backend on NVIDIA hardware; TLS memory RPC integration tests, automatic chunking, global quotas and cleanup diagnostics.
 - [ ] CUDA streams/events, cross-device copies and kernel launch.
 - [ ] CUDA Driver API proxy: local/remote device routing, ABI versioning and symbol resolution.
 - [ ] Remote module loading, pointer translation and error propagation.

@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <rinfabric/memory_rpc.hpp>
+#include "../protocol/memory_wire.hpp"
+#include <utility>
+namespace rinfabric {
+using namespace memory_wire;
+RemoteMemory::RemoteMemory(std::unique_ptr<TlsStream> s,Capabilities c):stream_(std::move(s)),caps_(c){}
+MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size_t expected,TcpDeadline deadline){
+  MemoryReply r;
+  if(!stream_||!enabled(caps_)||!next_||b.size()>caps_.frame_limit){r.io=IoStatus::invalid_frame;return r;}
+  auto id=next_++;stream_->set_deadline(deadline);
+  Frame f{{static_cast<std::uint32_t>(op),id,static_cast<std::uint32_t>(b.size())},std::move(b)};
+  r.io=write_frame(*stream_,f,caps_.frame_limit);
+  if(r.io==IoStatus::ok)r.io=read_frame(*stream_,f,caps_.frame_limit);
+  if(r.io!=IoStatus::ok){stream_.reset();return r;}
+  if(f.header.opcode!=memory_reply_opcode||f.header.request_id!=id||f.payload.size()<4||get(f.payload,0,4)>static_cast<unsigned>(MemoryStatus::limit)){
+    r.io=IoStatus::invalid_frame;stream_.reset();return r;
+  }
+  r.status=static_cast<MemoryStatus>(get(f.payload,0,4));
+  if(f.payload.size()!=4+(r.status==MemoryStatus::ok?expected:0)){r.io=IoStatus::invalid_frame;stream_.reset();return r;}
+  if(r.status==MemoryStatus::ok){
+    if(op==MemoryOp::allocate){r.handle=get(f.payload,4);if(!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}}
+    else if(op==MemoryOp::download)r.data.assign(f.payload.begin()+4,f.payload.end());
+  }
+  return r;
+}
+MemoryReply RemoteMemory::open(std::uint32_t ordinal,TcpDeadline d){std::vector<std::uint8_t>b;put(b,ordinal,4);return call(MemoryOp::open,std::move(b),0,d);}
+MemoryReply RemoteMemory::allocate(std::uint64_t n,TcpDeadline d){return call(MemoryOp::allocate,words({n}),8,d);}
+MemoryReply RemoteMemory::free(std::uint64_t h,TcpDeadline d){return call(MemoryOp::free,words({h}),0,d);}
+MemoryReply RemoteMemory::upload(std::uint64_t h,std::uint64_t offset,std::span<const std::uint8_t> data,TcpDeadline d){
+  if(!enabled(caps_)||data.size()>caps_.frame_limit-16)return {IoStatus::invalid_frame};
+  auto b=words({h,offset});b.insert(b.end(),data.begin(),data.end());return call(MemoryOp::upload,std::move(b),0,d);
+}
+MemoryReply RemoteMemory::download(std::uint64_t h,std::uint64_t offset,std::uint64_t n,TcpDeadline d){
+  if(!enabled(caps_)||n>caps_.frame_limit-4)return {IoStatus::invalid_frame};
+  return call(MemoryOp::download,words({h,offset,n}),static_cast<std::size_t>(n),d);
+}
+MemoryReply RemoteMemory::copy(std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t n,TcpDeadline d){return call(MemoryOp::copy,words({dst,doff,src,soff,n}),0,d);}
+MemoryReply RemoteMemory::close(TcpDeadline d){auto r=call(MemoryOp::close,{},0,d);stream_.reset();return r;}
+}
