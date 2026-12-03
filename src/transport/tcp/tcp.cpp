@@ -71,6 +71,18 @@ struct TcpStream::Impl {
 TcpStream::TcpStream(std::unique_ptr<Impl> p):impl_(std::move(p)){}
 TcpStream::~TcpStream()=default;
 void TcpStream::set_deadline(Clock::time_point d){impl_->deadline=d;}
+IoStatus TcpStream::read_some(std::span<std::uint8_t> b,std::size_t& count){
+  count=0;
+  if(b.empty()) return IoStatus::ok;
+  for(;;){
+    auto status=wait_ready(impl_->handle.s,false,impl_->deadline);
+    if(status!=IoStatus::ok) return status;
+    auto n=recv(impl_->handle.s,reinterpret_cast<char*>(b.data()),static_cast<int>(std::min<std::size_t>(b.size(),INT_MAX)),0);
+    if(n==0) return IoStatus::closed;
+    if(n<0){if(retry()) continue; return IoStatus::error;}
+    count=static_cast<std::size_t>(n); return IoStatus::ok;
+  }
+}
 IoStatus TcpStream::read_exact(std::span<std::uint8_t> b){
   while(!b.empty()){
     auto status=wait_ready(impl_->handle.s,false,impl_->deadline);

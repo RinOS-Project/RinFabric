@@ -13,6 +13,8 @@ public:
   ~TcpStream() override;
   TcpStream(const TcpStream&) = delete;
   TcpStream& operator=(const TcpStream&) = delete;
+  // Partial I/O for layered transports; count is zero on failure.
+  IoStatus read_some(std::span<std::uint8_t>, std::size_t& count);
   void set_deadline(std::chrono::steady_clock::time_point);
   IoStatus read_exact(std::span<std::uint8_t>) override;
   IoStatus write_exact(std::span<const std::uint8_t>) override;

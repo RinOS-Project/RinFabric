@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <rinfabric/tls.hpp>
+#include <future>
+#include <utility>
+using namespace rinfabric;
+using namespace std::chrono_literals;
+int main(int argc,char** argv){
+  if(argc!=7) return 1;
+  TlsConfig client{TlsRole::client,argv[1],argv[2],argv[3],"server.rinfabric.test"};
+  TlsConfig server{TlsRole::server,argv[1],argv[4],argv[5],"client.rinfabric.test"};
+  auto attempt=[&](TlsConfig c,TlsConfig s,bool success){
+    auto pair=make_loopback_pair(); if(!pair.client || !pair.server) return false;
+    auto deadline=std::chrono::steady_clock::now()+5s;
+    auto future=std::async(std::launch::async,[&]{
+      IoStatus status; auto stream=TlsStream::authenticate(std::move(pair.server),s,deadline,status);
+      if(!stream) return !success;
+      if(!success) return false;
+      Frame frame{}; return read_frame(*stream,frame)==IoStatus::ok && frame.payload==std::vector<std::uint8_t>{1,2,3} && write_frame(*stream,frame)==IoStatus::ok;
+    });
+    IoStatus status; auto stream=TlsStream::authenticate(std::move(pair.client),c,deadline,status);
+    bool ok=false;
+    if(success && stream){
+      Frame f{{1,42,3},{1,2,3}}, reply{};
+      ok=write_frame(*stream,f)==IoStatus::ok && read_frame(*stream,reply)==IoStatus::ok && reply.header.request_id==42 && reply.payload==f.payload;
+    }else if(!success){ok=true;}
+    stream.reset();
+    return future.get() && ok;
+  };
+  if(!attempt(client,server,true)) return 2;
+  auto wrong=server; wrong.peer_dns_name="other.rinfabric.test";
+  if(!attempt(client,wrong,false)) return 3;
+  wrong=server; wrong.ca_file=argv[6];
+  if(!attempt(client,wrong,false)) return 4;
+  return 0;
+}

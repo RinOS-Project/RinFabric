@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include <rinfabric/tcp.hpp>
+#include <string>
+namespace rinfabric {
+enum class TlsRole { client, server };
+struct TlsConfig {
+  TlsRole role;
+  std::string ca_file, certificate_file, key_file;
+  // Required DNS identity of the peer, on BOTH sides. No wildcard matching.
+  std::string peer_dns_name;
+};
+class TlsStream final : public ByteStream {
+public:
+  struct Impl;
+  ~TlsStream() override;
+  TlsStream(const TlsStream&)=delete;
+  TlsStream& operator=(const TlsStream&)=delete;
+  void set_deadline(TcpDeadline);
+  IoStatus read_exact(std::span<std::uint8_t>) override;
+  IoStatus write_exact(std::span<const std::uint8_t>) override;
+  // Consumes TCP ownership even on failure. No plaintext fallback.
+  static std::unique_ptr<TlsStream> authenticate(std::unique_ptr<TcpStream>,const TlsConfig&,TcpDeadline,IoStatus&);
+private:
+  explicit TlsStream(std::unique_ptr<Impl>);
+  std::unique_ptr<Impl> impl_;
+};
+}
