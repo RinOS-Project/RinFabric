@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/transfer_completion.hpp>
+#include <thread>
+#include <barrier>
 using namespace rinfabric;
 int main(){
  HostAllocations hosts;
@@ -120,6 +122,34 @@ int main(){
    auto streams=ledger.pollable_streams();if(streams[0]!=a||streams[1].valid())return 70;
    if(ledger.confirm_polled_stream(a)!=2||ledger.confirm_polled_stream(b)||leases.busy(4096)||leases.busy(8192)||!leases.busy(12288)||!leases.busy(16384)||!ledger.has_writebacks())return 71;
    if(!ledger.collect_writebacks(std::nullopt,[](auto,auto,auto){return true;})||ledger.confirm_context()!=2||!hosts.release(*host)||!leases.empty())return 72;
+ }
+ // The dedicated CTest environment supplies a small deterministic budget.
+ if(DeferredDownload::used_bytes()!=0)return 73;
+ const auto budget=DeferredDownload::configured_limit();
+ if(budget==4096){
+   std::array<DeferredDownload,8> allocations;
+   std::array<bool,8> accepted{};
+   {
+     std::barrier start(8);
+     std::array<std::jthread,8> workers;
+     for(std::size_t i=0;i<workers.size();++i)
+       workers[i]=std::jthread([&,i]{start.arrive_and_wait();accepted[i]=allocations[i].allocate(1024);});
+   }
+   unsigned count=0;
+   for(auto ok:accepted)if(ok)++count;
+   if(count!=4||DeferredDownload::used_bytes()!=4096)return 74;
+   DeferredDownload blocked;
+   if(blocked.allocate(1))return 75;
+   for(std::size_t i=0;i<accepted.size();++i)if(accepted[i]){
+     DeferredDownload moved(std::move(allocations[i]));
+     if(allocations[i].size()||moved.size()!=1024||DeferredDownload::used_bytes()!=4096)return 76;
+     moved.reset();
+     if(DeferredDownload::used_bytes()!=3072||!blocked.allocate(1024))return 77;
+     break;
+   }
+   for(auto& allocation:allocations)allocation.reset();
+   blocked.reset();
+   if(DeferredDownload::used_bytes()!=0)return 78;
  }
  return 0;
 }
