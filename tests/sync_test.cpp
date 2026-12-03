@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <rinfabric/memory_rpc.hpp>
+#include "../src/protocol/memory_wire.hpp"
+using namespace rinfabric;
+using namespace rinfabric::memory_wire;
+struct Fake final:MemoryBackend{
+  unsigned& destroyed;NativeObject next=10;
+  explicit Fake(unsigned& d):destroyed(d){}
+  MemoryStatus allocate(std::size_t,DeviceAddress& p)override{p=1;return MemoryStatus::ok;}
+  MemoryStatus free(DeviceAddress)override{return MemoryStatus::ok;}
+  MemoryStatus upload(DeviceAddress,std::span<const std::uint8_t>)override{return MemoryStatus::ok;}
+  MemoryStatus download(DeviceAddress,std::span<std::uint8_t>)override{return MemoryStatus::ok;}
+  MemoryStatus copy(DeviceAddress,DeviceAddress,std::size_t)override{return MemoryStatus::ok;}
+  MemoryStatus create_sync(SyncKind,NativeObject& o)override{o=next++;return MemoryStatus::ok;}
+  MemoryStatus destroy_sync(SyncKind,NativeObject)override{++destroyed;return MemoryStatus::ok;}
+  MemoryStatus synchronize(SyncKind,NativeObject)override{return MemoryStatus::ok;}
+  MemoryStatus record(NativeObject,NativeObject)override{return MemoryStatus::ok;}
+  MemoryStatus wait_event(NativeObject,NativeObject)override{return MemoryStatus::ok;}
+  MemoryStatus synchronize_context()override{return MemoryStatus::ok;}
+};
+int main(){
+  unsigned destroyed=0;
+  {
+    MemoryDispatcher d({1,feature_memory|feature_sync,64},[&](std::uint32_t,MemoryStatus& s){s=MemoryStatus::ok;return std::make_unique<Fake>(destroyed);},16,2);
+    std::uint32_t id=2;
+    auto send=[&](MemoryOp op,std::vector<std::uint8_t> b={}){return d.dispatch({{static_cast<std::uint32_t>(op),id++,static_cast<std::uint32_t>(b.size())},std::move(b)});};
+    auto is=[](const std::optional<Frame>& r,MemoryStatus s){return r&&r->payload.size()>=4&&get(r->payload,0,4)==static_cast<unsigned>(s);};
+    if(!is(send(MemoryOp::open,{0,0,0,0}),MemoryStatus::ok))return 1;
+    auto s=send(MemoryOp::stream_create),e=send(MemoryOp::event_create);
+    if(!is(s,MemoryStatus::ok)||!is(e,MemoryStatus::ok)||s->payload.size()!=12||e->payload.size()!=12)return 2;
+    auto sh=get(s->payload,4),eh=get(e->payload,4);
+    if(sh==eh||!is(send(MemoryOp::allocate,words({1})),MemoryStatus::limit))return 3;
+    if(!is(send(MemoryOp::event_record,words({eh,sh})),MemoryStatus::ok)||!is(send(MemoryOp::stream_wait_event,words({sh,eh})),MemoryStatus::ok))return 4;
+    if(!is(send(MemoryOp::stream_sync,words({eh})),MemoryStatus::invalid)||!is(send(MemoryOp::event_destroy,words({sh})),MemoryStatus::invalid))return 5;
+    if(!is(send(MemoryOp::event_sync,words({eh})),MemoryStatus::ok)||!is(send(MemoryOp::context_sync),MemoryStatus::ok))return 6;
+    if(!is(send(MemoryOp::stream_destroy,words({sh})),MemoryStatus::ok)||!is(send(MemoryOp::stream_destroy,words({sh})),MemoryStatus::invalid))return 7;
+    if(!is(send(MemoryOp::close),MemoryStatus::ok))return 8;
+    if(send(MemoryOp::open,{0,0,0,0}))return 9;
+  }
+  return destroyed==2?0:10;
+}

@@ -10,6 +10,7 @@ RemoteMemory::RemoteMemory(std::unique_ptr<TlsStream> s,Capabilities c):stream_(
 MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size_t expected,TcpDeadline deadline){
   MemoryReply r;
   if(!stream_||!enabled(caps_)||!next_||b.size()>caps_.frame_limit){r.io=IoStatus::invalid_frame;return r;}
+  if(static_cast<std::uint32_t>(op)>=40 && !(caps_.features&feature_sync)){r.io=IoStatus::invalid_frame;return r;}
   auto id=next_++;stream_->set_deadline(deadline);
   Frame f{{static_cast<std::uint32_t>(op),id,static_cast<std::uint32_t>(b.size())},std::move(b)};
   r.io=write_frame(*stream_,f,caps_.frame_limit);
@@ -21,7 +22,7 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
   r.status=static_cast<MemoryStatus>(get(f.payload,0,4));
   if(f.payload.size()!=4+(r.status==MemoryStatus::ok?expected:0)){r.io=IoStatus::invalid_frame;stream_.reset();return r;}
   if(r.status==MemoryStatus::ok){
-    if(op==MemoryOp::allocate){r.handle=get(f.payload,4);if(!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}}
+    if(op==MemoryOp::allocate||op==MemoryOp::stream_create||op==MemoryOp::event_create){r.handle=get(f.payload,4);if(!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}}
     else if(op==MemoryOp::download)r.data.assign(f.payload.begin()+4,f.payload.end());
   }
   return r;
@@ -64,4 +65,13 @@ TransferResult RemoteMemory::download_all(std::uint64_t h,std::uint64_t offset,s
   return result;
 }
 MemoryReply RemoteMemory::close(TcpDeadline d){auto r=call(MemoryOp::close,{},0,d);stream_.reset();return r;}
+MemoryReply RemoteMemory::stream_create(TcpDeadline d){return call(MemoryOp::stream_create,{},8,d);}
+MemoryReply RemoteMemory::stream_destroy(std::uint64_t a,TcpDeadline d){return call(MemoryOp::stream_destroy,words({a}),0,d);}
+MemoryReply RemoteMemory::stream_sync(std::uint64_t a,TcpDeadline d){return call(MemoryOp::stream_sync,words({a}),0,d);}
+MemoryReply RemoteMemory::event_create(TcpDeadline d){return call(MemoryOp::event_create,{},8,d);}
+MemoryReply RemoteMemory::event_destroy(std::uint64_t a,TcpDeadline d){return call(MemoryOp::event_destroy,words({a}),0,d);}
+MemoryReply RemoteMemory::event_record(std::uint64_t a,std::uint64_t b,TcpDeadline d){return call(MemoryOp::event_record,words({a,b}),0,d);}
+MemoryReply RemoteMemory::event_sync(std::uint64_t a,TcpDeadline d){return call(MemoryOp::event_sync,words({a}),0,d);}
+MemoryReply RemoteMemory::stream_wait_event(std::uint64_t a,std::uint64_t b,TcpDeadline d){return call(MemoryOp::stream_wait_event,words({a,b}),0,d);}
+MemoryReply RemoteMemory::context_sync(TcpDeadline d){return call(MemoryOp::context_sync,{},0,d);}
 }

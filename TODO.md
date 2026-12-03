@@ -17,7 +17,8 @@
 - [x] Memory RPC dispatcher, TLS client and owning server loop (implementation only).
 - [x] Automatic bounded upload/download chunking with acknowledged progress (implementation only).
 - [ ] Verify memory backend and smoke tools on NVIDIA hardware; TLS memory RPC integration tests, global quotas and cleanup diagnostics.
-- [ ] CUDA streams/events, cross-device copies and kernel launch.
+- [x] CUDA stream/event lifecycle, record, wait and synchronization RPC with shared object quota (implementation only).
+- [ ] Real CUDA stream/event tests and TLS integration; async transfers, pinned staging, event query/timing, cross-device copies and kernel launch.
 - [ ] CUDA Driver API proxy: local/remote device routing, ABI versioning and symbol resolution.
 - [ ] Remote module loading, pointer translation and error propagation.
 - [ ] PyTorch integration: allocator, autograd, training and inference validation.

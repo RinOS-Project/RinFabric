@@ -29,11 +29,13 @@ public:
   ResourceLedger(const ResourceLedger&)=delete;
   ResourceLedger& operator=(const ResourceLedger&)=delete;
   std::optional<std::uint64_t> reserve(std::uint64_t bytes);
+  std::optional<std::uint64_t> reserve_object();
   bool release(std::uint64_t handle);
   bool owns(std::uint64_t handle) const;
   std::uint64_t used_bytes() const noexcept {return used_;}
   std::size_t objects() const noexcept {return entries_.size();}
 private:
+  std::optional<std::uint64_t> reserve_impl(std::uint64_t);
   std::uint64_t limit_,used_=0,next_=1;
   std::size_t object_limit_;
   std::unordered_map<std::uint64_t,std::uint64_t> entries_;
