@@ -70,6 +70,17 @@ int main(){
  if(!tracker.has_writebacks()||tracker.overlaps_writeback(buffer,8)||!tracker.overlaps_writeback(buffer+8,8))return 41;
  if(tracker.confirm_context()!=1||!devices.busy(8192))return 42;
  if(!tracker.collect_writebacks(std::nullopt,[](auto id,auto,auto){return id==101;})||tracker.confirm_context()!=1)return 43;
+ auto first=tracker.reserve(stream,make(4096));if(!first||!tracker.submitted(*first))return 44;
+ auto legacy_plan=tracker.prepare_command(CompletionStream::legacy());if(!legacy_plan||!legacy_plan->tickets.contains(first->value))return 45;
+ tracker.publish_command(CompletionStream::legacy(),*legacy_plan);
+ auto late=tracker.reserve(stream,make(8192));if(!late||!tracker.submitted(*late))return 46;
+ auto blocking_plan=tracker.prepare_command(other);if(!blocking_plan||!blocking_plan->tickets.contains(first->value)||blocking_plan->tickets.contains(late->value))return 47;
+ tracker.publish_command(other,*blocking_plan);
+ auto legacy_event=tracker.snapshot_dependencies(CompletionStream::legacy());
+ if(!legacy_event.contains(first->value)||legacy_event.contains(late->value))return 48;
+ auto uncommitted=tracker.prepare_command(CompletionStream::legacy());if(!uncommitted||!uncommitted->tickets.contains(late->value))return 49;
+ if(tracker.snapshot_dependencies(CompletionStream::legacy()).contains(late->value))return 50;
+ if(tracker.confirm_context()!=2)return 51;
  if(!devices.empty()||!hosts.release(*entry))return 15;
  return 0;
 }

@@ -139,3 +139,6 @@
 
 - [x] Bounded explicit-stream event dependency ticket snapshots, transitive wait propagation, remote DtoH collection via dependent stream/event fence, overlap protection and uncertainty guard (restricted initial implementation).
 - [ ] Track implicit legacy/default stream ordering, retire transitive server/client device leases, remove synchronous host copy restrictions, GPU/TLS validation and multi-frame transfer support.
+
+- [x] Submission-time implicit legacy/blocking stream dependency snapshots for remote async copies, event record/wait and kernel launch, with conservative ambiguous-fence guards (initial implementation).
+- [ ] Verify legacy stream fence semantics on hardware; remove untracked mixed-fence and synchronous-copy restrictions, retire transitive device leases on both peers, multi-frame async transfers.

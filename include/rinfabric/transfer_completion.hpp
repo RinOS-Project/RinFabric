@@ -33,6 +33,7 @@ public:
  static constexpr std::size_t capacity=128;
  struct TicketSet {
    std::array<std::uint64_t,capacity> ids{};
+   bool empty()const noexcept{for(auto id:ids)if(id)return false;return true;}
    bool contains(std::uint64_t id)const noexcept{if(!id)return false;for(auto v:ids)if(v==id)return true;return false;}
    bool add(std::uint64_t id)noexcept{if(!id||contains(id))return true;for(auto& v:ids)if(!v){v=id;return true;}return false;}
  };
@@ -89,6 +90,18 @@ public:
    }
    return result;
  }
+ // Capture implicit ordering at command submission, not at observation.
+ // Legacy commands wait for all previously issued blocking-stream work.
+ // Blocking commands wait for the last legacy command, including its inherited
+ // dependencies. All remote explicit and emulated thread streams are blocking.
+ TicketSet implicit_dependencies(CompletionStream stream)const noexcept{
+   TicketSet result;
+   if(!stream.valid())return result;
+   if(stream==CompletionStream::legacy()){
+     for(const auto& slot:slots_)if(slot.ticket.value&&slot.phase!=Phase::reserved)result.add(slot.ticket.value);
+   }else result=snapshot_dependencies(CompletionStream::legacy());
+   return result;
+ }
  // Build a wait plan without mutation; commit only after backend wait succeeds.
  // A failed/ambiguous wait cannot create a false completion guarantee.
  std::optional<std::size_t> prepare_wait(CompletionStream stream)noexcept{
@@ -101,6 +114,19 @@ public:
  void publish_wait(std::size_t index,CompletionStream stream,const TicketSet& tickets)noexcept{
    auto& d=dependencies_[index];d.stream=stream;
    for(auto id:tickets.ids)if(id&&find(Ticket{id}))d.tickets.add(id);
+ }
+ struct CommandPlan {std::optional<std::size_t> index;TicketSet tickets;};
+ std::optional<CommandPlan> prepare_command(CompletionStream stream,const TicketSet& extra={})noexcept{
+   if(!stream.valid())return {};
+   auto tickets=implicit_dependencies(stream);
+   // Event snapshots may contain dead IDs; never allow them to fill the set.
+   for(auto id:extra.ids)if(id&&find(Ticket{id}))tickets.add(id);
+   if(tickets.empty())return CommandPlan{};
+   auto index=prepare_wait(stream);if(!index)return {};
+   return CommandPlan{index,tickets};
+ }
+ void publish_command(CompletionStream stream,const CommandPlan& plan)noexcept{
+   if(plan.index)publish_wait(*plan.index,stream,plan.tickets);
  }
  template<class Collect> bool collect_dependencies(const TicketSet& tickets,Collect&& collect){
    for(auto& slot:slots_)if(slot.ticket.value&&slot.writeback&&tickets.contains(slot.ticket.value)){
@@ -140,6 +166,10 @@ public:
      s.writeback=nullptr;s.writeback_bytes=0;s.remote_ticket=0;
    }
    return true;
+ }
+ bool untracked_legacy_writeback(CompletionStream stream,const TicketSet& covered)const noexcept{
+   for(const auto& slot:slots_)if(slot.ticket.value&&slot.writeback&&slot.stream!=stream&&(slot.stream==CompletionStream::legacy()||stream==CompletionStream::legacy())&&!covered.contains(slot.ticket.value))return true;
+   return false;
  }
  bool writebacks_conflict_legacy(CompletionStream stream)const noexcept{
    for(const auto& s:slots_)if(s.ticket.value&&s.writeback&&s.stream!=stream&&(s.stream==CompletionStream::legacy()||stream==CompletionStream::legacy()))return true;
