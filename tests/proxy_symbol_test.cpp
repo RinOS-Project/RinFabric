@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <cuda.h>
+#undef cuGetProcAddress
+extern "C" CUresult CUDAAPI cuGetProcAddress(const char*,void**,int,cuuint64_t);
+int main(){
+  void* p=nullptr;
+  if(cuGetProcAddress("cuMemAlloc",&p,3020,0)!=CUDA_SUCCESS||!p)return 1;
+  if(cuGetProcAddress("cuMemAlloc",&p,2000,0)==CUDA_SUCCESS||p)return 2;
+  if(cuGetProcAddress("cuCtxCreate",&p,12000,0)==CUDA_SUCCESS||p)return 3;
+  if(cuGetProcAddress("cuStreamCreate",&p,12000,2)==CUDA_SUCCESS||p)return 4;
+  if(cuGetProcAddress("not_a_cuda_symbol",&p,12000,0)==CUDA_SUCCESS||p)return 5;
+  return 0;
+}

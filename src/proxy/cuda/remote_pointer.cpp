@@ -56,4 +56,58 @@ MemoryReply RemotePointers::close(TcpDeadline d){
   if(!remote_)return invalid();
   auto reply=remote_->close(d);invalidate();return reply;
 }
+MemoryReply RemotePointers::stream_create(TcpDeadline d){
+  if(!remote_)return invalid();
+  auto r=remote_->stream_create(d);
+  if(r.io!=IoStatus::ok)invalidate();
+  return r;
+}
+MemoryReply RemotePointers::stream_destroy(std::uint64_t a,TcpDeadline d){
+  if(!remote_)return invalid();
+  auto r=remote_->stream_destroy(a,d);
+  if(r.io!=IoStatus::ok)invalidate();
+  return r;
+}
+MemoryReply RemotePointers::stream_sync(std::uint64_t a,TcpDeadline d){
+  if(!remote_)return invalid();
+  auto r=remote_->stream_sync(a,d);
+  if(r.io!=IoStatus::ok)invalidate();
+  return r;
+}
+MemoryReply RemotePointers::event_create(TcpDeadline d){
+  if(!remote_)return invalid();
+  auto r=remote_->event_create(d);
+  if(r.io!=IoStatus::ok)invalidate();
+  return r;
+}
+MemoryReply RemotePointers::event_destroy(std::uint64_t a,TcpDeadline d){
+  if(!remote_)return invalid();
+  auto r=remote_->event_destroy(a,d);
+  if(r.io!=IoStatus::ok)invalidate();
+  return r;
+}
+MemoryReply RemotePointers::event_sync(std::uint64_t a,TcpDeadline d){
+  if(!remote_)return invalid();
+  auto r=remote_->event_sync(a,d);
+  if(r.io!=IoStatus::ok)invalidate();
+  return r;
+}
+MemoryReply RemotePointers::event_record(std::uint64_t a,std::uint64_t b,TcpDeadline d){
+  if(!remote_)return invalid();
+  auto r=remote_->event_record(a,b,d);
+  if(r.io!=IoStatus::ok)invalidate();
+  return r;
+}
+MemoryReply RemotePointers::stream_wait_event(std::uint64_t a,std::uint64_t b,TcpDeadline d){
+  if(!remote_)return invalid();
+  auto r=remote_->stream_wait_event(a,b,d);
+  if(r.io!=IoStatus::ok)invalidate();
+  return r;
+}
+MemoryReply RemotePointers::context_sync(TcpDeadline d){
+  if(!remote_)return invalid();
+  auto r=remote_->context_sync(d);
+  if(r.io!=IoStatus::ok)invalidate();
+  return r;
+}
 }

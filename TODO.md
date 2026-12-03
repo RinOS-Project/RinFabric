@@ -23,7 +23,9 @@
 - [ ] Collision-free native address reservation, thread-safe routing, unique session identity allocator and remote pointer TLS tests.
 - [x] Opt-in remote-only CUDA ABI shim for basic context and synchronous memory calls (implementation only).
 - [ ] Compile against supported CUDA Toolkit versions, verify exported ABI and remote memory round trip; actual remote device metadata and context lifecycle parity.
-- [ ] CUDA Driver API proxy: collision-free local/remote device routing, ABI versioning and symbol resolution.
+- [x] Explicit stream/event/context synchronization exports and conservative CUDA symbol resolver (implementation only).
+- [ ] Validate CUDA ABI resolver versions/status semantics and exported symbols against real toolkit headers; proxy stream/event integration tests.
+- [ ] CUDA Driver API proxy: collision-free local/remote device routing, full ABI versioning and symbol resolution.
 - [x] PTX module/function lifecycle, typed scalar/buffer argument translation and kernel launch RPC (implementation only, opt-in trusted CLI mode).
 - [x] Experimental standalone CUBIN/fatbin RPC loading with structural extent checks and negotiated 8/16-bit scalar argument support (implementation only).
 - [ ] Real CUBIN/fatbin compatibility tests, binary streaming above frame limit, comprehensive executable validation/isolation, aggregate argument ABI metadata, CUDA error mapping and real kernel smoke test execution.

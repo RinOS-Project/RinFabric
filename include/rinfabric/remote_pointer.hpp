@@ -17,6 +17,16 @@ public:
   TransferResult download(std::uint64_t,std::span<std::uint8_t>,TcpDeadline);
   MemoryReply copy(std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,TcpDeadline);
   std::optional<KernelArg> buffer_arg(std::uint64_t) const;
+  bool active() const noexcept{return bool(remote_);}
+  MemoryReply stream_create(TcpDeadline);
+  MemoryReply stream_destroy(std::uint64_t,TcpDeadline);
+  MemoryReply stream_sync(std::uint64_t,TcpDeadline);
+  MemoryReply event_create(TcpDeadline);
+  MemoryReply event_destroy(std::uint64_t,TcpDeadline);
+  MemoryReply event_sync(std::uint64_t,TcpDeadline);
+  MemoryReply event_record(std::uint64_t,std::uint64_t,TcpDeadline);
+  MemoryReply stream_wait_event(std::uint64_t,std::uint64_t,TcpDeadline);
+  MemoryReply context_sync(TcpDeadline);
   MemoryReply close(TcpDeadline);
 private:
   void invalidate() noexcept;
