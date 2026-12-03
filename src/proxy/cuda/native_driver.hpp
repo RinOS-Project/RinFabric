@@ -25,6 +25,10 @@ public:
  decltype(&cuCtxGetCurrent) current=nullptr;
  decltype(&cuCtxGetDevice) device=nullptr;
  decltype(&cuCtxSynchronize) sync=nullptr;
+ using Uuid=CUresult(CUDAAPI*)(CUuuid*,CUdevice);
+ using MemInfo=CUresult(CUDAAPI*)(std::size_t*,std::size_t*);
+ Uuid uuid=nullptr;
+ MemInfo mem_info=nullptr;
  Create create=nullptr;
  Destroy destroy=nullptr;
  Push push=nullptr;

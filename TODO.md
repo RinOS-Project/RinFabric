@@ -51,7 +51,8 @@
 - [x] Use frozen device registry for remote-only proxy discovery, metadata queries and endpoint/UUID-bound context routing (implementation only).
 - [x] Standalone scoped native context owner with checked push/pop and caller context restoration (implementation only).
 - [x] Standalone native allocation provenance and bounds registry rejecting overlap with remote reserved namespace (implementation only).
-- [ ] CUDA Driver API proxy: integrate native dispatch and native device entries, context-scoped forwarding, collision-free local/remote device routing, full ABI versioning and symbol resolution.
+- [x] Experimental opt-in hybrid explicit contexts and synchronous memory routing with native range validation (implementation only).
+- [ ] Verify hybrid build and hardware behavior; native primary contexts, stream/event/module/kernel forwarding, address collision tests, cross-device transfer, full ABI versioning and symbol resolution.
 - [x] PTX module/function lifecycle, typed scalar/buffer argument translation and kernel launch RPC (implementation only, opt-in trusted CLI mode).
 - [x] Experimental standalone CUBIN/fatbin RPC loading with structural extent checks and negotiated 8/16-bit scalar argument support (implementation only).
 - [ ] Real CUBIN/fatbin compatibility tests, binary streaming above frame limit, comprehensive executable validation/isolation, aggregate argument ABI metadata, CUDA error mapping and real kernel smoke test execution.
