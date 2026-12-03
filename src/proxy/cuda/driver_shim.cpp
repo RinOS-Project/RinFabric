@@ -837,7 +837,9 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
   auto c=bound(s);
   if(!c->native){
     if((c->features&(feature_async_d2d|feature_sync_query))!=(feature_async_d2d|feature_sync_query)||c->frame_limit<48)return CUDA_ERROR_NOT_SUPPORTED;
-    if(kind==AsyncCopyKind::upload&&(!(c->features&feature_async_h2d)||(bytes&&!async_upload_fits(bytes,async_upload_chunk_limit(c->frame_limit)))))return CUDA_ERROR_NOT_SUPPORTED;
+    constexpr auto flow=feature_transfer_credits|feature_staging_reserve;
+    const bool streaming=(c->features&flow)==flow;
+    if(kind==AsyncCopyKind::upload&&(!(c->features&feature_async_h2d)||(bytes&&!(streaming?async_stream_upload_fits(bytes,async_upload_chunk_limit(c->frame_limit)):async_upload_fits(bytes,async_upload_chunk_limit(c->frame_limit))))))return CUDA_ERROR_NOT_SUPPORTED;
     if(kind==AsyncCopyKind::download&&(!(c->features&feature_async_d2h)||(bytes&&!async_upload_fits(bytes,async_download_chunk_limit(c->frame_limit)))))return CUDA_ERROR_NOT_SUPPORTED;
   }else{
     auto& d=*s.native_driver;
@@ -879,7 +881,7 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
   // cancel this local ticket. Connection invalidation still happens in RPC.
   auto transfer_deadline=deadline();
   constexpr auto reservation_features=feature_transfer_credits|feature_staging_reserve;
-  if(!c->native&&kind!=AsyncCopyKind::device&&(c->features&reservation_features)==reservation_features){
+  if(!c->native&&kind==AsyncCopyKind::download&&(c->features&reservation_features)==reservation_features){
     auto chunk=kind==AsyncCopyKind::download?async_download_chunk_limit(c->frame_limit):async_upload_chunk_limit(c->frame_limit);
     auto count=async_chunk_count(bytes,chunk);
     auto reservation=c->pointers->reserve_staging(kind==AsyncCopyKind::download,count,transfer_deadline);

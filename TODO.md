@@ -163,3 +163,6 @@
 
 - [x] CUDA proxy automatic negotiated pinned staging preallocation before remote HtoD/DtoH submission, exact chunk counts, common RPC deadline and safe cancellation on preallocation failure.
 - [ ] Dynamic bounded backpressure and larger streaming transfers; integration fault-injection and real GPU verification.
+
+- [x] Credit-driven bounded HtoD upload waves with per-wave staging reservation, deadline-bounded credit polling, up to 64 chunks per API call (initial streaming implementation).
+- [ ] Server ledger reclamation without context fences, DtoH streaming beyond eight chunks, fair idle staging reclamation and real GPU/TLS throughput tests.

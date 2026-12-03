@@ -5,6 +5,8 @@
 #include <utility>
 #include <algorithm>
 #include <limits>
+#include <thread>
+#include <chrono>
 namespace rinfabric {
 using namespace memory_wire;
 RemoteMemory::RemoteMemory(std::unique_ptr<TlsStream> s,Capabilities c,std::uint32_t first_request):stream_(std::move(s)),caps_(c),next_(first_request>=2?first_request:0){}
@@ -95,13 +97,36 @@ MemoryReply RemoteMemory::copy_async(std::uint64_t dst,std::uint64_t doff,std::u
 }
 TransferResult RemoteMemory::upload_async_all(std::uint64_t h,std::uint64_t offset,std::span<const std::uint8_t> data,std::uint64_t stream,TcpDeadline d){
   auto chunk=async_upload_chunk_limit(caps_.frame_limit);
-  if(!async_upload_fits(data.size(),chunk)||data.size()>std::numeric_limits<std::uint64_t>::max()-offset)return {IoStatus::ok,MemoryStatus::invalid,0};
+  constexpr auto flow=feature_transfer_credits|feature_staging_reserve;
+  const bool streaming=(caps_.features&flow)==flow;
+  if(!(streaming?async_stream_upload_fits(data.size(),chunk):async_upload_fits(data.size(),chunk))||data.size()>std::numeric_limits<std::uint64_t>::max()-offset)return {IoStatus::ok,MemoryStatus::invalid,0};
   TransferResult result{IoStatus::ok,MemoryStatus::ok,0};
-  result.completed=submit_upload_chunks(offset,data,chunk,[&](std::uint64_t at,std::span<const std::uint8_t> part){
+  auto submit=[&](std::uint64_t at,std::span<const std::uint8_t> part){
     auto reply=upload_async(h,at,part,stream,d);
     result.io=reply.io;result.status=reply.status;
     return reply.io==IoStatus::ok&&reply.status==MemoryStatus::ok;
-  });
+  };
+  if(streaming){
+    auto credit=[&]()->std::size_t{
+      // Bounded polling only, never synchronize the entire context to
+      // create room. Deadline also bounds network I/O on every query.
+      auto stop=std::min(d,std::chrono::steady_clock::now()+std::chrono::milliseconds(250));
+      while(std::chrono::steady_clock::now()<stop){
+        TransferCredits credits{};auto reply=transfer_credits(credits,stop);
+        result.io=reply.io;result.status=reply.status;
+        if(reply.io!=IoStatus::ok||reply.status!=MemoryStatus::ok)return 0;
+        if(credits.upload)return static_cast<std::size_t>(credits.upload);
+        std::this_thread::sleep_until(std::min(stop,std::chrono::steady_clock::now()+std::chrono::milliseconds(1)));
+      }
+      result.status=MemoryStatus::limit;return 0;
+    };
+    auto reserve=[&](std::size_t count){
+      auto reply=reserve_staging(false,count,d);
+      result.io=reply.io;result.status=reply.status;
+      return reply.io==IoStatus::ok&&reply.status==MemoryStatus::ok;
+    };
+    result.completed=submit_upload_waves(offset,data,chunk,credit,reserve,submit);
+  }else result.completed=submit_upload_chunks(offset,data,chunk,submit);
   return result;
 }
 TransferResult RemoteMemory::upload_all(std::uint64_t h,std::uint64_t offset,std::span<const std::uint8_t> data,TcpDeadline d){
