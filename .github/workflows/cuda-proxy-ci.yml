@@ -91,4 +91,10 @@ jobs:
           $imports = & $dumpbin.FullName /dependents build-cuda/Debug/rinfabric_cuda_proxy.dll
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $imports | Write-Host
+          $exports = & $dumpbin.FullName /exports build-cuda/Debug/rinfabric_cuda_proxy.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exports | Write-Host
+          foreach ($symbol in @('cuInit','cuMemAlloc_v2','cuLaunchKernel','cuGetProcAddress','cuGetProcAddress_v2','rinfabricRegisterKernelParams')) {
+            if (!($exports -match ("\\s" + [regex]::Escape($symbol) + "\\s*$"))) { throw "Missing DLL export: $symbol" }
+          }
           if ($imports -match '(?i)^\s*(nvcuda|cudart[^\s]*)\.dll\s*$') { throw "Unexpected direct CUDA dependency" }

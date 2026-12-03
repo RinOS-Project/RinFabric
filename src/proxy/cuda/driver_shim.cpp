@@ -44,7 +44,7 @@
 #undef cuEventDestroy
 #undef cuGetProcAddress
 #ifdef _WIN32
-#define RF_EXPORT extern "C" __declspec(dllexport)
+#define RF_EXPORT extern "C" // Windows exports are declared in the module-definition file.
 #else
 #define RF_EXPORT extern "C" __attribute__((visibility("default")))
 #endif

@@ -83,3 +83,5 @@
 - [ ] HIP and Level Zero backends; security audit and license review.
 
 - [x] Replace failing Windows CUDA network installer with official versioned redistributable archives, SHA-256 verification and header/compiler checks (CI verification pending).
+
+- [x] Windows CUDA archive setup and CMake configuration verified in CI #5; fix MSVC C2375 by using an explicit version-aware module-definition export list (rebuild pending).
