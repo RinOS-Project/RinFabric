@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <cstring>
 #include <algorithm>
+#undef cuDeviceGetUuid
 #undef cuDeviceTotalMem
 #undef cuCtxCreate
 #undef cuCtxDestroy
@@ -111,7 +112,7 @@ bool owns(State& s){return live(bound(s));}
 }
 namespace {
 CUresult connect_discover(State& s,RemoteDevice& slot,TcpDeadline d){
-  const auto required=feature_memory|feature_device_list;
+  const auto required=feature_memory|feature_device_list|feature_device_uuid;
   auto tcp=connect_tcp(slot.endpoint.host,slot.endpoint.port,d);
   if(tcp.status!=IoStatus::ok)return CUDA_ERROR_UNKNOWN;
   IoStatus io;auto tls=TlsStream::authenticate(std::move(tcp.stream),slot.tls_config,d,io);
@@ -123,7 +124,8 @@ CUresult connect_discover(State& s,RemoteDevice& slot,TcpDeadline d){
   if(info.list.devices.empty())return CUDA_ERROR_NO_DEVICE;
   if(info.list.devices.size()!=1)return CUDA_ERROR_NOT_SUPPORTED;
   const auto& found=info.list.devices.front();
-  if(slot.info&&(slot.info->ordinal!=found.ordinal||slot.info->name!=found.name||
+  if(!valid_uuid(found.uuid))return CUDA_ERROR_INVALID_DEVICE;
+  if(slot.info&&(slot.info->uuid!=found.uuid||slot.info->ordinal!=found.ordinal||slot.info->name!=found.name||
      slot.info->major!=found.major||slot.info->minor!=found.minor||
      slot.info->total_bytes!=found.total_bytes))return CUDA_ERROR_INVALID_DEVICE;
   if(!slot.info)slot.info=found;
@@ -144,7 +146,7 @@ RF_EXPORT CUresult CUDAAPI cuInit(unsigned int flags){
       endpoints=parse_endpoints(std::string(host)+":"+port+"@"+peer);
     }
     if(!endpoints)return CUDA_ERROR_INVALID_VALUE;
-    s.requested_features=feature_memory|feature_device_list|feature_memory_info|feature_context_reset|feature_sync|
+    s.requested_features=feature_memory|feature_device_list|feature_device_uuid|feature_memory_info|feature_context_reset|feature_sync|
       (env("RINFABRIC_TRUSTED_KERNEL")&&std::strcmp(env("RINFABRIC_TRUSTED_KERNEL"),"1")==0?(feature_kernel|feature_small_scalar|feature_param_info|feature_binary_module):0u);
     std::vector<RemoteDevice> candidates;candidates.reserve(endpoints->size());
     auto d=deadline();
@@ -152,6 +154,7 @@ RF_EXPORT CUresult CUDAAPI cuInit(unsigned int flags){
       RemoteDevice slot;
       slot.endpoint=std::move(endpoint);slot.tls_config={TlsRole::client,ca,cert,key,slot.endpoint.peer};
       auto rc=connect_discover(s,slot,d);if(rc!=CUDA_SUCCESS)return rc;
+      if(std::any_of(candidates.begin(),candidates.end(),[&](const RemoteDevice& d){return d.info->uuid==slot.info->uuid;}))return CUDA_ERROR_INVALID_DEVICE;
       candidates.push_back(std::move(slot));
     }
     s.devices=std::move(candidates);s.initialized=true;return CUDA_SUCCESS;
@@ -175,6 +178,18 @@ RF_EXPORT CUresult CUDAAPI cuDeviceTotalMem_v2(std::size_t* bytes,CUdevice dev){
     if(!bytes||device->info->total_bytes>std::numeric_limits<std::size_t>::max())return CUDA_ERROR_INVALID_VALUE;
     *bytes=static_cast<std::size_t>(device->info->total_bytes);return CUDA_SUCCESS;});
 }
+RF_EXPORT CUresult CUDAAPI cuDeviceGetUuid(CUuuid* out,CUdevice dev){
+  return guarded([&](State& s){
+    if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;
+    auto d=get_device(s,dev);if(!d||!d->info)return CUDA_ERROR_INVALID_DEVICE;
+    if(!out)return CUDA_ERROR_INVALID_VALUE;
+    if(!valid_uuid(d->info->uuid))return CUDA_ERROR_NOT_SUPPORTED;
+    std::memcpy(out->bytes,d->info->uuid.data(),16);return CUDA_SUCCESS;
+  });
+}
+#if CUDA_VERSION >= 11040
+RF_EXPORT CUresult CUDAAPI cuDeviceGetUuid_v2(CUuuid* out,CUdevice dev){return cuDeviceGetUuid(out,dev);}
+#endif
 RF_EXPORT CUresult CUDAAPI cuDeviceGetAttribute(int* value,CUdevice_attribute attr,CUdevice dev){
   return guarded([&](State& s){if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;auto device=get_device(s,dev);if(!device||!device->info)return CUDA_ERROR_INVALID_DEVICE;if(!value)return CUDA_ERROR_INVALID_VALUE;
     std::uint32_t v=0;

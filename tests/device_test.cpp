@@ -22,5 +22,15 @@ int main(){
   if(!list||list->status!=DeviceStatus::limit) return 7;
   request.header.opcode=99;
   if(dispatch_device_request(request,{1,feature_device_list,1024},backend)) return 8;
+  DeviceInfo info{0,12,0,16ull<<30,"test GPU"};info.uuid[0]=42;info.uuid[15]=255;
+  auto extended=encode_device_list(2,{DeviceStatus::ok,{info}},1024,true);
+  if(!extended)return 9;
+  auto decoded=decode_device_list(*extended,2,true);
+  if(!decoded||decoded->devices[0].uuid!=info.uuid||decode_device_list(*extended,2))return 10;
+  extended->payload.pop_back();--extended->header.payload_size;
+  if(decode_device_list(*extended,2,true))return 11;
+  info.uuid={};if(encode_device_list(2,{DeviceStatus::ok,{info}},1024,true))return 12;
+  auto legacy=encode_device_list(2,{DeviceStatus::ok,{info}},1024);
+  if(!legacy||decode_device_list(*legacy,2,true))return 13;
   return 0;
 }

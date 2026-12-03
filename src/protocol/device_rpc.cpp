@@ -13,7 +13,7 @@ std::uint64_t get(const std::vector<std::uint8_t>& b,std::size_t& p,unsigned n){
 bool valid_status(DeviceStatus s){return static_cast<std::uint32_t>(s)<=3;}
 bool enabled(Capabilities c){return c.version==protocol_version && (c.features&feature_device_list)!=0 && c.frame_limit>=12 && c.frame_limit<=max_payload;}
 }
-std::optional<Frame> encode_device_list(std::uint32_t id,const DeviceList& list,std::uint32_t limit){
+std::optional<Frame> encode_device_list(std::uint32_t id,const DeviceList& list,std::uint32_t limit,bool with_uuid){
   if(id<2 || limit<8 || limit>max_payload || !valid_status(list.status) || list.devices.size()>max_devices ||
      (list.status!=DeviceStatus::ok && !list.devices.empty())) return {};
   Frame f{{device_list_opcode,id,0},{}};
@@ -21,13 +21,14 @@ std::optional<Frame> encode_device_list(std::uint32_t id,const DeviceList& list,
   std::unordered_set<std::uint32_t> seen;
   for(const auto& d:list.devices){
     if(d.name.empty()||d.name.size()>max_device_name||d.name.find('\0')!=std::string::npos||!seen.insert(d.ordinal).second ||
-       24+d.name.size()>limit-f.payload.size()) return {};
+       (with_uuid&&!valid_uuid(d.uuid)) || 24+d.name.size()+(with_uuid?16:0)>limit-f.payload.size()) return {};
     put(f.payload,d.ordinal,4);put(f.payload,d.major,4);put(f.payload,d.minor,4);put(f.payload,d.total_bytes,8);put(f.payload,d.name.size(),4);
     f.payload.insert(f.payload.end(),d.name.begin(),d.name.end());
+    if(with_uuid)f.payload.insert(f.payload.end(),d.uuid.begin(),d.uuid.end());
   }
   f.header.payload_size=static_cast<std::uint32_t>(f.payload.size());return f;
 }
-std::optional<DeviceList> decode_device_list(const Frame& f,std::uint32_t id){
+std::optional<DeviceList> decode_device_list(const Frame& f,std::uint32_t id,bool with_uuid){
   if(id<2||f.header.opcode!=device_list_opcode||f.header.request_id!=id||f.header.payload_size!=f.payload.size()||f.payload.size()<8||f.payload.size()>max_payload) return {};
   std::size_t p=0;auto status=static_cast<DeviceStatus>(get(f.payload,p,4));auto n=get(f.payload,p,4);
   if(!valid_status(status)||n>max_devices||(status!=DeviceStatus::ok&&n)) return {};
@@ -38,6 +39,11 @@ std::optional<DeviceList> decode_device_list(const Frame& f,std::uint32_t id){
     if(!len||len>max_device_name||len>f.payload.size()-p||!seen.insert(d.ordinal).second) return {};
     d.name.assign(reinterpret_cast<const char*>(f.payload.data()+p),static_cast<std::size_t>(len));p+=static_cast<std::size_t>(len);
     if(d.name.find('\0')!=std::string::npos) return {};
+    if(with_uuid){
+      if(f.payload.size()-p<16)return {};
+      std::copy_n(f.payload.begin()+p,16,d.uuid.begin());p+=16;
+      if(!valid_uuid(d.uuid))return {};
+    }
     list.devices.push_back(std::move(d));
   }
   if(p!=f.payload.size()) return {};
@@ -45,8 +51,8 @@ std::optional<DeviceList> decode_device_list(const Frame& f,std::uint32_t id){
 }
 std::optional<Frame> dispatch_device_request(const Frame& f,Capabilities c,DeviceBackend& backend){
   if(!enabled(c)||f.header.opcode!=list_devices_opcode||f.header.request_id<2||f.header.payload_size||!f.payload.empty()) return {};
-  auto reply=encode_device_list(f.header.request_id,backend.enumerate(),c.frame_limit);
-  if(!reply) return encode_device_list(f.header.request_id,{DeviceStatus::limit,{}},c.frame_limit);
+  auto reply=encode_device_list(f.header.request_id,backend.enumerate(),c.frame_limit,(c.features&feature_device_uuid)!=0);
+  if(!reply) return encode_device_list(f.header.request_id,{DeviceStatus::limit,{}},c.frame_limit,(c.features&feature_device_uuid)!=0);
   return reply;
 }
 }

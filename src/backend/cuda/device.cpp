@@ -11,6 +11,8 @@ using Count=int(RF_CUDA_CALL*)(int*);
 using Get=int(RF_CUDA_CALL*)(int*,int);
 using Name=int(RF_CUDA_CALL*)(char*,int,int);
 using Memory=int(RF_CUDA_CALL*)(std::size_t*,int);
+struct NativeUuid {char bytes[16];};
+using Uuid=int(RF_CUDA_CALL*)(NativeUuid*,int);
 using Attribute=int(RF_CUDA_CALL*)(int*,int,int);
 constexpr int cuda_success=0, cuda_no_device=100;
 constexpr int compute_major=75,compute_minor=76;
@@ -23,6 +25,8 @@ DeviceList enumerate_cuda(){
   auto get=lib.symbol<Get>("cuDeviceGet");
   auto name=lib.symbol<Name>("cuDeviceGetName");
   auto memory=lib.symbol<Memory>("cuDeviceTotalMem_v2");
+  auto uuid=lib.symbol<Uuid>("cuDeviceGetUuid_v2");
+  if(!uuid)uuid=lib.symbol<Uuid>("cuDeviceGetUuid");
   auto attribute=lib.symbol<Attribute>("cuDeviceGetAttribute");
   if(!init||!count||!get||!name||!memory||!attribute) return {DeviceStatus::unavailable,{}};
   auto rc=init(0);
@@ -40,7 +44,9 @@ DeviceList enumerate_cuda(){
        attribute(&minor,compute_minor,dev)!=cuda_success || major<0 || minor<0) return {DeviceStatus::driver_error,{}};
     auto end=std::find(label.begin(),label.end(),'\0');
     if(end==label.end() || end==label.begin()) return {DeviceStatus::driver_error,{}};
-    list.devices.push_back({static_cast<std::uint32_t>(i),static_cast<std::uint32_t>(major),static_cast<std::uint32_t>(minor),static_cast<std::uint64_t>(bytes),std::string(label.begin(),end)});
+    DeviceUuid id{};NativeUuid native{};
+    if(uuid&&uuid(&native,dev)==cuda_success)for(std::size_t j=0;j<id.size();++j)id[j]=static_cast<std::uint8_t>(native.bytes[j]);
+    list.devices.push_back({static_cast<std::uint32_t>(i),static_cast<std::uint32_t>(major),static_cast<std::uint32_t>(minor),static_cast<std::uint64_t>(bytes),std::string(label.begin(),end),id});
   }
   return list;
 }
