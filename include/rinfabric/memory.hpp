@@ -36,6 +36,7 @@ public:
   // Owner-thread maintenance; must not fence or discard pending transfers.
   virtual MemoryStatus maintain_idle_staging(){return MemoryStatus::ok;}
   virtual MemoryStatus reserve_staging(bool,std::uint64_t) {return MemoryStatus::unavailable;}
+  virtual void cancel_staging_wait() noexcept {}
   virtual MemoryStatus transfer_credits(TransferCredits&) {return MemoryStatus::unavailable;}
   virtual MemoryStatus upload_async(DeviceAddress,std::span<const std::uint8_t>,NativeObject) {return MemoryStatus::unavailable;}
   virtual MemoryStatus upload_tracked(DeviceAddress dst,std::span<const std::uint8_t> data,NativeObject stream,std::uint64_t){return upload_async(dst,data,stream);}

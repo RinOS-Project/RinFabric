@@ -193,6 +193,8 @@
 - [ ] Validate actual CUDA staging free failures, reservation fairness and expiry under concurrent authenticated sessions; Windows/CUDA proxy and hardware validation remain pending.
 
 - [x] Distinguish fresh staging reservations from completed caches; bounded non-renewing pressure grace, full-budget cache reclamation with fixed quotas, sticky staging free failure after successful DtoH collection, and GPU-free reclaim policy checks.
-- [ ] Validate reservation pressure grace and deferred cleanup failure on real CUDA/TLS sessions; strict FIFO admission remains pending.
+- [ ] Validate reservation pressure grace and deferred cleanup failure on real CUDA/TLS sessions; hardware FIFO validation remains pending.
 - [x] Atomically charge all missing pinned staging chunks in one global CAS after owner-thread slot selection; publish reservation flags only after complete materialization. On driver failure release unused charges and reclaim confirmed new buffers, retaining quarantined charges. Fixed/adaptive quota and concurrent batch contention tests: Linux TLS Release 41/41 CTests passed.
-- [ ] Add bounded FIFO admission with request expiry/cancellation and disconnect cleanup; test real CUDA allocation/rollback failures and concurrent TLS sessions. Credit observations remain advisory.
+- [ ] Test real CUDA allocation/rollback failures and concurrent TLS sessions. Credit observations remain advisory.
+- [x] Bounded FIFO admission for new pinned staging charges (64 session waiters, 3-second non-renewing expiry); cancel on session teardown, incompatible request or local quota/ledger denial. Advisory credits no longer reject contended explicit reservations before admission; client retries limit replies within a 2.5-second window and its RPC deadline. GPU-free FIFO/expiry/disconnect and session-ledger regressions; Linux TLS Release 41/41 CTests passed.
+- [ ] Add explicit negotiated cancellation and contention-specific retry status; verify actual CUDA/TLS multi-session fairness, pressure reclaim latency and driver rollback. Cached reuse and requests that never reach admission are not FIFO-ordered.

@@ -25,7 +25,8 @@ struct Fake final:MemoryBackend{
   MemoryStatus reap_uploads(std::array<std::uint64_t,8>& ids)override{ids={};if(auto_reap){ids[0]=tracked_upload;tracked_upload=0;}return MemoryStatus::ok;}
   unsigned reserved_upload=0,reserved_download=0;
   MemoryStatus reserve_staging(bool download,std::uint64_t count)override{(download?reserved_download:reserved_upload)=static_cast<unsigned>(count);return MemoryStatus::ok;}
-  MemoryStatus transfer_credits(TransferCredits& c)override{c={8,8};return MemoryStatus::ok;}
+  bool zero_credits=false;
+  MemoryStatus transfer_credits(TransferCredits& c)override{c=zero_credits?TransferCredits{}:TransferCredits{8,8};return MemoryStatus::ok;}
   MemoryStatus upload_async(DeviceAddress,std::span<const std::uint8_t>,NativeObject)override{return MemoryStatus::ok;}
   MemoryStatus copy_async(DeviceAddress,DeviceAddress,std::size_t,NativeObject)override{return MemoryStatus::ok;}
   std::uint64_t tracked_copy=0;bool copy_ready=true,copy_query_error=false;
@@ -46,6 +47,11 @@ struct Fake final:MemoryBackend{
 };
 int main(){
   unsigned destroyed=0;
+  {
+    auto backend=std::make_unique<Fake>(destroyed);auto* fake=backend.get();fake->zero_credits=true;
+    MemorySession session(std::move(backend),64,8,true,true);
+    if(session.reserve_staging(false,1)!=MemoryStatus::ok||fake->reserved_upload!=1)return 80;
+  }
   {
     MemoryDispatcher d({1,feature_memory|feature_sync,64},[&](std::uint32_t,MemoryStatus& s){s=MemoryStatus::ok;return std::make_unique<Fake>(destroyed);},16,2);
     std::uint32_t id=2;

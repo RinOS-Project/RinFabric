@@ -121,8 +121,12 @@ MemoryStatus MemorySession::collect_download(std::uint64_t ticket,std::span<std:
 MemoryStatus MemorySession::reserve_staging(bool download,std::uint64_t count){
   if(!count||count>8)return MemoryStatus::invalid;
   TransferCredits credits{};
-  auto rc=transfer_credits(credits);if(rc!=MemoryStatus::ok)return rc;
-  if(count>(download?credits.download:credits.upload))return MemoryStatus::limit;
+  auto rc=transfer_credits(credits);if(rc!=MemoryStatus::ok){if(backend_)backend_->cancel_staging_wait();return rc;}
+  // Shared-budget credits are advisory; retain the local ledger bound.
+  std::uint64_t free_downloads=0;for(const auto& slot:downloads_)if(!slot.id)++free_downloads;
+  if(count>(download?free_downloads:async_transfers_.available())){
+    backend_->cancel_staging_wait();return MemoryStatus::limit;
+  }
   return backend_->reserve_staging(download,count);
 }
 MemoryStatus MemorySession::reap_uploads(){

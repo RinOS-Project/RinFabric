@@ -124,6 +124,7 @@ public:
     return ok;
   }
   ~CudaMemory() override {
+    session_budget.cancel_wait();
     if(ctx&&destroy){
       if(synchronize_context()==MemoryStatus::ok){release_copies();if(use_staging){release_downloads();release_uploads();release_staging();}}
       destroy(ctx);
@@ -359,11 +360,12 @@ public:
     }
     return MemoryStatus::ok;
   }
+  void cancel_staging_wait()noexcept override{session_budget.cancel_wait();}
   MemoryStatus reserve_staging(bool download,std::uint64_t count)override{
-    if(!count||count>8)return MemoryStatus::invalid;
+    if(!count||count>8){cancel_staging_wait();return MemoryStatus::invalid;}
     TransferCredits observed{};
-    auto rc=transfer_credits(observed);if(rc!=MemoryStatus::ok)return rc;
-    if(count>(download?observed.download:observed.upload))return MemoryStatus::limit;
+    auto rc=transfer_credits(observed);if(rc!=MemoryStatus::ok){cancel_staging_wait();return rc;}
+    if((download?!dth_async:!htd_async)){cancel_staging_wait();return MemoryStatus::unavailable;}
     // Select idle slots without mutating them, then charge all missing buffers
     // in one atomic operation. No CUDA call or partial reservation on quota denial.
     auto prepare=[&](auto& slots,auto idle){
@@ -374,7 +376,8 @@ public:
         selected[ready++]=i;
         if(existing)++existing_count;
       }
-      if(ready!=count||!session_budget.reserve(ready-existing_count))return MemoryStatus::limit;
+      if(ready!=count){cancel_staging_wait();return MemoryStatus::limit;}
+      if(!session_budget.reserve_ordered(ready-existing_count,count+(download?8:0)))return MemoryStatus::limit;
       for(std::size_t i=existing_count;i<ready;++i){
         auto status=materialize_staging(slots[selected[i]],true);
         if(status==MemoryStatus::ok)continue;
@@ -424,7 +427,8 @@ public:
     auto over_quota=[&]{return session_budget.used()>session_budget.effective_limit();};
     // Under full global pressure, idle caches must not monopolize the last
     // chunk even when every session is already within its nominal share.
-    auto saturated=[&]{return staging_budget.used()>=PinnedBudget::limit;};
+    const bool waiting=staging_budget.has_waiters(now);
+    auto saturated=[&]{return waiting||staging_budget.used()>=PinnedBudget::limit;};
     auto reclaimable=[&](const auto& slot){return slot.idle_since!=StagingClock::time_point{}&&
       pinned_idle_reclaimable(now-slot.idle_since,slot.reserved,staging_idle_timeout(),over_quota()||saturated());};
     for(auto& slot:uploads)if(!slot.busy&&reclaimable(slot)){

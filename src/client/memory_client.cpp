@@ -46,7 +46,14 @@ MemoryReply RemoteMemory::reset_context(TcpDeadline d){return call(MemoryOp::con
 MemoryReply RemoteMemory::reserve_staging(bool download,std::uint64_t count,TcpDeadline d){
   if(!count||count>8)return {IoStatus::ok,MemoryStatus::invalid};
   if(!(caps_.features&(download?feature_async_d2h:feature_async_h2d)))return {IoStatus::ok,MemoryStatus::unavailable};
-  return call(MemoryOp::staging_reserve,words({download?1u:0u,count}),0,d);
+  const auto stop=std::min(d,std::chrono::steady_clock::now()+std::chrono::milliseconds(2500));
+  for(;;){
+    auto result=call(MemoryOp::staging_reserve,words({download?1u:0u,count}),0,stop);
+    if(result.io!=IoStatus::ok||result.status!=MemoryStatus::limit)return result;
+    if(std::chrono::steady_clock::now()>=stop)return result;
+    std::this_thread::sleep_until(std::min(stop,std::chrono::steady_clock::now()+std::chrono::milliseconds(5)));
+    if(std::chrono::steady_clock::now()>=stop)return result;
+  }
 }
 MemoryReply RemoteMemory::transfer_credits(TransferCredits& out,TcpDeadline d){
   out={};auto r=call(MemoryOp::transfer_credits,{},16,d);

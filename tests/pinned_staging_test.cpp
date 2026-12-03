@@ -32,6 +32,24 @@ int main(){
    for(std::size_t i=0;i<cap;++i)quota.release();
    if(b.used())return 33;
  }
+ // A smaller newcomer cannot jump a blocked head; retries do not renew expiry.
+ {
+   PinnedBudget fifo;int a=0,c=0;
+   const auto t=std::chrono::steady_clock::now();
+   if(!fifo.reserve(64)||fifo.reserve_ordered(&a,8,8,t)||fifo.reserve_ordered(&c,1,1,t))return 34;
+   fifo.release();
+   if(fifo.reserve_ordered(&c,1,1,t)||fifo.reserve()||!fifo.has_waiters(t))return 35;
+   for(unsigned i=0;i<7;++i)fifo.release();
+   if(!fifo.reserve_ordered(&a,8,8,t)||fifo.reserve_ordered(&c,1,1,t))return 36;
+   fifo.release();if(!fifo.reserve_ordered(&c,1,1,t)||fifo.has_waiters(t))return 37;
+   if(fifo.reserve_ordered(&a,8,8,t)||fifo.reserve_ordered(&a,8,8,t+2s)||fifo.has_waiters(t+3s))return 38;
+   if(fifo.reserve_ordered(&a,8,8,t+3s)||fifo.reserve_ordered(&c,1,1,t+3s)||fifo.reserve_ordered(&a,7,7,t+3s))return 39;
+   fifo.release();if(!fifo.reserve_ordered(&c,1,1,t+3s)||!fifo.reserve_ordered(&a,7,0,t+3s)||fifo.has_waiters(t+3s))return 40;
+   {PinnedSessionBudget gone(fifo);if(gone.reserve_ordered(1,1)||!fifo.has_waiters())return 41;}
+   if(fifo.has_waiters())return 42;
+   for(unsigned i=0;i<64;++i)fifo.release();
+   if(fifo.used())return 43;
+ }
  if(PinnedSessionBudget::adaptive()){
    PinnedSessionBudget first(b);
    if(first.effective_limit()!=PinnedBudget::limit)return 19;
