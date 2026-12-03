@@ -13,6 +13,7 @@
 #include <rinfabric/context_gate.hpp>
 #include <rinfabric/host_allocations.hpp>
 #include <rinfabric/device_leases.hpp>
+#include <rinfabric/transfer_completion.hpp>
 #include "native_context.hpp"
 #include <cuda.h>
 #include <rinfabric/proxy_launch.hpp>
@@ -57,6 +58,8 @@ using namespace std::chrono_literals;
 struct Context {
   std::mutex operation_mutex;
   DeviceLeases device_leases;
+  // Destroy completion resources before their context-owned device ledger.
+  TransferCompletion transfers;
   std::unique_ptr<RemotePointers> pointers;
   ThreadStreams thread_streams;
   std::unique_ptr<NativeContext> native;
@@ -376,7 +379,7 @@ CUresult open_context(State& s,CUdevice dev,std::uintptr_t& id,bool primary=fals
 }
 CUresult close_context(State& s,std::uintptr_t id){
   auto i=s.contexts.find(id);if(i==s.contexts.end())return CUDA_ERROR_INVALID_CONTEXT;
-  if(!i->second->device_leases.empty())return CUDA_ERROR_NOT_READY;
+  if(!i->second->transfers.empty()||!i->second->device_leases.empty())return CUDA_ERROR_NOT_READY;
   if(i->second->native){
     if(s.host_allocations.has_owner(id))return CUDA_ERROR_NOT_SUPPORTED;
     if(i->second->primary&&(!i->second->objects.empty()||!i->second->modules.empty()||s.native_ranges.has_owner(id)))return CUDA_ERROR_NOT_SUPPORTED;
@@ -501,7 +504,7 @@ RF_EXPORT CUresult CUDAAPI cuDevicePrimaryCtxReset_v2(CUdevice dev){
     if(!slot.primary_id)return CUDA_SUCCESS;
     auto ctx=find_context(s,token(slot.primary_id));
     if(!live(ctx))return CUDA_ERROR_INVALID_CONTEXT;
-    if(!ctx->device_leases.empty())return CUDA_ERROR_NOT_READY;
+    if(!ctx->transfers.empty()||!ctx->device_leases.empty())return CUDA_ERROR_NOT_READY;
     if(!(ctx->features&feature_context_reset))return CUDA_ERROR_NOT_SUPPORTED;
     auto reply=ctx->pointers->reset_context(deadline());rc=status(reply.io,reply.status);
     if(rc==CUDA_SUCCESS||!ctx->pointers->active()){

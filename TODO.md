@@ -100,3 +100,6 @@
 
 - [x] Per-context device allocation-base leases for native and remote ranges, free/reset/close guards, remote primary retain preservation on rejected close and native primary live-allocation guard (foundation only).
 - [ ] Wire leases into async completion tracking and quarantine; verify real submissions, synchronization, error paths and device free semantics.
+
+- [x] Bounded context-owned transfer completion ledger, monotonic tickets, reserved/submitted/uncertain transitions, confirmed stream/context fences and lease retention tests (foundation only).
+- [ ] Integrate real native async transfer submissions and successful synchronization fences; stable stream identity, host ledger synchronization, stream destroy policy and uncertain failure recovery. Remote async protocol remains pending.
