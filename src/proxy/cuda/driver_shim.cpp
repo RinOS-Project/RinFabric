@@ -90,6 +90,9 @@ struct State {
   VirtualAddressSpace addresses;
   NativeRanges native_ranges;
   HostAllocations host_allocations;
+  // Lock order: process gate, context operation lock, host lease mutex.
+  // Never hold this mutex during backend calls.
+  std::mutex host_lease_mutex;
   std::mutex native_allocation_mutex;
   std::unique_ptr<NativeDriver> native_driver;
   std::unordered_map<std::uintptr_t,std::unique_ptr<Context>> contexts;
@@ -653,8 +656,15 @@ bool valid_range(State& s,Context& c,CUdeviceptr p,std::size_t bytes){
   return c.native?s.native_ranges.contains(c.id,p,bytes):s.addresses.resolve(c.id,p,bytes).has_value();
 }
 CUresult sync_context(Context& c,TcpDeadline d){
-  if(c.native)return c.native->invoke([](NativeDriver& driver){return driver.sync();});
-  auto r=c.pointers->context_sync(d);return status(r.io,r.status);
+  CUresult rc;
+  if(c.native)rc=c.native->invoke([](NativeDriver& driver){return driver.sync();});
+  else{auto r=c.pointers->context_sync(d);rc=status(r.io,r.status);}
+  // Only a successful backend fence may release transfer leases.
+  auto& s=state();
+  std::lock_guard lock(s.host_lease_mutex);
+  if(rc==CUDA_SUCCESS)c.transfers.confirm_context();
+  else c.transfers.mark_uncertain();
+  return rc;
 }
 }
 RF_EXPORT CUresult CUDAAPI cuMemcpyPeer(CUdeviceptr dst,CUcontext dst_ctx,CUdeviceptr src,CUcontext src_ctx,std::size_t bytes){
@@ -703,9 +713,24 @@ template<class T> std::optional<std::uint64_t> lookup(State& s,T token,SyncKind 
 }
 // Special stream handles are never entered into the resource registry.
 // Resolve special streams separately from explicit object tokens.
-CUresult resolve_stream(State& s,CUstream stream,std::uint64_t& handle){
+CUresult ensure_client_thread(State& s){
+  if(!client_thread){
+    std::lock_guard lock(s.token_mutex);
+    if(!s.next_thread)return CUDA_ERROR_OUT_OF_MEMORY;
+    client_thread=s.next_thread++;
+  }
+  return CUDA_SUCCESS;
+}
+CUresult resolve_stream(State& s,CUstream stream,std::uint64_t& handle,CompletionStream* identity=nullptr){
   auto c=bound(s);const auto value=reinterpret_cast<std::uintptr_t>(stream);
   auto kind=stream_token_kind(value);
+  if(identity){
+    if(kind==StreamTokenKind::explicit_object)*identity=CompletionStream::object(value);
+    else if(kind==StreamTokenKind::per_thread){
+      auto rc=ensure_client_thread(s);if(rc!=CUDA_SUCCESS)return rc;
+      *identity=CompletionStream::thread(client_thread);
+    }else *identity=CompletionStream::legacy();
+  }
   if(kind==StreamTokenKind::explicit_object){
     auto h=lookup(s,stream,SyncKind::stream);if(!h)return CUDA_ERROR_INVALID_HANDLE;
     handle=*h;return CUDA_SUCCESS;
@@ -716,11 +741,7 @@ CUresult resolve_stream(State& s,CUstream stream,std::uint64_t& handle){
     handle=0;return CUDA_SUCCESS;
   }
   if((c->features&(feature_thread_streams|feature_legacy_stream))!=(feature_thread_streams|feature_legacy_stream))return CUDA_ERROR_NOT_SUPPORTED;
-  if(!client_thread){
-    std::lock_guard lock(s.token_mutex);
-    if(!s.next_thread)return CUDA_ERROR_OUT_OF_MEMORY;
-    client_thread=s.next_thread++;
-  }
+  auto thread_status=ensure_client_thread(s);if(thread_status!=CUDA_SUCCESS)return thread_status;
   if(auto h=c->thread_streams.find(client_thread)){handle=*h;return CUDA_SUCCESS;}
   if(!c->thread_streams.reserve(client_thread))return CUDA_ERROR_OUT_OF_MEMORY;
   auto r=c->pointers->stream_create(deadline());auto rc=status(r.io,r.status);
@@ -756,6 +777,7 @@ template<class T> CUresult create_object(State& s,T* out,SyncKind kind){
 template<class T> CUresult destroy_object(State& s,T t,SyncKind kind){
   if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
   auto h=lookup(s,t,kind);if(!h)return CUDA_ERROR_INVALID_HANDLE;
+  if(kind==SyncKind::stream&&bound(s)->transfers.pending_stream(CompletionStream::object(reinterpret_cast<std::uintptr_t>(t))))return CUDA_ERROR_NOT_READY;
   if(auto c=bound(s);c->native){
     return c->native->invoke([&](NativeDriver& d){
       auto rc=kind==SyncKind::stream?d.stream_destroy(reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(*h))):d.event_destroy(reinterpret_cast<CUevent>(static_cast<std::uintptr_t>(*h)));
@@ -773,7 +795,17 @@ RF_EXPORT CUresult CUDAAPI cuStreamCreate(CUstream* out,unsigned int flags){
 }
 RF_EXPORT CUresult CUDAAPI cuStreamDestroy_v2(CUstream stream){return guarded_context([&](State& s){return destroy_object(s,stream,SyncKind::stream);});}
 RF_EXPORT CUresult CUDAAPI cuStreamSynchronize(CUstream stream){
-  return guarded_context([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;std::uint64_t h=0;auto rc=resolve_stream(s,stream,h);if(rc!=CUDA_SUCCESS)return rc;if(auto c=bound(s);c->native)return c->native->invoke([&](NativeDriver& d){return d.stream_sync(reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(h)));});auto r=bound(s)->pointers->stream_sync(h,deadline());return status(r.io,r.status);});
+  return guarded_context([&](State& s){
+    if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
+    auto c=bound(s);std::uint64_t h=0;CompletionStream identity;
+    auto rc=resolve_stream(s,stream,h,&identity);if(rc!=CUDA_SUCCESS)return rc;
+    if(c->native)rc=c->native->invoke([&](NativeDriver& d){return d.stream_sync(reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(h)));});
+    else{auto r=c->pointers->stream_sync(h,deadline());rc=status(r.io,r.status);}
+    std::lock_guard lock(s.host_lease_mutex);
+    if(rc==CUDA_SUCCESS)c->transfers.confirm_stream(identity);
+    else c->transfers.mark_uncertain();
+    return rc;
+  });
 }
 RF_EXPORT CUresult CUDAAPI cuEventCreate(CUevent* out,unsigned int flags){
   return guarded_context([&](State& s){if(flags!=CU_EVENT_DISABLE_TIMING)return CUDA_ERROR_NOT_SUPPORTED;return create_object(s,out,SyncKind::event);});

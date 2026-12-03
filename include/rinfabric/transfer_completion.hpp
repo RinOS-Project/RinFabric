@@ -11,6 +11,16 @@ namespace rinfabric {
 // Context-owned ledger. All operations and destruction require external
 // serialization, including the shared host ledger. Reserve BEFORE submitting.
 // Stream keys must be stable, nonreused logical identities (not driver handles).
+struct CompletionStream {
+ enum class Kind {invalid,legacy,explicit_object,per_thread};
+ Kind kind=Kind::invalid;
+ std::uint64_t id=0;
+ static constexpr CompletionStream legacy()noexcept{return {Kind::legacy,0};}
+ static constexpr CompletionStream object(std::uint64_t id)noexcept{return {Kind::explicit_object,id};}
+ static constexpr CompletionStream thread(std::uint64_t id)noexcept{return {Kind::per_thread,id};}
+ constexpr bool valid()const noexcept{return kind==Kind::legacy? id==0 : (kind==Kind::explicit_object||kind==Kind::per_thread)&&id!=0;}
+ constexpr bool operator==(const CompletionStream&)const noexcept=default;
+};
 class TransferCompletion {
 public:
  enum class Phase {reserved,submitted,uncertain};
@@ -23,7 +33,7 @@ public:
 private:
  struct Slot {
    Ticket ticket{};
-   std::uint64_t stream=0;
+   CompletionStream stream{};
    Phase phase=Phase::reserved;
    Resources resources{};
  };
@@ -42,9 +52,9 @@ public:
  TransferCompletion(TransferCompletion&&)=delete;
  TransferCompletion& operator=(TransferCompletion&&)=delete;
  // On failure resources remain with caller. Every accepted entry needs at
- // least one device lease, and stream zero is reserved as an invalid key.
- std::optional<Ticket> reserve(std::uint64_t stream,Resources&& resources)noexcept{
-   if(!stream||(!resources.source&&!resources.destination)||next_==std::numeric_limits<std::uint64_t>::max())return {};
+ // least one device lease and a valid tagged stream identity.
+ std::optional<Ticket> reserve(CompletionStream stream,Resources&& resources)noexcept{
+   if(!stream.valid()||(!resources.source&&!resources.destination)||next_==std::numeric_limits<std::uint64_t>::max())return {};
    for(auto& s:slots_)if(!s.ticket.value){
      s.ticket={next_++};s.stream=stream;s.phase=Phase::reserved;
      s.resources=std::move(resources);return s.ticket;
@@ -71,7 +81,7 @@ public:
  }
  // Successful synchronization of the exact stream is a completion fence.
  // Caller must prevent new submissions until the fence has been processed.
- std::size_t confirm_stream(std::uint64_t stream)noexcept{
+ std::size_t confirm_stream(CompletionStream stream)noexcept{
    std::size_t n=0;
    for(auto& s:slots_)if(s.ticket.value&&s.stream==stream&&s.phase!=Phase::reserved){clear(s);++n;}
    return n;
@@ -85,7 +95,7 @@ public:
  void mark_uncertain()noexcept{
    for(auto& s:slots_)if(s.ticket.value)s.phase=Phase::uncertain;
  }
- bool pending_stream(std::uint64_t stream)const noexcept{
+ bool pending_stream(CompletionStream stream)const noexcept{
    for(const auto& s:slots_)if(s.ticket.value&&s.stream==stream)return true;
    return false;
  }

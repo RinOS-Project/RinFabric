@@ -103,3 +103,6 @@
 
 - [x] Bounded context-owned transfer completion ledger, monotonic tickets, reserved/submitted/uncertain transitions, confirmed stream/context fences and lease retention tests (foundation only).
 - [ ] Integrate real native async transfer submissions and successful synchronization fences; stable stream identity, host ledger synchronization, stream destroy policy and uncertain failure recovery. Remote async protocol remains pending.
+
+- [x] Tagged stable legacy/explicit/per-thread completion stream identities; successful stream/context fences release tracked leases under host ledger mutex, failed fences retain them, pending explicit stream destroy rejected (foundation integration).
+- [ ] Actual native async enqueue, host lease acquisition under mutex, PTDS ABI and event-generation completion; GPU hardware validation.
