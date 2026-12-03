@@ -78,6 +78,12 @@ public:
   AllocationResult download_async(std::uint64_t handle,std::uint64_t offset,std::uint64_t bytes,std::uint64_t stream);
   MemoryStatus collect_download(std::uint64_t ticket,std::span<std::uint8_t>);
   MemoryStatus reserve_staging(bool download,std::uint64_t count);
+  MemoryStatus maintain_idle_staging(){
+    if(!backend_)return MemoryStatus::unavailable;
+    auto rc=reap_uploads();if(rc!=MemoryStatus::ok)return rc;
+    rc=reap_copies();if(rc!=MemoryStatus::ok)return rc;
+    return backend_->maintain_idle_staging();
+  }
   MemoryStatus transfer_credits(TransferCredits&);
   MemoryStatus upload_async(std::uint64_t handle,std::uint64_t offset,std::span<const std::uint8_t>,std::uint64_t stream);
   MemoryStatus copy_async(std::uint64_t dst,std::uint64_t dst_offset,std::uint64_t src,std::uint64_t src_offset,std::uint64_t bytes,std::uint64_t stream);
