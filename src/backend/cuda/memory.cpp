@@ -371,10 +371,9 @@ public:
     }
     return MemoryStatus::ok;
   }
-  MemoryStatus transfer_credits(TransferCredits& out)override{
-    out={};
-    if(!use_staging||!host_alloc||!host_free||!event_query||!event_record||!event_create||!event_destroy)return MemoryStatus::unavailable;
-    if(poisoned)return MemoryStatus::driver_error;
+  MemoryStatus maintain_idle_staging()override{
+    if(!use_staging)return MemoryStatus::ok;
+    if(poisoned||std::this_thread::get_id()!=owner)return MemoryStatus::driver_error;
     // Only reclaim slots with a proven completion timestamp. Reservation
     // materialization clears that timestamp, so pending grants remain intact.
     const auto now=StagingClock::now();
@@ -382,6 +381,13 @@ public:
     for(auto& slot:uploads)if(!slot.busy&&expired(slot))reclaim_completed_staging(slot,true);
     for(auto& slot:downloads)if(!slot.ticket&&expired(slot))reclaim_completed_staging(slot,true);
     if(poisoned)return MemoryStatus::driver_error;
+    return MemoryStatus::ok;
+  }
+  MemoryStatus transfer_credits(TransferCredits& out)override{
+    out={};
+    if(!use_staging||!host_alloc||!host_free||!event_query||!event_record||!event_create||!event_destroy)return MemoryStatus::unavailable;
+    if(poisoned)return MemoryStatus::driver_error;
+    auto maintenance=maintain_idle_staging();if(maintenance!=MemoryStatus::ok)return maintenance;
     // Count already allocated, reusable slots separately from potential new
     // allocations. Global budget is shared, so this is a snapshot, not a grant.
     std::uint64_t upload_ready=0,download_ready=0,upload_new=0,download_new=0;
