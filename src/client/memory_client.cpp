@@ -10,6 +10,7 @@ RemoteMemory::RemoteMemory(std::unique_ptr<TlsStream> s,Capabilities c,std::uint
 MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size_t expected,TcpDeadline deadline){
   MemoryReply r;
   if(!stream_||!enabled(caps_)||!next_||b.size()>caps_.frame_limit){r.io=IoStatus::invalid_frame;return r;}
+  if(op==MemoryOp::context_reset && !(caps_.features&feature_context_reset)){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if(op==MemoryOp::memory_info && !(caps_.features&feature_memory_info)){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if(static_cast<std::uint32_t>(op)>=40 && !(caps_.features&feature_sync)){r.io=IoStatus::invalid_frame;return r;}
   if(static_cast<std::uint32_t>(op)>=49 && (caps_.features&(feature_sync|feature_kernel))!=(feature_sync|feature_kernel)){r.io=IoStatus::invalid_frame;return r;}
@@ -31,6 +32,7 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
   }
   return r;
 }
+MemoryReply RemoteMemory::reset_context(TcpDeadline d){return call(MemoryOp::context_reset,{},0,d);}
 MemoryReply RemoteMemory::memory_info(TcpDeadline d){return call(MemoryOp::memory_info,{},16,d);}
 MemoryReply RemoteMemory::open(std::uint32_t ordinal,TcpDeadline d){std::vector<std::uint8_t>b;put(b,ordinal,4);return call(MemoryOp::open,std::move(b),0,d);}
 MemoryReply RemoteMemory::allocate(std::uint64_t n,TcpDeadline d){return call(MemoryOp::allocate,words({n}),8,d);}

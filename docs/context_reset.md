@@ -1,0 +1,3 @@
+# Context reset RPC
+
+Feature bit 8 (256), opcode 30, empty payload. Requires OPEN. Successful reply opcode 39 contains status u32 zero only. On native reset failure the session is closed without a success reply. Request sequence and handle sequence are never restarted. The dedicated CUDA context is synchronized and destroyed before creation on the same device/worker. Session budget reservation remains in force; resource ledger entries are cleared on success. Reset is destructive, never replayed automatically. Other connections are independent. Native cleanup failure and GPU isolation remain production blockers.

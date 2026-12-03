@@ -31,6 +31,7 @@ public:
   std::optional<std::uint64_t> reserve(std::uint64_t bytes);
   std::optional<std::uint64_t> reserve_object();
   bool release(std::uint64_t handle);
+  void clear() noexcept{entries_.clear();used_=0;} // preserve monotonic handle sequence
   bool owns(std::uint64_t handle) const;
   std::uint64_t used_bytes() const noexcept {return used_;}
   std::uint64_t byte_limit() const noexcept{return limit_;}

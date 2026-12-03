@@ -14,6 +14,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
     return dispatch_device_request(f,caps_,*devices_);
   }
   auto op=static_cast<MemoryOp>(f.header.opcode);
+  if(op==MemoryOp::context_reset && !(caps_.features&feature_context_reset))return {};
   if(op==MemoryOp::memory_info && !(caps_.features&feature_memory_info))return {};
   if(f.header.opcode>=40 && !(caps_.features&feature_sync))return {};
   if(f.header.opcode>=49 && (caps_.features&(feature_sync|feature_kernel))!=(feature_sync|feature_kernel))return {};
@@ -26,7 +27,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
     case MemoryOp::upload:if(b.size()<16)return {};break;
     case MemoryOp::download:if(b.size()!=24||get(b,16)>caps_.frame_limit-4)return {};break;
     case MemoryOp::copy:if(b.size()!=40)return {};break;
-    case MemoryOp::memory_info:case MemoryOp::close:case MemoryOp::stream_create:case MemoryOp::event_create:case MemoryOp::context_sync:if(!b.empty())return {};break;
+    case MemoryOp::context_reset:case MemoryOp::memory_info:case MemoryOp::close:case MemoryOp::stream_create:case MemoryOp::event_create:case MemoryOp::context_sync:if(!b.empty())return {};break;
     case MemoryOp::stream_destroy:case MemoryOp::stream_sync:case MemoryOp::event_destroy:case MemoryOp::event_sync:if(b.size()!=8)return {};break;
     case MemoryOp::event_record:case MemoryOp::stream_wait_event:if(b.size()!=16)return {};break;
     case MemoryOp::module_load:if(b.empty()||b.size()>max_ptx_bytes)return {};break;
@@ -48,6 +49,11 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
   }
   if(!session_)return reply(id,MemoryStatus::invalid);
   switch(op){
+    case MemoryOp::context_reset:{
+      auto status=session_->reset_context();
+      if(status!=MemoryStatus::ok){session_.reset();closed_=true;return {};} // uncertain state: disconnect
+      return reply(id,status);
+    }
     case MemoryOp::memory_info:{MemoryInfo info{};auto status=session_->memory_info(info);return reply(id,status,words({info.free_bytes,info.total_bytes}));}
     case MemoryOp::allocate:{
       auto a=session_->allocate(get(b,0));return reply(id,a.status,words({a.handle}));

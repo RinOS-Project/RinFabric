@@ -32,6 +32,8 @@ class CudaMemory final:public MemoryBackend {
 public:
   Library lib;
   Context ctx=nullptr;
+  Create create_context=nullptr;
+  int device=0;
   Destroy destroy=nullptr; Push push=nullptr; Pop pop=nullptr;
   MemInfo mem_info=nullptr;
   Alloc alloc=nullptr; Free release=nullptr; HtoD htd=nullptr; DtoH dth=nullptr; DtoD dtd=nullptr;
@@ -134,6 +136,18 @@ public:
       return kernel_launch(function,shape.grid[0],shape.grid[1],shape.grid[2],shape.block[0],shape.block[1],shape.block[2],shape.shared_bytes,reinterpret_cast<void*>(stream),pointers.data(),nullptr);
     });
   }
+  MemoryStatus reset_context() override{
+    if(poisoned||!ctx||!create_context||std::this_thread::get_id()!=owner)return MemoryStatus::driver_error;
+    // Synchronize before destroying the private server context. Do not create
+    // another context if teardown failed; caller must terminate this session.
+    if(synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
+    if(destroy(ctx)!=0){poisoned=true;return MemoryStatus::driver_error;}
+    ctx=nullptr;
+    if(create_context(&ctx,0,device)!=0){poisoned=true;return MemoryStatus::driver_error;}
+    Context popped=nullptr;
+    if(pop(&popped)!=0||popped!=ctx){poisoned=true;return MemoryStatus::driver_error;}
+    return MemoryStatus::ok;
+  }
   MemoryStatus memory_info(MemoryInfo& out) override{
     if(!mem_info)return MemoryStatus::unavailable;
     std::size_t free=0,total=0;
@@ -154,7 +168,7 @@ std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStat
   auto b=std::make_unique<CudaMemory>();
   if(!b->lib)return {};
   auto init=b->lib.symbol<Init>("cuInit");auto get=b->lib.symbol<Get>("cuDeviceGet");
-  auto create=b->lib.symbol<Create>("cuCtxCreate_v2");
+  auto create=b->lib.symbol<Create>("cuCtxCreate_v2");b->create_context=create;
   b->destroy=b->lib.symbol<Destroy>("cuCtxDestroy_v2");
   b->push=b->lib.symbol<Push>("cuCtxPushCurrent_v2");b->pop=b->lib.symbol<Pop>("cuCtxPopCurrent_v2");
   b->mem_info=b->lib.symbol<MemInfo>("cuMemGetInfo_v2");
@@ -180,6 +194,6 @@ std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStat
   status=MemoryStatus::driver_error;int dev=0;
   if(init(0)!=0||get(&dev,static_cast<int>(ordinal))!=0||create(&b->ctx,0,dev)!=0)return {};
   Context popped=nullptr;if(b->pop(&popped)!=0||popped!=b->ctx)return {};
-  status=MemoryStatus::ok;return b;
+  b->device=dev;status=MemoryStatus::ok;return b;
 }
 }

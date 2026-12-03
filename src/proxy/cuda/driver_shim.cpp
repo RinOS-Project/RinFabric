@@ -130,7 +130,7 @@ RF_EXPORT CUresult CUDAAPI cuInit(unsigned int flags){
     std::uint16_t port=0;auto host=env("RINFABRIC_HOST"),ca=env("RINFABRIC_CA"),cert=env("RINFABRIC_CERT"),key=env("RINFABRIC_KEY"),peer=env("RINFABRIC_PEER");
     if(!host||!ca||!cert||!key||!peer||!number(env("RINFABRIC_PORT"),port))return CUDA_ERROR_NOT_INITIALIZED;
     s.host=host;s.port=port;s.tls_config={TlsRole::client,ca,cert,key,peer};
-    s.requested_features=feature_memory|feature_device_list|feature_memory_info|feature_sync|
+    s.requested_features=feature_memory|feature_device_list|feature_memory_info|feature_context_reset|feature_sync|
       (env("RINFABRIC_TRUSTED_KERNEL")&&std::strcmp(env("RINFABRIC_TRUSTED_KERNEL"),"1")==0?(feature_kernel|feature_small_scalar|feature_param_info|feature_binary_module):0u);
     auto rc=connect_discover(s,deadline());
     if(rc==CUDA_SUCCESS)s.initialized=true;
@@ -244,7 +244,19 @@ RF_EXPORT CUresult CUDAAPI cuDevicePrimaryCtxSetFlags_v2(CUdevice dev,unsigned i
   });
 }
 RF_EXPORT CUresult CUDAAPI cuDevicePrimaryCtxReset_v2(CUdevice dev){
-  return guarded([&](State& s){auto rc=check_device(s,dev);return rc==CUDA_SUCCESS?CUDA_ERROR_NOT_SUPPORTED:rc;});
+  return guarded([&](State& s){
+    auto rc=check_device(s,dev);if(rc!=CUDA_SUCCESS)return rc;
+    if(!s.primary_id)return CUDA_SUCCESS;
+    auto ctx=find_context(s,token(s.primary_id));
+    if(!live(ctx))return CUDA_ERROR_INVALID_CONTEXT;
+    if(!(ctx->features&feature_context_reset))return CUDA_ERROR_NOT_SUPPORTED;
+    auto reply=ctx->pointers->reset_context(deadline());rc=status(reply.io,reply.status);
+    if(rc==CUDA_SUCCESS||!ctx->pointers->active()){
+      ctx->objects.clear();ctx->modules.clear();ctx->ptx_sources.clear();ctx->functions.clear();
+    }
+    // Retain count and logical context ID survive successful reset.
+    return rc;
+  });
 }
 RF_EXPORT CUresult CUDAAPI cuCtxGetCurrent(CUcontext* out){
   return guarded([&](State& s){if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;if(!out)return CUDA_ERROR_INVALID_VALUE;*out=owns(s)?current_context():nullptr;return CUDA_SUCCESS;});

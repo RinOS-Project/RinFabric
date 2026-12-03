@@ -12,6 +12,7 @@ public:
   ~RemotePointers();
   RemotePointers(const RemotePointers&)=delete;
   RemotePointers& operator=(const RemotePointers&)=delete;
+  MemoryReply reset_context(TcpDeadline);
   MemoryReply memory_info(TcpDeadline);
   PointerReply allocate(std::uint64_t,TcpDeadline);
   MemoryReply free(std::uint64_t,TcpDeadline);

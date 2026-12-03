@@ -13,6 +13,14 @@ MemorySession::~MemorySession(){
     for(auto& [id,a]:allocations_)backend_->free(a.address);
   }
 }
+MemoryStatus MemorySession::reset_context(){
+  if(!backend_)return MemoryStatus::unavailable;
+  auto status=backend_->reset_context();
+  if(status==MemoryStatus::ok){
+    allocations_.clear();sync_.clear();modules_.clear();functions_.clear();ledger_.clear();
+  }
+  return status;
+}
 MemoryStatus MemorySession::memory_info(MemoryInfo& out){
   if(!backend_)return MemoryStatus::unavailable;
   MemoryInfo physical{};auto status=backend_->memory_info(physical);

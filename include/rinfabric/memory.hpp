@@ -20,6 +20,7 @@ inline constexpr std::size_t max_kernel_args=64, max_ptx_bytes=512*1024;
 class MemoryBackend {
 public:
   virtual ~MemoryBackend()=default;
+  virtual MemoryStatus reset_context() {return MemoryStatus::unavailable;}
   virtual MemoryStatus memory_info(MemoryInfo&) {return MemoryStatus::unavailable;}
   virtual MemoryStatus allocate(std::size_t,DeviceAddress&)=0;
   virtual MemoryStatus free(DeviceAddress)=0;
@@ -48,6 +49,7 @@ public:
   ~MemorySession();
   MemorySession(const MemorySession&)=delete;
   MemorySession& operator=(const MemorySession&)=delete;
+  MemoryStatus reset_context();
   MemoryStatus memory_info(MemoryInfo&);
   AllocationResult allocate(std::uint64_t bytes);
   MemoryStatus free(std::uint64_t handle);
