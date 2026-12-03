@@ -1,0 +1,9 @@
+# Experimental remote-only CUDA ABI shim
+
+Opt-in build target rinfabric_cuda_proxy uses locally installed NVIDIA CUDA Toolkit headers; it does not link or redistribute NVIDIA binaries or headers. Build with RINFABRIC_ENABLE_TLS=ON and RINFABRIC_BUILD_CUDA_PROXY=ON. The output is deliberately named rinfabric_cuda_proxy (not libcuda.so.1 or nvcuda.dll); use explicit linkage/loading for development. Do not install over the system driver.
+
+Only cuInit, cuDeviceGetCount, cuDeviceGet, cuCtxCreate_v2, cuCtxDestroy_v2, cuCtxGetCurrent, cuMemAlloc_v2, cuMemFree_v2 and synchronous HtoD/DtoH/DtoD v2 copies are exported. No driver version claim, symbol resolver, runtime support, context stack, kernel exports, local forwarding or default driver replacement. Device count is a configured logical slot, not actual enumeration; OPEN verifies the remote device. Only device zero and context flags zero are supported. One context per process lifetime, owner thread only; a mutex serializes operations. Tokens are logical remote-only addresses and not native UVA. Do not mix with native CUDA in the same process. Errors are coarse and not full CUDA parity.
+
+Set RINFABRIC_HOST (numeric IPv4), RINFABRIC_PORT, RINFABRIC_CA, RINFABRIC_CERT, RINFABRIC_KEY and RINFABRIC_PEER (exact certificate DNS SAN). Server is the existing memory smoke server with ordinal zero. Mutual TLS and negotiated memory feature are required. No automatic reconnect. This is an experimental subset, not a supported replacement driver or PyTorch integration.
+
+License review: consulted NVIDIA CUDA Toolkit EULA https://docs.nvidia.com/cuda/eula/index.html . Implementation uses documented interfaces to target NVIDIA hardware and does not reverse engineer vendor binaries. This is not a legal clearance; verify applicable toolkit and driver terms, deployment and redistribution rights before shipping a compatibility library. No vendor SDK artifacts are included.
