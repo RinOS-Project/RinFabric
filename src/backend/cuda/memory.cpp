@@ -428,7 +428,7 @@ public:
     }
     auto used=staging_budget.used();
     auto free=used<=PinnedBudget::limit?(PinnedBudget::limit-used)/PinnedBudget::chunk:0;
-    free=std::min(free,(PinnedSessionBudget::configured_limit()-session_budget.used())/PinnedBudget::chunk);
+    free=std::min(free,session_budget.available()/PinnedBudget::chunk);
     out.upload=upload_ready+std::min<std::uint64_t>(upload_new,free);
     out.download=download_ready+std::min<std::uint64_t>(download_new,free);
     return MemoryStatus::ok;
