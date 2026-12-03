@@ -12,6 +12,7 @@
 #include <rinfabric/staged_copy.hpp>
 #include <rinfabric/context_gate.hpp>
 #include <rinfabric/host_allocations.hpp>
+#include <rinfabric/locked_host.hpp>
 #include <rinfabric/device_leases.hpp>
 #include <rinfabric/transfer_completion.hpp>
 #include "native_context.hpp"
@@ -107,6 +108,7 @@ struct State {
   std::mutex token_mutex;
   std::uintptr_t next_object=first_object_token;
   std::uint64_t next_thread=1;
+  bool remote_locked_host=false;
   bool initialized=false;
 };
 const RoutedDevice* route_device(const State& s,CUdevice d){
@@ -231,6 +233,8 @@ RF_EXPORT CUresult CUDAAPI cuInit(unsigned int flags){
     auto va_text=env("RINFABRIC_NATIVE_VA_BYTES");
     auto va_bytes=parse_va_bytes(va_text?std::string_view(va_text):std::string_view{});
     if(!va_bytes)return CUDA_ERROR_INVALID_VALUE;
+    auto locked_host=env("RINFABRIC_REMOTE_LOCKED_HOST");
+    if(locked_host&&std::strcmp(locked_host,"1")!=0)return CUDA_ERROR_INVALID_VALUE;
     auto hybrid_text=env("RINFABRIC_EXPERIMENTAL_HYBRID");
     if(hybrid_text&&std::strcmp(hybrid_text,"1")!=0)return CUDA_ERROR_INVALID_VALUE;
     const bool hybrid=hybrid_text!=nullptr;
@@ -269,7 +273,7 @@ RF_EXPORT CUresult CUDAAPI cuInit(unsigned int flags){
     s.native_driver=std::move(native_driver);
     s.registry=std::move(registry);
     s.native_primary=std::move(primary_slots);
-    s.devices=std::move(candidates);s.initialized=true;return CUDA_SUCCESS;
+    s.devices=std::move(candidates);s.remote_locked_host=locked_host!=nullptr;s.initialized=true;return CUDA_SUCCESS;
   });
 }
 RF_EXPORT CUresult CUDAAPI cuDeviceGetCount(int* count){
@@ -386,8 +390,8 @@ CUresult open_context(State& s,CUdevice dev,std::uintptr_t& id,bool primary=fals
 CUresult close_context(State& s,std::uintptr_t id){
   auto i=s.contexts.find(id);if(i==s.contexts.end())return CUDA_ERROR_INVALID_CONTEXT;
   if(!i->second->transfers.empty()||!i->second->device_leases.empty())return CUDA_ERROR_NOT_READY;
+  if(s.host_allocations.has_owner(id))return CUDA_ERROR_NOT_SUPPORTED;
   if(i->second->native){
-    if(s.host_allocations.has_owner(id))return CUDA_ERROR_NOT_SUPPORTED;
     if(i->second->primary&&(!i->second->objects.empty()||!i->second->modules.empty()||s.native_ranges.has_owner(id)))return CUDA_ERROR_NOT_SUPPORTED;
     auto rc=i->second->native->close();if(rc!=CUDA_SUCCESS)return rc;
     s.native_ranges.invalidate(id);s.contexts.erase(i);std::erase(context_stack,token(id));return CUDA_SUCCESS;
@@ -511,6 +515,7 @@ RF_EXPORT CUresult CUDAAPI cuDevicePrimaryCtxReset_v2(CUdevice dev){
     auto ctx=find_context(s,token(slot.primary_id));
     if(!live(ctx))return CUDA_ERROR_INVALID_CONTEXT;
     if(!ctx->transfers.empty()||!ctx->device_leases.empty())return CUDA_ERROR_NOT_READY;
+    if(s.host_allocations.has_owner(ctx->id))return CUDA_ERROR_NOT_SUPPORTED;
     if(!(ctx->features&feature_context_reset))return CUDA_ERROR_NOT_SUPPORTED;
     auto reply=ctx->pointers->reset_context(deadline());rc=status(reply.io,reply.status);
     if(rc==CUDA_SUCCESS||!ctx->pointers->active()){
@@ -560,7 +565,16 @@ RF_EXPORT CUresult CUDAAPI cuMemHostAlloc(void** out,std::size_t bytes,unsigned 
     *out=nullptr;
     if(flags)return CUDA_ERROR_NOT_SUPPORTED;
     auto c=bound(s);if(!live(c))return CUDA_ERROR_INVALID_CONTEXT;
-    if(!c->native||!s.native_driver->host_alloc||!s.native_driver->host_free)return CUDA_ERROR_NOT_SUPPORTED;
+    if(!c->native){
+      if(!s.remote_locked_host)return CUDA_ERROR_NOT_SUPPORTED;
+      auto extent=locked_host_extent(bytes);if(!extent)return CUDA_ERROR_INVALID_VALUE;
+      auto entry=s.host_allocations.reserve(c->id,bytes,HostAllocations::Kind::os_locked,extent);
+      if(!entry)return CUDA_ERROR_OUT_OF_MEMORY;
+      entry->pointer=allocate_locked_host(extent);
+      if(!entry->pointer){s.host_allocations.release(*entry);return CUDA_ERROR_OUT_OF_MEMORY;}
+      *out=entry->pointer;return CUDA_SUCCESS;
+    }
+    if(!s.native_driver->host_alloc||!s.native_driver->host_free)return CUDA_ERROR_NOT_SUPPORTED;
     auto entry=s.host_allocations.reserve(c->id,bytes);if(!entry)return CUDA_ERROR_OUT_OF_MEMORY;
     auto rc=c->native->invoke([&](NativeDriver& d){return d.host_alloc(&entry->pointer,bytes,0);});
     if(rc!=CUDA_SUCCESS){
@@ -580,8 +594,14 @@ RF_EXPORT CUresult CUDAAPI cuMemFreeHost(void* pointer){
   return guarded([&](State& s){
     if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;
     auto entry=s.host_allocations.find(pointer);if(!entry)return CUDA_ERROR_INVALID_VALUE;
-    auto c=bound(s);if(!live(c)||c->id!=entry->owner||!c->native)return CUDA_ERROR_INVALID_CONTEXT;
     if(entry->leases)return CUDA_ERROR_NOT_READY;
+    // OS mappings do not depend on a live remote session; allow cleanup after
+    // transport failure. No device can DMA directly to these pages yet.
+    if(entry->kind==HostAllocations::Kind::os_locked){
+      if(!free_locked_host(pointer,entry->charged))return CUDA_ERROR_UNKNOWN;
+      s.host_allocations.release(*entry);return CUDA_SUCCESS;
+    }
+    auto c=bound(s);if(!live(c)||c->id!=entry->owner||!c->native)return CUDA_ERROR_INVALID_CONTEXT;
     return c->native->invoke([&](NativeDriver& d){
       auto rc=d.host_free(pointer);
       if(rc==CUDA_SUCCESS)s.host_allocations.release(*entry);

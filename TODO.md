@@ -118,3 +118,6 @@
 
 - [x] Opt-in remote server CUDA pinned staging for synchronous transfers, lazy 1 MiB/session and process-wide 64 MiB budget, fence before reuse, quarantine on uncertain failure (implementation only).
 - [ ] Remote client pinned allocation and async protocol, per-stream staging pools and nonblocking completion, real GPU tests and performance tuning.
+
+- [x] Opt-in remote client OS-locked host allocation, page-rounded quota, distinct CUDA/OS allocation kind and cleanup after disconnect; GPU-free OS tests (implementation only).
+- [ ] Remote async transfer protocol and DMA staging; no CUDA or RDMA registration of client OS-locked pages, hardware and network tests pending.

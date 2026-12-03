@@ -23,5 +23,11 @@ int main(){
  if(!a.release(*reused))return 15;
  for(std::size_t i=0;i<HostAllocations::max_slots;++i)if(!a.reserve(i+1,1))return 6;
  if(a.reserve(999,1))return 7;
+ HostAllocations rounded;
+ if(rounded.reserve(1,64,HostAllocations::Kind::os_locked,32))return 16;
+ auto page=rounded.reserve(1,64,HostAllocations::Kind::os_locked,4096);
+ if(!page||rounded.used()!=4096||page->kind!=HostAllocations::Kind::os_locked)return 17;
+ page->pointer=data;
+ if(rounded.contains(1,data,65)||!rounded.release(*page)||rounded.used())return 18;
  return 0;
 }

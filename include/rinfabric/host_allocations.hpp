@@ -11,7 +11,8 @@ namespace rinfabric {
 class HostAllocations {
 public:
  static constexpr std::size_t max_bytes=256ull*1024*1024,max_slots=256;
- struct Entry {std::uintptr_t owner=0;void* pointer=nullptr;std::size_t bytes=0;std::size_t leases=0;};
+ enum class Kind {cuda_native,os_locked};
+ struct Entry {std::uintptr_t owner=0;void* pointer=nullptr;std::size_t bytes=0;std::size_t leases=0;std::size_t charged=0;Kind kind=Kind::cuda_native;};
  // Move-only lease pins the accounting entry until confirmed completion.
  // The ledger must outlive leases. All methods (including destruction)
  // require the caller's ledger lock or exclusive process gate.
@@ -36,9 +37,10 @@ public:
  HostAllocations& operator=(const HostAllocations&)=delete;
  HostAllocations(HostAllocations&&)=delete;
  HostAllocations& operator=(HostAllocations&&)=delete;
- Entry* reserve(std::uintptr_t owner,std::size_t bytes) noexcept{
-   if(!owner||!bytes||bytes>max_bytes-used_)return nullptr;
-   for(auto& e:entries_)if(!e.owner){e={owner,nullptr,bytes};used_+=bytes;return &e;}
+ Entry* reserve(std::uintptr_t owner,std::size_t bytes,Kind kind=Kind::cuda_native,std::size_t charged=0) noexcept{
+   if(!charged)charged=bytes;
+   if(!owner||!bytes||charged<bytes||charged>max_bytes-used_)return nullptr;
+   for(auto& e:entries_)if(!e.owner){e={owner,nullptr,bytes,0,charged,kind};used_+=charged;return &e;}
    return nullptr;
  }
  Entry* find(void* p) noexcept{
@@ -71,7 +73,7 @@ public:
    for(const auto& e:entries_)if(e.owner==owner)return true;
    return false;
  }
- bool release(Entry& e) noexcept{if(!e.owner||e.leases)return false;used_-=e.bytes;e={};return true;}
+ bool release(Entry& e) noexcept{if(!e.owner||e.leases)return false;used_-=e.charged;e={};return true;}
  std::size_t used()const noexcept{return used_;}
 private:
  std::array<Entry,max_slots> entries_{};
