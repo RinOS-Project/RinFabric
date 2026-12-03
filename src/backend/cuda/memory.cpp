@@ -13,6 +13,7 @@ using Create=int(RF_CUDA_CALL*)(Context*,unsigned,int);
 using Destroy=int(RF_CUDA_CALL*)(Context);
 using Push=int(RF_CUDA_CALL*)(Context);
 using Pop=int(RF_CUDA_CALL*)(Context*);
+using MemInfo=int(RF_CUDA_CALL*)(std::size_t*,std::size_t*);
 using Alloc=int(RF_CUDA_CALL*)(DeviceAddress*,std::size_t);
 using Free=int(RF_CUDA_CALL*)(DeviceAddress);
 using HtoD=int(RF_CUDA_CALL*)(DeviceAddress,const void*,std::size_t);
@@ -32,6 +33,7 @@ public:
   Library lib;
   Context ctx=nullptr;
   Destroy destroy=nullptr; Push push=nullptr; Pop pop=nullptr;
+  MemInfo mem_info=nullptr;
   Alloc alloc=nullptr; Free release=nullptr; HtoD htd=nullptr; DtoH dth=nullptr; DtoD dtd=nullptr;
   ObjectCreate stream_create=nullptr,event_create=nullptr;
   ObjectCall stream_destroy=nullptr,event_destroy=nullptr,stream_sync=nullptr,event_sync=nullptr;
@@ -132,6 +134,13 @@ public:
       return kernel_launch(function,shape.grid[0],shape.grid[1],shape.grid[2],shape.block[0],shape.block[1],shape.block[2],shape.shared_bytes,reinterpret_cast<void*>(stream),pointers.data(),nullptr);
     });
   }
+  MemoryStatus memory_info(MemoryInfo& out) override{
+    if(!mem_info)return MemoryStatus::unavailable;
+    std::size_t free=0,total=0;
+    auto s=invoke([&]{return mem_info(&free,&total);});
+    if(s==MemoryStatus::ok){if(free>total||!total)return MemoryStatus::driver_error;out={free,total};}
+    return s;
+  }
   MemoryStatus allocate(std::size_t n,DeviceAddress& out) override{return invoke([&]{return alloc(&out,n);});}
   MemoryStatus free(DeviceAddress p) override{return invoke([&]{return release(p);});}
   MemoryStatus upload(DeviceAddress p,std::span<const std::uint8_t> b)override{return invoke([&]{return htd(p,b.data(),b.size());});}
@@ -148,6 +157,7 @@ std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStat
   auto create=b->lib.symbol<Create>("cuCtxCreate_v2");
   b->destroy=b->lib.symbol<Destroy>("cuCtxDestroy_v2");
   b->push=b->lib.symbol<Push>("cuCtxPushCurrent_v2");b->pop=b->lib.symbol<Pop>("cuCtxPopCurrent_v2");
+  b->mem_info=b->lib.symbol<MemInfo>("cuMemGetInfo_v2");
   b->alloc=b->lib.symbol<Alloc>("cuMemAlloc_v2");b->release=b->lib.symbol<Free>("cuMemFree_v2");
   b->htd=b->lib.symbol<HtoD>("cuMemcpyHtoD_v2");b->dth=b->lib.symbol<DtoH>("cuMemcpyDtoH_v2");b->dtd=b->lib.symbol<DtoD>("cuMemcpyDtoD_v2");
   b->stream_create=b->lib.symbol<ObjectCreate>("cuStreamCreate");

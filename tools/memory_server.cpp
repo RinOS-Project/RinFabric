@@ -34,7 +34,7 @@ int main(int argc,char** argv){
   auto tls=TlsStream::authenticate(std::move(tcp.stream),{TlsRole::server,argv[3],argv[4],argv[5],argv[6]},deadline,status);
   if(!tls){std::cerr<<"Authentication failed\n";return 1;}
   if(kernels)std::cerr<<"WARNING: trusted peer may execute arbitrary GPU code; use only on a dedicated test host.\n";
-  const auto features=feature_device_list|feature_memory|feature_sync|(kernels?(feature_kernel|feature_binary_module|feature_small_scalar|feature_param_info):0u);
+  const auto features=feature_device_list|feature_memory|feature_memory_info|feature_sync|(kernels?(feature_kernel|feature_binary_module|feature_small_scalar|feature_param_info):0u);
   auto n=negotiate_server(*tls,{1,features,1024*1024},feature_memory,deadline);
   if(n.status!=IoStatus::ok||n.agreed.frame_limit<memory_min_frame)return 1;
   auto factory=[ordinal](std::uint32_t requested,MemoryStatus& s)->std::unique_ptr<MemoryBackend>{

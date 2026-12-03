@@ -17,6 +17,7 @@
 #undef cuDeviceTotalMem
 #undef cuCtxCreate
 #undef cuCtxDestroy
+#undef cuMemGetInfo
 #undef cuMemAlloc
 #undef cuMemFree
 #undef cuMemcpyHtoD
@@ -92,7 +93,7 @@ RF_EXPORT CUresult CUDAAPI cuInit(unsigned int flags){
     IoStatus io;auto tls=TlsStream::authenticate(std::move(tcp.stream),{TlsRole::client,ca,cert,key,peer},d,io);
     if(!tls)return CUDA_ERROR_UNKNOWN;
     const auto required=feature_memory|feature_device_list;
-    const auto requested=required|feature_sync|(env("RINFABRIC_TRUSTED_KERNEL")&&std::strcmp(env("RINFABRIC_TRUSTED_KERNEL"),"1")==0?(feature_kernel|feature_small_scalar|feature_param_info|feature_binary_module):0u);
+    const auto requested=required|feature_memory_info|feature_sync|(env("RINFABRIC_TRUSTED_KERNEL")&&std::strcmp(env("RINFABRIC_TRUSTED_KERNEL"),"1")==0?(feature_kernel|feature_small_scalar|feature_param_info|feature_binary_module):0u);
     auto n=negotiate_client(*tls,{1,requested,1024*1024},required,d);
     if(n.status!=IoStatus::ok||n.agreed.frame_limit<memory_min_frame)return CUDA_ERROR_UNKNOWN;
     auto info=query_devices(*tls,n.agreed,2,d);
@@ -153,6 +154,19 @@ RF_EXPORT CUresult CUDAAPI cuCtxDestroy_v2(CUcontext ctx){
 }
 RF_EXPORT CUresult CUDAAPI cuCtxGetCurrent(CUcontext* out){
   return guarded([&](State& s){if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;if(!out)return CUDA_ERROR_INVALID_VALUE;*out=owns(s)?current:nullptr;return CUDA_SUCCESS;});
+}
+RF_EXPORT CUresult CUDAAPI cuMemGetInfo_v2(std::size_t* free,std::size_t* total){
+  return guarded([&](State& s){
+    if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
+    if(!free||!total)return CUDA_ERROR_INVALID_VALUE;
+    auto r=s.pointers->memory_info(deadline());auto rc=status(r.io,r.status);
+    if(rc!=CUDA_SUCCESS)return rc;
+    if(r.data.size()!=16)return CUDA_ERROR_UNKNOWN;
+    auto read=[&](std::size_t pos){std::uint64_t v=0;for(unsigned j=0;j<8;++j)v=(v<<8)|r.data[pos+j];return v;};
+    auto a=read(0),b=read(8);
+    if(a>b||b>std::numeric_limits<std::size_t>::max())return CUDA_ERROR_UNKNOWN;
+    *free=static_cast<std::size_t>(a);*total=static_cast<std::size_t>(b);return CUDA_SUCCESS;
+  });
 }
 RF_EXPORT CUresult CUDAAPI cuMemAlloc_v2(CUdeviceptr* out,std::size_t bytes){
   return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(!out||!bytes)return CUDA_ERROR_INVALID_VALUE;
@@ -458,7 +472,7 @@ struct Symbol {const char* name;int minimum;void* address;};
 const Symbol symbols[]={
  RF_SYM(cuInit,2000),RF_SYM(cuDeviceGetCount,2000),RF_SYM(cuDeviceGet,2000),RF_SYM(cuDeviceGetName,2000),RF_ALIAS("cuDeviceTotalMem",cuDeviceTotalMem_v2,3020),RF_SYM(cuDeviceGetAttribute,2000),
  RF_ALIAS("cuCtxCreate",cuCtxCreate_v2,3020),RF_ALIAS("cuCtxDestroy",cuCtxDestroy_v2,4000),
- RF_SYM(cuCtxGetCurrent,4000),RF_ALIAS("cuMemAlloc",cuMemAlloc_v2,3020),RF_ALIAS("cuMemFree",cuMemFree_v2,3020),
+ RF_SYM(cuCtxGetCurrent,4000),RF_ALIAS("cuMemGetInfo",cuMemGetInfo_v2,3020),RF_ALIAS("cuMemAlloc",cuMemAlloc_v2,3020),RF_ALIAS("cuMemFree",cuMemFree_v2,3020),
  RF_ALIAS("cuMemcpyHtoD",cuMemcpyHtoD_v2,3020),RF_ALIAS("cuMemcpyDtoH",cuMemcpyDtoH_v2,3020),RF_ALIAS("cuMemcpyDtoD",cuMemcpyDtoD_v2,3020),
  RF_SYM(cuStreamCreate,2000),RF_ALIAS("cuStreamDestroy",cuStreamDestroy_v2,4000),RF_SYM(cuStreamSynchronize,2000),
  RF_SYM(cuEventCreate,2000),RF_ALIAS("cuEventDestroy",cuEventDestroy_v2,4000),RF_SYM(cuEventSynchronize,2000),

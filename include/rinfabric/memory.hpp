@@ -11,6 +11,7 @@ enum class MemoryStatus { ok, unavailable, driver_error, invalid, limit };
 using DeviceAddress=std::uint64_t;
 using NativeObject=std::uintptr_t;
 enum class SyncKind { stream, event };
+struct MemoryInfo {std::uint64_t free_bytes=0,total_bytes=0;};
 struct ParameterInfo {std::uint64_t offset=0,size=0;};
 struct LaunchShape {std::array<std::uint32_t,3> grid,block;std::uint32_t shared_bytes=0;};
 enum class ArgKind:std::uint32_t { u32=1,u64=2,buffer=3,u8=4,u16=5 };
@@ -19,6 +20,7 @@ inline constexpr std::size_t max_kernel_args=64, max_ptx_bytes=512*1024;
 class MemoryBackend {
 public:
   virtual ~MemoryBackend()=default;
+  virtual MemoryStatus memory_info(MemoryInfo&) {return MemoryStatus::unavailable;}
   virtual MemoryStatus allocate(std::size_t,DeviceAddress&)=0;
   virtual MemoryStatus free(DeviceAddress)=0;
   virtual MemoryStatus upload(DeviceAddress,std::span<const std::uint8_t>)=0;
@@ -46,6 +48,7 @@ public:
   ~MemorySession();
   MemorySession(const MemorySession&)=delete;
   MemorySession& operator=(const MemorySession&)=delete;
+  MemoryStatus memory_info(MemoryInfo&);
   AllocationResult allocate(std::uint64_t bytes);
   MemoryStatus free(std::uint64_t handle);
   MemoryStatus upload(std::uint64_t handle,std::uint64_t offset,std::span<const std::uint8_t>);

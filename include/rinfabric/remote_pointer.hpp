@@ -11,6 +11,7 @@ public:
   ~RemotePointers();
   RemotePointers(const RemotePointers&)=delete;
   RemotePointers& operator=(const RemotePointers&)=delete;
+  MemoryReply memory_info(TcpDeadline);
   PointerReply allocate(std::uint64_t,TcpDeadline);
   MemoryReply free(std::uint64_t,TcpDeadline);
   TransferResult upload(std::uint64_t,std::span<const std::uint8_t>,TcpDeadline);

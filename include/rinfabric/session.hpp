@@ -33,6 +33,8 @@ public:
   bool release(std::uint64_t handle);
   bool owns(std::uint64_t handle) const;
   std::uint64_t used_bytes() const noexcept {return used_;}
+  std::uint64_t byte_limit() const noexcept{return limit_;}
+  bool object_available() const noexcept{return next_!=0&&entries_.size()<object_limit_;}
   std::size_t objects() const noexcept {return entries_.size();}
 private:
   std::optional<std::uint64_t> reserve_impl(std::uint64_t);

@@ -11,6 +11,10 @@ RemotePointers::RemotePointers(std::unique_ptr<RemoteMemory> r,VirtualAddressSpa
 }
 RemotePointers::~RemotePointers(){invalidate();}
 void RemotePointers::invalidate() noexcept{remote_.reset();space_.invalidate(session_);}
+MemoryReply RemotePointers::memory_info(TcpDeadline d){
+  if(!remote_)return invalid();
+  auto r=remote_->memory_info(d);if(r.io!=IoStatus::ok)invalidate();return r;
+}
 PointerReply RemotePointers::allocate(std::uint64_t bytes,TcpDeadline d){
   if(!remote_||!bytes)return {IoStatus::ok,MemoryStatus::invalid};
   auto r=remote_->allocate(bytes,d);

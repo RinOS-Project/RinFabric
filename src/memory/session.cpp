@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/memory.hpp>
 #include <limits>
+#include <algorithm>
 #include <utility>
 namespace rinfabric {
 MemorySession::MemorySession(std::unique_ptr<MemoryBackend> b,std::uint64_t bytes,std::size_t objects):backend_(std::move(b)),ledger_(bytes,objects){}
@@ -11,6 +12,16 @@ MemorySession::~MemorySession(){
     for(auto& [id,o]:sync_)backend_->destroy_sync(o.kind,o.native);
     for(auto& [id,a]:allocations_)backend_->free(a.address);
   }
+}
+MemoryStatus MemorySession::memory_info(MemoryInfo& out){
+  if(!backend_)return MemoryStatus::unavailable;
+  MemoryInfo physical{};auto status=backend_->memory_info(physical);
+  if(status!=MemoryStatus::ok)return status;
+  if(!physical.total_bytes||physical.free_bytes>physical.total_bytes)return MemoryStatus::driver_error;
+  const auto total=std::min(physical.total_bytes,ledger_.byte_limit());
+  const auto remaining=ledger_.byte_limit()-ledger_.used_bytes();
+  out={ledger_.object_available()?std::min({physical.free_bytes,remaining,total}):0,total};
+  return MemoryStatus::ok;
 }
 AllocationResult MemorySession::allocate(std::uint64_t n){
   if(!backend_)return {MemoryStatus::unavailable};
