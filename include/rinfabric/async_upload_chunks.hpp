@@ -10,7 +10,10 @@ namespace rinfabric {
 // a failed or ambiguous chunk. The caller supplies one absolute RPC deadline.
 inline constexpr std::size_t async_upload_chunk_bytes=1024*1024;
 inline constexpr std::size_t async_upload_max_chunks=8;
-inline constexpr std::size_t async_stream_upload_max_chunks=64;
+inline constexpr std::size_t async_stream_upload_max_chunks=1024;
+inline constexpr std::size_t async_stream_upload_max_bytes=256ull*1024*1024;
+inline constexpr std::size_t async_stream_download_max_bytes=128ull*1024*1024;
+inline constexpr std::size_t async_stream_download_max_chunks=512;
 constexpr std::size_t async_upload_chunk_limit(std::uint32_t frame)noexcept{
  return frame>24?std::min<std::size_t>(frame-24,async_upload_chunk_bytes):0;
 }
@@ -24,7 +27,10 @@ constexpr bool async_upload_fits(std::size_t bytes,std::size_t chunk)noexcept{
  auto count=async_chunk_count(bytes,chunk);return count&&count<=async_upload_max_chunks;
 }
 constexpr bool async_stream_upload_fits(std::size_t bytes,std::size_t chunk)noexcept{
- auto count=async_chunk_count(bytes,chunk);return count&&count<=async_stream_upload_max_chunks;
+ auto count=async_chunk_count(bytes,chunk);return bytes<=async_stream_upload_max_bytes&&count&&count<=async_stream_upload_max_chunks;
+}
+constexpr bool async_stream_download_fits(std::size_t bytes,std::size_t chunk)noexcept{
+ auto count=async_chunk_count(bytes,chunk);return bytes<=async_stream_download_max_bytes&&count&&count<=async_stream_download_max_chunks;
 }
 // Each wave is bounded by an observed credit count. Reserve before sending
 // bytes; a zero-credit observation cannot cause a submission.

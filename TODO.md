@@ -178,3 +178,6 @@
 
 - [x] Remote client tracker-pressure reclamation via nonblocking exact-stream query; retire submitted non-writeback tickets only, preserve uncertain and deferred DtoH leases, share submission deadline.
 - [ ] Per-transfer client completion IDs, proactive bounded polling, native path reclamation, DtoH visibility/recovery and real GPU validation.
+
+- [x] Separate bounded streaming limits: HtoD 256 MiB/1024 chunks, DtoH 128 MiB/512 chunks, independent byte/request caps, no new enqueue after local deadline expiration, and 1024-chunk planner regression test.
+- [ ] Configurable memory budgets and deadline policy, full host-asynchronous scheduling, idle pinned-pool reclamation, TLS/GPU measurements including >64 MiB transfers.

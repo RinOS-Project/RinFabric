@@ -878,7 +878,7 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
     constexpr auto flow=feature_transfer_credits|feature_staging_reserve;
     const bool streaming=(c->features&flow)==flow;
     if(kind==AsyncCopyKind::upload&&(!(c->features&feature_async_h2d)||(bytes&&!(streaming?async_stream_upload_fits(bytes,async_upload_chunk_limit(c->frame_limit)):async_upload_fits(bytes,async_upload_chunk_limit(c->frame_limit))))))return CUDA_ERROR_NOT_SUPPORTED;
-    if(kind==AsyncCopyKind::download&&(!(c->features&feature_async_d2h)||(bytes&&!(streaming?async_stream_upload_fits(bytes,async_download_chunk_limit(c->frame_limit)):async_upload_fits(bytes,async_download_chunk_limit(c->frame_limit))))))return CUDA_ERROR_NOT_SUPPORTED;
+    if(kind==AsyncCopyKind::download&&(!(c->features&feature_async_d2h)||(bytes&&!(streaming?async_stream_download_fits(bytes,async_download_chunk_limit(c->frame_limit)):async_upload_fits(bytes,async_download_chunk_limit(c->frame_limit))))))return CUDA_ERROR_NOT_SUPPORTED;
   }else{
     auto& d=*s.native_driver;
     if((kind==AsyncCopyKind::upload&&!d.upload_async)||(kind==AsyncCopyKind::download&&!d.download_async)||(kind==AsyncCopyKind::device&&!d.copy_async))return CUDA_ERROR_NOT_SUPPORTED;
@@ -957,6 +957,12 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
     auto d=transfer_deadline;auto chunk=async_download_chunk_limit(c->frame_limit);
     std::size_t acknowledged=0,wave_remaining=0;
     while(acknowledged<bytes){
+      if(std::chrono::steady_clock::now()>=d){
+        std::lock_guard lock(s.host_lease_mutex);
+        if(!acknowledged)c->transfers.cancel_unsubmitted(*ticket);
+        else{c->transfers.uncertain(*ticket);c->writeback_order_uncertain=true;}
+        return CUDA_ERROR_NOT_READY;
+      }
       if(streamed_download&&!wave_remaining){
         TransferCredits credits{};auto query=c->pointers->transfer_credits(credits,d);rc=status(query.io,query.status);
         if(rc==CUDA_SUCCESS&&!credits.download)rc=CUDA_ERROR_OUT_OF_MEMORY;
@@ -970,6 +976,12 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
           else{c->transfers.uncertain(*ticket);c->writeback_order_uncertain=true;}
           return rc;
         }
+      }
+      if(std::chrono::steady_clock::now()>=d){
+        std::lock_guard lock(s.host_lease_mutex);
+        if(!acknowledged)c->transfers.cancel_unsubmitted(*ticket);
+        else{c->transfers.uncertain(*ticket);c->writeback_order_uncertain=true;}
+        return CUDA_ERROR_NOT_READY;
       }
       auto n=std::min(chunk,bytes-acknowledged);
       auto result=c->pointers->download_async(src+acknowledged,n,handle,d);

@@ -26,12 +26,22 @@ int main(){
  auto credit=[&]()->std::size_t{++waves;return 2;};
  auto reserve=[&](std::size_t n){++reservations;return n==2||n==1;};
  auto send=[&](std::uint64_t at,std::span<const std::uint8_t> part){if(at!=submitted*2||part.size()!=(submitted==11?1u:2u))return false;++submitted;return true;};
- if(!async_stream_upload_fits(128,2)||async_stream_upload_fits(129,2))return 10;
+ if(!async_stream_upload_fits(2048,2)||async_stream_upload_fits(2049,2))return 10;
+ if(!async_stream_download_fits(1024,2)||async_stream_download_fits(1025,2))return 15;
+ if(!async_stream_upload_fits(async_stream_upload_max_bytes,1024*1024)||async_stream_upload_fits(async_stream_upload_max_bytes+1,1024*1024))return 16;
+ if(!async_stream_download_fits(async_stream_download_max_bytes,1024*1024)||async_stream_download_fits(async_stream_download_max_bytes+1,1024*1024))return 17;
  if(submit_upload_waves(0,data,2,credit,reserve,send)!=23||waves!=6||reservations!=6||submitted!=12)return 11;
  submitted=0;reservations=0;
  if(submit_upload_waves(0,data,2,[](){return 0u;},reserve,send)||reservations||submitted)return 12;
  if(submit_upload_waves(0,data,2,credit,[](auto){return false;},send)||submitted)return 13;
  submitted=0;waves=0;
  if(submit_upload_waves(0,data,2,credit,reserve,[&](auto,auto){return ++submitted<4;})!=6||submitted!=4||waves!=2)return 14;
+ std::array<std::uint8_t,2048> large{};
+ unsigned large_submitted=0,large_waves=0;
+ auto large_completed=submit_upload_waves(4096,large,2,[&](){++large_waves;return 8u;},[](auto n){return n==8;},[&](auto offset,auto part){
+   if(offset!=4096+large_submitted*2||part.size()!=2)return false;
+   ++large_submitted;return true;
+ });
+ if(large_completed!=large.size()||large_submitted!=1024||large_waves!=128)return 18;
  return 0;
 }
