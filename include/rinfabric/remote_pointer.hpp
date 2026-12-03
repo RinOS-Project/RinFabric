@@ -27,6 +27,11 @@ public:
   MemoryReply event_record(std::uint64_t,std::uint64_t,TcpDeadline);
   MemoryReply stream_wait_event(std::uint64_t,std::uint64_t,TcpDeadline);
   MemoryReply context_sync(TcpDeadline);
+  MemoryReply load_ptx(std::string_view,TcpDeadline);
+  MemoryReply unload_module(std::uint64_t,TcpDeadline);
+  MemoryReply get_function(std::uint64_t,std::string_view,TcpDeadline);
+  MemoryReply release_function(std::uint64_t,TcpDeadline);
+  MemoryReply launch(std::uint64_t,std::uint64_t,LaunchShape,std::span<const KernelArg>,TcpDeadline);
   MemoryReply close(TcpDeadline);
 private:
   void invalidate() noexcept;

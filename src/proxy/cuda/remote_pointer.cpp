@@ -110,4 +110,34 @@ MemoryReply RemotePointers::context_sync(TcpDeadline d){
   if(r.io!=IoStatus::ok)invalidate();
   return r;
 }
+MemoryReply RemotePointers::load_ptx(std::string_view text,TcpDeadline d){
+  if(!remote_)return invalid();
+  auto r=remote_->load_ptx(text,d);
+  if(r.io!=IoStatus::ok)invalidate();
+  return r;
+}
+MemoryReply RemotePointers::unload_module(std::uint64_t m,TcpDeadline d){
+  if(!remote_)return invalid();
+  auto r=remote_->unload_module(m,d);
+  if(r.io!=IoStatus::ok)invalidate();
+  return r;
+}
+MemoryReply RemotePointers::get_function(std::uint64_t m,std::string_view name,TcpDeadline d){
+  if(!remote_)return invalid();
+  auto r=remote_->get_function(m,name,d);
+  if(r.io!=IoStatus::ok)invalidate();
+  return r;
+}
+MemoryReply RemotePointers::release_function(std::uint64_t fn,TcpDeadline d){
+  if(!remote_)return invalid();
+  auto r=remote_->release_function(fn,d);
+  if(r.io!=IoStatus::ok)invalidate();
+  return r;
+}
+MemoryReply RemotePointers::launch(std::uint64_t fn,std::uint64_t stream,LaunchShape shape,std::span<const KernelArg> args,TcpDeadline d){
+  if(!remote_)return invalid();
+  auto r=remote_->launch(fn,stream,shape,args,d);
+  if(r.io!=IoStatus::ok)invalidate();
+  return r;
+}
 }
