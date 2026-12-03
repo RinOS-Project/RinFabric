@@ -18,15 +18,31 @@ public:
  void release()noexcept{used_.fetch_sub(chunk);}
  std::size_t used()const noexcept{return used_.load();}
 };
+// Owner-thread quota layered over the process-wide atomic budget.
+class PinnedSessionBudget {
+ PinnedBudget& global_;
+ std::size_t used_=0;
+public:
+ static constexpr std::size_t limit=16*PinnedBudget::chunk;
+ explicit PinnedSessionBudget(PinnedBudget& global):global_(global){}
+ PinnedSessionBudget(const PinnedSessionBudget&)=delete;
+ PinnedSessionBudget& operator=(const PinnedSessionBudget&)=delete;
+ bool reserve()noexcept{
+   if(used_>=limit||!global_.reserve())return false;
+   used_+=PinnedBudget::chunk;return true;
+ }
+ void release()noexcept{used_-=PinnedBudget::chunk;global_.release();}
+ std::size_t used()const noexcept{return used_;}
+};
 // Single worker-owned staging buffer. Allocation and release callbacks report
 // positively confirmed success; failures with a nonnull pointer are retained.
 // No destructor guesses whether a failed DMA or driver teardown completed.
-class PinnedStaging {
- PinnedBudget& budget_;
+template<class Budget=PinnedBudget> class PinnedStaging {
+ Budget& budget_;
  void* pointer_=nullptr;
  bool charged_=false,uncertain_=false,free_failed_=false;
 public:
- explicit PinnedStaging(PinnedBudget& budget):budget_(budget){}
+ explicit PinnedStaging(Budget& budget):budget_(budget){}
  PinnedStaging(const PinnedStaging&)=delete;
  PinnedStaging& operator=(const PinnedStaging&)=delete;
  template<class Allocate> bool ensure(Allocate&& allocate){
