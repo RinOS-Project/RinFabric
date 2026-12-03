@@ -11,6 +11,7 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
   MemoryReply r;
   if(!stream_||!enabled(caps_)||!next_||b.size()>caps_.frame_limit){r.io=IoStatus::invalid_frame;return r;}
   if(static_cast<std::uint32_t>(op)>=40 && !(caps_.features&feature_sync)){r.io=IoStatus::invalid_frame;return r;}
+  if(static_cast<std::uint32_t>(op)>=49 && !(caps_.features&feature_kernel)){r.io=IoStatus::invalid_frame;return r;}
   auto id=next_++;stream_->set_deadline(deadline);
   Frame f{{static_cast<std::uint32_t>(op),id,static_cast<std::uint32_t>(b.size())},std::move(b)};
   r.io=write_frame(*stream_,f,caps_.frame_limit);
@@ -22,7 +23,7 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
   r.status=static_cast<MemoryStatus>(get(f.payload,0,4));
   if(f.payload.size()!=4+(r.status==MemoryStatus::ok?expected:0)){r.io=IoStatus::invalid_frame;stream_.reset();return r;}
   if(r.status==MemoryStatus::ok){
-    if(op==MemoryOp::allocate||op==MemoryOp::stream_create||op==MemoryOp::event_create){r.handle=get(f.payload,4);if(!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}}
+    if(op==MemoryOp::allocate||op==MemoryOp::stream_create||op==MemoryOp::event_create||op==MemoryOp::module_load||op==MemoryOp::function_get){r.handle=get(f.payload,4);if(!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}}
     else if(op==MemoryOp::download)r.data.assign(f.payload.begin()+4,f.payload.end());
   }
   return r;
@@ -74,4 +75,21 @@ MemoryReply RemoteMemory::event_record(std::uint64_t a,std::uint64_t b,TcpDeadli
 MemoryReply RemoteMemory::event_sync(std::uint64_t a,TcpDeadline d){return call(MemoryOp::event_sync,words({a}),0,d);}
 MemoryReply RemoteMemory::stream_wait_event(std::uint64_t a,std::uint64_t b,TcpDeadline d){return call(MemoryOp::stream_wait_event,words({a,b}),0,d);}
 MemoryReply RemoteMemory::context_sync(TcpDeadline d){return call(MemoryOp::context_sync,{},0,d);}
+MemoryReply RemoteMemory::load_ptx(std::string_view p,TcpDeadline d){
+  if(p.empty()||p.size()>max_ptx_bytes||p.size()>caps_.frame_limit)return {IoStatus::invalid_frame};
+  return call(MemoryOp::module_load,std::vector<std::uint8_t>(p.begin(),p.end()),8,d);
+}
+MemoryReply RemoteMemory::unload_module(std::uint64_t m,TcpDeadline d){return call(MemoryOp::module_unload,words({m}),0,d);}
+MemoryReply RemoteMemory::get_function(std::uint64_t m,std::string_view name,TcpDeadline d){
+  if(name.empty()||name.size()>255)return {IoStatus::invalid_frame};
+  auto b=words({m});b.insert(b.end(),name.begin(),name.end());return call(MemoryOp::function_get,std::move(b),8,d);
+}
+MemoryReply RemoteMemory::release_function(std::uint64_t f,TcpDeadline d){return call(MemoryOp::function_release,words({f}),0,d);}
+MemoryReply RemoteMemory::launch(std::uint64_t f,std::uint64_t s,LaunchShape shape,std::span<const KernelArg> args,TcpDeadline d){
+  if(args.size()>max_kernel_args)return {IoStatus::invalid_frame};
+  auto b=words({f,s});for(auto v:shape.grid)put(b,v,4);for(auto v:shape.block)put(b,v,4);
+  put(b,shape.shared_bytes,4);put(b,args.size(),4);
+  for(auto a:args){put(b,static_cast<std::uint32_t>(a.kind),4);put(b,a.value);put(b,a.offset);}
+  return call(MemoryOp::kernel_launch,std::move(b),0,d);
+}
 }

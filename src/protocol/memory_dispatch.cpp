@@ -10,6 +10,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
   if(closed_||!enabled(caps_)||id<=last_id_||f.header.payload_size!=b.size()||b.size()>caps_.frame_limit)return {};
   auto op=static_cast<MemoryOp>(f.header.opcode);
   if(f.header.opcode>=40 && !(caps_.features&feature_sync))return {};
+  if(f.header.opcode>=49 && !(caps_.features&feature_kernel))return {};
   switch(op){
     case MemoryOp::open:if(b.size()!=4)return {};break;
     case MemoryOp::allocate:case MemoryOp::free:if(b.size()!=8)return {};break;
@@ -19,6 +20,10 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
     case MemoryOp::close:case MemoryOp::stream_create:case MemoryOp::event_create:case MemoryOp::context_sync:if(!b.empty())return {};break;
     case MemoryOp::stream_destroy:case MemoryOp::stream_sync:case MemoryOp::event_destroy:case MemoryOp::event_sync:if(b.size()!=8)return {};break;
     case MemoryOp::event_record:case MemoryOp::stream_wait_event:if(b.size()!=16)return {};break;
+    case MemoryOp::module_load:if(b.empty()||b.size()>max_ptx_bytes)return {};break;
+    case MemoryOp::module_unload:case MemoryOp::function_release:if(b.size()!=8)return {};break;
+    case MemoryOp::function_get:if(b.size()<9||b.size()>263)return {};break;
+    case MemoryOp::kernel_launch:if(b.size()<48||get(b,44,4)>max_kernel_args||b.size()!=48+20*get(b,44,4))return {};break;
     default:return {};
   }
   last_id_=id;
@@ -54,6 +59,21 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
     case MemoryOp::event_record:return reply(id,session_->record(get(b,0),get(b,8)));
     case MemoryOp::stream_wait_event:return reply(id,session_->wait_event(get(b,0),get(b,8)));
     case MemoryOp::context_sync:return reply(id,session_->synchronize_context());
+    case MemoryOp::module_load:{
+      auto a=session_->load_ptx({reinterpret_cast<const char*>(b.data()),b.size()});return reply(id,a.status,words({a.handle}));
+    }
+    case MemoryOp::module_unload:return reply(id,session_->unload_module(get(b,0)));
+    case MemoryOp::function_get:{
+      auto a=session_->get_function(get(b,0),{reinterpret_cast<const char*>(b.data()+8),b.size()-8});return reply(id,a.status,words({a.handle}));
+    }
+    case MemoryOp::function_release:return reply(id,session_->release_function(get(b,0)));
+    case MemoryOp::kernel_launch:{
+      LaunchShape shape{};for(unsigned i=0;i<3;++i){shape.grid[i]=static_cast<std::uint32_t>(get(b,16+4*i,4));shape.block[i]=static_cast<std::uint32_t>(get(b,28+4*i,4));}
+      shape.shared_bytes=static_cast<std::uint32_t>(get(b,40,4));
+      std::vector<KernelArg> args;
+      for(std::size_t pos=48;pos<b.size();pos+=20)args.push_back({static_cast<ArgKind>(get(b,pos,4)),get(b,pos+4),get(b,pos+12)});
+      return reply(id,session_->launch(get(b,0),get(b,8),shape,args));
+    }
     case MemoryOp::close:session_.reset();closed_=true;return reply(id,MemoryStatus::ok);
     default:return {};
   }

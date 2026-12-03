@@ -6,7 +6,8 @@ namespace rinfabric {
 MemorySession::MemorySession(std::unique_ptr<MemoryBackend> b,std::uint64_t bytes,std::size_t objects):backend_(std::move(b)),ledger_(bytes,objects){}
 MemorySession::~MemorySession(){
   if(backend_){
-    if(!sync_.empty())backend_->synchronize_context();
+    if(!sync_.empty()||!modules_.empty())backend_->synchronize_context();
+    for(auto& [id,m]:modules_)backend_->unload_module(m);
     for(auto& [id,o]:sync_)backend_->destroy_sync(o.kind,o.native);
     for(auto& [id,a]:allocations_)backend_->free(a.address);
   }
@@ -27,6 +28,7 @@ AllocationResult MemorySession::allocate(std::uint64_t n){
 }
 MemoryStatus MemorySession::free(std::uint64_t id){
   auto i=allocations_.find(id);if(i==allocations_.end())return MemoryStatus::invalid;
+  if(!modules_.empty() && backend_->synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
   auto status=backend_->free(i->second.address);
   if(status==MemoryStatus::ok){allocations_.erase(i);ledger_.release(id);}
   return status;
@@ -88,4 +90,47 @@ MemoryStatus MemorySession::wait_event(std::uint64_t s,std::uint64_t e){
   return stream&&event?backend_->wait_event(*stream,*event):MemoryStatus::invalid;
 }
 MemoryStatus MemorySession::synchronize_context(){return backend_?backend_->synchronize_context():MemoryStatus::unavailable;}
+AllocationResult MemorySession::load_ptx(std::string_view text){
+  if(!backend_)return {MemoryStatus::unavailable};
+  if(text.empty()||text.size()>max_ptx_bytes||text.find('\0')!=std::string_view::npos)return {MemoryStatus::invalid};
+  auto id=ledger_.reserve(text.size());if(!id)return {MemoryStatus::limit};
+  try{modules_.emplace(*id,0);}catch(...){ledger_.release(*id);throw;}
+  auto& m=modules_.at(*id);auto s=backend_->load_ptx(text,m);
+  if(s!=MemoryStatus::ok||!m){if(m)backend_->unload_module(m);modules_.erase(*id);ledger_.release(*id);return {s==MemoryStatus::ok?MemoryStatus::driver_error:s};}
+  return {MemoryStatus::ok,*id};
+}
+MemoryStatus MemorySession::unload_module(std::uint64_t id){
+  auto i=modules_.find(id);if(i==modules_.end())return MemoryStatus::invalid;
+  for(const auto& [h,f]:functions_)if(f.module==id)return MemoryStatus::invalid;
+  if(backend_->synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
+  auto s=backend_->unload_module(i->second);if(s==MemoryStatus::ok){modules_.erase(i);ledger_.release(id);}return s;
+}
+AllocationResult MemorySession::get_function(std::uint64_t module,std::string_view name){
+  auto i=modules_.find(module);
+  if(i==modules_.end()||name.empty()||name.size()>255||name.find('\0')!=std::string_view::npos)return {MemoryStatus::invalid};
+  auto id=ledger_.reserve_object();if(!id)return {MemoryStatus::limit};
+  try{functions_.emplace(*id,Function{0,module});}catch(...){ledger_.release(*id);throw;}
+  auto& f=functions_.at(*id);auto s=backend_->get_function(i->second,name,f.native);
+  if(s!=MemoryStatus::ok||!f.native){functions_.erase(*id);ledger_.release(*id);return {s==MemoryStatus::ok?MemoryStatus::driver_error:s};}
+  return {MemoryStatus::ok,*id};
+}
+MemoryStatus MemorySession::release_function(std::uint64_t id){
+  if(!functions_.erase(id))return MemoryStatus::invalid;
+  ledger_.release(id);return MemoryStatus::ok;
+}
+MemoryStatus MemorySession::launch(std::uint64_t fn,std::uint64_t stream,LaunchShape shape,std::span<const KernelArg> args){
+  auto f=functions_.find(fn);auto s=sync_object(SyncKind::stream,stream);
+  if(f==functions_.end()||!s||args.size()>max_kernel_args||shape.shared_bytes>98304)return MemoryStatus::invalid;
+  std::uint64_t threads=1;
+  for(unsigned i=0;i<3;++i){if(!shape.grid[i]||!shape.block[i]||shape.block[i]>1024||threads>1024/shape.block[i])return MemoryStatus::invalid;threads*=shape.block[i];}
+  std::vector<KernelArg> native;native.reserve(args.size());
+  for(auto a:args){
+    if(a.kind==ArgKind::buffer){auto address=resolve(a.value,a.offset,1);if(!address)return MemoryStatus::invalid;a.value=*address;a.offset=0;}
+    else if(a.kind==ArgKind::u32){if(a.offset||a.value>0xffffffffu)return MemoryStatus::invalid;}
+    else if(a.kind==ArgKind::u64){if(a.offset)return MemoryStatus::invalid;}
+    else return MemoryStatus::invalid;
+    native.push_back(a);
+  }
+  return backend_->launch(f->second.native,*s,shape,native);
+}
 }

@@ -2,6 +2,7 @@
 #include <rinfabric/memory.hpp>
 #include "loader.hpp"
 #include <limits>
+#include <string>
 namespace rinfabric {
 namespace {
 using cuda_detail::Library;
@@ -22,6 +23,10 @@ using ObjectCall=int(RF_CUDA_CALL*)(void*);
 using ObjectPair=int(RF_CUDA_CALL*)(void*,void*);
 using Wait=int(RF_CUDA_CALL*)(void*,void*,unsigned);
 using ContextSync=int(RF_CUDA_CALL*)();
+using ModuleLoad=int(RF_CUDA_CALL*)(void**,const void*);
+using FunctionGet=int(RF_CUDA_CALL*)(void**,void*,const char*);
+using ParamInfo=int(RF_CUDA_CALL*)(void*,std::size_t,std::size_t*,std::size_t*);
+using Launch=int(RF_CUDA_CALL*)(void*,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**);
 class CudaMemory final:public MemoryBackend {
 public:
   Library lib;
@@ -33,6 +38,11 @@ public:
   ObjectPair event_record=nullptr;
   Wait stream_wait=nullptr;
   ContextSync context_sync=nullptr;
+  ModuleLoad module_load=nullptr;
+  ObjectCall module_unload=nullptr;
+  FunctionGet function_get=nullptr;
+  ParamInfo param_info=nullptr;
+  Launch kernel_launch=nullptr;
   std::thread::id owner=std::this_thread::get_id();
   bool poisoned=false;
   ~CudaMemory() override {if(ctx && destroy) destroy(ctx);}
@@ -66,6 +76,41 @@ public:
   MemoryStatus synchronize_context() override {
     return context_sync?invoke([&]{return context_sync();}):MemoryStatus::unavailable;
   }
+  MemoryStatus load_ptx(std::string_view text,NativeObject& out) override{
+    if(!module_load||!module_unload||!function_get||!param_info||!kernel_launch)return MemoryStatus::unavailable;
+    std::string terminated(text);void* m=nullptr;
+    auto s=invoke([&]{return module_load(&m,terminated.c_str());});
+    out=reinterpret_cast<NativeObject>(m);return s;
+  }
+  MemoryStatus unload_module(NativeObject m) override{
+    return module_unload?invoke([&]{return module_unload(reinterpret_cast<void*>(m));}):MemoryStatus::unavailable;
+  }
+  MemoryStatus get_function(NativeObject m,std::string_view name,NativeObject& out) override{
+    if(!function_get)return MemoryStatus::unavailable;
+    std::string terminated(name);void* fn=nullptr;
+    auto s=invoke([&]{return function_get(&fn,reinterpret_cast<void*>(m),terminated.c_str());});
+    out=reinterpret_cast<NativeObject>(fn);return s;
+  }
+  MemoryStatus launch(NativeObject fn,NativeObject stream,LaunchShape shape,std::span<const KernelArg> args) override{
+    if(!param_info||!kernel_launch||args.size()>max_kernel_args)return MemoryStatus::unavailable;
+    std::array<std::uint64_t,max_kernel_args> wide{};
+    std::array<std::uint32_t,max_kernel_args> narrow{};
+    std::array<void*,max_kernel_args> pointers{};
+    auto function=reinterpret_cast<void*>(fn);
+    // Query real CUDA parameter sizes before allowing the driver to read host buffers.
+    return invoke([&]{
+      for(std::size_t i=0;i<args.size();++i){
+        std::size_t offset=0,size=0;
+        if(param_info(function,i,&offset,&size)!=0)return 1;
+        if(args[i].kind==ArgKind::u32){if(size!=4)return 1;narrow[i]=static_cast<std::uint32_t>(args[i].value);pointers[i]=&narrow[i];}
+        else {if(size!=8)return 1;wide[i]=args[i].value;pointers[i]=&wide[i];}
+      }
+      std::size_t offset=0,size=0;
+      // CUDA_ERROR_INVALID_VALUE (1) denotes an out-of-range parameter index.
+      if(param_info(function,args.size(),&offset,&size)!=1)return 1;
+      return kernel_launch(function,shape.grid[0],shape.grid[1],shape.grid[2],shape.block[0],shape.block[1],shape.block[2],shape.shared_bytes,reinterpret_cast<void*>(stream),pointers.data(),nullptr);
+    });
+  }
   MemoryStatus allocate(std::size_t n,DeviceAddress& out) override{return invoke([&]{return alloc(&out,n);});}
   MemoryStatus free(DeviceAddress p) override{return invoke([&]{return release(p);});}
   MemoryStatus upload(DeviceAddress p,std::span<const std::uint8_t> b)override{return invoke([&]{return htd(p,b.data(),b.size());});}
@@ -93,6 +138,11 @@ std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStat
   b->event_record=b->lib.symbol<ObjectPair>("cuEventRecord");
   b->stream_wait=b->lib.symbol<Wait>("cuStreamWaitEvent");
   b->context_sync=b->lib.symbol<ContextSync>("cuCtxSynchronize");
+  b->module_load=b->lib.symbol<ModuleLoad>("cuModuleLoadData");
+  b->module_unload=b->lib.symbol<ObjectCall>("cuModuleUnload");
+  b->function_get=b->lib.symbol<FunctionGet>("cuModuleGetFunction");
+  b->param_info=b->lib.symbol<ParamInfo>("cuFuncGetParamInfo");
+  b->kernel_launch=b->lib.symbol<Launch>("cuLaunchKernel");
   if(!b->stream_create||!b->event_create||!b->stream_destroy||!b->event_destroy||!b->stream_sync||!b->event_sync||!b->event_record||!b->stream_wait||!b->context_sync)return {};
   if(!init||!get||!create||!b->destroy||!b->push||!b->pop||!b->alloc||!b->release||!b->htd||!b->dth||!b->dtd)return {};
   if(ordinal>static_cast<std::uint32_t>(std::numeric_limits<int>::max())){status=MemoryStatus::invalid;return {};}

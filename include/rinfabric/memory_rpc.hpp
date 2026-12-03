@@ -3,8 +3,8 @@
 #include <rinfabric/memory.hpp>
 #include <functional>
 namespace rinfabric {
-inline constexpr std::uint32_t feature_memory=2u, feature_sync=4u;
-enum class MemoryOp:std::uint32_t { open=32, allocate=33, free=34, upload=35, download=36, copy=37, close=38, stream_create=40, stream_destroy=41, stream_sync=42, event_create=43, event_destroy=44, event_record=45, event_sync=46, stream_wait_event=47, context_sync=48 };
+inline constexpr std::uint32_t feature_memory=2u, feature_sync=4u, feature_kernel=8u;
+enum class MemoryOp:std::uint32_t { open=32, allocate=33, free=34, upload=35, download=36, copy=37, close=38, stream_create=40, stream_destroy=41, stream_sync=42, event_create=43, event_destroy=44, event_record=45, event_sync=46, stream_wait_event=47, context_sync=48, module_load=49, module_unload=50, function_get=51, function_release=52, kernel_launch=53 };
 inline constexpr std::uint32_t memory_reply_opcode=39;
 inline constexpr std::uint32_t memory_min_frame=40;
 struct MemoryReply { IoStatus io=IoStatus::error; MemoryStatus status=MemoryStatus::driver_error; std::uint64_t handle=0; std::vector<std::uint8_t> data; };
@@ -49,6 +49,11 @@ public:
   MemoryReply event_sync(std::uint64_t,TcpDeadline);
   MemoryReply stream_wait_event(std::uint64_t stream,std::uint64_t event,TcpDeadline);
   MemoryReply context_sync(TcpDeadline);
+  MemoryReply load_ptx(std::string_view,TcpDeadline);
+  MemoryReply unload_module(std::uint64_t,TcpDeadline);
+  MemoryReply get_function(std::uint64_t,std::string_view,TcpDeadline);
+  MemoryReply release_function(std::uint64_t,TcpDeadline);
+  MemoryReply launch(std::uint64_t,std::uint64_t,LaunchShape,std::span<const KernelArg>,TcpDeadline);
   // One absolute deadline for all chunks; completed counts acknowledged bytes.
   TransferResult upload_all(std::uint64_t,std::uint64_t,std::span<const std::uint8_t>,TcpDeadline);
   TransferResult download_all(std::uint64_t,std::uint64_t,std::span<std::uint8_t>,TcpDeadline);
