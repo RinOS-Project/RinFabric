@@ -342,11 +342,11 @@ public:
     session_budget.release();
     return MemoryStatus::ok;
   }
-  template<class Slot> MemoryStatus materialize_staging(Slot& slot){
+  template<class Slot> MemoryStatus materialize_staging(Slot& slot,bool precharged=false){
     if(staging_cleanup_failed)return MemoryStatus::driver_error;
     slot.idle_since={};slot.reserved=false;
     if(!slot.pointer){
-      if(!session_budget.reserve())return MemoryStatus::limit;
+      if(!precharged&&!session_budget.reserve())return MemoryStatus::limit;
       auto rc=invoke([&]{return host_alloc(&slot.pointer,PinnedBudget::chunk,0);});
       if(rc!=MemoryStatus::ok||!slot.pointer){
         if(slot.pointer)slot.quarantined=true;else session_budget.release();
@@ -364,20 +364,35 @@ public:
     TransferCredits observed{};
     auto rc=transfer_credits(observed);if(rc!=MemoryStatus::ok)return rc;
     if(count>(download?observed.download:observed.upload))return MemoryStatus::limit;
-    // Allocate only idle slots, preferring already materialized slots. The
-    // global atomic budget is charged before each allocation. Other sessions
-    // cannot steal a successfully materialized buffer. No DMA occurs here.
-    std::uint64_t ready=0;
+    // Select idle slots without mutating them, then charge all missing buffers
+    // in one atomic operation. No CUDA call or partial reservation on quota denial.
     auto prepare=[&](auto& slots,auto idle){
-      for(bool existing:{true,false})for(auto& slot:slots){
-        if(!idle(slot)||bool(slot.pointer)!=existing)continue;
-        const auto previous=slot.reserved?slot.idle_since:StagingClock::now();
-        auto status=materialize_staging(slot);if(status!=MemoryStatus::ok)return status;
-        // Repeated reservations cannot extend an existing pressure grace period.
-        slot.idle_since=previous;slot.reserved=true;
-        if(++ready==count)return MemoryStatus::ok;
+      std::array<std::size_t,8> selected{};
+      std::size_t ready=0,existing_count=0;
+      for(bool existing:{true,false})for(std::size_t i=0;i<slots.size()&&ready<count;++i){
+        if(!idle(slots[i])||bool(slots[i].pointer)!=existing)continue;
+        selected[ready++]=i;
+        if(existing)++existing_count;
       }
-      return MemoryStatus::limit;
+      if(ready!=count||!session_budget.reserve(ready-existing_count))return MemoryStatus::limit;
+      for(std::size_t i=existing_count;i<ready;++i){
+        auto status=materialize_staging(slots[selected[i]],true);
+        if(status==MemoryStatus::ok)continue;
+        // The failed slot handles its own charge (quarantine if uncertain).
+        // Return charges for unattempted slots and reclaim successful new slots.
+        for(std::size_t j=i+1;j<ready;++j)session_budget.release();
+        for(std::size_t j=existing_count;j<i;++j)
+          if(reclaim_completed_staging(slots[selected[j]],true)!=MemoryStatus::ok)status=MemoryStatus::driver_error;
+        return status;
+      }
+      const auto now=StagingClock::now();
+      for(std::size_t i=0;i<ready;++i){
+        auto& slot=slots[selected[i]];
+        // Publish reservations only after all allocations succeed. Do not renew old ones.
+        if(!slot.reserved)slot.idle_since=now;
+        slot.reserved=true;
+      }
+      return MemoryStatus::ok;
     };
     if(download)return prepare(downloads,[](const auto& slot){return !slot.quarantined&&!slot.ticket;});
     return prepare(uploads,[](const auto& slot){return !slot.quarantined&&!slot.busy;});

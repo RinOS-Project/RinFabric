@@ -193,4 +193,6 @@
 - [ ] Validate actual CUDA staging free failures, reservation fairness and expiry under concurrent authenticated sessions; Windows/CUDA proxy and hardware validation remain pending.
 
 - [x] Distinguish fresh staging reservations from completed caches; bounded non-renewing pressure grace, full-budget cache reclamation with fixed quotas, sticky staging free failure after successful DtoH collection, and GPU-free reclaim policy checks.
-- [ ] Validate reservation pressure grace and deferred cleanup failure on real CUDA/TLS sessions; strict FIFO admission and atomic multi-slot reservation remain pending.
+- [ ] Validate reservation pressure grace and deferred cleanup failure on real CUDA/TLS sessions; strict FIFO admission remains pending.
+- [x] Atomically charge all missing pinned staging chunks in one global CAS after owner-thread slot selection; publish reservation flags only after complete materialization. On driver failure release unused charges and reclaim confirmed new buffers, retaining quarantined charges. Fixed/adaptive quota and concurrent batch contention tests: Linux TLS Release 41/41 CTests passed.
+- [ ] Add bounded FIFO admission with request expiry/cancellation and disconnect cleanup; test real CUDA allocation/rollback failures and concurrent TLS sessions. Credit observations remain advisory.

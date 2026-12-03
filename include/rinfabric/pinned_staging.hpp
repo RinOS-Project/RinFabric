@@ -22,9 +22,11 @@ public:
  void attach()noexcept{sessions_.fetch_add(1);}
  void detach()noexcept{sessions_.fetch_sub(1);}
  std::size_t sessions()const noexcept{return sessions_.load();}
- bool reserve()noexcept{
+ bool reserve(std::size_t chunks=1)noexcept{
+   if(chunks>limit/chunk)return false;
+   const auto bytes=chunks*chunk;
    auto n=used_.load();
-   while(n<=limit-chunk){if(used_.compare_exchange_weak(n,n+chunk))return true;}
+   while(n<=limit-bytes){if(used_.compare_exchange_weak(n,n+bytes))return true;}
    return false;
  }
  void release()noexcept{used_.fetch_sub(chunk);}
@@ -59,9 +61,9 @@ public:
  ~PinnedSessionBudget(){global_.detach();}
  PinnedSessionBudget(const PinnedSessionBudget&)=delete;
  PinnedSessionBudget& operator=(const PinnedSessionBudget&)=delete;
- bool reserve()noexcept{
-   if(available()<PinnedBudget::chunk||!global_.reserve())return false;
-   used_+=PinnedBudget::chunk;return true;
+ bool reserve(std::size_t chunks=1)noexcept{
+   if(chunks>available()/PinnedBudget::chunk||!global_.reserve(chunks))return false;
+   used_+=chunks*PinnedBudget::chunk;return true;
  }
  void release()noexcept{used_-=PinnedBudget::chunk;global_.release();}
  std::size_t used()const noexcept{return used_;}

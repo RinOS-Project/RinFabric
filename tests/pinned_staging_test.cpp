@@ -11,6 +11,27 @@ int main(){
     !pinned_idle_reclaimable(0s,false,30s,true)||pinned_idle_reclaimable(29s,true,30s,false)||
     !pinned_idle_reclaimable(30s,true,30s,false)||!pinned_idle_reclaimable(1s,true,1s,true))return 26;
  PinnedBudget b;
+ // A rejected batch never consumes a prefix of the global budget.
+ if(!b.reserve(63)||b.reserve(2)||b.reserve(65)||b.used()!=63*PinnedBudget::chunk)return 27;
+ if(!b.reserve(1)||b.used()!=PinnedBudget::limit)return 28;
+ for(unsigned i=0;i<64;++i)b.release();
+ // Competing multi-chunk batches cannot split the last eight chunks.
+ if(!b.reserve(56))return 29;
+ std::array<bool,2> won{};
+ std::barrier start(3);
+ std::jthread left([&]{start.arrive_and_wait();won[0]=b.reserve(8);});
+ std::jthread right([&]{start.arrive_and_wait();won[1]=b.reserve(8);});
+ start.arrive_and_wait();left.join();right.join();
+ if(won[0]==won[1]||b.used()!=PinnedBudget::limit)return 30;
+ for(unsigned i=0;i<64;++i)b.release();
+ {
+   PinnedSessionBudget quota(b);
+   const auto cap=quota.effective_limit()/PinnedBudget::chunk;
+   if(!quota.reserve(cap-1)||quota.reserve(2)||quota.used()!=(cap-1)*PinnedBudget::chunk)return 31;
+   if(!quota.reserve()||quota.used()!=cap*PinnedBudget::chunk)return 32;
+   for(std::size_t i=0;i<cap;++i)quota.release();
+   if(b.used())return 33;
+ }
  if(PinnedSessionBudget::adaptive()){
    PinnedSessionBudget first(b);
    if(first.effective_limit()!=PinnedBudget::limit)return 19;
