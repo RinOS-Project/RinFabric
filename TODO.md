@@ -69,6 +69,8 @@
 - [ ] CUDA Graph capture/replay, batching and asynchronous transfer.
 - [x] Synchronous explicit-context cuMemcpyPeer staged transfer across native/remote routes with full-range validation and bounded host buffer (implementation only).
 - [ ] Validate peer transfers on real GPUs, CUDA peer capability/enable APIs, resolver ABI, asynchronous peer copy and direct transport.
+- [x] Shared/exclusive process gate and per-context native synchronization lock; independent native context sync can overlap (implementation only).
+- [ ] Internally synchronize remote VA registry and session invalidation before enabling concurrent remote RPC; extend lock split to transfers, launch and resource lifetime management.
 - [ ] Multi-GPU model/pipeline parallelism; NCCL interoperability.
 - [ ] RDMA and GPUDirect capability detection, fallback and benchmarks.
 - [ ] NVML proxy; Windows packaging; optional kernel modules only when justified.

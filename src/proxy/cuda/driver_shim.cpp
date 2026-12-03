@@ -10,6 +10,7 @@
 #include <rinfabric/stream_tokens.hpp>
 #include <rinfabric/thread_streams.hpp>
 #include <rinfabric/staged_copy.hpp>
+#include <rinfabric/context_gate.hpp>
 #include "native_context.hpp"
 #include <cuda.h>
 #include <rinfabric/proxy_launch.hpp>
@@ -51,6 +52,7 @@ namespace {
 using namespace rinfabric;
 using namespace std::chrono_literals;
 struct Context {
+  std::mutex operation_mutex;
   std::unique_ptr<RemotePointers> pointers;
   ThreadStreams thread_streams;
   std::unique_ptr<NativeContext> native;
@@ -75,7 +77,7 @@ struct RemoteDevice {
   unsigned int retains=0;
 };
 struct State {
-  std::mutex mutex;
+  ContextGate gate;
   // Declaration order: release contexts and registry before native VA owner.
   std::unique_ptr<NativeVaReservation> native_va;
   VirtualAddressSpace addresses;
@@ -125,7 +127,7 @@ CUresult status(IoStatus io,MemoryStatus s){
   }
 }
 template<class F> CUresult guarded(F&& f) noexcept{
-  try {auto& s=state();std::lock_guard lock(s.mutex);
+  try {auto& s=state();auto lock=s.gate.exclusive();
     std::erase_if(context_stack,[&](CUcontext c){return !live(find_context(s,c));});
     return f(s);}
   catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
@@ -633,7 +635,21 @@ RF_EXPORT CUresult CUDAAPI cuStreamWaitEvent(CUstream stream,CUevent event,unsig
   return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(flags)return CUDA_ERROR_NOT_SUPPORTED;auto e=lookup(s,event,SyncKind::event);if(!e)return CUDA_ERROR_INVALID_HANDLE;std::uint64_t t=0;auto rc=resolve_stream(s,stream,t);if(rc!=CUDA_SUCCESS)return rc;if(auto c=bound(s);c->native)return c->native->invoke([&](NativeDriver& d){return d.stream_wait(reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(t)),reinterpret_cast<CUevent>(static_cast<std::uintptr_t>(*e)),0);});auto r=bound(s)->pointers->stream_wait_event(t,*e,deadline());return status(r.io,r.status);});
 }
 RF_EXPORT CUresult CUDAAPI cuCtxSynchronize(){
-  return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(auto c=bound(s);c->native)return c->native->invoke([](NativeDriver& d){return d.sync();});auto r=bound(s)->pointers->context_sync(deadline());return status(r.io,r.status);});
+  try{
+    auto& s=state();
+    {
+      auto gate=s.gate.shared();
+      auto c=bound(s);
+      if(c&&c->native){
+        std::lock_guard operation(c->operation_mutex);
+        if(c->native->active())return c->native->invoke([](NativeDriver& d){return d.sync();});
+      }
+    }
+    // Release shared ownership before requesting exclusive ownership.
+    // Remote transport failure can invalidate shared virtual addresses.
+    return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;return sync_context(*bound(s),deadline());});
+  }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
+  catch(...){return CUDA_ERROR_UNKNOWN;}
 }
 
 namespace {
