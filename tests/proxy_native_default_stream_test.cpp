@@ -13,7 +13,7 @@ int main(){
    if(cuStreamDestroy(stream)==CUDA_SUCCESS)return 5;
  }
  if(cuCtxCreate_v2(&remote,0,n-1)!=CUDA_SUCCESS)return 6;
- if(cuStreamSynchronize(nullptr)!=CUDA_SUCCESS||cuStreamSynchronize(CU_STREAM_LEGACY)!=CUDA_SUCCESS||cuStreamSynchronize(CU_STREAM_PER_THREAD)!=CUDA_ERROR_NOT_SUPPORTED)return 7;
+ if(cuStreamSynchronize(nullptr)!=CUDA_SUCCESS||cuStreamSynchronize(CU_STREAM_LEGACY)!=CUDA_SUCCESS||cuStreamSynchronize(CU_STREAM_PER_THREAD)!=CUDA_SUCCESS)return 7;
  if(cuCtxSetCurrent(local)!=CUDA_SUCCESS||cuEventDestroy(event)!=CUDA_SUCCESS||cuCtxDestroy(local)!=CUDA_SUCCESS||cuCtxDestroy(remote)!=CUDA_SUCCESS)return 8;
  return 0;
 }

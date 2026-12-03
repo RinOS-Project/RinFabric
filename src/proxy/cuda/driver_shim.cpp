@@ -8,6 +8,7 @@
 #include <rinfabric/native_ranges.hpp>
 #include <rinfabric/native_launch.hpp>
 #include <rinfabric/stream_tokens.hpp>
+#include <rinfabric/thread_streams.hpp>
 #include "native_context.hpp"
 #include <cuda.h>
 #include <rinfabric/proxy_launch.hpp>
@@ -50,6 +51,7 @@ using namespace rinfabric;
 using namespace std::chrono_literals;
 struct Context {
   std::unique_ptr<RemotePointers> pointers;
+  ThreadStreams thread_streams;
   std::unique_ptr<NativeContext> native;
   std::uintptr_t id=0;
   CUdevice device=0;
@@ -85,6 +87,7 @@ struct State {
   std::vector<PrimarySlot> native_primary;
   std::uint32_t requested_features=0;
   std::uintptr_t next_object=first_object_token;
+  std::uint64_t next_thread=1;
   bool initialized=false;
 };
 const RoutedDevice* route_device(const State& s,CUdevice d){
@@ -101,6 +104,7 @@ State& state(){static State s;return s;}
 // Each calling thread has an independent current-context stack.
 // Context and resource tokens share one process-wide monotonic namespace.
 thread_local std::vector<CUcontext> context_stack;
+thread_local std::uint64_t client_thread=0;
 CUcontext current_context() noexcept{return context_stack.empty()?nullptr:context_stack.back();}
 void clear_current() noexcept{context_stack.clear();}
 CUcontext token(std::uintptr_t id){return reinterpret_cast<CUcontext>(id);}
@@ -189,7 +193,7 @@ RF_EXPORT CUresult CUDAAPI cuInit(unsigned int flags){
       reservation=NativeVaReservation::reserve(*va_bytes);
       if(!reservation)return CUDA_ERROR_NOT_SUPPORTED;
     }
-    s.requested_features=feature_memory|feature_device_list|feature_device_uuid|feature_uuid_open|feature_memory_info|feature_context_reset|feature_sync|feature_legacy_stream|
+    s.requested_features=feature_memory|feature_device_list|feature_device_uuid|feature_uuid_open|feature_memory_info|feature_context_reset|feature_sync|feature_legacy_stream|feature_thread_streams|
       (env("RINFABRIC_TRUSTED_KERNEL")&&std::strcmp(env("RINFABRIC_TRUSTED_KERNEL"),"1")==0?(feature_kernel|feature_small_scalar|feature_param_info|feature_binary_module):0u);
     std::vector<RemoteDevice> candidates;candidates.reserve(endpoints->size());
     auto d=deadline();
@@ -405,7 +409,7 @@ RF_EXPORT CUresult CUDAAPI cuDevicePrimaryCtxReset_v2(CUdevice dev){
     if(!(ctx->features&feature_context_reset))return CUDA_ERROR_NOT_SUPPORTED;
     auto reply=ctx->pointers->reset_context(deadline());rc=status(reply.io,reply.status);
     if(rc==CUDA_SUCCESS||!ctx->pointers->active()){
-      ctx->objects.clear();ctx->modules.clear();ctx->ptx_sources.clear();ctx->functions.clear();
+      ctx->thread_streams.clear();ctx->objects.clear();ctx->modules.clear();ctx->ptx_sources.clear();ctx->functions.clear();
     }
     // Retain count and logical context ID survive successful reset.
     return rc;
@@ -503,16 +507,30 @@ template<class T> std::optional<std::uint64_t> lookup(State& s,T token,SyncKind 
   return i->second.remote;
 }
 // Special stream handles are never entered into the resource registry.
-std::optional<std::uint64_t> lookup_stream(State& s,CUstream stream){
-  static_assert(sizeof(std::uintptr_t)<=sizeof(std::uint64_t));
-  const auto value=reinterpret_cast<std::uintptr_t>(stream);
-  if(stream_token_kind(value)==StreamTokenKind::explicit_object)return lookup(s,stream,SyncKind::stream);
-  if(!bound(s)->native){
-    if(value==2||!(bound(s)->features&feature_legacy_stream))return {};
-    return std::uint64_t{0};
+// Resolve special streams separately from explicit object tokens.
+CUresult resolve_stream(State& s,CUstream stream,std::uint64_t& handle){
+  auto c=bound(s);const auto value=reinterpret_cast<std::uintptr_t>(stream);
+  auto kind=stream_token_kind(value);
+  if(kind==StreamTokenKind::explicit_object){
+    auto h=lookup(s,stream,SyncKind::stream);if(!h)return CUDA_ERROR_INVALID_HANDLE;
+    handle=*h;return CUDA_SUCCESS;
   }
-  // Native scoped invocation happens on the caller thread, including PTDS.
-  return static_cast<std::uint64_t>(value);
+  if(c->native){handle=value;return CUDA_SUCCESS;}
+  if(kind!=StreamTokenKind::per_thread){
+    if(!(c->features&feature_legacy_stream))return CUDA_ERROR_NOT_SUPPORTED;
+    handle=0;return CUDA_SUCCESS;
+  }
+  if((c->features&(feature_thread_streams|feature_legacy_stream))!=(feature_thread_streams|feature_legacy_stream))return CUDA_ERROR_NOT_SUPPORTED;
+  if(!client_thread){
+    if(!s.next_thread)return CUDA_ERROR_OUT_OF_MEMORY;
+    client_thread=s.next_thread++;
+  }
+  if(auto h=c->thread_streams.find(client_thread)){handle=*h;return CUDA_SUCCESS;}
+  if(!c->thread_streams.reserve(client_thread))return CUDA_ERROR_OUT_OF_MEMORY;
+  auto r=c->pointers->stream_create(deadline());auto rc=status(r.io,r.status);
+  if(rc!=CUDA_SUCCESS){c->thread_streams.cancel(client_thread);return rc;}
+  if(!c->thread_streams.publish(client_thread,r.handle))return CUDA_ERROR_UNKNOWN;
+  handle=r.handle;return CUDA_SUCCESS;
 }
 template<class T> CUresult create_object(State& s,T* out,SyncKind kind){
   if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
@@ -555,7 +573,7 @@ RF_EXPORT CUresult CUDAAPI cuStreamCreate(CUstream* out,unsigned int flags){
 }
 RF_EXPORT CUresult CUDAAPI cuStreamDestroy_v2(CUstream stream){return guarded([&](State& s){return destroy_object(s,stream,SyncKind::stream);});}
 RF_EXPORT CUresult CUDAAPI cuStreamSynchronize(CUstream stream){
-  return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(!bound(s)->native&&stream_token_kind(reinterpret_cast<std::uintptr_t>(stream))!=StreamTokenKind::explicit_object&&(stream_token_kind(reinterpret_cast<std::uintptr_t>(stream))==StreamTokenKind::per_thread||!(bound(s)->features&feature_legacy_stream)))return CUDA_ERROR_NOT_SUPPORTED;auto h=lookup_stream(s,stream);if(!h)return CUDA_ERROR_INVALID_HANDLE;if(auto c=bound(s);c->native)return c->native->invoke([&](NativeDriver& d){return d.stream_sync(reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(*h)));});auto r=bound(s)->pointers->stream_sync(*h,deadline());return status(r.io,r.status);});
+  return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;std::uint64_t h=0;auto rc=resolve_stream(s,stream,h);if(rc!=CUDA_SUCCESS)return rc;if(auto c=bound(s);c->native)return c->native->invoke([&](NativeDriver& d){return d.stream_sync(reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(h)));});auto r=bound(s)->pointers->stream_sync(h,deadline());return status(r.io,r.status);});
 }
 RF_EXPORT CUresult CUDAAPI cuEventCreate(CUevent* out,unsigned int flags){
   return guarded([&](State& s){if(flags!=CU_EVENT_DISABLE_TIMING)return CUDA_ERROR_NOT_SUPPORTED;return create_object(s,out,SyncKind::event);});
@@ -565,10 +583,10 @@ RF_EXPORT CUresult CUDAAPI cuEventSynchronize(CUevent event){
   return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;auto h=lookup(s,event,SyncKind::event);if(!h)return CUDA_ERROR_INVALID_HANDLE;if(auto c=bound(s);c->native)return c->native->invoke([&](NativeDriver& d){return d.event_sync(reinterpret_cast<CUevent>(static_cast<std::uintptr_t>(*h)));});auto r=bound(s)->pointers->event_sync(*h,deadline());return status(r.io,r.status);});
 }
 RF_EXPORT CUresult CUDAAPI cuEventRecord(CUevent event,CUstream stream){
-  return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(!bound(s)->native&&stream_token_kind(reinterpret_cast<std::uintptr_t>(stream))!=StreamTokenKind::explicit_object&&(stream_token_kind(reinterpret_cast<std::uintptr_t>(stream))==StreamTokenKind::per_thread||!(bound(s)->features&feature_legacy_stream)))return CUDA_ERROR_NOT_SUPPORTED;auto e=lookup(s,event,SyncKind::event),t=lookup_stream(s,stream);if(!e||!t)return CUDA_ERROR_INVALID_HANDLE;if(auto c=bound(s);c->native)return c->native->invoke([&](NativeDriver& d){return d.event_record(reinterpret_cast<CUevent>(static_cast<std::uintptr_t>(*e)),reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(*t)));});auto r=bound(s)->pointers->event_record(*e,*t,deadline());return status(r.io,r.status);});
+  return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;auto e=lookup(s,event,SyncKind::event);if(!e)return CUDA_ERROR_INVALID_HANDLE;std::uint64_t t=0;auto rc=resolve_stream(s,stream,t);if(rc!=CUDA_SUCCESS)return rc;if(auto c=bound(s);c->native)return c->native->invoke([&](NativeDriver& d){return d.event_record(reinterpret_cast<CUevent>(static_cast<std::uintptr_t>(*e)),reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(t)));});auto r=bound(s)->pointers->event_record(*e,t,deadline());return status(r.io,r.status);});
 }
 RF_EXPORT CUresult CUDAAPI cuStreamWaitEvent(CUstream stream,CUevent event,unsigned int flags){
-  return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(!bound(s)->native&&stream_token_kind(reinterpret_cast<std::uintptr_t>(stream))!=StreamTokenKind::explicit_object&&(stream_token_kind(reinterpret_cast<std::uintptr_t>(stream))==StreamTokenKind::per_thread||!(bound(s)->features&feature_legacy_stream)))return CUDA_ERROR_NOT_SUPPORTED;if(flags)return CUDA_ERROR_NOT_SUPPORTED;auto t=lookup_stream(s,stream),e=lookup(s,event,SyncKind::event);if(!t||!e)return CUDA_ERROR_INVALID_HANDLE;if(auto c=bound(s);c->native)return c->native->invoke([&](NativeDriver& d){return d.stream_wait(reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(*t)),reinterpret_cast<CUevent>(static_cast<std::uintptr_t>(*e)),0);});auto r=bound(s)->pointers->stream_wait_event(*t,*e,deadline());return status(r.io,r.status);});
+  return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(flags)return CUDA_ERROR_NOT_SUPPORTED;auto e=lookup(s,event,SyncKind::event);if(!e)return CUDA_ERROR_INVALID_HANDLE;std::uint64_t t=0;auto rc=resolve_stream(s,stream,t);if(rc!=CUDA_SUCCESS)return rc;if(auto c=bound(s);c->native)return c->native->invoke([&](NativeDriver& d){return d.stream_wait(reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(t)),reinterpret_cast<CUevent>(static_cast<std::uintptr_t>(*e)),0);});auto r=bound(s)->pointers->stream_wait_event(t,*e,deadline());return status(r.io,r.status);});
 }
 RF_EXPORT CUresult CUDAAPI cuCtxSynchronize(){
   return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(auto c=bound(s);c->native)return c->native->invoke([](NativeDriver& d){return d.sync();});auto r=bound(s)->pointers->context_sync(deadline());return status(r.io,r.status);});
@@ -826,9 +844,9 @@ RF_EXPORT CUresult CUDAAPI rinfabricRegisterKernelParams(CUfunction fn,const uns
 }
 RF_EXPORT CUresult CUDAAPI cuLaunchKernel(CUfunction fn,unsigned int gx,unsigned int gy,unsigned int gz,unsigned int bx,unsigned int by,unsigned int bz,unsigned int shared,CUstream stream,void** params,void** extra){
   return guarded([&](State& s){
-    if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(!bound(s)->native&&stream_token_kind(reinterpret_cast<std::uintptr_t>(stream))!=StreamTokenKind::explicit_object&&(stream_token_kind(reinterpret_cast<std::uintptr_t>(stream))==StreamTokenKind::per_thread||!(bound(s)->features&feature_legacy_stream)))return CUDA_ERROR_NOT_SUPPORTED;
-    auto i=bound(s)->functions.find(reinterpret_cast<std::uintptr_t>(fn));auto st=lookup_stream(s,stream);
-    if(i==bound(s)->functions.end()||!st)return CUDA_ERROR_INVALID_HANDLE;
+    if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
+    auto i=bound(s)->functions.find(reinterpret_cast<std::uintptr_t>(fn));
+    if(i==bound(s)->functions.end())return CUDA_ERROR_INVALID_HANDLE;
     if(!i->second.registered)return CUDA_ERROR_NOT_SUPPORTED;
     auto& schema=i->second.schema;
     std::optional<std::vector<KernelArg>> args;
@@ -859,17 +877,18 @@ RF_EXPORT CUresult CUDAAPI cuLaunchKernel(CUfunction fn,unsigned int gx,unsigned
       if(native)native_ok=native_args.read(s.native_ranges,bound(s)->id,schema,parameters);
       else args=marshal_parameters(s.addresses,bound(s)->id,schema,parameters);
     }
+    if(native?!native_ok:!args)return CUDA_ERROR_INVALID_VALUE;
+    std::uint64_t st=0;auto stream_rc=resolve_stream(s,stream,st);if(stream_rc!=CUDA_SUCCESS)return stream_rc;
     if(native){
-      if(!native_ok)return CUDA_ERROR_INVALID_VALUE;
       std::array<void*,max_kernel_args> pointers{};
       for(std::size_t j=0;j<schema.size();++j)pointers[j]=native_args.storage[j].data();
       return bound(s)->native->invoke([&](NativeDriver& driver){
         return driver.launch(reinterpret_cast<CUfunction>(static_cast<std::uintptr_t>(i->second.remote)),gx,gy,gz,bx,by,bz,shared,
-          reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(*st)),schema.empty()?nullptr:pointers.data(),nullptr);
+          reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(st)),schema.empty()?nullptr:pointers.data(),nullptr);
       });
     }
     if(!args)return CUDA_ERROR_INVALID_VALUE;
-    auto r=bound(s)->pointers->launch(i->second.remote,*st,{{gx,gy,gz},{bx,by,bz},shared},*args,deadline());return status(r.io,r.status);
+    auto r=bound(s)->pointers->launch(i->second.remote,st,{{gx,gy,gz},{bx,by,bz},shared},*args,deadline());return status(r.io,r.status);
   });
 }
 
