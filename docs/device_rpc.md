@@ -1,0 +1,7 @@
+# Device discovery
+
+The NVIDIA backend dynamically loads the system driver (libcuda.so.1 or System32/nvcuda.dll), calls cuInit and enumerates visible devices using CUDA Driver API. No CUDA Toolkit or bundled NVIDIA binary is needed. The local rinfabric-device-probe executable prints ordinal, name, total memory and compute capability. Missing driver and driver failures are explicit status values; an empty successful list means no visible device. The loader currently targets 64-bit Linux and Windows.
+
+Feature bit 0 enables discovery. LIST_DEVICES opcode 16 has an empty payload; response opcode 17 echoes request ID (>=2). Response is big endian: status u32, count u32, then per device ordinal u32, major u32, minor u32, total bytes u64, name length u32 and name bytes. At most 256 devices and 255 bytes per name. Duplicate ordinals, trailing data, malformed lengths and unknown statuses are rejected. If the reply cannot fit, return status limit with no devices.
+
+The TLS client/server helpers perform one request on a previously authenticated and negotiated stream; the owner must enforce negotiated capabilities, deadlines and discard failed connections. No public daemon, session admission control, GPU memory allocation, context or kernel execution yet. Device enumeration itself invokes synchronous vendor APIs and is not cancellable by the network deadline. Names are driver-provided bytes; sanitize before rendering in security-sensitive logs.
