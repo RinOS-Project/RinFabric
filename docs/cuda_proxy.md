@@ -41,3 +41,5 @@ Experimental hybrid opt-in is described in native_driver.md. Remote-only remains
 Native primary retain/release/state/flags are now supported in the experimental hybrid subset; native primary reset remains explicitly unsupported. This supersedes the earlier native-primary limitation. Native streams, events, modules and kernels remain unsupported.
 
 Native streams and disable-timing events are now supported in the explicit-handle subset, superseding earlier limitations. Native modules and kernels remain unsupported. Native primary final release requires explicit stream/event destruction.
+
+Native module and function lifecycle is now supported in the bounded image subset; native launch and registration remain unsupported. See native_driver.md. No change to remote kernel trust requirements.

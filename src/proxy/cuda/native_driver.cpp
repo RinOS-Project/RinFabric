@@ -26,6 +26,10 @@ std::unique_ptr<NativeDriver> NativeDriver::load(){
  RF_LOAD(event_sync,"cuEventSynchronize")
  RF_LOAD(event_record,"cuEventRecord")
  RF_LOAD(stream_wait,"cuStreamWaitEvent")
+ RF_LOAD(module_load,"cuModuleLoadData")
+ RF_LOAD(module_unload,"cuModuleUnload")
+ RF_LOAD(function_get,"cuModuleGetFunction")
+ d->param_info=d->library_.symbol<ParamInfo>("cuFuncGetParamInfo");
  RF_LOAD(create,"cuCtxCreate_v2")
  RF_LOAD(destroy,"cuCtxDestroy_v2")
  RF_LOAD(push,"cuCtxPushCurrent_v2")

@@ -49,6 +49,14 @@ public:
  EventCall event_destroy=nullptr,event_sync=nullptr;
  Record event_record=nullptr;
  Wait stream_wait=nullptr;
+ using ModuleLoad=CUresult(CUDAAPI*)(CUmodule*,const void*);
+ using ModuleUnload=CUresult(CUDAAPI*)(CUmodule);
+ using FunctionGet=CUresult(CUDAAPI*)(CUfunction*,CUmodule,const char*);
+ using ParamInfo=CUresult(CUDAAPI*)(CUfunction,std::size_t,std::size_t*,std::size_t*);
+ ModuleLoad module_load=nullptr;
+ ModuleUnload module_unload=nullptr;
+ FunctionGet function_get=nullptr;
+ ParamInfo param_info=nullptr;
  Create create=nullptr;
  Destroy destroy=nullptr;
  Push push=nullptr;

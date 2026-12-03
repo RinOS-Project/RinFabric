@@ -282,7 +282,7 @@ CUresult open_context(State& s,CUdevice dev,std::uintptr_t& id,bool primary=fals
 CUresult close_context(State& s,std::uintptr_t id){
   auto i=s.contexts.find(id);if(i==s.contexts.end())return CUDA_ERROR_INVALID_CONTEXT;
   if(i->second->native){
-    if(i->second->primary&&!i->second->objects.empty())return CUDA_ERROR_NOT_SUPPORTED;
+    if(i->second->primary&&(!i->second->objects.empty()||!i->second->modules.empty()))return CUDA_ERROR_NOT_SUPPORTED;
     auto rc=i->second->native->close();if(rc!=CUDA_SUCCESS)return rc;
     s.native_ranges.invalidate(id);s.contexts.erase(i);std::erase(context_stack,token(id));return CUDA_SUCCESS;
   }
@@ -566,12 +566,26 @@ std::optional<std::uintptr_t> new_token(State& s){
   if(s.next_object>=std::numeric_limits<std::uintptr_t>::max())return {};
   return s.next_object++;
 }
+CUresult load_native_module(State& s,CUmodule* out,const void* image){
+  auto c=bound(s);
+  auto id=new_token(s);if(!id)return CUDA_ERROR_OUT_OF_MEMORY;
+  auto [i,inserted]=c->modules.emplace(*id,0);if(!inserted)return CUDA_ERROR_UNKNOWN;
+  auto rc=c->native->invoke([&](NativeDriver& d){
+    CUmodule module=nullptr;auto result=d.module_load(&module,image);
+    if(result==CUDA_SUCCESS)i->second=reinterpret_cast<std::uintptr_t>(module);
+    return result;
+  });
+  if(rc!=CUDA_SUCCESS){if(!i->second)c->modules.erase(i);return rc;}
+  *out=reinterpret_cast<CUmodule>(*id);return CUDA_SUCCESS;
+}
 CUresult load_text(State& s,CUmodule* out,std::string_view text){
-  if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(bound(s)->native)return CUDA_ERROR_NOT_SUPPORTED;
+  if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
   if(!out)return CUDA_ERROR_INVALID_VALUE;
   *out=nullptr;
-  if(!kernel_enabled(s))return CUDA_ERROR_NOT_SUPPORTED;
-  if(text.empty()||text.size()>max_ptx_bytes||text.size()>bound(s)->frame_limit||text.find('\0')!=std::string_view::npos)return CUDA_ERROR_INVALID_VALUE;
+  if(!bound(s)->native&&!kernel_enabled(s))return CUDA_ERROR_NOT_SUPPORTED;
+  if(text.empty()||text.size()>max_ptx_bytes||text.find('\0')!=std::string_view::npos)return CUDA_ERROR_INVALID_VALUE;
+  if(bound(s)->native){std::string terminated(text);return load_native_module(s,out,terminated.c_str());}
+  if(text.size()>bound(s)->frame_limit)return CUDA_ERROR_INVALID_VALUE;
   auto id=new_token(s);if(!id)return CUDA_ERROR_OUT_OF_MEMORY;
   auto [i,inserted]=bound(s)->modules.emplace(*id,0);if(!inserted)return CUDA_ERROR_UNKNOWN;
   try{bound(s)->ptx_sources.emplace(*id,std::string(text));}catch(...){bound(s)->modules.erase(i);throw;}
@@ -580,16 +594,17 @@ CUresult load_text(State& s,CUmodule* out,std::string_view text){
   i->second=r.handle;*out=reinterpret_cast<CUmodule>(*id);return CUDA_SUCCESS;
 }
 CUresult load_bytes(State& s,CUmodule* out,std::span<const std::uint8_t> image){
-  if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(bound(s)->native)return CUDA_ERROR_NOT_SUPPORTED;
+  if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
   if(!out)return CUDA_ERROR_INVALID_VALUE;
   *out=nullptr;
-  if(!kernel_enabled(s))return CUDA_ERROR_NOT_SUPPORTED;
+  if(!bound(s)->native&&!kernel_enabled(s))return CUDA_ERROR_NOT_SUPPORTED;
   auto format=detect_module_format(image);
   if(format==ModuleFormat::invalid)return CUDA_ERROR_INVALID_IMAGE;
   if(format==ModuleFormat::ptx){
     if(image.back()==0)image=image.first(image.size()-1);
     return load_text(s,out,{reinterpret_cast<const char*>(image.data()),image.size()});
   }
+  if(bound(s)->native)return load_native_module(s,out,image.data());
   if(!(bound(s)->features&feature_binary_module))return CUDA_ERROR_NOT_SUPPORTED;
   if(bound(s)->frame_limit<4||image.size()>bound(s)->frame_limit-4)return CUDA_ERROR_INVALID_IMAGE;
   auto id=new_token(s);if(!id)return CUDA_ERROR_OUT_OF_MEMORY;
@@ -614,9 +629,9 @@ RF_EXPORT CUresult CUDAAPI rinfabricModuleLoadImage(CUmodule* out,const void* da
 // Accept NUL-terminated PTX only; reject binary inputs before scanning.
 RF_EXPORT CUresult CUDAAPI cuModuleLoadData(CUmodule* out,const void* image){
   return guarded([&](State& s){
-    if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(bound(s)->native)return CUDA_ERROR_NOT_SUPPORTED;
+    if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
     if(!out||!image)return CUDA_ERROR_INVALID_VALUE;
-    *out=nullptr;if(!kernel_enabled(s))return CUDA_ERROR_NOT_SUPPORTED;
+    *out=nullptr;if(!bound(s)->native&&!kernel_enabled(s))return CUDA_ERROR_NOT_SUPPORTED;
     auto p=static_cast<const char*>(image);
     // Restrict to textual leading bytes. No speculative binary header reads.
     if(*p!='.'&&*p!='/'&&*p!=' '&&*p!='\n'&&*p!='\r'&&*p!='\t')return CUDA_ERROR_NOT_SUPPORTED;
@@ -633,9 +648,9 @@ RF_EXPORT CUresult CUDAAPI cuModuleLoadDataEx(CUmodule* out,const void* image,un
 }
 RF_EXPORT CUresult CUDAAPI cuModuleLoad(CUmodule* out,const char* filename){
   return guarded([&](State& s){
-    if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(bound(s)->native)return CUDA_ERROR_NOT_SUPPORTED;
+    if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
     if(!out||!filename)return CUDA_ERROR_INVALID_VALUE;
-    *out=nullptr;if(!kernel_enabled(s))return CUDA_ERROR_NOT_SUPPORTED;
+    *out=nullptr;if(!bound(s)->native&&!kernel_enabled(s))return CUDA_ERROR_NOT_SUPPORTED;
     std::ifstream file(filename,std::ios::binary|std::ios::ate);
     if(!file)return CUDA_ERROR_FILE_NOT_FOUND;
     auto n=file.tellg();if(n<=0||n>static_cast<std::streamoff>(max_module_bytes))return CUDA_ERROR_INVALID_IMAGE;
@@ -649,7 +664,7 @@ CUresult validate_schema(State&,std::uint64_t,std::span<const ArgKind>,std::vect
 }
 RF_EXPORT CUresult CUDAAPI cuModuleGetFunction(CUfunction* out,CUmodule module,const char* name){
   return guarded([&](State& s){
-    if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(bound(s)->native)return CUDA_ERROR_NOT_SUPPORTED;
+    if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
     if(!out||!name)return CUDA_ERROR_INVALID_VALUE;
     *out=nullptr;
     auto key=reinterpret_cast<std::uintptr_t>(module);auto m=bound(s)->modules.find(key);
@@ -658,6 +673,14 @@ RF_EXPORT CUresult CUDAAPI cuModuleGetFunction(CUfunction* out,CUmodule module,c
     if(!len||len==256)return CUDA_ERROR_INVALID_VALUE;
     auto id=new_token(s);if(!id)return CUDA_ERROR_OUT_OF_MEMORY;
     auto [i,inserted]=bound(s)->functions.emplace(*id,Context::Function{0,key,{},false});if(!inserted)return CUDA_ERROR_UNKNOWN;
+    if(auto c=bound(s);c->native){
+      auto rc=c->native->invoke([&](NativeDriver& d){
+        CUfunction fn=nullptr;auto result=d.function_get(&fn,reinterpret_cast<CUmodule>(static_cast<std::uintptr_t>(m->second)),name);
+        if(result==CUDA_SUCCESS)i->second.remote=reinterpret_cast<std::uintptr_t>(fn);return result;
+      });
+      if(rc!=CUDA_SUCCESS){if(!i->second.remote)c->functions.erase(i);return rc;}
+      *out=reinterpret_cast<CUfunction>(*id);return CUDA_SUCCESS;
+    }
     auto r=bound(s)->pointers->get_function(m->second,{name,len},deadline());auto rc=status(r.io,r.status);
     if(rc!=CUDA_SUCCESS){bound(s)->functions.erase(i);return rc;}
     i->second.remote=r.handle;
@@ -675,9 +698,19 @@ RF_EXPORT CUresult CUDAAPI cuModuleGetFunction(CUfunction* out,CUmodule module,c
 }
 RF_EXPORT CUresult CUDAAPI cuModuleUnload(CUmodule module){
   return guarded([&](State& s){
-    if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(bound(s)->native)return CUDA_ERROR_NOT_SUPPORTED;
+    if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
     auto key=reinterpret_cast<std::uintptr_t>(module);auto m=bound(s)->modules.find(key);
     if(m==bound(s)->modules.end())return CUDA_ERROR_INVALID_HANDLE;
+    if(auto c=bound(s);c->native){
+      return c->native->invoke([&](NativeDriver& d){
+        auto rc=d.module_unload(reinterpret_cast<CUmodule>(static_cast<std::uintptr_t>(m->second)));
+        if(rc==CUDA_SUCCESS){
+          std::erase_if(c->functions,[&](const auto& entry){return entry.second.module==key;});
+          c->modules.erase(m);c->ptx_sources.erase(key);
+        }
+        return rc;
+      });
+    }
     auto d=deadline();
     for(auto i=bound(s)->functions.begin();i!=bound(s)->functions.end();){
       if(i->second.module!=key){++i;continue;}
@@ -722,9 +755,13 @@ CUresult validate_schema(State& s,std::uint64_t fn,std::span<const ArgKind> sche
 }
 RF_EXPORT CUresult CUDAAPI cuFuncGetParamInfo(CUfunction fn,std::size_t index,std::size_t* offset,std::size_t* size){
   return guarded([&](State& s){
-    if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(bound(s)->native)return CUDA_ERROR_NOT_SUPPORTED;
+    if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
     if(!offset||!size)return CUDA_ERROR_INVALID_VALUE;
     auto i=bound(s)->functions.find(reinterpret_cast<std::uintptr_t>(fn));if(i==bound(s)->functions.end())return CUDA_ERROR_INVALID_HANDLE;
+    if(auto c=bound(s);c->native)return c->native->invoke([&](NativeDriver& d){
+      if(!d.param_info)return CUDA_ERROR_NOT_SUPPORTED;
+      return d.param_info(reinterpret_cast<CUfunction>(static_cast<std::uintptr_t>(i->second.remote)),index,offset,size);
+    });
     ParameterInfo info{};auto rc=fetch_parameter(s,i->second.remote,index,info,deadline());
     if(rc!=CUDA_SUCCESS)return rc;
     if(!info.size)return CUDA_ERROR_INVALID_VALUE;

@@ -54,7 +54,8 @@
 - [x] Experimental opt-in hybrid explicit contexts and synchronous memory routing with native range validation (implementation only).
 - [x] Restricted native primary retain/release/state/flags with logical handles and one owned native retain (implementation only).
 - [x] Native explicit stream/event create/destroy, record/wait/synchronize via context-local logical handles (implementation only).
-- [ ] Verify hybrid build and hardware behavior; native primary reset/external ownership, primary resource teardown, module/kernel forwarding, address collision tests, cross-device transfer, full ABI versioning and symbol resolution.
+- [x] Native PTX and bounded binary module loading, context-local function handles, unload invalidation and optional parameter metadata forwarding (implementation only).
+- [ ] Verify hybrid build and hardware behavior; native primary reset/external ownership, primary resource teardown, kernel forwarding, address collision tests, cross-device transfer, full ABI versioning and symbol resolution.
 - [x] PTX module/function lifecycle, typed scalar/buffer argument translation and kernel launch RPC (implementation only, opt-in trusted CLI mode).
 - [x] Experimental standalone CUBIN/fatbin RPC loading with structural extent checks and negotiated 8/16-bit scalar argument support (implementation only).
 - [ ] Real CUBIN/fatbin compatibility tests, binary streaming above frame limit, comprehensive executable validation/isolation, aggregate argument ABI metadata, CUDA error mapping and real kernel smoke test execution.
