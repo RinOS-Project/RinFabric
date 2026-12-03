@@ -4,6 +4,7 @@
 #include <limits>
 #include <string>
 #include <algorithm>
+#include <chrono>
 #include <rinfabric/pinned_staging.hpp>
 namespace rinfabric {
 namespace {
@@ -68,7 +69,8 @@ public:
   bool use_staging=false;
   HostAlloc host_alloc=nullptr;HostFree host_free=nullptr;
   PinnedStaging staging{staging_budget};
-  struct UploadSlot {void* pointer=nullptr;void* event=nullptr;bool busy=false;bool quarantined=false;std::uint64_t tracker_ticket=0;};
+  using StagingClock=std::chrono::steady_clock;
+  struct UploadSlot {void* pointer=nullptr;void* event=nullptr;bool busy=false;bool quarantined=false;std::uint64_t tracker_ticket=0;StagingClock::time_point idle_since{};};
   std::array<UploadSlot,8> uploads{};
   struct CopySlot {void* event=nullptr;std::uint64_t ticket=0;bool quarantined=false;};
   std::array<CopySlot,32> copies{};
@@ -81,7 +83,7 @@ public:
     }
     return ok;
   }
-  struct DownloadSlot {void* pointer=nullptr;void* event=nullptr;std::uint64_t ticket=0;std::size_t bytes=0;bool quarantined=false;};
+  struct DownloadSlot {void* pointer=nullptr;void* event=nullptr;std::uint64_t ticket=0;std::size_t bytes=0;bool quarantined=false;StagingClock::time_point idle_since{};};
   std::array<DownloadSlot,8> downloads{};
   bool release_downloads(){
     bool ok=true;
@@ -299,15 +301,15 @@ public:
       if(rc!=MemoryStatus::ok){slot.quarantined=true;return rc;}
       if(result==600)return MemoryStatus::not_ready;
       std::memcpy(out.data(),slot.pointer,out.size());
-      slot.ticket=0;slot.bytes=0;reclaim_completed_staging(slot);return MemoryStatus::ok;
+      slot.ticket=0;slot.bytes=0;slot.idle_since=StagingClock::now();reclaim_completed_staging(slot);return MemoryStatus::ok;
     }
     return MemoryStatus::invalid;
   }
   // Reclaim only positively completed slots, never an unconsumed download
   // or a reservation awaiting its first submission. Keep events for reuse.
-  template<class Slot> void reclaim_completed_staging(Slot& slot){
+  template<class Slot> void reclaim_completed_staging(Slot& slot,bool expired=false){
     if(slot.quarantined||!slot.pointer)return;
-    if(staging_budget.used()<PinnedBudget::limit-PinnedBudget::limit/4)return;
+    if(!expired&&staging_budget.used()<PinnedBudget::limit-PinnedBudget::limit/4)return;
     if(invoke([&]{return host_free(slot.pointer);})!=MemoryStatus::ok){
       // The driver may have freed before a failed context pop. Never retry.
       slot.quarantined=true;return;
@@ -316,6 +318,7 @@ public:
     staging_budget.release();
   }
   template<class Slot> MemoryStatus materialize_staging(Slot& slot){
+    slot.idle_since={};
     if(!slot.pointer){
       if(!staging_budget.reserve())return MemoryStatus::limit;
       auto rc=invoke([&]{return host_alloc(&slot.pointer,PinnedBudget::chunk,0);});
@@ -363,6 +366,7 @@ public:
       if(result==600)continue;
       if(slot.tracker_ticket)ids[count++]=slot.tracker_ticket;
       slot.tracker_ticket=0;slot.busy=false;
+      slot.idle_since=StagingClock::now();
       reclaim_completed_staging(slot);
     }
     return MemoryStatus::ok;
@@ -370,6 +374,13 @@ public:
   MemoryStatus transfer_credits(TransferCredits& out)override{
     out={};
     if(!use_staging||!host_alloc||!host_free||!event_query||!event_record||!event_create||!event_destroy)return MemoryStatus::unavailable;
+    if(poisoned)return MemoryStatus::driver_error;
+    // Only reclaim slots with a proven completion timestamp. Reservation
+    // materialization clears that timestamp, so pending grants remain intact.
+    const auto now=StagingClock::now();
+    auto expired=[&](const auto& slot){return slot.idle_since!=StagingClock::time_point{}&&now-slot.idle_since>=std::chrono::seconds(30);};
+    for(auto& slot:uploads)if(!slot.busy&&expired(slot))reclaim_completed_staging(slot,true);
+    for(auto& slot:downloads)if(!slot.ticket&&expired(slot))reclaim_completed_staging(slot,true);
     if(poisoned)return MemoryStatus::driver_error;
     // Count already allocated, reusable slots separately from potential new
     // allocations. Global budget is shared, so this is a snapshot, not a grant.
