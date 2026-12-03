@@ -5,6 +5,7 @@
 #include <rinfabric/proxy_launch.hpp>
 #include <fstream>
 #include <rinfabric/module_format.hpp>
+#include <rinfabric/ptx_schema.hpp>
 #include <cstdlib>
 #include <mutex>
 #include <charconv>
@@ -40,6 +41,7 @@ struct State {
   std::unordered_map<std::uintptr_t,Object> objects;
   struct Function {std::uint64_t remote;std::uintptr_t module;std::vector<ArgKind> schema;bool registered=false;};
   std::unordered_map<std::uintptr_t,std::uint64_t> modules;
+  std::unordered_map<std::uintptr_t,std::string> ptx_sources;
   std::unordered_map<std::uintptr_t,Function> functions;
   std::uint64_t session=0;
   std::uint32_t features=0,frame_limit=0;
@@ -116,7 +118,7 @@ RF_EXPORT CUresult CUDAAPI cuCtxCreate_v2(CUcontext* out,unsigned int flags,CUde
 RF_EXPORT CUresult CUDAAPI cuCtxDestroy_v2(CUcontext ctx){
   return guarded([&](State& s){
     if(!owns(s)||ctx!=current)return CUDA_ERROR_INVALID_CONTEXT;
-    auto reply=s.pointers->close(deadline());s.pointers.reset();s.objects.clear();s.modules.clear();s.functions.clear();s.retired=true;current=nullptr;return status(reply.io,reply.status);
+    auto reply=s.pointers->close(deadline());s.pointers.reset();s.objects.clear();s.modules.clear();s.ptx_sources.clear();s.functions.clear();s.retired=true;current=nullptr;return status(reply.io,reply.status);
   });
 }
 RF_EXPORT CUresult CUDAAPI cuCtxGetCurrent(CUcontext* out){
@@ -207,8 +209,9 @@ CUresult load_text(State& s,CUmodule* out,std::string_view text){
   if(text.empty()||text.size()>max_ptx_bytes||text.size()>s.frame_limit||text.find('\0')!=std::string_view::npos)return CUDA_ERROR_INVALID_VALUE;
   auto id=new_token(s);if(!id)return CUDA_ERROR_OUT_OF_MEMORY;
   auto [i,inserted]=s.modules.emplace(*id,0);if(!inserted)return CUDA_ERROR_UNKNOWN;
+  try{s.ptx_sources.emplace(*id,std::string(text));}catch(...){s.modules.erase(i);throw;}
   auto r=s.pointers->load_ptx(text,deadline());auto rc=status(r.io,r.status);
-  if(rc!=CUDA_SUCCESS){s.modules.erase(i);return rc;}
+  if(rc!=CUDA_SUCCESS){s.ptx_sources.erase(*id);s.modules.erase(i);return rc;}
   i->second=r.handle;*out=reinterpret_cast<CUmodule>(*id);return CUDA_SUCCESS;
 }
 CUresult load_bytes(State& s,CUmodule* out,std::span<const std::uint8_t> image){
@@ -276,6 +279,9 @@ RF_EXPORT CUresult CUDAAPI cuModuleLoad(CUmodule* out,const char* filename){
     return load_bytes(s,out,{reinterpret_cast<const std::uint8_t*>(text.data()),text.size()});
   });
 }
+namespace {
+CUresult validate_schema(State&,std::uint64_t,std::span<const ArgKind>,TcpDeadline);
+}
 RF_EXPORT CUresult CUDAAPI cuModuleGetFunction(CUfunction* out,CUmodule module,const char* name){
   return guarded([&](State& s){
     if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
@@ -289,7 +295,17 @@ RF_EXPORT CUresult CUDAAPI cuModuleGetFunction(CUfunction* out,CUmodule module,c
     auto [i,inserted]=s.functions.emplace(*id,State::Function{0,key,{},false});if(!inserted)return CUDA_ERROR_UNKNOWN;
     auto r=s.pointers->get_function(m->second,{name,len},deadline());auto rc=status(r.io,r.status);
     if(rc!=CUDA_SUCCESS){s.functions.erase(i);return rc;}
-    i->second.remote=r.handle;*out=reinterpret_cast<CUfunction>(*id);return CUDA_SUCCESS;
+    i->second.remote=r.handle;
+    auto source=s.ptx_sources.find(key);
+    if(source!=s.ptx_sources.end()&&(s.features&feature_param_info)){
+      auto schema=ptx_entry_schema(source->second,{name,len});
+      if(schema){
+        auto rc=validate_schema(s,r.handle,*schema,deadline());
+        if(rc==CUDA_SUCCESS){i->second.schema=std::move(*schema);i->second.registered=true;}
+        else if(!s.pointers->active()){s.functions.erase(i);return rc;}
+      }
+    }
+    *out=reinterpret_cast<CUfunction>(*id);return CUDA_SUCCESS;
   });
 }
 RF_EXPORT CUresult CUDAAPI cuModuleUnload(CUmodule module){
@@ -305,7 +321,7 @@ RF_EXPORT CUresult CUDAAPI cuModuleUnload(CUmodule module){
       i=s.functions.erase(i);
     }
     auto r=s.pointers->unload_module(m->second,d);auto rc=status(r.io,r.status);
-    if(rc==CUDA_SUCCESS)s.modules.erase(m);return rc;
+    if(rc==CUDA_SUCCESS){s.modules.erase(m);s.ptx_sources.erase(key);}return rc;
   });
 }
 namespace {
@@ -322,6 +338,18 @@ CUresult fetch_parameter(State& s,std::uint64_t fn,std::size_t index,ParameterIn
 }
 std::size_t parameter_width(ArgKind k){
   switch(k){case ArgKind::u8:return 1;case ArgKind::u16:return 2;case ArgKind::u32:return 4;case ArgKind::u64:case ArgKind::buffer:return 8;default:return 0;}
+}
+CUresult validate_schema(State& s,std::uint64_t fn,std::span<const ArgKind> schema,TcpDeadline d){
+  for(std::size_t j=0;j<schema.size();++j){
+    auto k=schema[j];
+    if((k==ArgKind::u8||k==ArgKind::u16)&&!(s.features&feature_small_scalar))return CUDA_ERROR_NOT_SUPPORTED;
+    ParameterInfo info{};auto rc=fetch_parameter(s,fn,j,info,d);
+    if(rc!=CUDA_SUCCESS)return rc;
+    if(info.size!=parameter_width(k))return CUDA_ERROR_INVALID_VALUE;
+  }
+  ParameterInfo end{};auto rc=fetch_parameter(s,fn,schema.size(),end,d);
+  if(rc!=CUDA_SUCCESS)return rc;
+  return end.size?CUDA_ERROR_INVALID_VALUE:CUDA_SUCCESS;
 }
 }
 RF_EXPORT CUresult CUDAAPI cuFuncGetParamInfo(CUfunction fn,std::size_t index,std::size_t* offset,std::size_t* size){
@@ -348,15 +376,7 @@ RF_EXPORT CUresult CUDAAPI rinfabricRegisterKernelParams(CUfunction fn,const uns
       if((k==ArgKind::u8||k==ArgKind::u16)&&!(s.features&feature_small_scalar))return CUDA_ERROR_NOT_SUPPORTED;
       schema.push_back(k);
     }
-    auto d=deadline();
-    for(std::size_t j=0;j<count;++j){
-      ParameterInfo info{};auto rc=fetch_parameter(s,i->second.remote,j,info,d);
-      if(rc!=CUDA_SUCCESS)return rc;
-      if(info.size!=parameter_width(schema[j]))return CUDA_ERROR_INVALID_VALUE;
-    }
-    ParameterInfo end{};auto rc=fetch_parameter(s,i->second.remote,count,end,d);
-    if(rc!=CUDA_SUCCESS)return rc;
-    if(end.size)return CUDA_ERROR_INVALID_VALUE;
+    auto rc=validate_schema(s,i->second.remote,schema,deadline());if(rc!=CUDA_SUCCESS)return rc;
     i->second.schema=std::move(schema);i->second.registered=true;return CUDA_SUCCESS;
   });
 }
