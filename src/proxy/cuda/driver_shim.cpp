@@ -39,7 +39,7 @@ struct State {
   std::uintptr_t next_object=2;
   struct Object {SyncKind kind;std::uint64_t remote;};
   std::unordered_map<std::uintptr_t,Object> objects;
-  struct Function {std::uint64_t remote;std::uintptr_t module;std::vector<ArgKind> schema;bool registered=false;};
+  struct Function {std::uint64_t remote;std::uintptr_t module;std::vector<ArgKind> schema;bool registered=false;std::vector<ParameterInfo> layout;};
   std::unordered_map<std::uintptr_t,std::uint64_t> modules;
   std::unordered_map<std::uintptr_t,std::string> ptx_sources;
   std::unordered_map<std::uintptr_t,Function> functions;
@@ -280,7 +280,7 @@ RF_EXPORT CUresult CUDAAPI cuModuleLoad(CUmodule* out,const char* filename){
   });
 }
 namespace {
-CUresult validate_schema(State&,std::uint64_t,std::span<const ArgKind>,TcpDeadline);
+CUresult validate_schema(State&,std::uint64_t,std::span<const ArgKind>,std::vector<ParameterInfo>&,TcpDeadline);
 }
 RF_EXPORT CUresult CUDAAPI cuModuleGetFunction(CUfunction* out,CUmodule module,const char* name){
   return guarded([&](State& s){
@@ -300,7 +300,7 @@ RF_EXPORT CUresult CUDAAPI cuModuleGetFunction(CUfunction* out,CUmodule module,c
     if(source!=s.ptx_sources.end()&&(s.features&feature_param_info)){
       auto schema=ptx_entry_schema(source->second,{name,len});
       if(schema){
-        auto rc=validate_schema(s,r.handle,*schema,deadline());
+        auto rc=validate_schema(s,r.handle,*schema,i->second.layout,deadline());
         if(rc==CUDA_SUCCESS){i->second.schema=std::move(*schema);i->second.registered=true;}
         else if(!s.pointers->active()){s.functions.erase(i);return rc;}
       }
@@ -339,17 +339,20 @@ CUresult fetch_parameter(State& s,std::uint64_t fn,std::size_t index,ParameterIn
 std::size_t parameter_width(ArgKind k){
   switch(k){case ArgKind::u8:return 1;case ArgKind::u16:return 2;case ArgKind::u32:return 4;case ArgKind::u64:case ArgKind::buffer:return 8;default:return 0;}
 }
-CUresult validate_schema(State& s,std::uint64_t fn,std::span<const ArgKind> schema,TcpDeadline d){
+CUresult validate_schema(State& s,std::uint64_t fn,std::span<const ArgKind> schema,std::vector<ParameterInfo>& layout,TcpDeadline d){
+  std::vector<ParameterInfo> candidate;candidate.reserve(schema.size());
   for(std::size_t j=0;j<schema.size();++j){
     auto k=schema[j];
     if((k==ArgKind::u8||k==ArgKind::u16)&&!(s.features&feature_small_scalar))return CUDA_ERROR_NOT_SUPPORTED;
     ParameterInfo info{};auto rc=fetch_parameter(s,fn,j,info,d);
     if(rc!=CUDA_SUCCESS)return rc;
     if(info.size!=parameter_width(k))return CUDA_ERROR_INVALID_VALUE;
+    candidate.push_back(info);
   }
   ParameterInfo end{};auto rc=fetch_parameter(s,fn,schema.size(),end,d);
   if(rc!=CUDA_SUCCESS)return rc;
-  return end.size?CUDA_ERROR_INVALID_VALUE:CUDA_SUCCESS;
+  if(end.size||!valid_parameter_layout(schema,candidate))return CUDA_ERROR_INVALID_VALUE;
+  layout=std::move(candidate);return CUDA_SUCCESS;
 }
 }
 RF_EXPORT CUresult CUDAAPI cuFuncGetParamInfo(CUfunction fn,std::size_t index,std::size_t* offset,std::size_t* size){
@@ -376,7 +379,7 @@ RF_EXPORT CUresult CUDAAPI rinfabricRegisterKernelParams(CUfunction fn,const uns
       if((k==ArgKind::u8||k==ArgKind::u16)&&!(s.features&feature_small_scalar))return CUDA_ERROR_NOT_SUPPORTED;
       schema.push_back(k);
     }
-    auto rc=validate_schema(s,i->second.remote,schema,deadline());if(rc!=CUDA_SUCCESS)return rc;
+    auto rc=validate_schema(s,i->second.remote,schema,i->second.layout,deadline());if(rc!=CUDA_SUCCESS)return rc;
     i->second.schema=std::move(schema);i->second.registered=true;return CUDA_SUCCESS;
   });
 }
@@ -385,10 +388,32 @@ RF_EXPORT CUresult CUDAAPI cuLaunchKernel(CUfunction fn,unsigned int gx,unsigned
     if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
     auto i=s.functions.find(reinterpret_cast<std::uintptr_t>(fn));auto st=lookup(s,stream,SyncKind::stream);
     if(i==s.functions.end()||!st)return CUDA_ERROR_INVALID_HANDLE;
-    if(extra||!i->second.registered)return CUDA_ERROR_NOT_SUPPORTED;
+    if(!i->second.registered)return CUDA_ERROR_NOT_SUPPORTED;
     auto& schema=i->second.schema;
-    if(!params&&!schema.empty())return CUDA_ERROR_INVALID_VALUE;
-    auto args=marshal_parameters(s.addresses,s.session,schema,std::span<void* const>(params,schema.size()));
+    std::optional<std::vector<KernelArg>> args;
+    if(extra){
+      if(params)return CUDA_ERROR_INVALID_VALUE;
+      const void* buffer=nullptr;const std::size_t* length=nullptr;
+      bool seen_buffer=false,seen_size=false,terminated=false;
+      // CUDA extra is a caller-owned sentinel-terminated list of key/value pairs.
+      // Only the two documented buffer keys are supported.
+      for(unsigned pair=0;pair<=2;++pair){
+        auto key=extra[2*pair];
+        if(key==CU_LAUNCH_PARAM_END){terminated=true;break;}
+        if(pair==2)return CUDA_ERROR_INVALID_VALUE;
+        if(key==CU_LAUNCH_PARAM_BUFFER_POINTER&&!seen_buffer){seen_buffer=true;buffer=extra[2*pair+1];}
+        else if(key==CU_LAUNCH_PARAM_BUFFER_SIZE&&!seen_size){seen_size=true;length=static_cast<const std::size_t*>(extra[2*pair+1]);}
+        else return CUDA_ERROR_INVALID_VALUE;
+      }
+      if(!terminated||!seen_buffer||!seen_size||!length)return CUDA_ERROR_INVALID_VALUE;
+      std::size_t bytes=0;std::memcpy(&bytes,length,sizeof(bytes));
+      if(bytes>max_packed_bytes||(!buffer&&bytes))return CUDA_ERROR_INVALID_VALUE;
+      args=marshal_packed_parameters(s.addresses,s.session,schema,i->second.layout,
+        std::span<const std::uint8_t>(static_cast<const std::uint8_t*>(buffer),bytes));
+    }else{
+      if(!params&&!schema.empty())return CUDA_ERROR_INVALID_VALUE;
+      args=marshal_parameters(s.addresses,s.session,schema,std::span<void* const>(params,schema.size()));
+    }
     if(!args)return CUDA_ERROR_INVALID_VALUE;
     auto r=s.pointers->launch(i->second.remote,*st,{{gx,gy,gz},{bx,by,bz},shared},*args,deadline());return status(r.io,r.status);
   });

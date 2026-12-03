@@ -29,4 +29,32 @@ inline std::optional<std::vector<KernelArg>> marshal_parameters(
   }
   return result;
 }
+
+inline std::size_t kernel_arg_width(ArgKind k) noexcept{
+  switch(k){case ArgKind::u8:return 1;case ArgKind::u16:return 2;case ArgKind::u32:return 4;case ArgKind::u64:case ArgKind::buffer:return 8;default:return 0;}
+}
+inline constexpr std::size_t max_packed_bytes=32764;
+inline bool valid_parameter_layout(std::span<const ArgKind> kinds,std::span<const ParameterInfo> layout) noexcept{
+  if(kinds.size()!=layout.size()||kinds.size()>max_kernel_args)return false;
+  std::uint64_t end=0;
+  for(std::size_t i=0;i<layout.size();++i){
+    auto p=layout[i];
+    if(!p.size||p.size!=kernel_arg_width(kinds[i])||p.offset<end||p.offset>max_packed_bytes||p.size>max_packed_bytes-p.offset)return false;
+    end=p.offset+p.size;
+  }
+  return true;
+}
+// Buffer is read-only; the shared marshaller only reads from parameter storage.
+inline std::optional<std::vector<KernelArg>> marshal_packed_parameters(
+    const VirtualAddressSpace& space,std::uint64_t session,std::span<const ArgKind> kinds,
+    std::span<const ParameterInfo> layout,std::span<const std::uint8_t> bytes){
+  if(bytes.size()>max_packed_bytes||!valid_parameter_layout(kinds,layout))return {};
+  std::array<void*,max_kernel_args> params{};
+  for(std::size_t i=0;i<layout.size();++i){
+    auto p=layout[i];
+    if(p.offset>bytes.size()||p.size>bytes.size()-p.offset)return {};
+    params[i]=const_cast<std::uint8_t*>(bytes.data()+p.offset);
+  }
+  return marshal_parameters(space,session,kinds,std::span<void* const>(params.data(),kinds.size()));
+}
 }
