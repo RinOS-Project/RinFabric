@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "native_driver.hpp"
+#include <utility>
+namespace rinfabric {
+// Owns a dedicated native context; never publishes a native handle to the shim.
+// Externally serialized; native context must not be bound by outside code.
+class NativeContext {
+public:
+ explicit NativeContext(NativeDriver& driver):driver_(driver){}
+ ~NativeContext();
+ NativeContext(const NativeContext&)=delete;
+ NativeContext& operator=(const NativeContext&)=delete;
+ CUresult open(CUdevice);
+ CUresult close();
+ bool active() const noexcept{return context_&&!poisoned_;}
+ template<class F> CUresult invoke(F&& operation){
+   if(!active())return CUDA_ERROR_INVALID_CONTEXT;
+   CUcontext before=nullptr;
+   auto rc=driver_.current(&before);if(rc!=CUDA_SUCCESS)return rc;
+   rc=driver_.push(context_);if(rc!=CUDA_SUCCESS)return rc;
+   CUresult result=CUDA_ERROR_UNKNOWN;
+   try{result=std::forward<F>(operation)(driver_);}
+   catch(...){result=CUDA_ERROR_UNKNOWN;}
+   CUcontext popped=nullptr,after=nullptr;
+   if(driver_.pop(&popped)!=CUDA_SUCCESS||popped!=context_||
+      driver_.current(&after)!=CUDA_SUCCESS||after!=before){
+     poisoned_=true;return CUDA_ERROR_UNKNOWN;
+   }
+   return result;
+ }
+private:
+ NativeDriver& driver_;
+ CUcontext context_=nullptr;
+ bool poisoned_=false;
+};
+}

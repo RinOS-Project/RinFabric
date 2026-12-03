@@ -1,0 +1,28 @@
+name: Core build and tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        tls: ['ON', 'OFF']
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libssl-dev
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DRINFABRIC_ENABLE_TLS=${{ matrix.tls }} -DRINFABRIC_BUILD_CUDA_PROXY=OFF -DBUILD_TESTING=ON
+      - run: cmake --build build --parallel 2
+      - run: ctest --test-dir build --output-on-failure --timeout 60
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -A x64 -DRINFABRIC_ENABLE_TLS=OFF -DRINFABRIC_BUILD_CUDA_PROXY=OFF -DBUILD_TESTING=ON
+      - run: cmake --build build --config Release --parallel 2
+      - run: ctest --test-dir build -C Release --output-on-failure --timeout 60

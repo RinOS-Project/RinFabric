@@ -2,7 +2,8 @@
 
 - [x] Repository layout and protocol framing scaffold.
 - [x] Bounded frame codec and loopback TCP stream with I/O deadlines.
-- [ ] Build and test on Ubuntu and Windows.
+- [x] GPU-free GitHub Actions core build/test matrix (Linux TLS on/off and Windows TLS off; results pending).
+- [ ] Verify CI results, Windows TLS and CUDA Toolkit-enabled builds on Ubuntu and Windows.
 - [x] Numeric IPv4 TCP connect/listen with bounded setup deadlines and explicit bind address.
 - [x] TLS 1.3 transport with mandatory mutual certificate and DNS SAN verification (implementation only).
 - [ ] Execute TLS integration tests on Ubuntu and Windows; real LAN interoperability and IPv6.
@@ -48,6 +49,7 @@
 - [x] Standalone typed native CUDA driver dispatch table and local memory round-trip smoke executable (implementation only).
 - [x] Immutable unified device registry with native/remote route metadata, stable logical indices and cross-route UUID duplicate rejection (standalone implementation).
 - [x] Use frozen device registry for remote-only proxy discovery, metadata queries and endpoint/UUID-bound context routing (implementation only).
+- [x] Standalone scoped native context owner with checked push/pop and caller context restoration (implementation only).
 - [ ] CUDA Driver API proxy: integrate native dispatch and native device entries, context-scoped forwarding, collision-free local/remote device routing, full ABI versioning and symbol resolution.
 - [x] PTX module/function lifecycle, typed scalar/buffer argument translation and kernel launch RPC (implementation only, opt-in trusted CLI mode).
 - [x] Experimental standalone CUBIN/fatbin RPC loading with structural extent checks and negotiated 8/16-bit scalar argument support (implementation only).
