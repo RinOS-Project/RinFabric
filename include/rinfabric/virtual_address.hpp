@@ -16,6 +16,10 @@ public:
   static constexpr std::uint64_t end=0x0000600000000000ull;
   static constexpr std::uint64_t alignment=65536;
   explicit VirtualAddressSpace(std::size_t max_live=1048576):max_live_(max_live){}
+  // Configure once, before issuing any token. Caller owns the reservation.
+  bool configure_reserved_range(std::uint64_t base,std::uint64_t bytes) noexcept;
+  std::uint64_t range_begin() const noexcept{return base_;}
+  std::uint64_t range_end() const noexcept{return limit_;}
   VirtualAddressSpace(const VirtualAddressSpace&)=delete;
   VirtualAddressSpace& operator=(const VirtualAddressSpace&)=delete;
   // Session identities must be unique for the lifetime of the proxy.
@@ -27,7 +31,8 @@ public:
   AddressClass classify(std::uint64_t address) const noexcept;
   std::size_t live() const noexcept{return ranges_.size();}
 private:
-  std::uint64_t next_=begin;
+  std::uint64_t base_=begin,limit_=end,next_=begin;
+  bool configured_=false,issued_=false;
   std::size_t max_live_;
   std::map<std::uint64_t,RemoteRange> ranges_;
 };

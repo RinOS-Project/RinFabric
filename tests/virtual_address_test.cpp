@@ -17,5 +17,14 @@ int main(){
   VirtualAddressSpace full;
   auto all=full.insert(1,1,full.end-full.begin-full.alignment);
   if(!all||full.insert(1,2,1))return 9;
+  VirtualAddressSpace custom;
+  constexpr std::uint64_t base=0x100000000ull;
+  if(custom.configure_reserved_range(base+1,4*custom.alignment)||custom.configure_reserved_range(base,1)||custom.configure_reserved_range(0,4*custom.alignment))return 10;
+  if(!custom.configure_reserved_range(base,4*custom.alignment)||custom.configure_reserved_range(base,8*custom.alignment))return 11;
+  auto first=custom.insert(1,1,1);auto second=custom.insert(1,2,1);
+  if(!first||!second||*first!=base||*second!=base+2*custom.alignment||custom.insert(1,3,1))return 12;
+  if(custom.classify(base+custom.alignment)!=AddressClass::reserved_invalid||custom.classify(custom.begin)!=AddressClass::outside)return 13;
+  custom.invalidate(1);if(custom.configure_reserved_range(base,8*custom.alignment)||custom.classify(*first)!=AddressClass::reserved_invalid)return 14;
+  if(v.configure_reserved_range(base,4*v.alignment))return 15;
   return 0;
 }
