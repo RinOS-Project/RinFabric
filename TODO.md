@@ -91,3 +91,6 @@
 
 - [x] Windows CUDA 12.8.1 CI #6 compiled and linked all targets and passed 34/34 GPU-free CTests; final export check falsely rejected Debug incremental-link annotations.
 - [x] Correct Windows dumpbin export parsing and compare full generated DEF export set (CI rerun pending).
+
+- [x] Native CUDA page-locked host allocation/free with exact base and context ownership, pre-reserved quota, exports and tests (implementation only).
+- [ ] Remote-only pinned staging and server-side DMA registration; host register/unregister, portable/mapped flags, async transfer leases and completion tracking; recover uncertain native allocation on poisoned context and test actual hardware.

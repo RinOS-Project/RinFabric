@@ -11,6 +11,7 @@
 #include <rinfabric/thread_streams.hpp>
 #include <rinfabric/staged_copy.hpp>
 #include <rinfabric/context_gate.hpp>
+#include <rinfabric/host_allocations.hpp>
 #include "native_context.hpp"
 #include <cuda.h>
 #include <rinfabric/proxy_launch.hpp>
@@ -36,6 +37,7 @@
 #undef cuCtxPopCurrent
 #undef cuMemGetInfo
 #undef cuMemAlloc
+#undef cuMemAllocHost
 #undef cuMemFree
 #undef cuMemcpyHtoD
 #undef cuMemcpyDtoH
@@ -82,6 +84,7 @@ struct State {
   std::unique_ptr<NativeVaReservation> native_va;
   VirtualAddressSpace addresses;
   NativeRanges native_ranges;
+  HostAllocations host_allocations;
   std::mutex native_allocation_mutex;
   std::unique_ptr<NativeDriver> native_driver;
   std::unordered_map<std::uintptr_t,std::unique_ptr<Context>> contexts;
@@ -372,6 +375,7 @@ CUresult open_context(State& s,CUdevice dev,std::uintptr_t& id,bool primary=fals
 CUresult close_context(State& s,std::uintptr_t id){
   auto i=s.contexts.find(id);if(i==s.contexts.end())return CUDA_ERROR_INVALID_CONTEXT;
   if(i->second->native){
+    if(s.host_allocations.has_owner(id))return CUDA_ERROR_NOT_SUPPORTED;
     if(i->second->primary&&(!i->second->objects.empty()||!i->second->modules.empty()))return CUDA_ERROR_NOT_SUPPORTED;
     auto rc=i->second->native->close();if(rc!=CUDA_SUCCESS)return rc;
     s.native_ranges.invalidate(id);s.contexts.erase(i);std::erase(context_stack,token(id));return CUDA_SUCCESS;
@@ -529,6 +533,43 @@ RF_EXPORT CUresult CUDAAPI cuCtxPopCurrent_v2(CUcontext* out){
 }
 RF_EXPORT CUresult CUDAAPI cuCtxGetDevice(CUdevice* out){
   return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(!out)return CUDA_ERROR_INVALID_VALUE;*out=bound(s)->device;return CUDA_SUCCESS;});
+}
+// Native CUDA page-locked host allocations only. Do not substitute malloc
+// or OS page locking for CUDA DMA registration in remote-only mode.
+RF_EXPORT CUresult CUDAAPI cuMemHostAlloc(void** out,std::size_t bytes,unsigned int flags){
+  return guarded([&](State& s){
+    if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;
+    if(!out||!bytes)return CUDA_ERROR_INVALID_VALUE;
+    *out=nullptr;
+    if(flags)return CUDA_ERROR_NOT_SUPPORTED;
+    auto c=bound(s);if(!live(c))return CUDA_ERROR_INVALID_CONTEXT;
+    if(!c->native||!s.native_driver->host_alloc||!s.native_driver->host_free)return CUDA_ERROR_NOT_SUPPORTED;
+    auto entry=s.host_allocations.reserve(c->id,bytes);if(!entry)return CUDA_ERROR_OUT_OF_MEMORY;
+    auto rc=c->native->invoke([&](NativeDriver& d){return d.host_alloc(&entry->pointer,bytes,0);});
+    if(rc!=CUDA_SUCCESS){
+      // An allocation may have succeeded before native context restoration failed.
+      // Retain accounting and refuse context close rather than lose ownership.
+      if(!entry->pointer)s.host_allocations.release(*entry);
+      return rc;
+    }
+    if(!entry->pointer){s.host_allocations.release(*entry);return CUDA_ERROR_UNKNOWN;}
+    *out=entry->pointer;return CUDA_SUCCESS;
+  });
+}
+RF_EXPORT CUresult CUDAAPI cuMemAllocHost_v2(void** out,std::size_t bytes){
+  return cuMemHostAlloc(out,bytes,0);
+}
+RF_EXPORT CUresult CUDAAPI cuMemFreeHost(void* pointer){
+  return guarded([&](State& s){
+    if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;
+    auto entry=s.host_allocations.find(pointer);if(!entry)return CUDA_ERROR_INVALID_VALUE;
+    auto c=bound(s);if(!live(c)||c->id!=entry->owner||!c->native)return CUDA_ERROR_INVALID_CONTEXT;
+    return c->native->invoke([&](NativeDriver& d){
+      auto rc=d.host_free(pointer);
+      if(rc==CUDA_SUCCESS)s.host_allocations.release(*entry);
+      return rc;
+    });
+  });
 }
 RF_EXPORT CUresult CUDAAPI cuMemGetInfo_v2(std::size_t* free,std::size_t* total){
   return guarded_context([&](State& s){
@@ -1041,6 +1082,7 @@ const Symbol symbols[]={
  RF_ALIAS("cuMemcpyHtoD",cuMemcpyHtoD_v2,3020),RF_ALIAS("cuMemcpyDtoH",cuMemcpyDtoH_v2,3020),RF_ALIAS("cuMemcpyDtoD",cuMemcpyDtoD_v2,3020),
  RF_SYM(cuDeviceCanAccessPeer,4000),RF_SYM(cuCtxEnablePeerAccess,4000),RF_SYM(cuCtxDisablePeerAccess,4000),
  RF_SYM(cuDeviceGetP2PAttribute,8000),
+ RF_SYM(cuMemHostAlloc,2020),RF_ALIAS("cuMemAllocHost",cuMemAllocHost_v2,3020),RF_SYM(cuMemFreeHost,2000),
  RF_SYM(cuStreamCreate,2000),RF_ALIAS("cuStreamDestroy",cuStreamDestroy_v2,4000),RF_SYM(cuStreamSynchronize,2000),
  RF_SYM(cuEventCreate,2000),RF_ALIAS("cuEventDestroy",cuEventDestroy_v2,4000),RF_SYM(cuEventSynchronize,2000),
  RF_SYM(cuEventRecord,2000),RF_SYM(cuStreamWaitEvent,3020),RF_SYM(cuCtxSynchronize,2000),

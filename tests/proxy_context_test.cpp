@@ -16,6 +16,10 @@ int main(){
  if(cuDeviceGetP2PAttribute(&capability,CU_DEVICE_P2P_ATTRIBUTE_ACCESS_SUPPORTED,0,1)!=CUDA_ERROR_NOT_INITIALIZED||capability!=123)return 9;
  if(cuCtxEnablePeerAccess(nullptr,0)!=CUDA_ERROR_NOT_INITIALIZED)return 10;
  if(cuCtxDisablePeerAccess(nullptr)!=CUDA_ERROR_NOT_INITIALIZED)return 11;
+ void* host=nullptr;
+ if(cuMemHostAlloc(&host,4096,0)!=CUDA_ERROR_NOT_INITIALIZED||host)return 12;
+ if(cuMemAllocHost(&host,4096)!=CUDA_ERROR_NOT_INITIALIZED||host)return 13;
+ if(cuMemFreeHost(host)!=CUDA_ERROR_NOT_INITIALIZED)return 14;
  std::atomic<int> failures{0};
  auto test=[&]{CUcontext local=nullptr;if(cuCtxGetCurrent(&local)!=CUDA_ERROR_NOT_INITIALIZED)++failures;if(cuCtxSetCurrent(nullptr)!=CUDA_ERROR_NOT_INITIALIZED)++failures;};
  std::thread a(test),b(test);a.join();b.join();

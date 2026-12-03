@@ -14,6 +14,8 @@ std::unique_ptr<NativeDriver> NativeDriver::load(){
  RF_LOAD(sync,"cuCtxSynchronize")
  d->uuid=d->library_.symbol<Uuid>("cuDeviceGetUuid_v2");if(!d->uuid)d->uuid=d->library_.symbol<Uuid>("cuDeviceGetUuid");if(!d->uuid)return {};
  RF_LOAD(mem_info,"cuMemGetInfo_v2")
+ d->host_alloc=d->library_.symbol<HostAlloc>("cuMemHostAlloc");
+ d->host_free=d->library_.symbol<HostFree>("cuMemFreeHost");
  RF_LOAD(primary_retain,"cuDevicePrimaryCtxRetain")
  RF_LOAD(primary_release,"cuDevicePrimaryCtxRelease_v2")
  RF_LOAD(primary_state,"cuDevicePrimaryCtxGetState")

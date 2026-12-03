@@ -26,6 +26,9 @@ EXPORTS
     cuCtxGetDevice
     cuMemGetInfo_v2
     cuMemAlloc_v2
+    cuMemHostAlloc
+    cuMemAllocHost_v2
+    cuMemFreeHost
     cuMemFree_v2
     cuMemcpyHtoD_v2
     cuMemcpyDtoH_v2

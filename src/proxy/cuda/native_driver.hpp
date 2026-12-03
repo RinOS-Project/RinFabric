@@ -29,6 +29,10 @@ public:
  using MemInfo=CUresult(CUDAAPI*)(std::size_t*,std::size_t*);
  Uuid uuid=nullptr;
  MemInfo mem_info=nullptr;
+ using HostAlloc=CUresult(CUDAAPI*)(void**,std::size_t,unsigned int);
+ using HostFree=CUresult(CUDAAPI*)(void*);
+ HostAlloc host_alloc=nullptr;
+ HostFree host_free=nullptr;
  using PrimaryRetain=CUresult(CUDAAPI*)(CUcontext*,CUdevice);
  using PrimaryRelease=CUresult(CUDAAPI*)(CUdevice);
  using PrimaryState=CUresult(CUDAAPI*)(CUdevice,unsigned int*,int*);
