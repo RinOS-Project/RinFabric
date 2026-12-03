@@ -136,3 +136,6 @@
 
 - [x] Remote DtoH proxy writeback before successful matching stream/event/context fence, protected host destinations, no generic fence retirement before collection; server stream destroy guard (restricted implementation).
 - [ ] Remove conservative single-stream and event-wait restrictions with dependency tracking, multi-frame transfers, failure recovery, full TLS/GPU integration and performance tests.
+
+- [x] Bounded explicit-stream event dependency ticket snapshots, transitive wait propagation, remote DtoH collection via dependent stream/event fence, overlap protection and uncertainty guard (restricted initial implementation).
+- [ ] Track implicit legacy/default stream ordering, retire transitive server/client device leases, remove synchronous host copy restrictions, GPU/TLS validation and multi-frame transfer support.

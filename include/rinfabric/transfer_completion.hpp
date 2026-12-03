@@ -31,6 +31,11 @@ public:
  struct Ticket {std::uint64_t value=0;};
  struct EventFence {CompletionStream stream{};std::uint64_t through=0;};
  static constexpr std::size_t capacity=128;
+ struct TicketSet {
+   std::array<std::uint64_t,capacity> ids{};
+   bool contains(std::uint64_t id)const noexcept{if(!id)return false;for(auto v:ids)if(v==id)return true;return false;}
+   bool add(std::uint64_t id)noexcept{if(!id||contains(id))return true;for(auto& v:ids)if(!v){v=id;return true;}return false;}
+ };
 private:
  struct Slot {
    Ticket ticket{};
@@ -42,6 +47,14 @@ private:
    std::uint64_t remote_ticket=0;
  };
  std::array<Slot,capacity> slots_{};
+ struct Dependency {CompletionStream stream{};TicketSet tickets{};};
+ std::array<Dependency,capacity> dependencies_{};
+ void prune_dependencies()noexcept{
+   for(auto& d:dependencies_)if(d.stream.valid()){
+     bool live=false;for(auto& id:d.tickets.ids){if(id&&!find(Ticket{id}))id=0;if(id)live=true;}
+     if(!live)d=Dependency{};
+   }
+ }
  std::uint64_t next_=1;
  Slot* find(Ticket t)noexcept{
    if(!t.value)return nullptr;
@@ -65,6 +78,40 @@ public:
    }
    return {};
  }
+ // Explicit wait dependencies only. Implicit legacy-stream edges require
+ // submission-time ordering information and must not be inferred at query time.
+ TicketSet snapshot_dependencies(CompletionStream stream)const noexcept{
+   TicketSet result;
+   if(!stream.valid())return result;
+   for(const auto& slot:slots_)if(slot.ticket.value&&slot.phase!=Phase::reserved){
+     if(slot.stream==stream)result.add(slot.ticket.value);
+     for(const auto& d:dependencies_)if(d.stream==stream&&d.tickets.contains(slot.ticket.value))result.add(slot.ticket.value);
+   }
+   return result;
+ }
+ // Build a wait plan without mutation; commit only after backend wait succeeds.
+ // A failed/ambiguous wait cannot create a false completion guarantee.
+ std::optional<std::size_t> prepare_wait(CompletionStream stream)noexcept{
+   if(!stream.valid())return {};
+   prune_dependencies();
+   for(std::size_t i=0;i<dependencies_.size();++i)if(dependencies_[i].stream==stream)return i;
+   for(std::size_t i=0;i<dependencies_.size();++i)if(!dependencies_[i].stream.valid())return i;
+   return {};
+ }
+ void publish_wait(std::size_t index,CompletionStream stream,const TicketSet& tickets)noexcept{
+   auto& d=dependencies_[index];d.stream=stream;
+   for(auto id:tickets.ids)if(id&&find(Ticket{id}))d.tickets.add(id);
+ }
+ template<class Collect> bool collect_dependencies(const TicketSet& tickets,Collect&& collect){
+   for(auto& slot:slots_)if(slot.ticket.value&&slot.writeback&&tickets.contains(slot.ticket.value)){
+     if(!slot.remote_ticket||!collect(slot.remote_ticket,slot.writeback,slot.writeback_bytes))return false;
+     slot.writeback=nullptr;slot.writeback_bytes=0;slot.remote_ticket=0;
+   }
+   return true;
+ }
+ // Do not retire dependency device leases yet: server tracking is still
+ // stream-local. Only the host writeback is collected across dependencies.
+ // The original stream or context fence retires remaining device leases.
  // Reject overlapping outstanding destinations, and HtoD reads of pending
  // destinations. Until a fence collects them, their CPU bytes are stale.
  bool overlaps_writeback(const void* pointer,std::size_t bytes)const noexcept{
@@ -93,6 +140,10 @@ public:
      s.writeback=nullptr;s.writeback_bytes=0;s.remote_ticket=0;
    }
    return true;
+ }
+ bool writebacks_conflict_legacy(CompletionStream stream)const noexcept{
+   for(const auto& s:slots_)if(s.ticket.value&&s.writeback&&s.stream!=stream&&(s.stream==CompletionStream::legacy()||stream==CompletionStream::legacy()))return true;
+   return false;
  }
  bool writebacks_on_other_stream(CompletionStream stream)const noexcept{
    for(const auto& s:slots_)if(s.ticket.value&&s.writeback&&s.stream!=stream)return true;

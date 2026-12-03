@@ -70,7 +70,8 @@ struct Context {
   std::uintptr_t id=0;
   CUdevice device=0;
   bool primary=false;
-  struct Object {SyncKind kind;std::uint64_t remote;std::optional<TransferCompletion::EventFence> fence{};};
+  bool writeback_order_uncertain=false;
+  struct Object {SyncKind kind;std::uint64_t remote;std::optional<TransferCompletion::EventFence> fence{};TransferCompletion::TicketSet dependencies{};bool record_uncertain=false;};
   std::unordered_map<std::uintptr_t,Object> objects;
   struct Function {std::uint64_t remote;std::uintptr_t module;std::vector<ArgKind> schema;bool registered=false;std::vector<ParameterInfo> layout;};
   std::unordered_map<std::uintptr_t,std::uint64_t> modules;
@@ -693,6 +694,18 @@ CUresult collect_writebacks(Context& c,std::optional<TransferCompletion::EventFe
   });
   return ok?CUDA_SUCCESS:rc==CUDA_SUCCESS?CUDA_ERROR_UNKNOWN:rc;
 }
+CUresult collect_dependencies(Context& c,const TransferCompletion::TicketSet& tickets,TcpDeadline d){
+  if(c.native)return CUDA_SUCCESS;
+  CUresult rc=CUDA_SUCCESS;
+  auto ok=c.transfers.collect_dependencies(tickets,[&](std::uint64_t ticket,void* dst,std::size_t bytes){
+    auto reply=c.pointers->collect_download(ticket,bytes,d);
+    rc=status(reply.io,reply.status);
+    if(rc!=CUDA_SUCCESS)return false;
+    if(reply.data.size()!=bytes){rc=CUDA_ERROR_UNKNOWN;return false;}
+    std::memcpy(dst,reply.data.data(),bytes);return true;
+  });
+  return ok?CUDA_SUCCESS:rc==CUDA_SUCCESS?CUDA_ERROR_UNKNOWN:rc;
+}
 CUresult sync_context(Context& c,TcpDeadline d){
   CUresult rc;
   if(c.native)rc=c.native->invoke([](NativeDriver& driver){return driver.sync();});
@@ -701,7 +714,7 @@ CUresult sync_context(Context& c,TcpDeadline d){
   // Only a successful backend fence may release transfer leases.
   auto& s=state();
   std::lock_guard lock(s.host_lease_mutex);
-  if(rc==CUDA_SUCCESS)c.transfers.confirm_context();
+  if(rc==CUDA_SUCCESS){c.transfers.confirm_context();c.writeback_order_uncertain=false;}
   else c.transfers.mark_uncertain();
   return rc;
 }
@@ -808,7 +821,7 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
   std::uint64_t handle=0;CompletionStream identity;
   auto rc=resolve_stream(s,stream,handle,&identity);if(rc!=CUDA_SUCCESS)return rc;
   if(!bytes)return CUDA_SUCCESS;
-  if(!c->native&&c->transfers.writebacks_on_other_stream(identity))return CUDA_ERROR_NOT_SUPPORTED;
+  if(!c->native&&c->transfers.writebacks_conflict_legacy(identity))return CUDA_ERROR_NOT_SUPPORTED;
   std::optional<TransferCompletion::Ticket> ticket;
   {
     std::lock_guard lock(s.host_lease_mutex);
@@ -921,10 +934,11 @@ RF_EXPORT CUresult CUDAAPI cuStreamSynchronize(CUstream stream){
     if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
     auto c=bound(s);std::uint64_t h=0;CompletionStream identity;
     auto rc=resolve_stream(s,stream,h,&identity);if(rc!=CUDA_SUCCESS)return rc;
-    if(!c->native&&c->transfers.writebacks_on_other_stream(identity))return CUDA_ERROR_NOT_SUPPORTED;
+    if(!c->native&&c->writeback_order_uncertain&&c->transfers.has_writebacks())return CUDA_ERROR_NOT_SUPPORTED;
+    if(!c->native&&c->transfers.writebacks_conflict_legacy(identity))return CUDA_ERROR_NOT_SUPPORTED;
     if(c->native)rc=c->native->invoke([&](NativeDriver& d){return d.stream_sync(reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(h)));});
     else{auto r=c->pointers->stream_sync(h,deadline());rc=status(r.io,r.status);}
-    if(rc==CUDA_SUCCESS)rc=collect_writebacks(*c,c->transfers.snapshot(identity),deadline());
+    if(rc==CUDA_SUCCESS)rc=collect_dependencies(*c,c->transfers.snapshot_dependencies(identity),deadline());
     std::lock_guard lock(s.host_lease_mutex);
     if(rc==CUDA_SUCCESS)c->transfers.confirm_stream(identity);
     else c->transfers.mark_uncertain();
@@ -937,10 +951,11 @@ RF_EXPORT CUresult CUDAAPI cuStreamQuery(CUstream stream){
     if(c->native?!s.native_driver->stream_query:!(c->features&feature_sync_query))return CUDA_ERROR_NOT_SUPPORTED;
     std::uint64_t h=0;CompletionStream identity;
     auto rc=resolve_stream(s,stream,h,&identity);if(rc!=CUDA_SUCCESS)return rc;
-    if(!c->native&&c->transfers.writebacks_on_other_stream(identity))return CUDA_ERROR_NOT_SUPPORTED;
+    if(!c->native&&c->writeback_order_uncertain&&c->transfers.has_writebacks())return CUDA_ERROR_NOT_SUPPORTED;
+    if(!c->native&&c->transfers.writebacks_conflict_legacy(identity))return CUDA_ERROR_NOT_SUPPORTED;
     if(c->native)rc=c->native->invoke([&](NativeDriver& d){return d.stream_query(reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(h)));});
     else{auto r=c->pointers->stream_query(h,deadline());rc=status(r.io,r.status);}
-    if(rc==CUDA_SUCCESS)rc=collect_writebacks(*c,c->transfers.snapshot(identity),deadline());
+    if(rc==CUDA_SUCCESS)rc=collect_dependencies(*c,c->transfers.snapshot_dependencies(identity),deadline());
     if(rc!=CUDA_ERROR_NOT_READY){
       std::lock_guard lock(s.host_lease_mutex);
       if(rc==CUDA_SUCCESS)c->transfers.confirm_stream(identity);
@@ -959,10 +974,11 @@ RF_EXPORT CUresult CUDAAPI cuEventSynchronize(CUevent event){
     auto c=bound(s);auto i=c->objects.find(reinterpret_cast<std::uintptr_t>(event));
     if(i==c->objects.end()||i->second.kind!=SyncKind::event)return CUDA_ERROR_INVALID_HANDLE;
     auto h=i->second.remote;CUresult rc;
-    if(!c->native&&c->transfers.has_writebacks()&&(!i->second.fence||c->transfers.writebacks_on_other_stream(i->second.fence->stream)))return CUDA_ERROR_NOT_SUPPORTED;
+    if(!c->native&&c->writeback_order_uncertain&&c->transfers.has_writebacks())return CUDA_ERROR_NOT_SUPPORTED;
+    if(!c->native&&c->transfers.has_writebacks()&&(i->second.record_uncertain||(i->second.fence&&c->transfers.writebacks_conflict_legacy(i->second.fence->stream))))return CUDA_ERROR_NOT_SUPPORTED;
     if(c->native)rc=c->native->invoke([&](NativeDriver& d){return d.event_sync(reinterpret_cast<CUevent>(static_cast<std::uintptr_t>(h)));});
     else{auto r=c->pointers->event_sync(h,deadline());rc=status(r.io,r.status);}
-    if(rc==CUDA_SUCCESS&&i->second.fence)rc=collect_writebacks(*c,i->second.fence,deadline());
+    if(rc==CUDA_SUCCESS&&i->second.fence)rc=collect_dependencies(*c,i->second.dependencies,deadline());
     std::lock_guard lock(s.host_lease_mutex);
     if(rc==CUDA_SUCCESS){if(i->second.fence)c->transfers.confirm_event(*i->second.fence);}
     else c->transfers.mark_uncertain();
@@ -976,10 +992,11 @@ RF_EXPORT CUresult CUDAAPI cuEventQuery(CUevent event){
     if(c->native?!s.native_driver->event_query:!(c->features&feature_sync_query))return CUDA_ERROR_NOT_SUPPORTED;
     auto h=i->second.remote;
     CUresult rc;
-    if(!c->native&&c->transfers.has_writebacks()&&(!i->second.fence||c->transfers.writebacks_on_other_stream(i->second.fence->stream)))return CUDA_ERROR_NOT_SUPPORTED;
+    if(!c->native&&c->writeback_order_uncertain&&c->transfers.has_writebacks())return CUDA_ERROR_NOT_SUPPORTED;
+    if(!c->native&&c->transfers.has_writebacks()&&(i->second.record_uncertain||(i->second.fence&&c->transfers.writebacks_conflict_legacy(i->second.fence->stream))))return CUDA_ERROR_NOT_SUPPORTED;
     if(c->native)rc=c->native->invoke([&](NativeDriver& d){return d.event_query(reinterpret_cast<CUevent>(static_cast<std::uintptr_t>(h)));});
     else{auto r=c->pointers->event_query(h,deadline());rc=status(r.io,r.status);}
-    if(rc==CUDA_SUCCESS&&i->second.fence)rc=collect_writebacks(*c,i->second.fence,deadline());
+    if(rc==CUDA_SUCCESS&&i->second.fence)rc=collect_dependencies(*c,i->second.dependencies,deadline());
     if(rc!=CUDA_ERROR_NOT_READY){
       std::lock_guard lock(s.host_lease_mutex);
       if(rc==CUDA_SUCCESS){if(i->second.fence)c->transfers.confirm_event(*i->second.fence);}
@@ -995,19 +1012,44 @@ RF_EXPORT CUresult CUDAAPI cuEventRecord(CUevent event,CUstream stream){
     if(i==c->objects.end()||i->second.kind!=SyncKind::event)return CUDA_ERROR_INVALID_HANDLE;
     auto e=i->second.remote;std::uint64_t t=0;CompletionStream identity;
     auto rc=resolve_stream(s,stream,t,&identity);if(rc!=CUDA_SUCCESS)return rc;
+    if(!c->native&&c->transfers.writebacks_conflict_legacy(identity))return CUDA_ERROR_NOT_SUPPORTED;
     auto fence=c->transfers.snapshot(identity);
     // Once record is attempted, an old snapshot is no longer trustworthy:
     // the backend may have replaced the event before returning an error.
-    i->second.fence.reset();
+    i->second.fence.reset();i->second.dependencies={};i->second.record_uncertain=true;
+    auto dependencies=c->transfers.snapshot_dependencies(identity);
     if(c->native)rc=c->native->invoke([&](NativeDriver& d){return d.event_record(reinterpret_cast<CUevent>(static_cast<std::uintptr_t>(e)),reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(t)));});
     else{auto r=c->pointers->event_record(e,t,deadline());rc=status(r.io,r.status);}
-    if(rc==CUDA_SUCCESS)i->second.fence=fence;
+    if(rc==CUDA_SUCCESS){i->second.fence=fence;i->second.dependencies=dependencies;i->second.record_uncertain=false;}
     else{std::lock_guard lock(s.host_lease_mutex);c->transfers.mark_uncertain();}
     return rc;
   });
 }
 RF_EXPORT CUresult CUDAAPI cuStreamWaitEvent(CUstream stream,CUevent event,unsigned int flags){
-  return guarded_context([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(flags)return CUDA_ERROR_NOT_SUPPORTED;if(!bound(s)->native&&(bound(s)->features&feature_async_d2h))return CUDA_ERROR_NOT_SUPPORTED;auto e=lookup(s,event,SyncKind::event);if(!e)return CUDA_ERROR_INVALID_HANDLE;std::uint64_t t=0;auto rc=resolve_stream(s,stream,t);if(rc!=CUDA_SUCCESS)return rc;if(auto c=bound(s);c->native)return c->native->invoke([&](NativeDriver& d){return d.stream_wait(reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(t)),reinterpret_cast<CUevent>(static_cast<std::uintptr_t>(*e)),0);});auto r=bound(s)->pointers->stream_wait_event(t,*e,deadline());return status(r.io,r.status);});
+  return guarded_context([&](State& s){
+    if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
+    if(flags)return CUDA_ERROR_NOT_SUPPORTED;
+    auto c=bound(s);auto i=c->objects.find(reinterpret_cast<std::uintptr_t>(event));
+    if(i==c->objects.end()||i->second.kind!=SyncKind::event)return CUDA_ERROR_INVALID_HANDLE;
+    std::uint64_t t=0;CompletionStream identity;
+    auto rc=resolve_stream(s,stream,t,&identity);if(rc!=CUDA_SUCCESS)return rc;
+    auto e=i->second.remote;
+    if(c->native)return c->native->invoke([&](NativeDriver& d){return d.stream_wait(reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(t)),reinterpret_cast<CUevent>(static_cast<std::uintptr_t>(e)),0);});
+    std::optional<std::size_t> plan;
+    if(c->features&feature_async_d2h){
+      if(i->second.record_uncertain)return CUDA_ERROR_NOT_SUPPORTED;
+      // Until implicit legacy ordering is tracked, reject mixed legacy waits
+      // involving a recorded event. Explicit-to-explicit waits are supported.
+      if(i->second.fence&&(identity==CompletionStream::legacy()||i->second.fence->stream==CompletionStream::legacy())&&identity!=i->second.fence->stream)return CUDA_ERROR_NOT_SUPPORTED;
+      plan=c->transfers.prepare_wait(identity);if(!plan)return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    auto r=c->pointers->stream_wait_event(t,e,deadline());rc=status(r.io,r.status);
+    if(rc==CUDA_SUCCESS&&plan)c->transfers.publish_wait(*plan,identity,i->second.dependencies);
+    // An ambiguous wait may have been queued. Quarantine the context's
+    // writeback ordering until a successful context-wide fence.
+    if(rc!=CUDA_SUCCESS&&plan)c->writeback_order_uncertain=true;
+    return rc;
+  });
 }
 RF_EXPORT CUresult CUDAAPI cuCtxSynchronize(){
   return guarded_context([&](State& s){return sync_context(*bound(s),deadline());});

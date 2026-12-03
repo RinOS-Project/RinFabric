@@ -55,6 +55,21 @@ int main(){
  if(tracker.collect_writebacks(tracker.snapshot(stream),[](auto,auto,auto){return false;})||!tracker.has_writebacks())return 32;
  if(!tracker.collect_writebacks(tracker.snapshot(stream),[&](auto id,void* p,auto n){return id==99&&p==buffer&&n==16;})||tracker.has_writebacks())return 33;
  if(tracker.confirm_context()!=1)return 34;
+ auto x=tracker.reserve(stream,make(4096));if(!x||!tracker.prepare_writeback(*x,buffer,8)||!tracker.set_remote_ticket(*x,100)||!tracker.submitted(*x))return 35;
+ auto recorded=tracker.snapshot_dependencies(stream);
+ auto wait=tracker.prepare_wait(other);if(!wait)return 36;
+ tracker.publish_wait(*wait,other,recorded);
+ auto later=tracker.reserve(stream,make(8192));if(!later||!tracker.prepare_writeback(*later,buffer+8,8)||!tracker.set_remote_ticket(*later,101)||!tracker.submitted(*later))return 37;
+ auto third=CompletionStream::object(13);
+ auto transitive=tracker.snapshot_dependencies(other);
+ auto wait2=tracker.prepare_wait(third);if(!wait2)return 38;
+ tracker.publish_wait(*wait2,third,transitive);
+ auto covered=tracker.snapshot_dependencies(third);
+ if(!covered.contains(x->value)||covered.contains(later->value))return 39;
+ if(!tracker.collect_dependencies(covered,[](auto id,auto,auto){return id==100;}))return 40;
+ if(!tracker.has_writebacks()||tracker.overlaps_writeback(buffer,8)||!tracker.overlaps_writeback(buffer+8,8))return 41;
+ if(tracker.confirm_context()!=1||!devices.busy(8192))return 42;
+ if(!tracker.collect_writebacks(std::nullopt,[](auto id,auto,auto){return id==101;})||tracker.confirm_context()!=1)return 43;
  if(!devices.empty()||!hosts.release(*entry))return 15;
  return 0;
 }
