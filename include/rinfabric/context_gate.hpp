@@ -13,4 +13,16 @@ public:
  [[nodiscard]] Exclusive exclusive(){return Exclusive(gate_);}
  [[nodiscard]] Shared shared(){return Shared(gate_);}
 };
+// Acquire two distinct context mutexes without order inversion; a same-context
+// operation acquires the mutex only once. Caller pins both contexts with the gate.
+class ContextPairLock {
+ std::unique_lock<std::mutex> first_,second_;
+public:
+ ContextPairLock(std::mutex& a,std::mutex& b):first_(a,std::defer_lock){
+   if(&a==&b)first_.lock();
+   else{second_=std::unique_lock<std::mutex>(b,std::defer_lock);std::lock(first_,second_);}
+ }
+ ContextPairLock(const ContextPairLock&)=delete;
+ ContextPairLock& operator=(const ContextPairLock&)=delete;
+};
 }

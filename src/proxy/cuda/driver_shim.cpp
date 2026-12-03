@@ -155,6 +155,21 @@ template<class F> CUresult guarded_context(F&& f) noexcept{
   }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
   catch(...){return CUDA_ERROR_UNKNOWN;}
 }
+// Explicit-context operations pin the context map and acquire both context
+// mutexes before inspecting mutable activity or resource ownership.
+template<class F> CUresult guarded_pair(CUcontext dst,CUcontext src,F&& f) noexcept{
+  try{
+    auto& s=state();
+    auto gate=s.gate.shared();
+    if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;
+    auto a=find_context(s,dst),b=find_context(s,src);
+    if(!a||!b)return CUDA_ERROR_INVALID_CONTEXT;
+    ContextPairLock operation(a->operation_mutex,b->operation_mutex);
+    if(!live(a)||!live(b))return CUDA_ERROR_INVALID_CONTEXT;
+    return f(s,*a,*b);
+  }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
+  catch(...){return CUDA_ERROR_UNKNOWN;}
+}
 const char* env(const char* key){auto p=std::getenv(key);return p&&*p?p:nullptr;}
 bool number(const char* p,std::uint16_t& out){
   if(!p)return false;
@@ -535,18 +550,16 @@ CUresult sync_context(Context& c,TcpDeadline d){
 }
 }
 RF_EXPORT CUresult CUDAAPI cuMemcpyPeer(CUdeviceptr dst,CUcontext dst_ctx,CUdeviceptr src,CUcontext src_ctx,std::size_t bytes){
-  return guarded([&](State& s){
-    if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;
-    auto a=find_context(s,dst_ctx),b=find_context(s,src_ctx);
-    if(!live(a)||!live(b))return CUDA_ERROR_INVALID_CONTEXT;
+  return guarded_pair(dst_ctx,src_ctx,[&](State& s,Context& destination,Context& source){
+    auto a=&destination,b=&source;
     if(!valid_range(s,*a,dst,bytes)||!valid_range(s,*b,src,bytes))return CUDA_ERROR_INVALID_VALUE;
     if(!bytes)return CUDA_SUCCESS;
+    if(a==b&&dst!=src&&(dst>src?dst-src:src-dst)<bytes)return CUDA_ERROR_INVALID_VALUE;
     auto d=deadline();
     auto rc=sync_context(*b,d);if(rc!=CUDA_SUCCESS)return rc;
     if(a!=b){rc=sync_context(*a,d);if(rc!=CUDA_SUCCESS)return rc;}
     if(a==b){
       if(dst==src)return CUDA_SUCCESS;
-      if((dst>src?dst-src:src-dst)<bytes)return CUDA_ERROR_INVALID_VALUE;
       if(a->native)return a->native->invoke([&](NativeDriver& driver){return driver.copy(dst,src,bytes);});
       auto reply=a->pointers->copy(dst,src,bytes,d);return status(reply.io,reply.status);
     }
