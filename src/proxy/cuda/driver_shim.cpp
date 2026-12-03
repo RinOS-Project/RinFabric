@@ -12,6 +12,7 @@
 #include <rinfabric/staged_copy.hpp>
 #include <rinfabric/context_gate.hpp>
 #include <rinfabric/idle_progress.hpp>
+#include <rinfabric/host_submission_queue.hpp>
 #include <rinfabric/host_allocations.hpp>
 #include <rinfabric/locked_host.hpp>
 #include <rinfabric/device_leases.hpp>
@@ -85,6 +86,18 @@ struct Context {
   std::unordered_map<std::uintptr_t,std::string> ptx_sources;
   std::unordered_map<std::uintptr_t,Function> functions;
   std::uint32_t features=0,frame_limit=0;
+  struct PendingCopy {
+    TransferCompletion::Ticket ticket;
+    CompletionStream stream;
+    TransferCompletion::CommandPlan plan;
+    std::span<std::uint64_t> receipts;
+    std::shared_ptr<MemoryReply> reply;
+    std::future<HostSubmissionQueue::Outcome> outcome;
+  };
+  std::optional<PendingCopy> pending_copy;
+  CUresult pending_copy_error=CUDA_SUCCESS;
+  // Last member: join before destroying the pending reply, connection or leases.
+  std::unique_ptr<HostSubmissionQueue> submission_lane;
 };
 struct RemoteDevice {
   Endpoint endpoint;
@@ -155,8 +168,52 @@ CUresult status(IoStatus io,MemoryStatus s){
     default:return CUDA_ERROR_UNKNOWN;
   }
 }
+// The pending future is the exclusive handoff of the connection to the lane.
+ // All API/lifecycle entry points drain it before touching mutable context state.
+ // The worker never acquires the process gate, operation lock or host ledger lock.
+void finish_queued_copy(State& s,Context& c,bool wait){
+  if(!c.pending_copy)return;
+  auto& p=*c.pending_copy;
+  if(!wait&&p.outcome.wait_for(0ms)!=std::future_status::ready)return;
+  auto outcome=HostSubmissionQueue::Outcome::uncertain;
+  try{outcome=p.outcome.get();}catch(...){}
+  using Outcome=HostSubmissionQueue::Outcome;
+  CUresult rc=CUDA_ERROR_UNKNOWN;
+  {
+    std::lock_guard lock(s.host_lease_mutex);
+    if(outcome==Outcome::submitted&&p.reply->io==IoStatus::ok&&p.reply->status==MemoryStatus::ok){
+      if(!p.receipts.empty()&&!p.reply->handle){
+        // RemoteMemory accepts a zero receipt only for a true no-op copy.
+        c.transfers.cancel_unsubmitted(p.ticket);rc=CUDA_SUCCESS;
+      }else{
+        if(!p.receipts.empty())p.receipts[0]=p.reply->handle;
+        if(c.transfers.submitted(p.ticket)){
+          c.transfers.publish_command(p.stream,p.plan);rc=CUDA_SUCCESS;
+        }else{c.transfers.uncertain(p.ticket);c.writeback_order_uncertain=true;}
+      }
+    }else if(outcome==Outcome::cancelled||outcome==Outcome::expired||outcome==Outcome::rejected){
+      c.transfers.cancel_unsubmitted(p.ticket);
+      rc=outcome==Outcome::rejected?status(p.reply->io,p.reply->status):CUDA_ERROR_NOT_READY;
+      if(rc==CUDA_SUCCESS)rc=CUDA_ERROR_UNKNOWN;
+    }else{
+      c.transfers.uncertain(p.ticket);c.writeback_order_uncertain=true;
+      rc=status(p.reply->io,p.reply->status);if(rc==CUDA_SUCCESS)rc=CUDA_ERROR_UNKNOWN;
+    }
+  }
+  c.pending_copy.reset();
+  if(rc!=CUDA_SUCCESS)c.pending_copy_error=rc;
+}
+CUresult take_copy_error(Context& c)noexcept{return std::exchange(c.pending_copy_error,CUDA_SUCCESS);}
 template<class F> CUresult guarded(F&& f) noexcept{
   try {auto& s=state();auto lock=s.gate.exclusive();
+    // Exclusive lifecycle operations may inspect any context. Drain all lanes
+    // before inspecting activity, and surface one delayed error per call.
+    CUresult delayed=CUDA_SUCCESS;
+    for(auto& [id,c]:s.contexts){
+      finish_queued_copy(s,*c,true);
+      if(delayed==CUDA_SUCCESS)delayed=take_copy_error(*c);
+    }
+    if(delayed!=CUDA_SUCCESS)return delayed;
     std::erase_if(context_stack,[&](CUcontext c){return !live(find_context(s,c));});
     return f(s);}
   catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
@@ -174,6 +231,8 @@ template<class F> CUresult guarded_context(F&& f) noexcept{
       auto c=bound(s);
       if(c){
         std::lock_guard operation(c->operation_mutex);
+        finish_queued_copy(s,*c,true);
+        if(auto rc=take_copy_error(*c);rc!=CUDA_SUCCESS)return rc;
         if(live(c))return f(s);
       }
       context_stack.pop_back();
@@ -192,6 +251,9 @@ template<class F> CUresult guarded_pair(CUcontext dst,CUcontext src,F&& f) noexc
     auto a=find_context(s,dst),b=find_context(s,src);
     if(!a||!b)return CUDA_ERROR_INVALID_CONTEXT;
     ContextPairLock operation(a->operation_mutex,b->operation_mutex);
+    finish_queued_copy(s,*a,true);if(a!=b)finish_queued_copy(s,*b,true);
+    if(auto rc=take_copy_error(*a);rc!=CUDA_SUCCESS)return rc;
+    if(a!=b)if(auto rc=take_copy_error(*b);rc!=CUDA_SUCCESS)return rc;
     if(!live(a)||!live(b))return CUDA_ERROR_INVALID_CONTEXT;
     return f(s,*a,*b);
   }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
@@ -434,6 +496,12 @@ CUresult open_context(State& s,CUdevice dev,std::uintptr_t& id,bool primary=fals
   candidate->id=next;candidate->device=dev;candidate->features=slot->pending_caps.features;candidate->frame_limit=slot->pending_caps.frame_limit;
   candidate->pointers=std::make_unique<RemotePointers>(std::move(remote),s.addresses,next);
   constexpr auto batch=feature_transfer_receipts|feature_transfer_query_batch;
+#if defined(__linux__)
+  constexpr auto async_features=feature_async_d2d|feature_sync_query|feature_transfer_receipts|feature_dependency_retire;
+  const auto* queued=env("RINFABRIC_HOST_ASYNC_D2D");
+  if(queued&&std::strcmp(queued,"1")==0&&(candidate->features&async_features)==async_features)
+    candidate->submission_lane=std::make_unique<HostSubmissionQueue>(0);
+#endif
   if((candidate->features&batch)==batch)start_idle_progress(s);
   s.contexts.emplace(next,std::move(candidate));id=next;return CUDA_SUCCESS;
 }
@@ -1023,6 +1091,8 @@ CUresult reap_native_client_transfers(State& s,Context& c,std::size_t budget,std
 // mutation, foreign PTDS query, remote stream fallback or deferred writeback.
 void poll_idle_contexts(State& s,std::uintptr_t& cursor){
   try_idle_context(s.gate,s.contexts,cursor,[&](Context& c){
+    finish_queued_copy(s,c,false);
+    if(c.pending_copy||c.pending_copy_error!=CUDA_SUCCESS)return;
     constexpr auto batch=feature_transfer_receipts|feature_transfer_query_batch;
     if(!live(&c)||(c.transfers.empty()&&(!c.native_private_events||c.native_events.empty())))return;
     if(!c.native&&(c.writeback_order_uncertain||(c.features&batch)!=batch))return;
@@ -1216,6 +1286,32 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
     c->transfers.submitted(*ticket);c->transfers.publish_command(identity,*command);return CUDA_SUCCESS;
   }
   if(!c->native){
+    if(c->submission_lane){
+      // The logical ticket already owns both device leases. The queued
+      // closure contains only scalar arguments and a private reply object.
+      // The next operation drains the handoff before touching this session.
+      try{
+        auto reply=std::make_shared<MemoryReply>();
+        auto* pointers=c->pointers.get();
+        auto queued=c->submission_lane->enqueue(0,transfer_deadline,[pointers,reply,dst,src,bytes,handle,transfer_deadline]{
+          *reply=pointers->copy_async(dst,src,bytes,handle,transfer_deadline);
+          using Dispatch=HostSubmissionQueue::Dispatch;
+          if(reply->io!=IoStatus::ok)return Dispatch::uncertain;
+          if(reply->status==MemoryStatus::ok)return Dispatch::submitted;
+          if(reply->status==MemoryStatus::invalid||reply->status==MemoryStatus::limit||reply->status==MemoryStatus::unavailable)return Dispatch::rejected;
+          return Dispatch::uncertain;
+        });
+        if(queued.admission==HostSubmissionQueue::Admission::accepted){
+          // All fields are non-allocating moves/copies after acceptance.
+          c->pending_copy.emplace(Context::PendingCopy{*ticket,identity,*command,receipts,std::move(reply),std::move(queued.result)});
+          return CUDA_SUCCESS;
+        }
+        std::lock_guard lock(s.host_lease_mutex);c->transfers.cancel_unsubmitted(*ticket);
+        return queued.admission==HostSubmissionQueue::Admission::expired?CUDA_ERROR_NOT_READY:CUDA_ERROR_OUT_OF_MEMORY;
+      }catch(...){
+        std::lock_guard lock(s.host_lease_mutex);c->transfers.cancel_unsubmitted(*ticket);return CUDA_ERROR_OUT_OF_MEMORY;
+      }
+    }
     auto result=c->pointers->copy_async(dst,src,bytes,handle,transfer_deadline);rc=status(result.io,result.status);
     std::lock_guard lock(s.host_lease_mutex);
     if(rc==CUDA_SUCCESS){

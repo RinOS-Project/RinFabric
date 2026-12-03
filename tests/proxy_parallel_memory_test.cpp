@@ -4,6 +4,7 @@
 #include <atomic>
 #include <thread>
 #include <barrier>
+#include <cstdlib>
 int main(){
  if(cuInit(0)!=CUDA_SUCCESS)return 1;
  int n=0;if(cuDeviceGetCount(&n)!=CUDA_SUCCESS||n<2)return 77;
@@ -17,7 +18,10 @@ int main(){
    for(int i=0;i<16;++i){
      CUdeviceptr p=0,q=0;
      if(cuMemAlloc(&p,input.size())!=CUDA_SUCCESS||cuMemAlloc(&q,input.size())!=CUDA_SUCCESS||
-        cuMemcpyHtoD(p,input.data(),input.size())!=CUDA_SUCCESS||cuMemcpyDtoD(q,p,input.size())!=CUDA_SUCCESS||
+        cuMemcpyHtoD(p,input.data(),input.size())!=CUDA_SUCCESS||
+        (std::getenv("RINFABRIC_HOST_ASYNC_D2D")?
+          cuMemcpyDtoDAsync(q,p,input.size(),CU_STREAM_PER_THREAD)!=CUDA_SUCCESS||cuStreamSynchronize(CU_STREAM_PER_THREAD)!=CUDA_SUCCESS:
+          cuMemcpyDtoD(q,p,input.size())!=CUDA_SUCCESS)||
         cuMemcpyDtoH(output.data(),q,output.size())!=CUDA_SUCCESS||output!=input||
         cuMemFree(p)!=CUDA_SUCCESS||cuMemFree(q)!=CUDA_SUCCESS){ok=false;break;}
    }
