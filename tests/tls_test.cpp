@@ -61,7 +61,7 @@ int main(int argc,char** argv){
   IoStatus status;
   auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,status);
   bool ok=stream && ready.wait_until(deadline)==std::future_status::ready;
-  if(ok)ok=write_frame(*stream,Frame{{1,99,3},{7}})==IoStatus::ok;
+  if(ok)ok=write_frame(*stream,Frame{{3,99,1},{7}})==IoStatus::ok;
   stream.reset();
   if(!worker.get()||!ok)return 6;
   return 0;
