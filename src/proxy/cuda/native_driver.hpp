@@ -72,6 +72,12 @@ public:
  HtoD upload=nullptr;
  DtoH download=nullptr;
  DtoD copy=nullptr;
+ using HtoDAsync=CUresult(CUDAAPI*)(CUdeviceptr,const void*,std::size_t,CUstream);
+ using DtoHAsync=CUresult(CUDAAPI*)(void*,CUdeviceptr,std::size_t,CUstream);
+ using DtoDAsync=CUresult(CUDAAPI*)(CUdeviceptr,CUdeviceptr,std::size_t,CUstream);
+ HtoDAsync upload_async=nullptr;
+ DtoHAsync download_async=nullptr;
+ DtoDAsync copy_async=nullptr;
 private:
  NativeDriver()=default;
  cuda_detail::Library library_;

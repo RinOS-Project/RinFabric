@@ -20,6 +20,9 @@ int main(){
  if(cuMemHostAlloc(&host,4096,0)!=CUDA_ERROR_NOT_INITIALIZED||host)return 12;
  if(cuMemAllocHost(&host,4096)!=CUDA_ERROR_NOT_INITIALIZED||host)return 13;
  if(cuMemFreeHost(host)!=CUDA_ERROR_NOT_INITIALIZED)return 14;
+ if(cuMemcpyHtoDAsync(0,nullptr,1,nullptr)!=CUDA_ERROR_INVALID_CONTEXT)return 15;
+ if(cuMemcpyDtoHAsync(nullptr,0,1,nullptr)!=CUDA_ERROR_INVALID_CONTEXT)return 16;
+ if(cuMemcpyDtoDAsync(0,0,1,nullptr)!=CUDA_ERROR_INVALID_CONTEXT)return 17;
  std::atomic<int> failures{0};
  auto test=[&]{CUcontext local=nullptr;if(cuCtxGetCurrent(&local)!=CUDA_ERROR_NOT_INITIALIZED)++failures;if(cuCtxSetCurrent(nullptr)!=CUDA_ERROR_NOT_INITIALIZED)++failures;};
  std::thread a(test),b(test);a.join();b.join();

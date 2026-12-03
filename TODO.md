@@ -106,3 +106,6 @@
 
 - [x] Tagged stable legacy/explicit/per-thread completion stream identities; successful stream/context fences release tracked leases under host ledger mutex, failed fences retain them, pending explicit stream destroy rejected (foundation integration).
 - [ ] Actual native async enqueue, host lease acquisition under mutex, PTDS ABI and event-generation completion; GPU hardware validation.
+
+- [x] Native HtoD/DtoH/DtoD async v2 enqueue with typed optional driver symbols, full-range validation, pre-reserved leases, completion fences and conservative uncertain submission retention (implementation only).
+- [ ] Native async integration hardware test, event/query retirement, standard free semantics, remote async staging/protocol, pageable host handling and poisoned context recovery.

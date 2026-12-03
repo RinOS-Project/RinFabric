@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <cuda.h>
+#include <cstring>
+int main(){
+ if(cuInit(0)!=CUDA_SUCCESS)return 77;
+ CUcontext c=nullptr;if(cuCtxCreate_v2(&c,0,0)!=CUDA_SUCCESS)return 1;
+ void* input=nullptr;void* output=nullptr;
+ auto rc=cuMemHostAlloc(&input,4096,0);
+ if(rc==CUDA_ERROR_NOT_SUPPORTED){cuCtxDestroy(c);return 77;}
+ if(rc!=CUDA_SUCCESS||cuMemHostAlloc(&output,4096,0)!=CUDA_SUCCESS)return 2;
+ std::memset(input,37,4096);std::memset(output,0,4096);
+ CUdeviceptr a=0,b=0;CUstream stream=nullptr;
+ if(cuMemAlloc(&a,4096)!=CUDA_SUCCESS||cuMemAlloc(&b,4096)!=CUDA_SUCCESS||cuStreamCreate(&stream,0)!=CUDA_SUCCESS)return 3;
+ unsigned char pageable[4]{};
+ if(cuMemcpyHtoDAsync(a,pageable,4,stream)!=CUDA_ERROR_INVALID_VALUE)return 4;
+ if(cuMemcpyHtoDAsync(a,input,4096,stream)!=CUDA_SUCCESS||cuMemcpyDtoDAsync(b,a,4096,stream)!=CUDA_SUCCESS||cuMemcpyDtoHAsync(output,b,4096,stream)!=CUDA_SUCCESS)return 5;
+ if(cuMemFreeHost(input)!=CUDA_ERROR_NOT_READY||cuMemFree(a)!=CUDA_ERROR_NOT_READY||cuStreamDestroy(stream)!=CUDA_ERROR_NOT_READY||cuCtxDestroy(c)!=CUDA_ERROR_NOT_READY)return 6;
+ if(cuStreamSynchronize(stream)!=CUDA_SUCCESS||std::memcmp(input,output,4096)!=0)return 7;
+ if(cuMemcpyHtoDAsync(a,input,4096,nullptr)!=CUDA_SUCCESS||cuCtxSynchronize()!=CUDA_SUCCESS)return 8;
+ if(cuStreamDestroy(stream)!=CUDA_SUCCESS||cuMemFree(a)!=CUDA_SUCCESS||cuMemFree(b)!=CUDA_SUCCESS||cuMemFreeHost(input)!=CUDA_SUCCESS||cuMemFreeHost(output)!=CUDA_SUCCESS||cuCtxDestroy(c)!=CUDA_SUCCESS)return 9;
+ return 0;
+}

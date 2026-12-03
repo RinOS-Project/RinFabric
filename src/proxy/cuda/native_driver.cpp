@@ -42,6 +42,9 @@ std::unique_ptr<NativeDriver> NativeDriver::load(){
  RF_LOAD(upload,"cuMemcpyHtoD_v2")
  RF_LOAD(download,"cuMemcpyDtoH_v2")
  RF_LOAD(copy,"cuMemcpyDtoD_v2")
+ d->upload_async=d->library_.symbol<HtoDAsync>("cuMemcpyHtoDAsync_v2");
+ d->download_async=d->library_.symbol<DtoHAsync>("cuMemcpyDtoHAsync_v2");
+ d->copy_async=d->library_.symbol<DtoDAsync>("cuMemcpyDtoDAsync_v2");
 #undef RF_LOAD
  // No calls before the complete required table is resolved.
  if(d->init(0)!=CUDA_SUCCESS)return {};

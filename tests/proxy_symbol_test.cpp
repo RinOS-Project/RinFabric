@@ -14,5 +14,8 @@ int main(){
   if(cuGetProcAddress("cuCtxEnablePeerAccess",&p,4000,0)!=CUDA_SUCCESS||!p)return 8;
   if(cuGetProcAddress("cuCtxDisablePeerAccess",&p,4000,0)!=CUDA_SUCCESS||!p)return 9;
   if(cuGetProcAddress("cuDeviceCanAccessPeer",&p,3020,0)==CUDA_SUCCESS||p)return 10;
+  if(cuGetProcAddress("cuMemcpyHtoDAsync",&p,3020,0)!=CUDA_SUCCESS||!p)return 11;
+  if(cuGetProcAddress("cuMemcpyDtoHAsync",&p,3020,0)!=CUDA_SUCCESS||!p)return 12;
+  if(cuGetProcAddress("cuMemcpyDtoDAsync",&p,3020,0)!=CUDA_SUCCESS||!p)return 13;
   return 0;
 }

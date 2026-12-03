@@ -44,6 +44,9 @@
 #undef cuMemcpyHtoD
 #undef cuMemcpyDtoH
 #undef cuMemcpyDtoD
+#undef cuMemcpyHtoDAsync
+#undef cuMemcpyDtoHAsync
+#undef cuMemcpyDtoDAsync
 #undef cuStreamDestroy
 #undef cuEventDestroy
 #undef cuGetProcAddress
@@ -644,7 +647,7 @@ RF_EXPORT CUresult CUDAAPI cuMemcpyDtoH_v2(void* dst,CUdeviceptr src,std::size_t
 namespace {
 // For future queued transfers. The caller holds the context operation lock
 // and keeps the lease until confirmed completion, not merely RPC submission.
-[[maybe_unused]] DeviceLeases::Lease acquire_device_lease(State& s,Context& c,CUdeviceptr p,std::size_t bytes){
+DeviceLeases::Lease acquire_device_lease(State& s,Context& c,CUdeviceptr p,std::size_t bytes){
   return c.device_leases.acquire(p,bytes,[&](std::uint64_t address,std::uint64_t length)->std::optional<std::uint64_t>{
     if(c.native)return s.native_ranges.resolve_base(c.id,address,length);
     auto range=s.addresses.resolve(c.id,address,length);
@@ -749,6 +752,61 @@ CUresult resolve_stream(State& s,CUstream stream,std::uint64_t& handle,Completio
   if(!c->thread_streams.publish(client_thread,r.handle))return CUDA_ERROR_UNKNOWN;
   handle=r.handle;return CUDA_SUCCESS;
 }
+// Native submission is serialized with the owning context. Reserve all leases
+// before invoking the driver. Any error after entering the driver callback is
+// conservatively uncertain (CUDA may return a previous asynchronous error).
+enum class AsyncCopyKind {upload,download,device};
+CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdeviceptr src,void* host_dst,const void* host_src,std::size_t bytes,CUstream stream){
+  auto c=bound(s);
+  if(!c->native)return CUDA_ERROR_NOT_SUPPORTED;
+  auto& d=*s.native_driver;
+  if((kind==AsyncCopyKind::upload&&!d.upload_async)||(kind==AsyncCopyKind::download&&!d.download_async)||(kind==AsyncCopyKind::device&&!d.copy_async))return CUDA_ERROR_NOT_SUPPORTED;
+  if(kind!=AsyncCopyKind::download&&!valid_range(s,*c,dst,bytes))return CUDA_ERROR_INVALID_VALUE;
+  if(kind!=AsyncCopyKind::upload&&!valid_range(s,*c,src,bytes))return CUDA_ERROR_INVALID_VALUE;
+  if(kind==AsyncCopyKind::device&&bytes&&dst!=src&&(dst>src?dst-src:src-dst)<bytes)return CUDA_ERROR_INVALID_VALUE;
+  std::uint64_t handle=0;CompletionStream identity;
+  auto rc=resolve_stream(s,stream,handle,&identity);if(rc!=CUDA_SUCCESS)return rc;
+  if(!bytes)return CUDA_SUCCESS;
+  std::optional<TransferCompletion::Ticket> ticket;
+  {
+    std::lock_guard lock(s.host_lease_mutex);
+    TransferCompletion::Resources resources;
+    if(kind!=AsyncCopyKind::device){
+      const void* p=kind==AsyncCopyKind::upload?host_src:host_dst;
+      if(!s.host_allocations.contains(c->id,p,bytes))return CUDA_ERROR_INVALID_VALUE;
+      resources.host=s.host_allocations.acquire(c->id,p,bytes);
+      if(!resources.host)return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    if(kind!=AsyncCopyKind::upload){
+      resources.source=acquire_device_lease(s,*c,src,bytes);
+      if(!resources.source)return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    if(kind!=AsyncCopyKind::download){
+      resources.destination=acquire_device_lease(s,*c,dst,bytes);
+      if(!resources.destination)return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    ticket=c->transfers.reserve(identity,std::move(resources));
+    if(!ticket)return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  bool entered=false;
+  rc=c->native->invoke([&](NativeDriver& driver){
+    entered=true;
+    auto native_stream=reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(handle));
+    switch(kind){
+      case AsyncCopyKind::upload:return driver.upload_async(dst,host_src,bytes,native_stream);
+      case AsyncCopyKind::download:return driver.download_async(host_dst,src,bytes,native_stream);
+      case AsyncCopyKind::device:return driver.copy_async(dst,src,bytes,native_stream);
+    }
+    return CUDA_ERROR_UNKNOWN;
+  });
+  {
+    std::lock_guard lock(s.host_lease_mutex);
+    if(rc==CUDA_SUCCESS)c->transfers.submitted(*ticket);
+    else if(entered)c->transfers.uncertain(*ticket);
+    else c->transfers.cancel_unsubmitted(*ticket);
+  }
+  return rc;
+}
 template<class T> CUresult create_object(State& s,T* out,SyncKind kind){
   if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
   if(!out)return CUDA_ERROR_INVALID_VALUE;
@@ -789,6 +847,15 @@ template<class T> CUresult destroy_object(State& s,T t,SyncKind kind){
   if(rc==CUDA_SUCCESS)bound(s)->objects.erase(reinterpret_cast<std::uintptr_t>(t));
   return rc;
 }
+}
+RF_EXPORT CUresult CUDAAPI cuMemcpyHtoDAsync_v2(CUdeviceptr dst,const void* src,std::size_t bytes,CUstream stream){
+  return guarded_context([&](State& s){return submit_native_copy(s,AsyncCopyKind::upload,dst,0,nullptr,src,bytes,stream);});
+}
+RF_EXPORT CUresult CUDAAPI cuMemcpyDtoHAsync_v2(void* dst,CUdeviceptr src,std::size_t bytes,CUstream stream){
+  return guarded_context([&](State& s){return submit_native_copy(s,AsyncCopyKind::download,0,src,dst,nullptr,bytes,stream);});
+}
+RF_EXPORT CUresult CUDAAPI cuMemcpyDtoDAsync_v2(CUdeviceptr dst,CUdeviceptr src,std::size_t bytes,CUstream stream){
+  return guarded_context([&](State& s){return submit_native_copy(s,AsyncCopyKind::device,dst,src,nullptr,nullptr,bytes,stream);});
 }
 RF_EXPORT CUresult CUDAAPI cuStreamCreate(CUstream* out,unsigned int flags){
   return guarded_context([&](State& s){if(flags!=CU_STREAM_DEFAULT)return CUDA_ERROR_NOT_SUPPORTED;return create_object(s,out,SyncKind::stream);});
@@ -1135,6 +1202,7 @@ const Symbol symbols[]={
  RF_ALIAS("cuCtxCreate",cuCtxCreate_v2,3020),RF_ALIAS("cuCtxDestroy",cuCtxDestroy_v2,4000),
  RF_SYM(cuCtxGetCurrent,4000),RF_ALIAS("cuMemGetInfo",cuMemGetInfo_v2,3020),RF_ALIAS("cuMemAlloc",cuMemAlloc_v2,3020),RF_ALIAS("cuMemFree",cuMemFree_v2,3020),
  RF_ALIAS("cuMemcpyHtoD",cuMemcpyHtoD_v2,3020),RF_ALIAS("cuMemcpyDtoH",cuMemcpyDtoH_v2,3020),RF_ALIAS("cuMemcpyDtoD",cuMemcpyDtoD_v2,3020),
+ RF_ALIAS("cuMemcpyHtoDAsync",cuMemcpyHtoDAsync_v2,3020),RF_ALIAS("cuMemcpyDtoHAsync",cuMemcpyDtoHAsync_v2,3020),RF_ALIAS("cuMemcpyDtoDAsync",cuMemcpyDtoDAsync_v2,3020),
  RF_SYM(cuDeviceCanAccessPeer,4000),RF_SYM(cuCtxEnablePeerAccess,4000),RF_SYM(cuCtxDisablePeerAccess,4000),
  RF_SYM(cuDeviceGetP2PAttribute,8000),
  RF_SYM(cuMemHostAlloc,2020),RF_ALIAS("cuMemAllocHost",cuMemAllocHost_v2,3020),RF_SYM(cuMemFreeHost,2000),

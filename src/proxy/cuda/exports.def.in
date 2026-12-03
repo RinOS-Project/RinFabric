@@ -34,6 +34,9 @@ EXPORTS
     cuMemcpyDtoH_v2
     cuMemcpyPeer
     cuMemcpyDtoD_v2
+    cuMemcpyHtoDAsync_v2
+    cuMemcpyDtoHAsync_v2
+    cuMemcpyDtoDAsync_v2
     cuStreamCreate
     cuStreamDestroy_v2
     cuStreamSynchronize
