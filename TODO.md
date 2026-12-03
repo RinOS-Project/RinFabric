@@ -28,7 +28,8 @@
 - [x] Restricted primary context retain/release, state query, current context and owner-thread stack APIs (implementation only).
 - [x] Serialized cross-thread access to one remote context with independent thread-local context stacks and lazy stale-binding invalidation (implementation only).
 - [x] Sequential context recreation via fresh authenticated connections with non-reused context/session tokens and device metadata consistency checks (implementation only).
-- [ ] Compile against supported CUDA Toolkit versions, verify exported ABI and remote memory round trip; primary reset, full context stack semantics, parallel RPC and simultaneous multi-context support, extended device attributes and global quota accounting.
+- [x] Multiple live remote contexts with per-context connections and resource maps, process-wide unique tokens and current-context routing (implementation only).
+- [ ] Compile against supported CUDA Toolkit versions, verify exported ABI and multi-context isolation integration; primary reset, full context stack semantics, parallel RPC, extended device attributes and global quota accounting.
 - [x] Explicit stream/event/context synchronization exports and conservative CUDA symbol resolver (implementation only).
 - [ ] Validate CUDA ABI resolver versions/status semantics and exported symbols against real toolkit headers; proxy stream/event integration tests.
 - [x] PTX file/length-bearing module proxy, function handles and explicit parameter schema kernel launch (implementation only).
