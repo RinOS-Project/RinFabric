@@ -12,7 +12,8 @@
 - [x] CUDA Driver API dynamic loading, local device probe and device-list RPC codec/dispatch (implementation only).
 - [ ] Run device discovery on real NVIDIA hardware and test RPC over authenticated LAN.
 - [x] Single-connection authenticated CUDA memory smoke server/client (implementation only).
-- [ ] Production daemon with concurrent admission control and global quotas.
+- [x] Opt-in bounded concurrent memory server with whole-session global byte/object budget reservation and per-connection workers (implementation only).
+- [ ] Production daemon: real concurrent TLS tests, cleanup failure accounting, per-identity authorization, cancellable shutdown, physical VRAM overhead accounting and secure execution isolation.
 - [x] Dedicated CUDA context and synchronous allocation/copy backend with connection-local memory session (implementation only).
 - [x] Memory RPC dispatcher, TLS client and owning server loop (implementation only).
 - [x] Automatic bounded upload/download chunking with acknowledged progress (implementation only).
