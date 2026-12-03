@@ -11,6 +11,7 @@ enum class MemoryStatus { ok, unavailable, driver_error, invalid, limit };
 using DeviceAddress=std::uint64_t;
 using NativeObject=std::uintptr_t;
 enum class SyncKind { stream, event };
+struct ParameterInfo {std::uint64_t offset=0,size=0;};
 struct LaunchShape {std::array<std::uint32_t,3> grid,block;std::uint32_t shared_bytes=0;};
 enum class ArgKind:std::uint32_t { u32=1,u64=2,buffer=3,u8=4,u16=5 };
 struct KernelArg {ArgKind kind;std::uint64_t value;std::uint64_t offset=0;};
@@ -32,6 +33,7 @@ public:
   virtual MemoryStatus load_image(ImageKind,std::span<const std::uint8_t>,NativeObject&) {return MemoryStatus::unavailable;}
   virtual MemoryStatus unload_module(NativeObject) {return MemoryStatus::unavailable;}
   virtual MemoryStatus get_function(NativeObject,std::string_view,NativeObject&) {return MemoryStatus::unavailable;}
+  virtual MemoryStatus parameter_info(NativeObject,std::size_t,ParameterInfo&) {return MemoryStatus::unavailable;}
   virtual MemoryStatus launch(NativeObject,NativeObject,LaunchShape,std::span<const KernelArg>) {return MemoryStatus::unavailable;}
   virtual MemoryStatus synchronize_context() {return MemoryStatus::unavailable;}
 };
@@ -60,6 +62,7 @@ public:
   MemoryStatus unload_module(std::uint64_t);
   AllocationResult get_function(std::uint64_t,std::string_view);
   MemoryStatus release_function(std::uint64_t);
+  MemoryStatus parameter_info(std::uint64_t,std::size_t,ParameterInfo&);
   MemoryStatus launch(std::uint64_t function,std::uint64_t stream,LaunchShape,std::span<const KernelArg>);
   std::uint64_t used_bytes() const noexcept {return ledger_.used_bytes();}
 private:

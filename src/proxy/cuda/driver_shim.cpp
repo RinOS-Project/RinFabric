@@ -101,7 +101,7 @@ RF_EXPORT CUresult CUDAAPI cuCtxCreate_v2(CUcontext* out,unsigned int flags,CUde
     if(tcp.status!=IoStatus::ok)return CUDA_ERROR_UNKNOWN;
     IoStatus io;auto tls=TlsStream::authenticate(std::move(tcp.stream),{TlsRole::client,ca,cert,key,peer},d,io);
     if(!tls)return CUDA_ERROR_UNKNOWN;
-    const auto requested=feature_memory|feature_sync|(env("RINFABRIC_TRUSTED_KERNEL")&&std::strcmp(env("RINFABRIC_TRUSTED_KERNEL"),"1")==0?(feature_kernel|feature_small_scalar):0u);
+    const auto requested=feature_memory|feature_sync|(env("RINFABRIC_TRUSTED_KERNEL")&&std::strcmp(env("RINFABRIC_TRUSTED_KERNEL"),"1")==0?(feature_kernel|feature_small_scalar|feature_param_info):0u);
     auto n=negotiate_client(*tls,{1,requested,1024*1024},feature_memory,d);
     if(n.status!=IoStatus::ok||n.agreed.frame_limit<memory_min_frame)return CUDA_ERROR_UNKNOWN;
     auto remote=std::make_unique<RemoteMemory>(std::move(tls),n.agreed);
@@ -262,6 +262,33 @@ RF_EXPORT CUresult CUDAAPI cuModuleUnload(CUmodule module){
     if(rc==CUDA_SUCCESS)s.modules.erase(m);return rc;
   });
 }
+namespace {
+CUresult fetch_parameter(State& s,std::uint64_t fn,std::size_t index,ParameterInfo& info,TcpDeadline d){
+  if(!(s.features&feature_param_info))return CUDA_ERROR_NOT_SUPPORTED;
+  if(index>max_kernel_args)return CUDA_ERROR_NOT_SUPPORTED;
+  auto r=s.pointers->parameter_info(fn,index,d);auto rc=status(r.io,r.status);
+  if(rc!=CUDA_SUCCESS)return rc;
+  if(r.data.size()!=16)return CUDA_ERROR_UNKNOWN;
+  auto read=[&](std::size_t pos){std::uint64_t v=0;for(unsigned j=0;j<8;++j)v=(v<<8)|r.data[pos+j];return v;};
+  info={read(0),read(8)};
+  if(info.offset>32764||info.size>32764-info.offset||(!info.size&&info.offset))return CUDA_ERROR_UNKNOWN;
+  return CUDA_SUCCESS;
+}
+std::size_t parameter_width(ArgKind k){
+  switch(k){case ArgKind::u8:return 1;case ArgKind::u16:return 2;case ArgKind::u32:return 4;case ArgKind::u64:case ArgKind::buffer:return 8;default:return 0;}
+}
+}
+RF_EXPORT CUresult CUDAAPI cuFuncGetParamInfo(CUfunction fn,std::size_t index,std::size_t* offset,std::size_t* size){
+  return guarded([&](State& s){
+    if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
+    if(!offset||!size)return CUDA_ERROR_INVALID_VALUE;
+    auto i=s.functions.find(reinterpret_cast<std::uintptr_t>(fn));if(i==s.functions.end())return CUDA_ERROR_INVALID_HANDLE;
+    ParameterInfo info{};auto rc=fetch_parameter(s,i->second.remote,index,info,deadline());
+    if(rc!=CUDA_SUCCESS)return rc;
+    if(!info.size)return CUDA_ERROR_INVALID_VALUE;
+    *offset=static_cast<std::size_t>(info.offset);*size=static_cast<std::size_t>(info.size);return CUDA_SUCCESS;
+  });
+}
 // Explicit type registration, not CUDA ABI inference. Codes match ArgKind.
 RF_EXPORT CUresult CUDAAPI rinfabricRegisterKernelParams(CUfunction fn,const unsigned int* kinds,std::size_t count){
   return guarded([&](State& s){
@@ -275,6 +302,15 @@ RF_EXPORT CUresult CUDAAPI rinfabricRegisterKernelParams(CUfunction fn,const uns
       if((k==ArgKind::u8||k==ArgKind::u16)&&!(s.features&feature_small_scalar))return CUDA_ERROR_NOT_SUPPORTED;
       schema.push_back(k);
     }
+    auto d=deadline();
+    for(std::size_t j=0;j<count;++j){
+      ParameterInfo info{};auto rc=fetch_parameter(s,i->second.remote,j,info,d);
+      if(rc!=CUDA_SUCCESS)return rc;
+      if(info.size!=parameter_width(schema[j]))return CUDA_ERROR_INVALID_VALUE;
+    }
+    ParameterInfo end{};auto rc=fetch_parameter(s,i->second.remote,count,end,d);
+    if(rc!=CUDA_SUCCESS)return rc;
+    if(end.size)return CUDA_ERROR_INVALID_VALUE;
     i->second.schema=std::move(schema);i->second.registered=true;return CUDA_SUCCESS;
   });
 }

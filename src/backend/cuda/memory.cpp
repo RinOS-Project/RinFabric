@@ -98,6 +98,16 @@ public:
     auto s=invoke([&]{return function_get(&fn,reinterpret_cast<void*>(m),terminated.c_str());});
     out=reinterpret_cast<NativeObject>(fn);return s;
   }
+  MemoryStatus parameter_info(NativeObject fn,std::size_t index,ParameterInfo& out) override{
+    if(!param_info)return MemoryStatus::unavailable;
+    if(index>max_kernel_args)return MemoryStatus::invalid;
+    std::size_t offset=0,size=0;int rc=-1;
+    auto s=invoke([&]{rc=param_info(reinterpret_cast<void*>(fn),index,&offset,&size);return rc==1?0:rc;});
+    if(s!=MemoryStatus::ok)return s;
+    if(rc==1){out={0,0};return MemoryStatus::ok;}
+    if(!size)return MemoryStatus::driver_error;
+    out={offset,size};return MemoryStatus::ok;
+  }
   MemoryStatus launch(NativeObject fn,NativeObject stream,LaunchShape shape,std::span<const KernelArg> args) override{
     if(!param_info||!kernel_launch||args.size()>max_kernel_args)return MemoryStatus::unavailable;
     std::array<std::uint8_t,max_kernel_args> byte{};

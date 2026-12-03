@@ -128,6 +128,12 @@ MemoryReply RemotePointers::get_function(std::uint64_t m,std::string_view name,T
   if(r.io!=IoStatus::ok)invalidate();
   return r;
 }
+MemoryReply RemotePointers::parameter_info(std::uint64_t fn,std::uint64_t index,TcpDeadline d){
+  if(!remote_)return invalid();
+  auto r=remote_->parameter_info(fn,index,d);
+  if(r.io!=IoStatus::ok)invalidate();
+  return r;
+}
 MemoryReply RemotePointers::release_function(std::uint64_t fn,TcpDeadline d){
   if(!remote_)return invalid();
   auto r=remote_->release_function(fn,d);

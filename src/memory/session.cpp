@@ -127,6 +127,15 @@ MemoryStatus MemorySession::release_function(std::uint64_t id){
   if(!functions_.erase(id))return MemoryStatus::invalid;
   ledger_.release(id);return MemoryStatus::ok;
 }
+MemoryStatus MemorySession::parameter_info(std::uint64_t fn,std::size_t index,ParameterInfo& out){
+  auto i=functions_.find(fn);
+  if(i==functions_.end()||index>max_kernel_args)return MemoryStatus::invalid;
+  out={};
+  auto s=backend_->parameter_info(i->second.native,index,out);
+  if(s!=MemoryStatus::ok)return s;
+  if(out.offset>32764||out.size>32764-out.offset||(!out.size&&out.offset))return MemoryStatus::driver_error;
+  return MemoryStatus::ok;
+}
 MemoryStatus MemorySession::launch(std::uint64_t fn,std::uint64_t stream,LaunchShape shape,std::span<const KernelArg> args){
   auto f=functions_.find(fn);auto s=sync_object(SyncKind::stream,stream);
   if(f==functions_.end()||!s||args.size()>max_kernel_args||shape.shared_bytes>98304)return MemoryStatus::invalid;

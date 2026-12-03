@@ -11,6 +11,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
   auto op=static_cast<MemoryOp>(f.header.opcode);
   if(f.header.opcode>=40 && !(caps_.features&feature_sync))return {};
   if(f.header.opcode>=49 && (caps_.features&(feature_sync|feature_kernel))!=(feature_sync|feature_kernel))return {};
+  if(op==MemoryOp::function_param_info && !(caps_.features&feature_param_info))return {};
   if(op==MemoryOp::module_image_load && !(caps_.features&feature_binary_module))return {};
   switch(op){
     case MemoryOp::module_image_load:if(b.size()<=4||b.size()-4>max_module_bytes)return {};break;
@@ -24,6 +25,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
     case MemoryOp::event_record:case MemoryOp::stream_wait_event:if(b.size()!=16)return {};break;
     case MemoryOp::module_load:if(b.empty()||b.size()>max_ptx_bytes)return {};break;
     case MemoryOp::module_unload:case MemoryOp::function_release:if(b.size()!=8)return {};break;
+    case MemoryOp::function_param_info:if(b.size()!=16||get(b,8)>max_kernel_args)return {};break;
     case MemoryOp::function_get:if(b.size()<9||b.size()>263)return {};break;
     case MemoryOp::kernel_launch:if(b.size()<48||get(b,44,4)>max_kernel_args||b.size()!=48+20*get(b,44,4))return {};break;
     default:return {};
@@ -70,6 +72,10 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
     case MemoryOp::module_unload:return reply(id,session_->unload_module(get(b,0)));
     case MemoryOp::function_get:{
       auto a=session_->get_function(get(b,0),{reinterpret_cast<const char*>(b.data()+8),b.size()-8});return reply(id,a.status,words({a.handle}));
+    }
+    case MemoryOp::function_param_info:{
+      ParameterInfo info{};auto s=session_->parameter_info(get(b,0),static_cast<std::size_t>(get(b,8)),info);
+      return reply(id,s,words({info.offset,info.size}));
     }
     case MemoryOp::function_release:return reply(id,session_->release_function(get(b,0)));
     case MemoryOp::kernel_launch:{
