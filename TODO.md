@@ -22,7 +22,8 @@
 - [ ] Real CUDA stream/event tests and TLS integration; async transfers, pinned staging, event query/timing, cross-device copies and kernel launch.
 - [x] Logical virtual address registry and remote pointer adapter with bounds and session invalidation (implementation only).
 - [x] Configurable non-reusing virtual address namespace and experimental CUDA VMM reservation owner (implementation only).
-- [ ] Validate native VMM reservation against actual local allocations/host address namespaces on Linux and Windows; integrate reservation lifetime into hybrid proxy, collision-free routing and remote pointer TLS tests.
+- [x] Opt-in native VMM namespace in proxy initialization with fail-closed reservation and process-lifetime ownership (implementation only).
+- [ ] Validate native VMM reservation against actual local allocations/host address namespaces on Linux and Windows; hybrid collision-free routing and remote pointer TLS tests.
 - [x] Opt-in remote-only CUDA ABI shim for basic context and synchronous memory calls (implementation only).
 - [x] Authenticated pre-context device discovery on the memory connection; proxy name, physical total memory and compute capability attributes (implementation only).
 - [x] Quota-aware CUDA memory info RPC and cuMemGetInfo_v2 proxy (implementation only).

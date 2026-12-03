@@ -2,6 +2,8 @@
 // Experimental remote-only ABI subset. No vendor driver forwarding.
 #include <rinfabric/remote_pointer.hpp>
 #include <rinfabric/endpoints.hpp>
+#include <rinfabric/native_va.hpp>
+#include <rinfabric/va_config.hpp>
 #include <cuda.h>
 #include <rinfabric/proxy_launch.hpp>
 #include <fstream>
@@ -64,6 +66,8 @@ struct RemoteDevice {
 };
 struct State {
   std::mutex mutex;
+  // Declaration order: release contexts and registry before native VA owner.
+  std::unique_ptr<NativeVaReservation> native_va;
   VirtualAddressSpace addresses;
   std::unordered_map<std::uintptr_t,std::unique_ptr<Context>> contexts;
   std::vector<RemoteDevice> devices;
@@ -146,6 +150,14 @@ RF_EXPORT CUresult CUDAAPI cuInit(unsigned int flags){
       endpoints=parse_endpoints(std::string(host)+":"+port+"@"+peer);
     }
     if(!endpoints)return CUDA_ERROR_INVALID_VALUE;
+    auto va_text=env("RINFABRIC_NATIVE_VA_BYTES");
+    auto va_bytes=parse_va_bytes(va_text?std::string_view(va_text):std::string_view{});
+    if(!va_bytes)return CUDA_ERROR_INVALID_VALUE;
+    std::unique_ptr<NativeVaReservation> reservation;
+    if(*va_bytes){
+      reservation=NativeVaReservation::reserve(*va_bytes);
+      if(!reservation)return CUDA_ERROR_NOT_SUPPORTED;
+    }
     s.requested_features=feature_memory|feature_device_list|feature_device_uuid|feature_uuid_open|feature_memory_info|feature_context_reset|feature_sync|
       (env("RINFABRIC_TRUSTED_KERNEL")&&std::strcmp(env("RINFABRIC_TRUSTED_KERNEL"),"1")==0?(feature_kernel|feature_small_scalar|feature_param_info|feature_binary_module):0u);
     std::vector<RemoteDevice> candidates;candidates.reserve(endpoints->size());
@@ -157,6 +169,9 @@ RF_EXPORT CUresult CUDAAPI cuInit(unsigned int flags){
       if(std::any_of(candidates.begin(),candidates.end(),[&](const RemoteDevice& d){return d.info->uuid==slot.info->uuid;}))return CUDA_ERROR_INVALID_DEVICE;
       candidates.push_back(std::move(slot));
     }
+    // Commit the namespace only after all endpoints authenticated successfully.
+    if(reservation&&!reservation->configure(s.addresses))return CUDA_ERROR_UNKNOWN;
+    s.native_va=std::move(reservation);
     s.devices=std::move(candidates);s.initialized=true;return CUDA_SUCCESS;
   });
 }
