@@ -33,6 +33,8 @@ public:
   virtual MemoryStatus copy(DeviceAddress dst,DeviceAddress src,std::size_t)=0;
   virtual MemoryStatus download_async(DeviceAddress,std::size_t,NativeObject,std::uint64_t) {return MemoryStatus::unavailable;}
   virtual MemoryStatus collect_download(std::uint64_t,std::span<std::uint8_t>) {return MemoryStatus::unavailable;}
+  // Owner-thread maintenance; must not fence or discard pending transfers.
+  virtual MemoryStatus maintain_idle_staging(){return MemoryStatus::ok;}
   virtual MemoryStatus reserve_staging(bool,std::uint64_t) {return MemoryStatus::unavailable;}
   virtual MemoryStatus transfer_credits(TransferCredits&) {return MemoryStatus::unavailable;}
   virtual MemoryStatus upload_async(DeviceAddress,std::span<const std::uint8_t>,NativeObject) {return MemoryStatus::unavailable;}
