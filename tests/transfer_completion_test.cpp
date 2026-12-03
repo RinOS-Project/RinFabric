@@ -48,6 +48,13 @@ int main(){
  auto reserved=tracker.reserve(stream,make(4096));if(!reserved)return 25;
  if(tracker.confirm_event(tracker.snapshot(stream))!=1||!devices.busy(4096))return 26;
  if(!tracker.cancel_unsubmitted(*reserved)||!tracker.empty())return 27;
+ auto wb=tracker.reserve(stream,make(4096));if(!wb||!tracker.prepare_writeback(*wb,buffer,16)||!tracker.set_remote_ticket(*wb,99)||!tracker.submitted(*wb))return 28;
+ if(!tracker.overlaps_writeback(buffer+15,1)||tracker.overlaps_writeback(buffer+16,1)||!tracker.writebacks_on_other_stream(other))return 29;
+ if(tracker.confirm_context()||tracker.confirm(*wb)||!devices.busy(4096))return 30;
+ if(!tracker.collect_writebacks(tracker.snapshot(other),[](auto,auto,auto){return false;}))return 31;
+ if(tracker.collect_writebacks(tracker.snapshot(stream),[](auto,auto,auto){return false;})||!tracker.has_writebacks())return 32;
+ if(!tracker.collect_writebacks(tracker.snapshot(stream),[&](auto id,void* p,auto n){return id==99&&p==buffer&&n==16;})||tracker.has_writebacks())return 33;
+ if(tracker.confirm_context()!=1)return 34;
  if(!devices.empty()||!hosts.release(*entry))return 15;
  return 0;
 }

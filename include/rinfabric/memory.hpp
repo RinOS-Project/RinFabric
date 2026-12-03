@@ -88,7 +88,7 @@ private:
   struct Allocation {DeviceAddress address;std::uint64_t bytes;};
   std::optional<DeviceAddress> resolve(std::uint64_t,std::uint64_t,std::uint64_t) const;
   struct SyncObject {SyncKind kind;NativeObject native;std::optional<TransferCompletion::EventFence> fence{};};
-  struct Download {std::uint64_t id=0,bytes=0;DeviceLeases::Lease source;};
+  struct Download {std::uint64_t id=0,bytes=0,stream=0;DeviceLeases::Lease source;};
   DeviceLeases async_leases_;
   std::array<Download,8> downloads_{};
   std::uint64_t next_download_=1;

@@ -87,7 +87,7 @@ AllocationResult MemorySession::download_async(std::uint64_t id,std::uint64_t of
     auto identity=[](std::uint64_t handle,std::uint64_t)->std::optional<std::uint64_t>{return handle;};
     auto lease=async_leases_.acquire(id,1,identity);
     if(!lease)return {MemoryStatus::limit};
-    slot={next_download_++,n,std::move(lease)};
+    slot={next_download_++,n,stream,std::move(lease)};
     auto result=backend_->download_async(*src,static_cast<std::size_t>(n),*native,slot.id);
     if(result==MemoryStatus::ok)return {result,slot.id};
     if(result==MemoryStatus::limit||result==MemoryStatus::unavailable||result==MemoryStatus::invalid)slot=Download{};
@@ -164,7 +164,10 @@ std::optional<NativeObject> MemorySession::operation_stream(std::uint64_t id) co
 }
 MemoryStatus MemorySession::destroy_sync(SyncKind kind,std::uint64_t id){
   auto object=sync_object(kind,id);if(!object)return MemoryStatus::invalid;
-  if(kind==SyncKind::stream&&async_transfers_.pending_stream(stream_identity(id)))return MemoryStatus::not_ready;
+  if(kind==SyncKind::stream){
+    if(async_transfers_.pending_stream(stream_identity(id)))return MemoryStatus::not_ready;
+    for(const auto& slot:downloads_)if(slot.id&&slot.stream==id)return MemoryStatus::not_ready;
+  }
   auto status=backend_->destroy_sync(kind,*object);
   if(status==MemoryStatus::ok){sync_.erase(id);ledger_.release(id);}
   return status;

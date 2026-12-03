@@ -133,3 +133,6 @@
 
 - [x] Remote DtoH async server DMA slots and negotiated enqueue/collect RPC, monotonic tickets, exact-size collection, source lease until collection, GPU-free dispatcher tests (transport layer only).
 - [ ] Connect DtoH RPC to CUDA proxy host destination writeback before successful stream/event/context fence; preserve ordering and lease lifetime on failed collection, handle overlapping host destinations; real hardware test.
+
+- [x] Remote DtoH proxy writeback before successful matching stream/event/context fence, protected host destinations, no generic fence retirement before collection; server stream destroy guard (restricted implementation).
+- [ ] Remove conservative single-stream and event-wait restrictions with dependency tracking, multi-frame transfers, failure recovery, full TLS/GPU integration and performance tests.
