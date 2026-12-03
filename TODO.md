@@ -97,3 +97,6 @@
 
 - [x] Move-only host allocation leases with checked owner/range, reference accounting and free rejection while leased; GPU-free lifetime tests (foundation only).
 - [ ] Integrate host and device leases into real async submissions and completion, including failed/uncertain completion quarantine; serialize ledger access for shared-gate submissions.
+
+- [x] Per-context device allocation-base leases for native and remote ranges, free/reset/close guards, remote primary retain preservation on rejected close and native primary live-allocation guard (foundation only).
+- [ ] Wire leases into async completion tracking and quarantine; verify real submissions, synchronization, error paths and device free semantics.

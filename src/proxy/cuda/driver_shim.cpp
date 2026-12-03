@@ -12,6 +12,7 @@
 #include <rinfabric/staged_copy.hpp>
 #include <rinfabric/context_gate.hpp>
 #include <rinfabric/host_allocations.hpp>
+#include <rinfabric/device_leases.hpp>
 #include "native_context.hpp"
 #include <cuda.h>
 #include <rinfabric/proxy_launch.hpp>
@@ -55,6 +56,7 @@ using namespace rinfabric;
 using namespace std::chrono_literals;
 struct Context {
   std::mutex operation_mutex;
+  DeviceLeases device_leases;
   std::unique_ptr<RemotePointers> pointers;
   ThreadStreams thread_streams;
   std::unique_ptr<NativeContext> native;
@@ -374,9 +376,10 @@ CUresult open_context(State& s,CUdevice dev,std::uintptr_t& id,bool primary=fals
 }
 CUresult close_context(State& s,std::uintptr_t id){
   auto i=s.contexts.find(id);if(i==s.contexts.end())return CUDA_ERROR_INVALID_CONTEXT;
+  if(!i->second->device_leases.empty())return CUDA_ERROR_NOT_READY;
   if(i->second->native){
     if(s.host_allocations.has_owner(id))return CUDA_ERROR_NOT_SUPPORTED;
-    if(i->second->primary&&(!i->second->objects.empty()||!i->second->modules.empty()))return CUDA_ERROR_NOT_SUPPORTED;
+    if(i->second->primary&&(!i->second->objects.empty()||!i->second->modules.empty()||s.native_ranges.has_owner(id)))return CUDA_ERROR_NOT_SUPPORTED;
     auto rc=i->second->native->close();if(rc!=CUDA_SUCCESS)return rc;
     s.native_ranges.invalidate(id);s.contexts.erase(i);std::erase(context_stack,token(id));return CUDA_SUCCESS;
   }
@@ -452,8 +455,12 @@ RF_EXPORT CUresult CUDAAPI cuDevicePrimaryCtxRelease_v2(CUdevice dev){
     auto rc=check_device(s,dev);if(rc!=CUDA_SUCCESS)return rc;
     auto& slot=*get_device(s,dev);
     if(!slot.primary_id||!slot.retains)return CUDA_ERROR_INVALID_CONTEXT;
-    if(--slot.retains)return CUDA_SUCCESS;
-    auto id=std::exchange(slot.primary_id,0);return close_context(s,id);
+    if(slot.retains>1){--slot.retains;return CUDA_SUCCESS;}
+    auto id=slot.primary_id;
+    auto result=close_context(s,id);
+    // A rejected close must preserve the primary retain and context token.
+    if(!s.contexts.contains(id)){slot.primary_id=0;slot.retains=0;}
+    return result;
   });
 }
 RF_EXPORT CUresult CUDAAPI cuDevicePrimaryCtxGetState(CUdevice dev,unsigned int* flags,int* active){
@@ -494,6 +501,7 @@ RF_EXPORT CUresult CUDAAPI cuDevicePrimaryCtxReset_v2(CUdevice dev){
     if(!slot.primary_id)return CUDA_SUCCESS;
     auto ctx=find_context(s,token(slot.primary_id));
     if(!live(ctx))return CUDA_ERROR_INVALID_CONTEXT;
+    if(!ctx->device_leases.empty())return CUDA_ERROR_NOT_READY;
     if(!(ctx->features&feature_context_reset))return CUDA_ERROR_NOT_SUPPORTED;
     auto reply=ctx->pointers->reset_context(deadline());rc=status(reply.io,reply.status);
     if(rc==CUDA_SUCCESS||!ctx->pointers->active()){
@@ -609,6 +617,7 @@ RF_EXPORT CUresult CUDAAPI cuMemAlloc_v2(CUdeviceptr* out,std::size_t bytes){
 }
 RF_EXPORT CUresult CUDAAPI cuMemFree_v2(CUdeviceptr ptr){
   return guarded_context([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
+    if(bound(s)->device_leases.busy(ptr))return CUDA_ERROR_NOT_READY;
     if(auto c=bound(s);c->native){
       std::lock_guard allocation(s.native_allocation_mutex);
       if(!s.native_ranges.owns_base(c->id,ptr))return CUDA_ERROR_INVALID_VALUE;
@@ -627,6 +636,16 @@ RF_EXPORT CUresult CUDAAPI cuMemcpyDtoH_v2(void* dst,CUdeviceptr src,std::size_t
     auto r=bound(s)->pointers->download(src,{static_cast<std::uint8_t*>(dst),bytes},deadline());return status(r.io,r.status);});
 }
 namespace {
+// For future queued transfers. The caller holds the context operation lock
+// and keeps the lease until confirmed completion, not merely RPC submission.
+[[maybe_unused]] DeviceLeases::Lease acquire_device_lease(State& s,Context& c,CUdeviceptr p,std::size_t bytes){
+  return c.device_leases.acquire(p,bytes,[&](std::uint64_t address,std::uint64_t length)->std::optional<std::uint64_t>{
+    if(c.native)return s.native_ranges.resolve_base(c.id,address,length);
+    auto range=s.addresses.resolve(c.id,address,length);
+    if(!range)return {};
+    return range->base;
+  });
+}
 bool valid_range(State& s,Context& c,CUdeviceptr p,std::size_t bytes){
   return c.native?s.native_ranges.contains(c.id,p,bytes):s.addresses.resolve(c.id,p,bytes).has_value();
 }

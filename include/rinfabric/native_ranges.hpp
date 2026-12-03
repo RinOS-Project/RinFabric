@@ -21,6 +21,18 @@ public:
    if(i!=ranges_.begin()){auto prev=std::prev(i);if(base-prev->first<prev->second.bytes)return false;}
    return ranges_.emplace(base,Range{owner,bytes}).second;
  }
+ std::optional<std::uint64_t> resolve_base(std::uint64_t owner,std::uint64_t address,std::uint64_t bytes)const noexcept{
+   std::lock_guard lock(mutex_);
+   auto i=ranges_.upper_bound(address);if(i==ranges_.begin())return {};
+   --i;auto offset=address-i->first;
+   if(owner!=i->second.owner||offset>=i->second.bytes||bytes>i->second.bytes-offset)return {};
+   return i->first;
+ }
+ bool has_owner(std::uint64_t owner)const noexcept{
+   std::lock_guard lock(mutex_);
+   for(const auto& [base,range]:ranges_)if(range.owner==owner)return true;
+   return false;
+ }
  bool contains(std::uint64_t owner,std::uint64_t address,std::uint64_t bytes)const noexcept{
    std::lock_guard lock(mutex_);
    auto i=ranges_.upper_bound(address);if(i==ranges_.begin())return false;
