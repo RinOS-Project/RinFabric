@@ -187,3 +187,10 @@
 - [ ] Build and execute new CTests on supported platforms; real TLS/GPU throughput including >64 MiB transfers, fault injection and memory budget validation.
 
 - [x] TLS owner-thread idle maintenance regression: wait for callback before sending a frame and verify successful frame receipt (Linux TLS-enabled GPU-free build: 41/41 CTests passed on source snapshot with regression applied; Windows and CUDA hardware pending).
+
+- [x] GPU-free session idle-maintenance regression: exact upload/copy completion retirement, pending copy and uncollected download lease retention, and maintenance error propagation. CUDA staging free failures now propagate from periodic maintenance and upload reaping while quarantining the affected slot and retaining its budget charge.
+- [x] Linux TLS-enabled Release build and 41/41 CTests passed for this snapshot (including idle-maintenance regression).
+- [ ] Validate actual CUDA staging free failures, reservation fairness and expiry under concurrent authenticated sessions; Windows/CUDA proxy and hardware validation remain pending.
+
+- [x] Distinguish fresh staging reservations from completed caches; bounded non-renewing pressure grace, full-budget cache reclamation with fixed quotas, sticky staging free failure after successful DtoH collection, and GPU-free reclaim policy checks.
+- [ ] Validate reservation pressure grace and deferred cleanup failure on real CUDA/TLS sessions; strict FIFO admission and atomic multi-slot reservation remain pending.

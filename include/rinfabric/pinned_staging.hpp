@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <atomic>
+#include <chrono>
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -9,6 +10,11 @@
 #include <cstdlib>
 #include <rinfabric/async_upload_chunks.hpp>
 namespace rinfabric {
+// Fresh preallocations get a short, non-renewing pressure grace period.
+inline bool pinned_idle_reclaimable(std::chrono::steady_clock::duration age,bool reserved,
+    std::chrono::seconds timeout,bool pressure) noexcept {
+ return age>=timeout||(pressure&&(!reserved||age>=std::chrono::seconds(2)));
+}
 class PinnedBudget {
  std::atomic<std::size_t> used_{0},sessions_{0};
 public:

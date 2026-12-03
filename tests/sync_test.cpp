@@ -16,6 +16,8 @@ struct Fake final:MemoryBackend{
   MemoryStatus download_async(DeviceAddress,std::size_t,NativeObject,std::uint64_t t)override{pending_download=t;ready=false;return MemoryStatus::ok;}
   MemoryStatus collect_download(std::uint64_t t,std::span<std::uint8_t> b)override{if(t!=pending_download)return MemoryStatus::invalid;if(!ready){ready=true;return MemoryStatus::not_ready;}for(auto& byte:b)byte=0x5a;pending_download=0;return MemoryStatus::ok;}
   bool auto_reap=false;
+  unsigned maintenance_calls=0;
+  MemoryStatus maintain_idle_staging()override{++maintenance_calls;return MemoryStatus::ok;}
   std::uint64_t tracked_upload=0;
   MemoryStatus upload_tracked(DeviceAddress p,std::span<const std::uint8_t> b,NativeObject stream,std::uint64_t ticket)override{
     auto rc=upload_async(p,b,stream);if(auto_reap&&rc==MemoryStatus::ok)tracked_upload=ticket;return rc;
@@ -173,6 +175,25 @@ int main(){
     if(session.synchronize_context()!=MemoryStatus::ok||session.transfer_credits(credits)!=MemoryStatus::ok)return 68;
     if(session.copy_async(b.handle,0,a.handle,0,16,0)!=MemoryStatus::ok)return 69;
     if(session.transfer_credits(credits)!=MemoryStatus::ok||session.free(a.handle)!=MemoryStatus::ok||session.free(b.handle)!=MemoryStatus::ok)return 70;
+  }
+  {
+    auto backend=std::make_unique<Fake>(destroyed);auto* fake=backend.get();fake->auto_reap=true;
+    MemorySession session(std::move(backend),64,8,true,true);
+    auto a=session.allocate(16),b=session.allocate(16),c=session.allocate(16);
+    std::array<std::uint8_t,16> bytes{};
+    if(a.status!=MemoryStatus::ok||b.status!=MemoryStatus::ok||c.status!=MemoryStatus::ok)return 71;
+    if(session.copy_async(b.handle,0,a.handle,0,16,0)!=MemoryStatus::ok)return 72;
+    fake->copy_ready=false;
+    if(session.upload_async(c.handle,0,bytes,0)!=MemoryStatus::ok)return 73;
+    auto download=session.download_async(a.handle,0,16,0);
+    if(download.status!=MemoryStatus::ok)return 74;
+    if(session.maintain_idle_staging()!=MemoryStatus::ok||fake->maintenance_calls!=1)return 75;
+    if(session.free(c.handle)!=MemoryStatus::ok||session.free(b.handle)!=MemoryStatus::not_ready)return 76;
+    fake->copy_ready=true;
+    if(session.maintain_idle_staging()!=MemoryStatus::ok||session.free(b.handle)!=MemoryStatus::ok||session.free(a.handle)!=MemoryStatus::not_ready)return 77;
+    if(session.collect_download(download.handle,bytes)!=MemoryStatus::not_ready||session.collect_download(download.handle,bytes)!=MemoryStatus::ok||session.free(a.handle)!=MemoryStatus::ok)return 78;
+    fake->copy_query_error=true;
+    if(session.maintain_idle_staging()!=MemoryStatus::driver_error||fake->maintenance_calls!=2)return 79;
   }
   return 0;
 }

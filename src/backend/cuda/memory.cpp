@@ -80,13 +80,14 @@ public:
   Launch kernel_launch=nullptr;
   std::thread::id owner=std::this_thread::get_id();
   bool poisoned=false;
+  bool staging_cleanup_failed=false;
   bool use_staging=false;
   HostAlloc host_alloc=nullptr;HostFree host_free=nullptr;
   PinnedSessionBudget session_budget{staging_budget};
   PinnedStaging<PinnedSessionBudget> staging{session_budget};
   using StagingClock=std::chrono::steady_clock;
   StagingClock::time_point sync_idle_since{};
-  struct UploadSlot {void* pointer=nullptr;void* event=nullptr;bool busy=false;bool quarantined=false;std::uint64_t tracker_ticket=0;StagingClock::time_point idle_since{};};
+  struct UploadSlot {void* pointer=nullptr;void* event=nullptr;bool busy=false;bool quarantined=false;std::uint64_t tracker_ticket=0;StagingClock::time_point idle_since{};bool reserved=false;};
   std::array<UploadSlot,8> uploads{};
   struct CopySlot {void* event=nullptr;std::uint64_t ticket=0;bool quarantined=false;};
   std::array<CopySlot,32> copies{};
@@ -99,7 +100,7 @@ public:
     }
     return ok;
   }
-  struct DownloadSlot {void* pointer=nullptr;void* event=nullptr;std::uint64_t ticket=0;std::size_t bytes=0;bool quarantined=false;StagingClock::time_point idle_since{};};
+  struct DownloadSlot {void* pointer=nullptr;void* event=nullptr;std::uint64_t ticket=0;std::size_t bytes=0;bool quarantined=false;StagingClock::time_point idle_since{};bool reserved=false;};
   std::array<DownloadSlot,8> downloads{};
   bool release_downloads(){
     bool ok=true;
@@ -321,25 +322,29 @@ public:
       if(rc!=MemoryStatus::ok){slot.quarantined=true;return rc;}
       if(result==600)return MemoryStatus::not_ready;
       std::memcpy(out.data(),slot.pointer,out.size());
-      slot.ticket=0;slot.bytes=0;slot.idle_since=StagingClock::now();reclaim_completed_staging(slot);return MemoryStatus::ok;
+      slot.ticket=0;slot.bytes=0;slot.idle_since=StagingClock::now();
+      // Collection has succeeded; retain the payload, report cleanup failure on the next maintenance.
+      (void)reclaim_completed_staging(slot);return MemoryStatus::ok;
     }
     return MemoryStatus::invalid;
   }
   // Reclaim only positively completed slots, never an unconsumed download
   // or an unexpired reservation awaiting its first submission. Keep events for reuse.
-  template<class Slot> void reclaim_completed_staging(Slot& slot,bool expired=false){
-    if(slot.quarantined||!slot.pointer)return;
-    if(!expired&&staging_budget.used()<staging_pressure_bytes())return;
+  template<class Slot> MemoryStatus reclaim_completed_staging(Slot& slot,bool expired=false){
+    if(slot.quarantined||!slot.pointer)return MemoryStatus::ok;
+    if(!expired&&staging_budget.used()<staging_pressure_bytes())return MemoryStatus::ok;
     if(invoke([&]{return host_free(slot.pointer);})!=MemoryStatus::ok){
       // The driver may have freed before a failed context pop. Never retry.
-      slot.quarantined=true;return;
+      slot.quarantined=true;staging_cleanup_failed=true;return MemoryStatus::driver_error;
     }
     slot.pointer=nullptr;
-    slot.idle_since={};
+    slot.idle_since={};slot.reserved=false;
     session_budget.release();
+    return MemoryStatus::ok;
   }
   template<class Slot> MemoryStatus materialize_staging(Slot& slot){
-    slot.idle_since={};
+    if(staging_cleanup_failed)return MemoryStatus::driver_error;
+    slot.idle_since={};slot.reserved=false;
     if(!slot.pointer){
       if(!session_budget.reserve())return MemoryStatus::limit;
       auto rc=invoke([&]{return host_alloc(&slot.pointer,PinnedBudget::chunk,0);});
@@ -366,9 +371,10 @@ public:
     auto prepare=[&](auto& slots,auto idle){
       for(bool existing:{true,false})for(auto& slot:slots){
         if(!idle(slot)||bool(slot.pointer)!=existing)continue;
+        const auto previous=slot.reserved?slot.idle_since:StagingClock::now();
         auto status=materialize_staging(slot);if(status!=MemoryStatus::ok)return status;
-        // Preallocation has not submitted DMA; expire abandoned reservations.
-        slot.idle_since=StagingClock::now();
+        // Repeated reservations cannot extend an existing pressure grace period.
+        slot.idle_since=previous;slot.reserved=true;
         if(++ready==count)return MemoryStatus::ok;
       }
       return MemoryStatus::limit;
@@ -390,23 +396,28 @@ public:
       if(slot.tracker_ticket)ids[count++]=slot.tracker_ticket;
       slot.tracker_ticket=0;slot.busy=false;
       slot.idle_since=StagingClock::now();
-      reclaim_completed_staging(slot);
+      if(reclaim_completed_staging(slot)!=MemoryStatus::ok)return MemoryStatus::driver_error;
     }
     return MemoryStatus::ok;
   }
   MemoryStatus maintain_idle_staging()override{
     if(!use_staging)return MemoryStatus::ok;
-    if(poisoned||std::this_thread::get_id()!=owner)return MemoryStatus::driver_error;
+    if(poisoned||staging_cleanup_failed||std::this_thread::get_id()!=owner)return MemoryStatus::driver_error;
     // Only completed or never-submitted reservations have idle timestamps.
     // Active submission clears the timestamp before touching DMA.
     const auto now=StagingClock::now();
-    auto expired=[&](const auto& slot){return slot.idle_since!=StagingClock::time_point{}&&now-slot.idle_since>=staging_idle_timeout();};
     auto over_quota=[&]{return session_budget.used()>session_budget.effective_limit();};
     // Under full global pressure, idle caches must not monopolize the last
     // chunk even when every session is already within its nominal share.
-    auto saturated=[&]{return PinnedSessionBudget::adaptive()&&staging_budget.used()>=PinnedBudget::limit;};
-    for(auto& slot:uploads)if(!slot.busy&&slot.idle_since!=StagingClock::time_point{}&&(expired(slot)||over_quota()||saturated()))reclaim_completed_staging(slot,true);
-    for(auto& slot:downloads)if(!slot.ticket&&slot.idle_since!=StagingClock::time_point{}&&(expired(slot)||over_quota()||saturated()))reclaim_completed_staging(slot,true);
+    auto saturated=[&]{return staging_budget.used()>=PinnedBudget::limit;};
+    auto reclaimable=[&](const auto& slot){return slot.idle_since!=StagingClock::time_point{}&&
+      pinned_idle_reclaimable(now-slot.idle_since,slot.reserved,staging_idle_timeout(),over_quota()||saturated());};
+    for(auto& slot:uploads)if(!slot.busy&&reclaimable(slot)){
+      if(reclaim_completed_staging(slot,true)!=MemoryStatus::ok)return MemoryStatus::driver_error;
+    }
+    for(auto& slot:downloads)if(!slot.ticket&&reclaimable(slot)){
+      if(reclaim_completed_staging(slot,true)!=MemoryStatus::ok)return MemoryStatus::driver_error;
+    }
     if(sync_idle_since!=StagingClock::time_point{}&&(now-sync_idle_since>=staging_idle_timeout()||over_quota()||saturated())){
       sync_idle_since={};
       if(!staging.close([&](void* p){return invoke([&]{return host_free(p);})==MemoryStatus::ok;}))return MemoryStatus::driver_error;

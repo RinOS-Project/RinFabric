@@ -6,6 +6,10 @@
 #include <thread>
 using namespace rinfabric;
 int main(){
+ using namespace std::chrono_literals;
+ if(pinned_idle_reclaimable(1s,true,30s,true)||!pinned_idle_reclaimable(2s,true,30s,true)||
+    !pinned_idle_reclaimable(0s,false,30s,true)||pinned_idle_reclaimable(29s,true,30s,false)||
+    !pinned_idle_reclaimable(30s,true,30s,false)||!pinned_idle_reclaimable(1s,true,1s,true))return 26;
  PinnedBudget b;
  if(PinnedSessionBudget::adaptive()){
    PinnedSessionBudget first(b);
