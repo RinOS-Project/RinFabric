@@ -37,12 +37,31 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - name: Install CUDA Toolkit development components
-        uses: Jimver/cuda-toolkit@v0.2.35
-        with:
-          cuda: '12.8.1'
-          method: 'network'
-          sub-packages: '["nvcc", "cudart", "cudart_dev"]'
+      - name: Extract official CUDA development archives
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = 'https://developer.download.nvidia.com/compute/cuda/redist'
+          $manifest = Invoke-RestMethod "$base/redistrib_12.8.1.json"
+          $root = Join-Path $env:RUNNER_TEMP 'cuda-12.8.1'
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          foreach ($component in @('cuda_cudart', 'cuda_nvcc')) {
+            $entry = $manifest.$component.'windows-x86_64'
+            if (!$entry.relative_path -or !$entry.sha256) { throw "Missing archive metadata: $component" }
+            $zip = Join-Path $env:RUNNER_TEMP "$component.zip"
+            $extract = Join-Path $env:RUNNER_TEMP "$component-extract"
+            Invoke-WebRequest "$base/$($entry.relative_path)" -OutFile $zip
+            if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $entry.sha256) { throw "Checksum mismatch: $component" }
+            Expand-Archive -Path $zip -DestinationPath $extract -Force
+            $dirs = @(Get-ChildItem $extract -Directory)
+            if ($dirs.Count -ne 1) { throw "Unexpected archive layout: $component" }
+            Copy-Item -Path "$($dirs[0].FullName)/*" -Destination $root -Recurse -Force
+          }
+          if (!(Test-Path "$root/include/cuda.h")) { throw "cuda.h missing" }
+          if (!(Test-Path "$root/bin/nvcc.exe")) { throw "nvcc missing" }
+          & "$root/bin/nvcc.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "CUDA_PATH=$root" >> $env:GITHUB_ENV
       - name: Install OpenSSL
         shell: pwsh
         run: |

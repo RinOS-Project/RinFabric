@@ -81,3 +81,5 @@
 - [ ] RDMA and GPUDirect capability detection, fallback and benchmarks.
 - [ ] NVML proxy; Windows packaging; optional kernel modules only when justified.
 - [ ] HIP and Level Zero backends; security audit and license review.
+
+- [x] Replace failing Windows CUDA network installer with official versioned redistributable archives, SHA-256 verification and header/compiler checks (CI verification pending).
