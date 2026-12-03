@@ -19,6 +19,8 @@
 - [ ] Verify memory backend and smoke tools on NVIDIA hardware; TLS memory RPC integration tests, global quotas and cleanup diagnostics.
 - [x] CUDA stream/event lifecycle, record, wait and synchronization RPC with shared object quota (implementation only).
 - [ ] Real CUDA stream/event tests and TLS integration; async transfers, pinned staging, event query/timing, cross-device copies and kernel launch.
+- [x] Logical virtual address registry and remote pointer adapter with bounds and session invalidation (implementation only).
+- [ ] Collision-free native address reservation, thread-safe routing, unique session identity allocator and remote pointer TLS tests.
 - [ ] CUDA Driver API proxy: local/remote device routing, ABI versioning and symbol resolution.
 - [x] PTX module/function lifecycle, typed scalar/buffer argument translation and kernel launch RPC (implementation only, opt-in trusted CLI mode).
 - [x] Experimental standalone CUBIN/fatbin RPC loading with structural extent checks and negotiated 8/16-bit scalar argument support (implementation only).

@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <rinfabric/virtual_address.hpp>
+namespace rinfabric {
+std::optional<std::uint64_t> VirtualAddressSpace::insert(std::uint64_t session,std::uint64_t handle,std::uint64_t size){
+  if(!session||!handle||!size||ranges_.size()>=max_live_||size>end-next_)return {};
+  // Guard gap and monotonic allocation prevent stale tokens from aliasing new ones.
+  const auto rounded=((size-1)/alignment+1)*alignment;
+  if(rounded>end-next_||alignment>end-next_-rounded)return {};
+  const auto base=next_;
+  if(!ranges_.emplace(base,RemoteRange{session,handle,base,size,0}).second)return {};
+  next_+=rounded+alignment;
+  return base;
+}
+std::optional<RemoteRange> VirtualAddressSpace::resolve(std::uint64_t session,std::uint64_t address,std::uint64_t bytes) const{
+  auto i=ranges_.upper_bound(address);
+  if(i==ranges_.begin())return {};
+  --i;auto r=i->second;
+  auto offset=address-r.base;
+  if(r.session!=session||offset>=r.size||bytes>r.size-offset)return {};
+  r.offset=offset;return r;
+}
+std::optional<RemoteRange> VirtualAddressSpace::allocation(std::uint64_t session,std::uint64_t base) const{
+  auto i=ranges_.find(base);
+  if(i==ranges_.end()||i->second.session!=session)return {};
+  return i->second;
+}
+bool VirtualAddressSpace::erase(std::uint64_t session,std::uint64_t base){
+  if(!allocation(session,base))return false;
+  ranges_.erase(base);return true;
+}
+void VirtualAddressSpace::invalidate(std::uint64_t session) noexcept{
+  for(auto i=ranges_.begin();i!=ranges_.end();)if(i->second.session==session)i=ranges_.erase(i);else ++i;
+}
+AddressClass VirtualAddressSpace::classify(std::uint64_t address) const noexcept{
+  if(address<begin||address>=end)return AddressClass::outside;
+  auto i=ranges_.upper_bound(address);
+  if(i!=ranges_.begin()){--i;if(address-i->first<i->second.size)return AddressClass::live;}
+  return AddressClass::reserved_invalid;
+}
+}

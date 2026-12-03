@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <rinfabric/remote_pointer.hpp>
+#include <utility>
+namespace rinfabric {
+namespace {
+MemoryReply invalid(){return {IoStatus::ok,MemoryStatus::invalid};}
+TransferResult invalid_transfer(){return {IoStatus::ok,MemoryStatus::invalid,0};}
+}
+RemotePointers::RemotePointers(std::unique_ptr<RemoteMemory> r,VirtualAddressSpace& s,std::uint64_t id):remote_(std::move(r)),space_(s),session_(id){
+  if(!session_)remote_.reset();
+}
+RemotePointers::~RemotePointers(){invalidate();}
+void RemotePointers::invalidate() noexcept{remote_.reset();space_.invalidate(session_);}
+PointerReply RemotePointers::allocate(std::uint64_t bytes,TcpDeadline d){
+  if(!remote_||!bytes)return {IoStatus::ok,MemoryStatus::invalid};
+  auto r=remote_->allocate(bytes,d);
+  if(r.io!=IoStatus::ok){invalidate();return {r.io,r.status};}
+  if(r.status!=MemoryStatus::ok)return {r.io,r.status};
+  std::optional<std::uint64_t> ptr;
+  try{ptr=space_.insert(session_,r.handle,bytes);}catch(...){invalidate();throw;}
+  if(!ptr){
+    auto cleanup=remote_->free(r.handle,d);
+    if(cleanup.io!=IoStatus::ok||cleanup.status!=MemoryStatus::ok)invalidate();
+    return {cleanup.io,MemoryStatus::limit};
+  }
+  return {IoStatus::ok,MemoryStatus::ok,*ptr};
+}
+MemoryReply RemotePointers::free(std::uint64_t ptr,TcpDeadline d){
+  auto r=space_.allocation(session_,ptr);if(!remote_||!r)return invalid();
+  auto reply=remote_->free(r->handle,d);
+  if(reply.io!=IoStatus::ok)invalidate();
+  else if(reply.status==MemoryStatus::ok)space_.erase(session_,ptr);
+  return reply;
+}
+TransferResult RemotePointers::upload(std::uint64_t ptr,std::span<const std::uint8_t> b,TcpDeadline d){
+  auto r=space_.resolve(session_,ptr,b.size());if(!remote_||!r)return invalid_transfer();
+  auto reply=remote_->upload_all(r->handle,r->offset,b,d);
+  if(reply.io!=IoStatus::ok)invalidate();return reply;
+}
+TransferResult RemotePointers::download(std::uint64_t ptr,std::span<std::uint8_t> b,TcpDeadline d){
+  auto r=space_.resolve(session_,ptr,b.size());if(!remote_||!r)return invalid_transfer();
+  auto reply=remote_->download_all(r->handle,r->offset,b,d);
+  if(reply.io!=IoStatus::ok)invalidate();return reply;
+}
+MemoryReply RemotePointers::copy(std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,TcpDeadline d){
+  auto a=space_.resolve(session_,dst,bytes),b=space_.resolve(session_,src,bytes);
+  if(!remote_||!a||!b)return invalid();
+  auto reply=remote_->copy(a->handle,a->offset,b->handle,b->offset,bytes,d);
+  if(reply.io!=IoStatus::ok)invalidate();return reply;
+}
+std::optional<KernelArg> RemotePointers::buffer_arg(std::uint64_t ptr) const{
+  auto r=space_.resolve(session_,ptr,1);if(!remote_||!r)return {};
+  return KernelArg{ArgKind::buffer,r->handle,r->offset};
+}
+MemoryReply RemotePointers::close(TcpDeadline d){
+  if(!remote_)return invalid();
+  auto reply=remote_->close(d);invalidate();return reply;
+}
+}
