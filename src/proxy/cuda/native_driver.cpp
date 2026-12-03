@@ -30,6 +30,7 @@ std::unique_ptr<NativeDriver> NativeDriver::load(){
  RF_LOAD(module_unload,"cuModuleUnload")
  RF_LOAD(function_get,"cuModuleGetFunction")
  d->param_info=d->library_.symbol<ParamInfo>("cuFuncGetParamInfo");
+ RF_LOAD(launch,"cuLaunchKernel")
  RF_LOAD(create,"cuCtxCreate_v2")
  RF_LOAD(destroy,"cuCtxDestroy_v2")
  RF_LOAD(push,"cuCtxPushCurrent_v2")

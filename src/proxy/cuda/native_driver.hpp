@@ -57,6 +57,8 @@ public:
  ModuleUnload module_unload=nullptr;
  FunctionGet function_get=nullptr;
  ParamInfo param_info=nullptr;
+ using Launch=CUresult(CUDAAPI*)(CUfunction,unsigned int,unsigned int,unsigned int,unsigned int,unsigned int,unsigned int,unsigned int,CUstream,void**,void**);
+ Launch launch=nullptr;
  Create create=nullptr;
  Destroy destroy=nullptr;
  Push push=nullptr;
