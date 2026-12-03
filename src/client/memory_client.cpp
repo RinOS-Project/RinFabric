@@ -21,6 +21,7 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
   if((op==MemoryOp::staging_reserve||op==MemoryOp::staging_cancel)&&(!(caps_.features&feature_staging_reserve)||!(caps_.features&feature_transfer_credits)||!(caps_.features&feature_sync_query)||!(caps_.features&feature_async_d2d))){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if(op==MemoryOp::transfer_credits&&(!(caps_.features&feature_transfer_credits)||!(caps_.features&feature_sync_query)||!(caps_.features&feature_async_d2d)||!(caps_.features&(feature_async_h2d|feature_async_d2h)))){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if(op==MemoryOp::upload_async&&(!(caps_.features&feature_async_h2d)||!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query))){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
+  if(op==MemoryOp::transfer_query&&(!(caps_.features&feature_transfer_receipts)||!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query))){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if(op==MemoryOp::copy_async&&(!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query))){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if(static_cast<std::uint32_t>(op)>=40 && !(caps_.features&feature_sync)){r.io=IoStatus::invalid_frame;return r;}
   if(static_cast<std::uint32_t>(op)>=49 && static_cast<std::uint32_t>(op)<=55 && (caps_.features&(feature_sync|feature_kernel))!=(feature_sync|feature_kernel)){r.io=IoStatus::invalid_frame;return r;}
@@ -36,16 +37,23 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
   }
   r.status=static_cast<MemoryStatus>(get(f.payload,0,4));
   if(r.status==MemoryStatus::staging_busy&&(op!=MemoryOp::staging_reserve||!(caps_.features&feature_staging_control))){r.io=IoStatus::invalid_frame;stream_.reset();return r;}
-  if(r.status==MemoryStatus::not_ready&&(!(caps_.features&feature_sync_query)||(op!=MemoryOp::stream_query&&op!=MemoryOp::event_query&&!(op==MemoryOp::download_collect&&(caps_.features&feature_async_d2h))&&(!(caps_.features&feature_async_d2d)||(op!=MemoryOp::free&&op!=MemoryOp::stream_destroy))))){r.io=IoStatus::invalid_frame;stream_.reset();return r;}
+  if(r.status==MemoryStatus::not_ready&&(!(caps_.features&feature_sync_query)||(op!=MemoryOp::stream_query&&op!=MemoryOp::event_query&&!(op==MemoryOp::transfer_query&&(caps_.features&feature_transfer_receipts))&&!(op==MemoryOp::download_collect&&(caps_.features&feature_async_d2h))&&(!(caps_.features&feature_async_d2d)||(op!=MemoryOp::free&&op!=MemoryOp::stream_destroy))))){r.io=IoStatus::invalid_frame;stream_.reset();return r;}
   if(f.payload.size()!=4+(r.status==MemoryStatus::ok?expected:0)){r.io=IoStatus::invalid_frame;stream_.reset();return r;}
   if(r.status==MemoryStatus::ok){
-    if(op==MemoryOp::download_async||op==MemoryOp::allocate||op==MemoryOp::stream_create||op==MemoryOp::event_create||op==MemoryOp::module_load||op==MemoryOp::function_get||op==MemoryOp::module_image_load){r.handle=get(f.payload,4);if(!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}}
+    if((op==MemoryOp::upload_async||op==MemoryOp::copy_async)&&(caps_.features&feature_transfer_receipts)){
+      r.handle=get(f.payload,4);
+      if(op==MemoryOp::upload_async&&!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}
+    }else if(op==MemoryOp::download_async||op==MemoryOp::allocate||op==MemoryOp::stream_create||op==MemoryOp::event_create||op==MemoryOp::module_load||op==MemoryOp::function_get||op==MemoryOp::module_image_load){r.handle=get(f.payload,4);if(!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}}
     else if(op==MemoryOp::download_collect||op==MemoryOp::download||op==MemoryOp::function_param_info||op==MemoryOp::memory_info||op==MemoryOp::transfer_credits)r.data.assign(f.payload.begin()+4,f.payload.end());
   }
   return r;
 }
 MemoryReply RemoteMemory::reset_context(TcpDeadline d){return call(MemoryOp::context_reset,{},0,d);}
 MemoryReply RemoteMemory::cancel_staging_wait(TcpDeadline d){return call(MemoryOp::staging_cancel,{},0,d);}
+MemoryReply RemoteMemory::query_transfer(std::uint64_t receipt,TcpDeadline d){
+  if(!receipt)return {IoStatus::ok,MemoryStatus::invalid};
+  return call(MemoryOp::transfer_query,words({receipt}),0,d);
+}
 MemoryReply RemoteMemory::reserve_staging(bool download,std::uint64_t count,TcpDeadline d){
   if(!count||count>8)return {IoStatus::ok,MemoryStatus::invalid};
   if(!(caps_.features&(download?feature_async_d2h:feature_async_h2d)))return {IoStatus::ok,MemoryStatus::unavailable};
@@ -110,11 +118,17 @@ MemoryReply RemoteMemory::collect_download(std::uint64_t ticket,std::uint64_t n,
 MemoryReply RemoteMemory::upload_async(std::uint64_t dst,std::uint64_t offset,std::span<const std::uint8_t> data,std::uint64_t stream,TcpDeadline d){
   if(caps_.frame_limit<24||data.empty()||data.size()>caps_.frame_limit-24||data.size()>1024*1024)return {IoStatus::ok,MemoryStatus::invalid};
   if(!stream&&!(caps_.features&feature_legacy_stream))return {IoStatus::ok,MemoryStatus::unavailable};
-  auto b=words({dst,offset,stream});b.insert(b.end(),data.begin(),data.end());return call(MemoryOp::upload_async,std::move(b),0,d);
+  auto b=words({dst,offset,stream});b.insert(b.end(),data.begin(),data.end());return call(MemoryOp::upload_async,std::move(b),(caps_.features&feature_transfer_receipts)?8:0,d);
 }
 MemoryReply RemoteMemory::copy_async(std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t n,std::uint64_t stream,TcpDeadline d){
   if(!stream&&!(caps_.features&feature_legacy_stream))return {IoStatus::ok,MemoryStatus::unavailable};
-  return call(MemoryOp::copy_async,words({dst,doff,src,soff,n,stream}),0,d);
+  const bool tracked=(caps_.features&feature_transfer_receipts)!=0;
+  auto result=call(MemoryOp::copy_async,words({dst,doff,src,soff,n,stream}),tracked?8:0,d);
+  // Zero is legal only for a no-op copy. A missing ID for real work is fatal.
+  if(tracked&&result.io==IoStatus::ok&&result.status==MemoryStatus::ok&&!result.handle&&n&&!(dst==src&&doff==soff)){
+    result.io=IoStatus::invalid_frame;stream_.reset();
+  }
+  return result;
 }
 TransferResult RemoteMemory::upload_async_all(std::uint64_t h,std::uint64_t offset,std::span<const std::uint8_t> data,std::uint64_t stream,TcpDeadline d){
   auto chunk=async_upload_chunk_limit(caps_.frame_limit);

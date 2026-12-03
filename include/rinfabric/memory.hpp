@@ -87,8 +87,11 @@ public:
     return backend_->maintain_idle_staging();
   }
   MemoryStatus transfer_credits(TransferCredits&);
-  MemoryStatus upload_async(std::uint64_t handle,std::uint64_t offset,std::span<const std::uint8_t>,std::uint64_t stream);
-  MemoryStatus copy_async(std::uint64_t dst,std::uint64_t dst_offset,std::uint64_t src,std::uint64_t src_offset,std::uint64_t bytes,std::uint64_t stream);
+  // Optional receipt output is written only for positively acknowledged submissions.
+  MemoryStatus upload_async(std::uint64_t handle,std::uint64_t offset,std::span<const std::uint8_t>,std::uint64_t stream,std::uint64_t* receipt=nullptr);
+  MemoryStatus copy_async(std::uint64_t dst,std::uint64_t dst_offset,std::uint64_t src,std::uint64_t src_offset,std::uint64_t bytes,std::uint64_t stream,std::uint64_t* receipt=nullptr);
+  static constexpr std::size_t completion_receipt_capacity=512;
+  MemoryStatus query_transfer(std::uint64_t receipt);
   AllocationResult create_sync(SyncKind);
   MemoryStatus destroy_sync(SyncKind,std::uint64_t);
   MemoryStatus synchronize(SyncKind,std::uint64_t);
@@ -113,6 +116,12 @@ private:
   std::array<Download,8> downloads_{};
   std::uint64_t next_download_=1;
   TransferCompletion async_transfers_;
+  // Exact issued identities, not a completion watermark. Eviction never
+  // retires a transfer or provides positive completion evidence.
+  std::array<std::uint64_t,completion_receipt_capacity> completion_receipts_{};
+  void publish_receipt(TransferCompletion::Ticket ticket,std::uint64_t* out)noexcept{
+    if(out){completion_receipts_[ticket.value%completion_receipts_.size()]=ticket.value;*out=ticket.value;}
+  }
   MemoryStatus reap_uploads();
   MemoryStatus reap_copies();
   void confirm_sync(SyncKind,std::uint64_t);

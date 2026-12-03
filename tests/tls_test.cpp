@@ -15,8 +15,12 @@ struct StagingTrace {
 struct StagingBackend final:MemoryBackend {
   StagingTrace& trace;
   explicit StagingBackend(StagingTrace& t):trace(t){}
-  MemoryStatus allocate(std::size_t,DeviceAddress&)override{return MemoryStatus::unavailable;}
-  MemoryStatus free(DeviceAddress)override{return MemoryStatus::unavailable;}
+  DeviceAddress next=4096;
+  MemoryStatus allocate(std::size_t n,DeviceAddress& address)override{address=next;next+=n+4096;return MemoryStatus::ok;}
+  MemoryStatus free(DeviceAddress)override{return MemoryStatus::ok;}
+  MemoryStatus upload_async(DeviceAddress,std::span<const std::uint8_t>,NativeObject)override{return MemoryStatus::ok;}
+  MemoryStatus copy_async(DeviceAddress,DeviceAddress,std::size_t,NativeObject)override{return MemoryStatus::ok;}
+  MemoryStatus synchronize_context()override{return MemoryStatus::ok;}
   MemoryStatus upload(DeviceAddress,std::span<const std::uint8_t>)override{return MemoryStatus::unavailable;}
   MemoryStatus download(DeviceAddress,std::span<std::uint8_t>)override{return MemoryStatus::unavailable;}
   MemoryStatus copy(DeviceAddress,DeviceAddress,std::size_t)override{return MemoryStatus::unavailable;}
@@ -40,9 +44,10 @@ bool staging_roundtrip(const TlsConfig& client,const TlsConfig& server,bool cont
   auto pair=make_loopback_pair();
   if(!pair.client||!pair.server)return false;
   constexpr auto base=feature_memory|feature_sync|feature_sync_query|feature_async_d2d|
-                      feature_async_h2d|feature_transfer_credits|feature_staging_reserve;
-  const auto requested=base|feature_staging_control;
-  const auto offered=base|(control?feature_staging_control:0u);
+                      feature_async_h2d|feature_transfer_credits|feature_staging_reserve|feature_legacy_stream;
+  constexpr auto extensions=feature_staging_control|feature_transfer_receipts;
+  const auto requested=base|extensions;
+  const auto offered=base|(control?extensions:0u);
   auto deadline=std::chrono::steady_clock::now()+8s;
   StagingTrace trace;
   auto worker=std::async(std::launch::async,[&]{
@@ -73,6 +78,30 @@ bool staging_roundtrip(const TlsConfig& client,const TlsConfig& server,bool cont
                    is(remote.reserve_staging(false,1,deadline),MemoryStatus::ok);
         }else if(ok){
           ok=is(remote.cancel_staging_wait(deadline),MemoryStatus::unavailable);
+        }
+        if(ok){
+          auto a=remote.allocate(16,deadline),b=remote.allocate(16,deadline);
+          std::array<std::uint8_t,16> data{};
+          ok=is(a,MemoryStatus::ok)&&is(b,MemoryStatus::ok);
+          if(ok){
+            auto upload=remote.upload_async(a.handle,0,data,0,deadline);
+            auto copy=remote.copy_async(b.handle,0,a.handle,0,16,0,deadline);
+            ok=is(upload,MemoryStatus::ok)&&is(copy,MemoryStatus::ok);
+            if(ok&&control){
+              ok=upload.handle&&copy.handle&&upload.handle!=copy.handle&&
+                 is(remote.query_transfer(upload.handle,deadline),MemoryStatus::not_ready)&&
+                 is(remote.query_transfer(copy.handle,deadline),MemoryStatus::not_ready)&&
+                 is(remote.context_sync(deadline),MemoryStatus::ok)&&
+                 is(remote.query_transfer(upload.handle,deadline),MemoryStatus::ok)&&
+                 is(remote.query_transfer(copy.handle,deadline),MemoryStatus::ok)&&
+                 is(remote.query_transfer(copy.handle+1,deadline),MemoryStatus::invalid);
+            }else if(ok){
+              ok=!upload.handle&&!copy.handle&&
+                 is(remote.query_transfer(1,deadline),MemoryStatus::unavailable)&&
+                 is(remote.context_sync(deadline),MemoryStatus::ok);
+            }
+            if(ok)ok=is(remote.free(a.handle,deadline),MemoryStatus::ok)&&is(remote.free(b.handle,deadline),MemoryStatus::ok);
+          }
         }
         const auto closed=remote.close(deadline);
         ok=ok&&is(closed,MemoryStatus::ok);

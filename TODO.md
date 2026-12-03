@@ -202,3 +202,7 @@
 
 - [x] Add mutual-TLS integration coverage for negotiated staging retry, immediate local quota denial, retry-window cancellation, idempotent explicit cancellation, session reuse and legacy feature fallback. Keep the retry admission cutoff separate from the caller's transport deadline to avoid disconnecting solely due to a local retry window.
 - [ ] Confirm new TLS regressions in CI and cover malformed staging replies, deadline exhaustion and multi-session real CUDA contention before claiming end-to-end hardware support.
+
+- [x] Fix Windows TLS build error C2589/C2059 caused by the Windows min macro in the OpenSSL include chain; define NOMINMAX before includes in tls.cpp (Windows CI verification pending).
+- [x] Add negotiated per-submission HtoD/DtoD receipts and exact transfer query (feature 2097152, opcode 65) in server session, dispatcher and RemoteMemory. Bounded 512-entry identity history, no false completion for unissued/evicted IDs, no-op DtoD sentinel, legacy reply compatibility; add GPU-free dispatcher and mutual-TLS tests.
+- [ ] Run new receipt tests in CI; integrate receipts into CUDA proxy logical ticket/segment mapping, batched upload acknowledgements and bounded polling with safe explicit-fence fallback for evicted IDs. Do not publish deferred DtoH writebacks through this path. Real GPU and Windows validation pending.

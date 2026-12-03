@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
+// OpenSSL may transitively include Windows headers. Keep std::min usable.
+#if defined(_WIN32) && !defined(NOMINMAX)
+#define NOMINMAX
+#endif
 #include <rinfabric/tls.hpp>
 #include <openssl/ssl.h>
 #include <openssl/err.h>

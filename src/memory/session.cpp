@@ -21,6 +21,7 @@ MemoryStatus MemorySession::reset_context(){
   backend_->cancel_staging_wait();
   auto status=backend_->reset_context();
   if(status==MemoryStatus::ok){
+    completion_receipts_={};
     for(auto& download:downloads_)download=Download{};
     allocations_.clear();sync_.clear();modules_.clear();functions_.clear();ledger_.clear();
   }
@@ -165,7 +166,17 @@ MemoryStatus MemorySession::transfer_credits(TransferCredits& out){
   out.download=std::min<std::uint64_t>({observed.download,free_downloads,8});
   return MemoryStatus::ok;
 }
-MemoryStatus MemorySession::upload_async(std::uint64_t id,std::uint64_t offset,std::span<const std::uint8_t> data,std::uint64_t stream){
+MemoryStatus MemorySession::query_transfer(std::uint64_t receipt){
+  if(!backend_)return MemoryStatus::unavailable;
+  if(!receipt||completion_receipts_[receipt%completion_receipts_.size()]!=receipt)return MemoryStatus::invalid;
+  const TransferCompletion::Ticket ticket{receipt};
+  if(!async_transfers_.pending(ticket))return MemoryStatus::ok;
+  auto rc=reap_uploads();if(rc!=MemoryStatus::ok)return rc;
+  rc=reap_copies();if(rc!=MemoryStatus::ok)return rc;
+  return async_transfers_.pending(ticket)?MemoryStatus::not_ready:MemoryStatus::ok;
+}
+MemoryStatus MemorySession::upload_async(std::uint64_t id,std::uint64_t offset,std::span<const std::uint8_t> data,std::uint64_t stream,std::uint64_t* receipt){
+  if(receipt)*receipt=0;
   auto dst=resolve(id,offset,data.size()),native=operation_stream(stream);
   if(!dst||!native||data.empty()||data.size()>1024*1024)return MemoryStatus::invalid;
   auto reaped=reap_uploads();if(reaped!=MemoryStatus::ok)return reaped;
@@ -178,12 +189,13 @@ MemoryStatus MemorySession::upload_async(std::uint64_t id,std::uint64_t offset,s
   auto ticket=async_transfers_.reserve(stream_identity(stream),std::move(resources));
   if(!ticket)return MemoryStatus::limit;
   auto result=backend_->upload_tracked(*dst,data,*native,ticket->value);
-  if(result==MemoryStatus::ok){async_transfers_.submitted(*ticket);async_transfers_.publish_command(stream_identity(stream),*plan);}
+  if(result==MemoryStatus::ok){async_transfers_.submitted(*ticket);async_transfers_.publish_command(stream_identity(stream),*plan);publish_receipt(*ticket,receipt);}
   else if(result==MemoryStatus::unavailable||result==MemoryStatus::limit||result==MemoryStatus::invalid)async_transfers_.cancel_unsubmitted(*ticket);
   else{async_transfers_.uncertain(*ticket);ordering_uncertain_=true;}
   return result;
 }
-MemoryStatus MemorySession::copy_async(std::uint64_t dst,std::uint64_t d,std::uint64_t src,std::uint64_t s,std::uint64_t n,std::uint64_t stream){
+MemoryStatus MemorySession::copy_async(std::uint64_t dst,std::uint64_t d,std::uint64_t src,std::uint64_t s,std::uint64_t n,std::uint64_t stream,std::uint64_t* receipt){
+  if(receipt)*receipt=0;
   auto a=resolve(dst,d,n),b=resolve(src,s,n),native=operation_stream(stream);
   if(!a||!b||!native||n>std::numeric_limits<std::size_t>::max())return MemoryStatus::invalid;
   if(!n||*a==*b)return MemoryStatus::ok;
@@ -201,7 +213,7 @@ MemoryStatus MemorySession::copy_async(std::uint64_t dst,std::uint64_t d,std::ui
   auto ticket=async_transfers_.reserve(stream_identity(stream),std::move(resources));
   if(!ticket)return MemoryStatus::limit;
   auto result=backend_->copy_tracked(*a,*b,static_cast<std::size_t>(n),*native,ticket->value);
-  if(result==MemoryStatus::ok){async_transfers_.submitted(*ticket);async_transfers_.publish_command(stream_identity(stream),*plan);}
+  if(result==MemoryStatus::ok){async_transfers_.submitted(*ticket);async_transfers_.publish_command(stream_identity(stream),*plan);publish_receipt(*ticket,receipt);}
   else if(result==MemoryStatus::unavailable||result==MemoryStatus::limit||result==MemoryStatus::invalid)async_transfers_.cancel_unsubmitted(*ticket);
   else{async_transfers_.uncertain(*ticket);ordering_uncertain_=true;}
   return result;

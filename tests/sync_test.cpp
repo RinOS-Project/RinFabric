@@ -235,5 +235,64 @@ int main(){
     fake->copy_query_error=true;
     if(session.maintain_idle_staging()!=MemoryStatus::driver_error||fake->maintenance_calls!=2)return 79;
   }
+  {
+    Fake* fake=nullptr;
+    constexpr auto base=feature_memory|feature_sync|feature_sync_query|feature_async_d2d|
+                        feature_async_h2d|feature_legacy_stream|feature_dependency_retire;
+    for(bool receipts:{false,true}){
+      MemoryDispatcher dispatcher({1,base|(receipts?feature_transfer_receipts:0u),64},
+        [&](std::uint32_t,MemoryStatus& status){
+          status=MemoryStatus::ok;auto b=std::make_unique<Fake>(destroyed);
+          fake=b.get();fake->auto_reap=true;fake->copy_ready=false;return b;
+        },64,8);
+      std::uint32_t id=2;
+      auto send=[&](MemoryOp op,std::vector<std::uint8_t> payload={}){
+        return dispatcher.dispatch({{static_cast<std::uint32_t>(op),id++,static_cast<std::uint32_t>(payload.size())},std::move(payload)});
+      };
+      auto is=[](const std::optional<Frame>& frame,MemoryStatus status,std::size_t size=4){
+        return frame&&frame->payload.size()==size&&get(frame->payload,0,4)==static_cast<unsigned>(status);
+      };
+      if(!is(send(MemoryOp::open,{0,0,0,0}),MemoryStatus::ok))return 90;
+      auto a=send(MemoryOp::allocate,words({16})),b=send(MemoryOp::allocate,words({16})),c=send(MemoryOp::allocate,words({16}));
+      if(!is(a,MemoryStatus::ok,12)||!is(b,MemoryStatus::ok,12)||!is(c,MemoryStatus::ok,12))return 91;
+      auto ah=get(a->payload,4),bh=get(b->payload,4),ch=get(c->payload,4);
+      auto copy=send(MemoryOp::copy_async,words({bh,0,ah,0,16,0}));
+      auto data=words({ch,0,0});data.insert(data.end(),16,0x2a);
+      auto upload=send(MemoryOp::upload_async,data);
+      const auto size=receipts?12u:4u;
+      if(!is(copy,MemoryStatus::ok,size)||!is(upload,MemoryStatus::ok,size))return 92;
+      if(receipts){
+        auto ct=get(copy->payload,4),ut=get(upload->payload,4);
+        if(!ct||!ut||ct==ut)return 93;
+        if(!is(send(MemoryOp::transfer_query,words({ut})),MemoryStatus::ok)||
+           !is(send(MemoryOp::transfer_query,words({ct})),MemoryStatus::not_ready))return 94;
+        if(!is(send(MemoryOp::free,words({ch})),MemoryStatus::ok)||
+           !is(send(MemoryOp::free,words({bh})),MemoryStatus::not_ready))return 95;
+        if(!is(send(MemoryOp::transfer_query,words({ut+1})),MemoryStatus::invalid)||
+           send(MemoryOp::transfer_query,words({0}))||send(MemoryOp::transfer_query,{1}))return 96;
+        fake->copy_query_error=true;
+        if(!is(send(MemoryOp::transfer_query,words({ct})),MemoryStatus::driver_error))return 97;
+        fake->copy_query_error=false;fake->copy_ready=true;
+        if(!is(send(MemoryOp::transfer_query,words({ct})),MemoryStatus::ok)||
+           !is(send(MemoryOp::transfer_query,words({ct})),MemoryStatus::ok))return 98;
+        auto noop=send(MemoryOp::copy_async,words({bh,0,bh,0,16,0}));
+        if(!is(noop,MemoryStatus::ok,12)||get(noop->payload,4))return 99;
+      }else if(send(MemoryOp::transfer_query,words({1})))return 100;
+      if(!is(send(MemoryOp::close),MemoryStatus::ok))return 101;
+    }
+  }
+  {
+    auto backend=std::make_unique<Fake>(destroyed);backend->auto_reap=true;
+    auto session=std::make_unique<MemorySession>(std::move(backend),64,8,true,true);
+    auto a=session->allocate(16);std::array<std::uint8_t,16> data{};
+    std::uint64_t first=0,last=0;
+    if(a.status!=MemoryStatus::ok||session->upload_async(a.handle,0,data,0,&first)!=MemoryStatus::ok||!first)return 102;
+    for(std::size_t i=0;i<MemorySession::completion_receipt_capacity;++i)
+      if(session->upload_async(a.handle,0,data,0,&last)!=MemoryStatus::ok)return 103;
+    if(last==first||session->query_transfer(first)!=MemoryStatus::invalid||
+       session->query_transfer(last)!=MemoryStatus::ok||session->free(a.handle)!=MemoryStatus::ok)return 104;
+    std::uint64_t rejected=99;
+    if(session->upload_async(a.handle,0,data,0,&rejected)!=MemoryStatus::invalid||rejected)return 105;
+  }
   return 0;
 }

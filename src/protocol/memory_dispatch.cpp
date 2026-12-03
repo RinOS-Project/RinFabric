@@ -24,6 +24,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
   if((op==MemoryOp::staging_reserve||op==MemoryOp::staging_cancel)&&(!(caps_.features&feature_staging_reserve)||!(caps_.features&feature_transfer_credits)||!(caps_.features&feature_sync_query)||!(caps_.features&feature_async_d2d)))return {};
   if(op==MemoryOp::transfer_credits&&(!(caps_.features&feature_transfer_credits)||!(caps_.features&feature_sync_query)||!(caps_.features&feature_async_d2d)||!(caps_.features&(feature_async_h2d|feature_async_d2h))))return {};
   if(op==MemoryOp::upload_async&&(!(caps_.features&feature_async_h2d)||!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query)))return {};
+  if(op==MemoryOp::transfer_query&&(!(caps_.features&feature_transfer_receipts)||!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query)))return {};
   if(op==MemoryOp::copy_async&&(!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query)))return {};
   if(op==MemoryOp::function_param_info && !(caps_.features&feature_param_info))return {};
   if(op==MemoryOp::module_image_load && !(caps_.features&feature_binary_module))return {};
@@ -35,6 +36,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
     case MemoryOp::download:if(b.size()!=24||get(b,16)>caps_.frame_limit-4)return {};break;
     case MemoryOp::copy:if(b.size()!=40)return {};break;
     case MemoryOp::staging_reserve:if(b.size()!=16||get(b,0)>1||!get(b,8)||get(b,8)>8)return {};break;
+    case MemoryOp::transfer_query:if(b.size()!=8||!get(b,0))return {};break;
     case MemoryOp::copy_async:if(b.size()!=48)return {};break;
     case MemoryOp::download_async:if(b.size()!=32||!get(b,16)||get(b,16)>caps_.frame_limit-4||get(b,16)>1024*1024)return {};break;
     case MemoryOp::download_collect:if(b.size()!=16||!get(b,8)||get(b,8)>caps_.frame_limit-4||get(b,8)>1024*1024)return {};break;
@@ -106,8 +108,17 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
     case MemoryOp::copy:return reply(id,session_->copy(get(b,0),get(b,8),get(b,16),get(b,24),get(b,32)));
     case MemoryOp::download_async:{auto a=session_->download_async(get(b,0),get(b,8),get(b,16),get(b,24));return reply(id,a.status,words({a.handle}));}
     case MemoryOp::download_collect:{std::vector<std::uint8_t> data(static_cast<std::size_t>(get(b,8)));auto rc=session_->collect_download(get(b,0),data);return reply(id,rc,std::move(data));}
-    case MemoryOp::upload_async:return reply(id,session_->upload_async(get(b,0),get(b,8),std::span<const std::uint8_t>(b).subspan(24),get(b,16)));
-    case MemoryOp::copy_async:return reply(id,session_->copy_async(get(b,0),get(b,8),get(b,16),get(b,24),get(b,32),get(b,40)));
+    case MemoryOp::transfer_query:return reply(id,session_->query_transfer(get(b,0)));
+    case MemoryOp::upload_async:{
+      std::uint64_t receipt=0;const bool tracked=(caps_.features&feature_transfer_receipts)!=0;
+      auto status=session_->upload_async(get(b,0),get(b,8),std::span<const std::uint8_t>(b).subspan(24),get(b,16),tracked?&receipt:nullptr);
+      return reply(id,status,tracked?words({receipt}):std::vector<std::uint8_t>{});
+    }
+    case MemoryOp::copy_async:{
+      std::uint64_t receipt=0;const bool tracked=(caps_.features&feature_transfer_receipts)!=0;
+      auto status=session_->copy_async(get(b,0),get(b,8),get(b,16),get(b,24),get(b,32),get(b,40),tracked?&receipt:nullptr);
+      return reply(id,status,tracked?words({receipt}):std::vector<std::uint8_t>{});
+    }
     case MemoryOp::stream_create:case MemoryOp::event_create:{
       auto a=session_->create_sync(op==MemoryOp::stream_create?SyncKind::stream:SyncKind::event);
       return reply(id,a.status,words({a.handle}));
