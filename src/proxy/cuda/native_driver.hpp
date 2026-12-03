@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include <cuda.h>
+#include "../../backend/cuda/loader.hpp"
+#include <memory>
+namespace rinfabric {
+// Exact, typed native ABI entry points. No generic symbol fallback to callers.
+// The library must outlive every native context and resource.
+class NativeDriver {
+public:
+ using Create=CUresult(CUDAAPI*)(CUcontext*,unsigned int,CUdevice);
+ using Destroy=CUresult(CUDAAPI*)(CUcontext);
+ using Push=CUresult(CUDAAPI*)(CUcontext);
+ using Pop=CUresult(CUDAAPI*)(CUcontext*);
+ using Alloc=CUresult(CUDAAPI*)(CUdeviceptr*,std::size_t);
+ using Free=CUresult(CUDAAPI*)(CUdeviceptr);
+ using HtoD=CUresult(CUDAAPI*)(CUdeviceptr,const void*,std::size_t);
+ using DtoH=CUresult(CUDAAPI*)(void*,CUdeviceptr,std::size_t);
+ using DtoD=CUresult(CUDAAPI*)(CUdeviceptr,CUdeviceptr,std::size_t);
+ static std::unique_ptr<NativeDriver> load();
+ decltype(&cuInit) init=nullptr;
+ decltype(&cuDeviceGetCount) count=nullptr;
+ decltype(&cuDeviceGet) get=nullptr;
+ decltype(&cuDeviceGetAttribute) attribute=nullptr;
+ decltype(&cuCtxGetCurrent) current=nullptr;
+ decltype(&cuCtxGetDevice) device=nullptr;
+ decltype(&cuCtxSynchronize) sync=nullptr;
+ Create create=nullptr;
+ Destroy destroy=nullptr;
+ Push push=nullptr;
+ Pop pop=nullptr;
+ Alloc alloc=nullptr;
+ Free release=nullptr;
+ HtoD upload=nullptr;
+ DtoH download=nullptr;
+ DtoD copy=nullptr;
+private:
+ NativeDriver()=default;
+ cuda_detail::Library library_;
+};
+}

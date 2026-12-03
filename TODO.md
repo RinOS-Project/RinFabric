@@ -45,7 +45,8 @@
 - [x] Negotiated GPU UUID discovery, duplicate UUID rejection, reconnect UUID comparison and CUDA UUID exports (implementation only).
 - [x] Bind OPEN and RESET to expected native context UUID (implementation only).
 - [ ] Verify UUID API/ABI and MIG semantics on real drivers; independent endpoint credentials, discovery expiry handling and multi-device integration tests.
-- [ ] CUDA Driver API proxy: collision-free local/remote device routing, full ABI versioning and symbol resolution.
+- [x] Standalone typed native CUDA driver dispatch table and local memory round-trip smoke executable (implementation only).
+- [ ] CUDA Driver API proxy: integrate native dispatch, unified device registry, context-scoped forwarding, collision-free local/remote device routing, full ABI versioning and symbol resolution.
 - [x] PTX module/function lifecycle, typed scalar/buffer argument translation and kernel launch RPC (implementation only, opt-in trusted CLI mode).
 - [x] Experimental standalone CUBIN/fatbin RPC loading with structural extent checks and negotiated 8/16-bit scalar argument support (implementation only).
 - [ ] Real CUBIN/fatbin compatibility tests, binary streaming above frame limit, comprehensive executable validation/isolation, aggregate argument ABI metadata, CUDA error mapping and real kernel smoke test execution.

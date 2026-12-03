@@ -1,0 +1,5 @@
+# Native CUDA dispatch groundwork
+
+The optional CUDA proxy build also builds rinfabric_native_driver, a private typed dispatch table using installed CUDA headers and the existing dynamic system-driver loader. It requires all selected symbols before calling native cuInit. Context create/destroy/push/pop, device discovery/attribute queries, current context/device, synchronization, allocation/free and synchronous HtoD/DtoH/DtoD calls preserve native CUresult values. No vendor binaries are linked or distributed.
+
+Build with RINFABRIC_BUILD_CUDA_PROXY=ON. Run native_driver_test manually on an NVIDIA host to exercise context creation, allocation, copies, exact data verification and restoration of the original current context. Exit 77 means the required driver or device is unavailable. This is separate from the remote shim and does not expose native function pointers to applications. The hybrid router, native/remote handle provenance, primary contexts, modules, streams/events, native VA collision tests and full ABI compatibility remain pending. Keep the original driver installed and do not rename the shim to the system driver name.
