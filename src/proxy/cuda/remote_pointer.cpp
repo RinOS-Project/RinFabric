@@ -110,6 +110,12 @@ MemoryReply RemotePointers::context_sync(TcpDeadline d){
   if(r.io!=IoStatus::ok)invalidate();
   return r;
 }
+MemoryReply RemotePointers::load_image(ImageKind kind,std::span<const std::uint8_t> image,TcpDeadline d){
+  if(!remote_)return invalid();
+  auto r=remote_->load_image(kind,image,d);
+  if(r.io!=IoStatus::ok)invalidate();
+  return r;
+}
 MemoryReply RemotePointers::load_ptx(std::string_view text,TcpDeadline d){
   if(!remote_)return invalid();
   auto r=remote_->load_ptx(text,d);

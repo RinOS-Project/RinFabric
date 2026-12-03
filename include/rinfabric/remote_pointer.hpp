@@ -27,6 +27,7 @@ public:
   MemoryReply event_record(std::uint64_t,std::uint64_t,TcpDeadline);
   MemoryReply stream_wait_event(std::uint64_t,std::uint64_t,TcpDeadline);
   MemoryReply context_sync(TcpDeadline);
+  MemoryReply load_image(ImageKind,std::span<const std::uint8_t>,TcpDeadline);
   MemoryReply load_ptx(std::string_view,TcpDeadline);
   MemoryReply unload_module(std::uint64_t,TcpDeadline);
   MemoryReply get_function(std::uint64_t,std::string_view,TcpDeadline);

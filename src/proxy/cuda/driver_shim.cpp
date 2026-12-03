@@ -4,6 +4,7 @@
 #include <cuda.h>
 #include <rinfabric/proxy_launch.hpp>
 #include <fstream>
+#include <rinfabric/module_format.hpp>
 #include <cstdlib>
 #include <mutex>
 #include <charconv>
@@ -41,7 +42,7 @@ struct State {
   std::unordered_map<std::uintptr_t,std::uint64_t> modules;
   std::unordered_map<std::uintptr_t,Function> functions;
   std::uint64_t session=0;
-  std::uint32_t features=0;
+  std::uint32_t features=0,frame_limit=0;
   bool initialized=false;
   bool retired=false;
   std::thread::id owner;
@@ -101,13 +102,13 @@ RF_EXPORT CUresult CUDAAPI cuCtxCreate_v2(CUcontext* out,unsigned int flags,CUde
     if(tcp.status!=IoStatus::ok)return CUDA_ERROR_UNKNOWN;
     IoStatus io;auto tls=TlsStream::authenticate(std::move(tcp.stream),{TlsRole::client,ca,cert,key,peer},d,io);
     if(!tls)return CUDA_ERROR_UNKNOWN;
-    const auto requested=feature_memory|feature_sync|(env("RINFABRIC_TRUSTED_KERNEL")&&std::strcmp(env("RINFABRIC_TRUSTED_KERNEL"),"1")==0?(feature_kernel|feature_small_scalar|feature_param_info):0u);
+    const auto requested=feature_memory|feature_sync|(env("RINFABRIC_TRUSTED_KERNEL")&&std::strcmp(env("RINFABRIC_TRUSTED_KERNEL"),"1")==0?(feature_kernel|feature_small_scalar|feature_param_info|feature_binary_module):0u);
     auto n=negotiate_client(*tls,{1,requested,1024*1024},feature_memory,d);
     if(n.status!=IoStatus::ok||n.agreed.frame_limit<memory_min_frame)return CUDA_ERROR_UNKNOWN;
     auto remote=std::make_unique<RemoteMemory>(std::move(tls),n.agreed);
     auto reply=remote->open(0,d);auto rc=status(reply.io,reply.status);
     if(rc!=CUDA_SUCCESS)return rc;
-    s.session=s.next++;s.features=n.agreed.features;
+    s.session=s.next++;s.features=n.agreed.features;s.frame_limit=n.agreed.frame_limit;
     s.pointers=std::make_unique<RemotePointers>(std::move(remote),s.addresses,s.session);
     s.owner=std::this_thread::get_id();current=token();*out=current;return CUDA_SUCCESS;
   });
@@ -203,10 +204,30 @@ CUresult load_text(State& s,CUmodule* out,std::string_view text){
   if(!out)return CUDA_ERROR_INVALID_VALUE;
   *out=nullptr;
   if(!kernel_enabled(s))return CUDA_ERROR_NOT_SUPPORTED;
-  if(text.empty()||text.size()>max_ptx_bytes||text.find('\0')!=std::string_view::npos)return CUDA_ERROR_INVALID_VALUE;
+  if(text.empty()||text.size()>max_ptx_bytes||text.size()>s.frame_limit||text.find('\0')!=std::string_view::npos)return CUDA_ERROR_INVALID_VALUE;
   auto id=new_token(s);if(!id)return CUDA_ERROR_OUT_OF_MEMORY;
   auto [i,inserted]=s.modules.emplace(*id,0);if(!inserted)return CUDA_ERROR_UNKNOWN;
   auto r=s.pointers->load_ptx(text,deadline());auto rc=status(r.io,r.status);
+  if(rc!=CUDA_SUCCESS){s.modules.erase(i);return rc;}
+  i->second=r.handle;*out=reinterpret_cast<CUmodule>(*id);return CUDA_SUCCESS;
+}
+CUresult load_bytes(State& s,CUmodule* out,std::span<const std::uint8_t> image){
+  if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
+  if(!out)return CUDA_ERROR_INVALID_VALUE;
+  *out=nullptr;
+  if(!kernel_enabled(s))return CUDA_ERROR_NOT_SUPPORTED;
+  auto format=detect_module_format(image);
+  if(format==ModuleFormat::invalid)return CUDA_ERROR_INVALID_IMAGE;
+  if(format==ModuleFormat::ptx){
+    if(image.back()==0)image=image.first(image.size()-1);
+    return load_text(s,out,{reinterpret_cast<const char*>(image.data()),image.size()});
+  }
+  if(!(s.features&feature_binary_module))return CUDA_ERROR_NOT_SUPPORTED;
+  if(s.frame_limit<4||image.size()>s.frame_limit-4)return CUDA_ERROR_INVALID_IMAGE;
+  auto id=new_token(s);if(!id)return CUDA_ERROR_OUT_OF_MEMORY;
+  auto [i,inserted]=s.modules.emplace(*id,0);if(!inserted)return CUDA_ERROR_UNKNOWN;
+  auto kind=format==ModuleFormat::cubin?ImageKind::cubin:ImageKind::fatbin;
+  auto r=s.pointers->load_image(kind,image,deadline());auto rc=status(r.io,r.status);
   if(rc!=CUDA_SUCCESS){s.modules.erase(i);return rc;}
   i->second=r.handle;*out=reinterpret_cast<CUmodule>(*id);return CUDA_SUCCESS;
 }
@@ -215,6 +236,33 @@ CUresult load_text(State& s,CUmodule* out,std::string_view text){
 RF_EXPORT CUresult CUDAAPI rinfabricModuleLoadPtx(CUmodule* out,const char* text,std::size_t bytes){
   return guarded([&](State& s){if(!text||!bytes||bytes>max_ptx_bytes)return CUDA_ERROR_INVALID_VALUE;return load_text(s,out,{text,bytes});});
 }
+RF_EXPORT CUresult CUDAAPI rinfabricModuleLoadImage(CUmodule* out,const void* data,std::size_t bytes){
+  return guarded([&](State& s){
+    if(!data||!bytes||bytes>max_module_bytes)return CUDA_ERROR_INVALID_VALUE;
+    return load_bytes(s,out,{static_cast<const std::uint8_t*>(data),bytes});
+  });
+}
+// The standard pointer-only API cannot safely determine arbitrary binary extent.
+// Accept NUL-terminated PTX only; reject binary inputs before scanning.
+RF_EXPORT CUresult CUDAAPI cuModuleLoadData(CUmodule* out,const void* image){
+  return guarded([&](State& s){
+    if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
+    if(!out||!image)return CUDA_ERROR_INVALID_VALUE;
+    *out=nullptr;if(!kernel_enabled(s))return CUDA_ERROR_NOT_SUPPORTED;
+    auto p=static_cast<const char*>(image);
+    // Restrict to textual leading bytes. No speculative binary header reads.
+    if(*p!='.'&&*p!='/'&&*p!=' '&&*p!='\n'&&*p!='\r'&&*p!='\t')return CUDA_ERROR_NOT_SUPPORTED;
+    std::size_t n=0;while(n<max_ptx_bytes&&p[n])++n;
+    if(n==max_ptx_bytes||!n)return CUDA_ERROR_INVALID_IMAGE;
+    auto bytes=std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(p),n);
+    if(detect_module_format(bytes)!=ModuleFormat::ptx)return CUDA_ERROR_INVALID_IMAGE;
+    return load_text(s,out,{p,n});
+  });
+}
+RF_EXPORT CUresult CUDAAPI cuModuleLoadDataEx(CUmodule* out,const void* image,unsigned int count,CUjit_option* options,void** values){
+  if(count||options||values)return CUDA_ERROR_NOT_SUPPORTED;
+  return cuModuleLoadData(out,image);
+}
 RF_EXPORT CUresult CUDAAPI cuModuleLoad(CUmodule* out,const char* filename){
   return guarded([&](State& s){
     if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
@@ -222,12 +270,10 @@ RF_EXPORT CUresult CUDAAPI cuModuleLoad(CUmodule* out,const char* filename){
     *out=nullptr;if(!kernel_enabled(s))return CUDA_ERROR_NOT_SUPPORTED;
     std::ifstream file(filename,std::ios::binary|std::ios::ate);
     if(!file)return CUDA_ERROR_FILE_NOT_FOUND;
-    auto n=file.tellg();if(n<=0||n>static_cast<std::streamoff>(max_ptx_bytes))return CUDA_ERROR_INVALID_IMAGE;
+    auto n=file.tellg();if(n<=0||n>static_cast<std::streamoff>(max_module_bytes))return CUDA_ERROR_INVALID_IMAGE;
     std::string text(static_cast<std::size_t>(n),'\0');file.seekg(0);
     if(!file.read(text.data(),static_cast<std::streamsize>(text.size())))return CUDA_ERROR_INVALID_IMAGE;
-    // Only textual PTX is supported here; do not send binary data as a C string.
-    if(text.find('\0')!=std::string::npos)return CUDA_ERROR_NOT_SUPPORTED;
-    return load_text(s,out,text);
+    return load_bytes(s,out,{reinterpret_cast<const std::uint8_t*>(text.data()),text.size()});
   });
 }
 RF_EXPORT CUresult CUDAAPI cuModuleGetFunction(CUfunction* out,CUmodule module,const char* name){
@@ -342,7 +388,7 @@ const Symbol symbols[]={
  RF_SYM(cuStreamCreate,2000),RF_ALIAS("cuStreamDestroy",cuStreamDestroy_v2,4000),RF_SYM(cuStreamSynchronize,2000),
  RF_SYM(cuEventCreate,2000),RF_ALIAS("cuEventDestroy",cuEventDestroy_v2,4000),RF_SYM(cuEventSynchronize,2000),
  RF_SYM(cuEventRecord,2000),RF_SYM(cuStreamWaitEvent,3020),RF_SYM(cuCtxSynchronize,2000),
- RF_SYM(cuModuleLoad,2000),RF_SYM(cuModuleUnload,2000),RF_SYM(cuModuleGetFunction,2000),RF_SYM(cuLaunchKernel,4000)
+ RF_SYM(cuModuleLoad,2000),RF_SYM(cuModuleLoadData,2000),RF_SYM(cuModuleLoadDataEx,2010),RF_SYM(cuModuleUnload,2000),RF_SYM(cuModuleGetFunction,2000),RF_SYM(cuLaunchKernel,4000)
 };
 #undef RF_SYM
 #undef RF_ALIAS
