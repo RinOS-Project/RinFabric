@@ -115,3 +115,6 @@
 
 - [x] Native cuStreamQuery/cuEventQuery via optional driver symbols; successful queries retire covered leases, NOT_READY retains state, other errors quarantine; resolver and manual polling tests (implementation only).
 - [ ] Remote nonblocking query RPC and status mapping, actual hardware query validation and async remote transfers.
+
+- [x] Opt-in remote server CUDA pinned staging for synchronous transfers, lazy 1 MiB/session and process-wide 64 MiB budget, fence before reuse, quarantine on uncertain failure (implementation only).
+- [ ] Remote client pinned allocation and async protocol, per-stream staging pools and nonblocking completion, real GPU tests and performance tuning.

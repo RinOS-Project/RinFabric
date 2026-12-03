@@ -3,6 +3,8 @@
 #include "loader.hpp"
 #include <limits>
 #include <string>
+#include <algorithm>
+#include <rinfabric/pinned_staging.hpp>
 namespace rinfabric {
 namespace {
 using cuda_detail::Library;
@@ -27,6 +29,9 @@ using ObjectCall=int(RF_CUDA_CALL*)(void*);
 using ObjectPair=int(RF_CUDA_CALL*)(void*,void*);
 using Wait=int(RF_CUDA_CALL*)(void*,void*,unsigned);
 using ContextSync=int(RF_CUDA_CALL*)();
+using HostAlloc=int(RF_CUDA_CALL*)(void**,std::size_t,unsigned);
+using HostFree=int(RF_CUDA_CALL*)(void*);
+PinnedBudget staging_budget;
 using ModuleLoad=int(RF_CUDA_CALL*)(void**,const void*);
 using FunctionGet=int(RF_CUDA_CALL*)(void**,void*,const char*);
 using ParamInfo=int(RF_CUDA_CALL*)(void*,std::size_t,std::size_t*,std::size_t*);
@@ -54,7 +59,22 @@ public:
   Launch kernel_launch=nullptr;
   std::thread::id owner=std::this_thread::get_id();
   bool poisoned=false;
-  ~CudaMemory() override {if(ctx && destroy) destroy(ctx);}
+  bool use_staging=false;
+  HostAlloc host_alloc=nullptr;HostFree host_free=nullptr;
+  PinnedStaging staging{staging_budget};
+  ~CudaMemory() override {
+    if(ctx&&destroy){
+      if(use_staging&&synchronize_context()==MemoryStatus::ok)release_staging();
+      destroy(ctx);
+    }
+  }
+  bool release_staging(){
+    staging.confirm_idle();
+    return staging.close([&](void* p){return invoke([&]{return host_free(p);})==MemoryStatus::ok;});
+  }
+  bool ensure_staging(){
+    return host_alloc&&host_free&&staging.ensure([&](void** p){return invoke([&]{return host_alloc(p,PinnedBudget::chunk,0);})==MemoryStatus::ok;});
+  }
   template<class F> MemoryStatus invoke(F f){
     if(poisoned||std::this_thread::get_id()!=owner||push(ctx)!=0)return MemoryStatus::driver_error;
     int rc=f();Context popped=nullptr;
@@ -155,6 +175,7 @@ public:
     // Synchronize before destroying the private server context. Do not create
     // another context if teardown failed; caller must terminate this session.
     if(synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
+    if(use_staging&&!release_staging())return MemoryStatus::driver_error;
     if(destroy(ctx)!=0){poisoned=true;return MemoryStatus::driver_error;}
     ctx=nullptr;
     if(create_context(&ctx,0,device)!=0){poisoned=true;return MemoryStatus::driver_error;}
@@ -171,16 +192,46 @@ public:
   }
   MemoryStatus allocate(std::size_t n,DeviceAddress& out) override{return invoke([&]{return alloc(&out,n);});}
   MemoryStatus free(DeviceAddress p) override{return invoke([&]{return release(p);});}
-  MemoryStatus upload(DeviceAddress p,std::span<const std::uint8_t> b)override{return invoke([&]{return htd(p,b.data(),b.size());});}
-  MemoryStatus download(DeviceAddress p,std::span<std::uint8_t> b)override{return invoke([&]{return dth(b.data(),p,b.size());});}
+  MemoryStatus upload(DeviceAddress p,std::span<const std::uint8_t> b)override{
+    if(!use_staging)return invoke([&]{return htd(p,b.data(),b.size());});
+    if(b.empty())return MemoryStatus::ok;
+    if(!ensure_staging())return MemoryStatus::unavailable;
+    for(std::size_t offset=0;offset<b.size();){
+      auto chunk=staging.bytes().first(std::min(staging.bytes().size(),b.size()-offset));
+      std::memcpy(chunk.data(),b.data()+offset,chunk.size());
+      // A pinned HtoD synchronous API may still return before DMA completes.
+      // Fence before reusing the staging bytes.
+      auto rc=invoke([&]{return htd(p+offset,chunk.data(),chunk.size());});
+      if(rc!=MemoryStatus::ok||synchronize_context()!=MemoryStatus::ok){staging.mark_uncertain();return MemoryStatus::driver_error;}
+      offset+=chunk.size();
+    }
+    return MemoryStatus::ok;
+  }
+  MemoryStatus download(DeviceAddress p,std::span<std::uint8_t> b)override{
+    if(!use_staging)return invoke([&]{return dth(b.data(),p,b.size());});
+    if(b.empty())return MemoryStatus::ok;
+    if(!ensure_staging())return MemoryStatus::unavailable;
+    for(std::size_t offset=0;offset<b.size();){
+      auto chunk=staging.bytes().first(std::min(staging.bytes().size(),b.size()-offset));
+      auto rc=invoke([&]{return dth(chunk.data(),p+offset,chunk.size());});
+      if(rc!=MemoryStatus::ok||synchronize_context()!=MemoryStatus::ok){staging.mark_uncertain();return MemoryStatus::driver_error;}
+      std::memcpy(b.data()+offset,chunk.data(),chunk.size());
+      offset+=chunk.size();
+    }
+    return MemoryStatus::ok;
+  }
   MemoryStatus copy(DeviceAddress d,DeviceAddress s,std::size_t n)override{return invoke([&]{return dtd(d,s,n);});}
 };
 }
-std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStatus& status){
+std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStatus& status,bool pinned_staging){
   status=MemoryStatus::unavailable;
   static_assert(sizeof(void*)==8,"64-bit CUDA ABI required");
   auto b=std::make_unique<CudaMemory>();
   if(!b->lib)return {};
+  b->use_staging=pinned_staging;
+  b->host_alloc=b->lib.symbol<HostAlloc>("cuMemHostAlloc");
+  b->host_free=b->lib.symbol<HostFree>("cuMemFreeHost");
+  if(pinned_staging&&(!b->host_alloc||!b->host_free))return {};
   auto init=b->lib.symbol<Init>("cuInit");auto get=b->lib.symbol<Get>("cuDeviceGet");
   auto create=b->lib.symbol<Create>("cuCtxCreate_v2");b->create_context=create;
   b->destroy=b->lib.symbol<Destroy>("cuCtxDestroy_v2");

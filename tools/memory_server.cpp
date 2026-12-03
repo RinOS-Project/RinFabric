@@ -30,6 +30,7 @@ struct Config {
  std::uint32_t ordinal;
  std::uint64_t budget;
  bool kernels;
+ bool pinned_staging;
 };
 IoStatus serve(std::unique_ptr<TcpStream> tcp,const Config& cfg){
  auto deadline=std::chrono::steady_clock::now()+10s;
@@ -40,9 +41,9 @@ IoStatus serve(std::unique_ptr<TcpStream> tcp,const Config& cfg){
  auto n=negotiate_server(*tls,{1,features,1024*1024},feature_memory,deadline);
  if(n.status!=IoStatus::ok)return n.status;
  if(n.agreed.frame_limit<memory_min_frame)return IoStatus::invalid_frame;
- auto factory=[ordinal=cfg.ordinal](std::uint32_t requested,MemoryStatus& s)->std::unique_ptr<MemoryBackend>{
+ auto factory=[ordinal=cfg.ordinal,pinned=cfg.pinned_staging](std::uint32_t requested,MemoryStatus& s)->std::unique_ptr<MemoryBackend>{
    if(requested!=ordinal){s=MemoryStatus::invalid;return {};}
-   return open_cuda_memory(ordinal,s);
+   return open_cuda_memory(ordinal,s,pinned);
  };
  AllowedDevice devices(cfg.ordinal);
  return serve_memory_session(std::move(tls),n.agreed,factory,cfg.budget,1024,30s,&devices);
@@ -53,14 +54,15 @@ struct Worker {
 };
 }
 int main(int argc,char** argv){
- bool kernels=false,multi=false;
+ bool kernels=false,multi=false,pinned=false;
  std::uint32_t max_clients=1;std::uint64_t global=0;
- if(argc<9){std::cerr<<"Usage: rinfabric-memory-server BIND_IP PORT CA CERT KEY CLIENT_DNS GPU_ORDINAL MAX_BYTES [--trusted-kernel] [--multi MAX_CLIENTS GLOBAL_BYTES]\n";return 2;}
+ if(argc<9){std::cerr<<"Usage: rinfabric-memory-server BIND_IP PORT CA CERT KEY CLIENT_DNS GPU_ORDINAL MAX_BYTES [--trusted-kernel] [--pinned-staging] [--multi MAX_CLIENTS GLOBAL_BYTES]\n";return 2;}
  std::uint16_t port=0;std::uint32_t ordinal=0;std::uint64_t budget=0;
  if(!parse_number(argv[2],port)||!port||!parse_number(argv[7],ordinal)||!parse_number(argv[8],budget)||!budget)return 2;
  for(int i=9;i<argc;++i){
    std::string_view flag=argv[i];
    if(flag=="--trusted-kernel"&&!kernels)kernels=true;
+   else if(flag=="--pinned-staging"&&!pinned)pinned=true;
    else if(flag=="--multi"&&!multi&&i+2<argc){
      multi=true;
      if(!parse_number(argv[++i],max_clients)||!max_clients||max_clients>64||!parse_number(argv[++i],global)||global<budget)return 2;
@@ -69,7 +71,7 @@ int main(int argc,char** argv){
  // Do not enable arbitrary GPU execution on the multi-tenant server.
  if(multi&&kernels){std::cerr<<"Multi-client mode does not support trusted kernel execution\n";return 2;}
  if(!multi)global=budget;
- Config cfg{{TlsRole::server,argv[3],argv[4],argv[5],argv[6]},ordinal,budget,kernels};
+ Config cfg{{TlsRole::server,argv[3],argv[4],argv[5],argv[6]},ordinal,budget,kernels,pinned};
  auto listener=TcpListener::bind_ipv4(argv[1],port);
  if(!listener){std::cerr<<"Bind failed\n";return 1;}
  std::cout<<"Listening on port "<<listener->port()<<std::endl;

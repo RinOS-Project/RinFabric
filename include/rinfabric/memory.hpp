@@ -43,7 +43,7 @@ public:
   virtual MemoryStatus synchronize_context() {return MemoryStatus::unavailable;}
 };
 // Dedicated CUDA context; create, use and destroy on the same worker thread.
-std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStatus&);
+std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStatus&,bool pinned_staging=false);
 struct AllocationResult { MemoryStatus status; std::uint64_t handle=0; };
 class MemorySession {
 public:
