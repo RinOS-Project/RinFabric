@@ -7,6 +7,7 @@ IoStatus serve_memory_session(std::unique_ptr<TlsStream> stream,Capabilities cap
   if(!stream||!memory_wire::enabled(caps)||idle<=std::chrono::milliseconds::zero()||idle>std::chrono::hours(1))return IoStatus::invalid_frame;
   MemoryDispatcher dispatcher(caps,std::move(factory),bytes,objects,devices);
   try {
+    stream->set_read_maintenance([&dispatcher]{return dispatcher.maintain_idle_staging()==MemoryStatus::ok;});
     for(;;){
       stream->set_deadline(std::chrono::steady_clock::now()+idle);
       Frame request{};auto status=read_frame(*stream,request,caps.frame_limit);
