@@ -2,6 +2,20 @@
 #include <rinfabric/async_upload_chunks.hpp>
 #include <array>
 using namespace rinfabric;
+static_assert(parse_async_byte_limit(nullptr,256)==256);
+static_assert(parse_async_byte_limit("",256)==256);
+static_assert(parse_async_byte_limit("256",256)==256);
+static_assert(parse_async_byte_limit("255",256)==255);
+static_assert(parse_async_byte_limit("257",256)==0);
+static_assert(parse_async_byte_limit("0",256)==0);
+static_assert(parse_async_byte_limit("0001",256)==1);
+static_assert(parse_async_byte_limit("-1",256)==0);
+static_assert(parse_async_byte_limit("+1",256)==0);
+static_assert(parse_async_byte_limit("1 ",256)==0);
+static_assert(parse_async_byte_limit("1MiB",256)==0);
+static_assert(parse_async_byte_limit("999999999999999999999999999999999999",SIZE_MAX)==0);
+static_assert(parse_async_byte_limit("268435456",async_stream_upload_max_bytes)==async_stream_upload_max_bytes);
+static_assert(parse_async_byte_limit("134217729",async_stream_download_max_bytes)==0);
 int main(){
  std::array<std::uint8_t,23> data{};
  if(async_upload_chunk_limit(24)||async_upload_chunk_limit(40)!=16||async_upload_chunk_limit(2*1024*1024)!=1024*1024)return 1;
