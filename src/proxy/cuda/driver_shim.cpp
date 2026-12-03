@@ -82,6 +82,7 @@ struct State {
   std::unique_ptr<NativeVaReservation> native_va;
   VirtualAddressSpace addresses;
   NativeRanges native_ranges;
+  std::mutex native_allocation_mutex;
   std::unique_ptr<NativeDriver> native_driver;
   std::unordered_map<std::uintptr_t,std::unique_ptr<Context>> contexts;
   DeviceRegistry registry;
@@ -131,6 +132,26 @@ template<class F> CUresult guarded(F&& f) noexcept{
     std::erase_if(context_stack,[&](CUcontext c){return !live(find_context(s,c));});
     return f(s);}
   catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
+  catch(...){return CUDA_ERROR_UNKNOWN;}
+}
+// Shared process ownership pins the context map; each operation owns exactly
+// one context lock. Exclusive lifecycle operations cannot overlap.
+template<class F> CUresult guarded_context(F&& f) noexcept{
+  try{
+    auto& s=state();
+    auto gate=s.gate.shared();
+    // Only the calling thread's stack is modified. Never inspect another
+    // context's mutable activity without its own operation lock.
+    while(!context_stack.empty()){
+      auto c=bound(s);
+      if(c){
+        std::lock_guard operation(c->operation_mutex);
+        if(live(c))return f(s);
+      }
+      context_stack.pop_back();
+    }
+    return CUDA_ERROR_INVALID_CONTEXT;
+  }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
   catch(...){return CUDA_ERROR_UNKNOWN;}
 }
 const char* env(const char* key){auto p=std::getenv(key);return p&&*p?p:nullptr;}
@@ -450,7 +471,7 @@ RF_EXPORT CUresult CUDAAPI cuCtxGetDevice(CUdevice* out){
   return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(!out)return CUDA_ERROR_INVALID_VALUE;*out=bound(s)->device;return CUDA_SUCCESS;});
 }
 RF_EXPORT CUresult CUDAAPI cuMemGetInfo_v2(std::size_t* free,std::size_t* total){
-  return guarded([&](State& s){
+  return guarded_context([&](State& s){
     if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
     if(!free||!total)return CUDA_ERROR_INVALID_VALUE;
     if(auto c=bound(s);c->native)return c->native->invoke([&](NativeDriver& d){return d.mem_info(free,total);});
@@ -464,36 +485,42 @@ RF_EXPORT CUresult CUDAAPI cuMemGetInfo_v2(std::size_t* free,std::size_t* total)
   });
 }
 RF_EXPORT CUresult CUDAAPI cuMemAlloc_v2(CUdeviceptr* out,std::size_t bytes){
-  return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(!out||!bytes)return CUDA_ERROR_INVALID_VALUE;
+  return guarded_context([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(!out||!bytes)return CUDA_ERROR_INVALID_VALUE;
     *out=0;
     if(auto c=bound(s);c->native){
+      std::lock_guard allocation(s.native_allocation_mutex);
       CUdeviceptr p=0;
+      bool registered=false;
       auto rc=c->native->invoke([&](NativeDriver& d){
         auto result=d.alloc(&p,bytes);if(result!=CUDA_SUCCESS)return result;
-        try{if(s.native_ranges.insert(c->id,p,bytes,s.addresses))return CUDA_SUCCESS;}
+        try{if(s.native_ranges.insert(c->id,p,bytes,s.addresses)){registered=true;return CUDA_SUCCESS;}}
         catch(...){d.release(p);throw;}
         return d.release(p)==CUDA_SUCCESS?CUDA_ERROR_OUT_OF_MEMORY:CUDA_ERROR_UNKNOWN;
       });
-      if(rc==CUDA_SUCCESS)*out=p;else if(p)s.native_ranges.erase(c->id,p);
+      if(rc==CUDA_SUCCESS)*out=p;
+      // If context restoration failed after allocation, preserve the entry
+      // until context teardown; do not publish the pointer to the caller.
+      else if(!registered&&p&&!c->native->active())return CUDA_ERROR_UNKNOWN;
       return rc;
     }
     auto r=bound(s)->pointers->allocate(bytes,deadline());auto rc=status(r.io,r.status);if(rc==CUDA_SUCCESS)*out=static_cast<CUdeviceptr>(r.pointer);return rc;});
 }
 RF_EXPORT CUresult CUDAAPI cuMemFree_v2(CUdeviceptr ptr){
-  return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
+  return guarded_context([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
     if(auto c=bound(s);c->native){
+      std::lock_guard allocation(s.native_allocation_mutex);
       if(!s.native_ranges.owns_base(c->id,ptr))return CUDA_ERROR_INVALID_VALUE;
       return c->native->invoke([&](NativeDriver& d){auto rc=d.release(ptr);if(rc==CUDA_SUCCESS)s.native_ranges.erase(c->id,ptr);return rc;});
     }
     auto r=bound(s)->pointers->free(ptr,deadline());return status(r.io,r.status);});
 }
 RF_EXPORT CUresult CUDAAPI cuMemcpyHtoD_v2(CUdeviceptr dst,const void* src,std::size_t bytes){
-  return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(!src&&bytes)return CUDA_ERROR_INVALID_VALUE;
+  return guarded_context([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(!src&&bytes)return CUDA_ERROR_INVALID_VALUE;
     if(auto c=bound(s);c->native){if(!s.native_ranges.contains(c->id,dst,bytes))return CUDA_ERROR_INVALID_VALUE;return c->native->invoke([&](NativeDriver& d){return d.upload(dst,src,bytes);});}
     auto r=bound(s)->pointers->upload(dst,{static_cast<const std::uint8_t*>(src),bytes},deadline());return status(r.io,r.status);});
 }
 RF_EXPORT CUresult CUDAAPI cuMemcpyDtoH_v2(void* dst,CUdeviceptr src,std::size_t bytes){
-  return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(!dst&&bytes)return CUDA_ERROR_INVALID_VALUE;
+  return guarded_context([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(!dst&&bytes)return CUDA_ERROR_INVALID_VALUE;
     if(auto c=bound(s);c->native){if(!s.native_ranges.contains(c->id,src,bytes))return CUDA_ERROR_INVALID_VALUE;return c->native->invoke([&](NativeDriver& d){return d.download(dst,src,bytes);});}
     auto r=bound(s)->pointers->download(src,{static_cast<std::uint8_t*>(dst),bytes},deadline());return status(r.io,r.status);});
 }
@@ -541,7 +568,7 @@ RF_EXPORT CUresult CUDAAPI cuMemcpyPeer(CUdeviceptr dst,CUcontext dst_ctx,CUdevi
   });
 }
 RF_EXPORT CUresult CUDAAPI cuMemcpyDtoD_v2(CUdeviceptr dst,CUdeviceptr src,std::size_t bytes){
-  return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
+  return guarded_context([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
     if(auto c=bound(s);c->native){if(!s.native_ranges.contains(c->id,dst,bytes)||!s.native_ranges.contains(c->id,src,bytes))return CUDA_ERROR_INVALID_VALUE;return c->native->invoke([&](NativeDriver& d){return d.copy(dst,src,bytes);});}
     auto r=bound(s)->pointers->copy(dst,src,bytes,deadline());return status(r.io,r.status);});
 }
@@ -635,21 +662,7 @@ RF_EXPORT CUresult CUDAAPI cuStreamWaitEvent(CUstream stream,CUevent event,unsig
   return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(flags)return CUDA_ERROR_NOT_SUPPORTED;auto e=lookup(s,event,SyncKind::event);if(!e)return CUDA_ERROR_INVALID_HANDLE;std::uint64_t t=0;auto rc=resolve_stream(s,stream,t);if(rc!=CUDA_SUCCESS)return rc;if(auto c=bound(s);c->native)return c->native->invoke([&](NativeDriver& d){return d.stream_wait(reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(t)),reinterpret_cast<CUevent>(static_cast<std::uintptr_t>(*e)),0);});auto r=bound(s)->pointers->stream_wait_event(t,*e,deadline());return status(r.io,r.status);});
 }
 RF_EXPORT CUresult CUDAAPI cuCtxSynchronize(){
-  try{
-    auto& s=state();
-    {
-      auto gate=s.gate.shared();
-      auto c=bound(s);
-      if(c){
-        std::lock_guard operation(c->operation_mutex);
-        if(live(c))return sync_context(*c,deadline());
-      }
-    }
-    // Release shared ownership before requesting exclusive ownership.
-    // Prune stale bindings under exclusive ownership before retrying lookup.
-    return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;return sync_context(*bound(s),deadline());});
-  }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
-  catch(...){return CUDA_ERROR_UNKNOWN;}
+  return guarded_context([&](State& s){return sync_context(*bound(s),deadline());});
 }
 
 namespace {

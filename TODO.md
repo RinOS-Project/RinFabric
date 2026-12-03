@@ -71,7 +71,8 @@
 - [ ] Validate peer transfers on real GPUs, CUDA peer capability/enable APIs, resolver ABI, asynchronous peer copy and direct transport.
 - [x] Shared/exclusive process gate and per-context native synchronization lock; independent native context sync can overlap (implementation only).
 - [x] Internally serialized remote VA registry; independent native/remote context synchronization under shared process gate and context mutex (implementation only).
-- [ ] Verify concurrent remote context synchronization over TLS, fault isolation, and extend lock split to transfers, launch and resource lifetime management.
+- [x] Context-local parallel memory info, allocation/free and synchronous HtoD/DtoH/DtoD with internally synchronized native ranges and serialized native allocation lifecycle (implementation only).
+- [ ] Verify concurrent memory and sync over TLS, fault isolation, and extend lock split to launch, peer transfers and resource lifetime management.
 - [ ] Multi-GPU model/pipeline parallelism; NCCL interoperability.
 - [ ] RDMA and GPUDirect capability detection, fallback and benchmarks.
 - [ ] NVML proxy; Windows packaging; optional kernel modules only when justified.
