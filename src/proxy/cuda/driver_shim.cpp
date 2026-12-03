@@ -205,6 +205,14 @@ const char* env(const char* key){auto p=std::getenv(key);return p&&*p?p:nullptr;
     return limit;
  }
 
+// Remote enqueue budget in milliseconds; keep the existing 60s default.
+std::size_t async_timeout_ms(){
+  static const auto value=[]{
+    const auto p=env("RINFABRIC_ASYNC_TIMEOUT_MS");
+    return p?rinfabric::parse_async_byte_limit(p,600000):std::size_t{60000};
+  }();
+  return value;
+}
 bool number(const char* p,std::uint16_t& out){
   if(!p)return false;
   std::string_view v(p);auto [end,ec]=std::from_chars(v.data(),v.data()+v.size(),out);
@@ -904,7 +912,9 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
   std::uint64_t handle=0;CompletionStream identity;
   auto rc=resolve_stream(s,stream,handle,&identity);if(rc!=CUDA_SUCCESS)return rc;
   if(!bytes)return CUDA_SUCCESS;
-  auto transfer_deadline=deadline();
+  const auto timeout=c->native?std::size_t{60000}:async_timeout_ms();
+  if(!timeout)return CUDA_ERROR_INVALID_VALUE;
+  auto transfer_deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout);
   if(!c->native&&!c->transfers.available()){
     rc=reap_remote_client_transfers(s,*c,transfer_deadline);if(rc!=CUDA_SUCCESS)return rc;
   }
