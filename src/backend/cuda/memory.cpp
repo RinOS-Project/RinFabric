@@ -401,9 +401,12 @@ public:
     const auto now=StagingClock::now();
     auto expired=[&](const auto& slot){return slot.idle_since!=StagingClock::time_point{}&&now-slot.idle_since>=staging_idle_timeout();};
     auto over_quota=[&]{return session_budget.used()>session_budget.effective_limit();};
-    for(auto& slot:uploads)if(!slot.busy&&slot.idle_since!=StagingClock::time_point{}&&(expired(slot)||over_quota()))reclaim_completed_staging(slot,true);
-    for(auto& slot:downloads)if(!slot.ticket&&slot.idle_since!=StagingClock::time_point{}&&(expired(slot)||over_quota()))reclaim_completed_staging(slot,true);
-    if(sync_idle_since!=StagingClock::time_point{}&&(now-sync_idle_since>=staging_idle_timeout()||over_quota())){
+    // Under full global pressure, idle caches must not monopolize the last
+    // chunk even when every session is already within its nominal share.
+    auto saturated=[&]{return PinnedSessionBudget::adaptive()&&staging_budget.used()>=PinnedBudget::limit;};
+    for(auto& slot:uploads)if(!slot.busy&&slot.idle_since!=StagingClock::time_point{}&&(expired(slot)||over_quota()||saturated()))reclaim_completed_staging(slot,true);
+    for(auto& slot:downloads)if(!slot.ticket&&slot.idle_since!=StagingClock::time_point{}&&(expired(slot)||over_quota()||saturated()))reclaim_completed_staging(slot,true);
+    if(sync_idle_since!=StagingClock::time_point{}&&(now-sync_idle_since>=staging_idle_timeout()||over_quota()||saturated())){
       sync_idle_since={};
       if(!staging.close([&](void* p){return invoke([&]{return host_free(p);})==MemoryStatus::ok;}))return MemoryStatus::driver_error;
     }
