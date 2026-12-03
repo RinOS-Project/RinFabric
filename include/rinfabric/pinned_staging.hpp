@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <atomic>
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -9,9 +10,12 @@
 #include <rinfabric/async_upload_chunks.hpp>
 namespace rinfabric {
 class PinnedBudget {
- std::atomic<std::size_t> used_{0};
+ std::atomic<std::size_t> used_{0},sessions_{0};
 public:
  static constexpr std::size_t chunk=1024*1024,limit=64*chunk;
+ void attach()noexcept{sessions_.fetch_add(1);}
+ void detach()noexcept{sessions_.fetch_sub(1);}
+ std::size_t sessions()const noexcept{return sessions_.load();}
  bool reserve()noexcept{
    auto n=used_.load();
    while(n<=limit-chunk){if(used_.compare_exchange_weak(n,n+chunk))return true;}
@@ -34,11 +38,23 @@ public:
    }();
    return value;
  }
- explicit PinnedSessionBudget(PinnedBudget& global):global_(global){}
+ static bool adaptive()noexcept{
+   static const bool enabled=[](){const auto* p=std::getenv("RINFABRIC_PINNED_ADAPTIVE");return p&&std::strcmp(p,"1")==0;}();
+   return enabled;
+ }
+ std::size_t effective_limit()const noexcept{
+   if(!adaptive())return configured_limit();
+   const auto count=std::max<std::size_t>(1,global_.sessions());
+   const auto share=std::max<std::size_t>(1,(PinnedBudget::limit/PinnedBudget::chunk)/count)*PinnedBudget::chunk;
+   return std::min(configured_limit(),share);
+ }
+ std::size_t available()const noexcept{const auto cap=effective_limit();return used_<cap?cap-used_:0;}
+ explicit PinnedSessionBudget(PinnedBudget& global):global_(global){global_.attach();}
+ ~PinnedSessionBudget(){global_.detach();}
  PinnedSessionBudget(const PinnedSessionBudget&)=delete;
  PinnedSessionBudget& operator=(const PinnedSessionBudget&)=delete;
  bool reserve()noexcept{
-   if(used_>=configured_limit()||!global_.reserve())return false;
+   if(available()<PinnedBudget::chunk||!global_.reserve())return false;
    used_+=PinnedBudget::chunk;return true;
  }
  void release()noexcept{used_-=PinnedBudget::chunk;global_.release();}
