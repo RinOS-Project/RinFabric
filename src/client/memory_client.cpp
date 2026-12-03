@@ -11,7 +11,7 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
   MemoryReply r;
   if(!stream_||!enabled(caps_)||!next_||b.size()>caps_.frame_limit){r.io=IoStatus::invalid_frame;return r;}
   if(static_cast<std::uint32_t>(op)>=40 && !(caps_.features&feature_sync)){r.io=IoStatus::invalid_frame;return r;}
-  if(static_cast<std::uint32_t>(op)>=49 && !(caps_.features&feature_kernel)){r.io=IoStatus::invalid_frame;return r;}
+  if(static_cast<std::uint32_t>(op)>=49 && (caps_.features&(feature_sync|feature_kernel))!=(feature_sync|feature_kernel)){r.io=IoStatus::invalid_frame;return r;}
   auto id=next_++;stream_->set_deadline(deadline);
   Frame f{{static_cast<std::uint32_t>(op),id,static_cast<std::uint32_t>(b.size())},std::move(b)};
   r.io=write_frame(*stream_,f,caps_.frame_limit);

@@ -10,7 +10,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
   if(closed_||!enabled(caps_)||id<=last_id_||f.header.payload_size!=b.size()||b.size()>caps_.frame_limit)return {};
   auto op=static_cast<MemoryOp>(f.header.opcode);
   if(f.header.opcode>=40 && !(caps_.features&feature_sync))return {};
-  if(f.header.opcode>=49 && !(caps_.features&feature_kernel))return {};
+  if(f.header.opcode>=49 && (caps_.features&(feature_sync|feature_kernel))!=(feature_sync|feature_kernel))return {};
   switch(op){
     case MemoryOp::open:if(b.size()!=4)return {};break;
     case MemoryOp::allocate:case MemoryOp::free:if(b.size()!=8)return {};break;

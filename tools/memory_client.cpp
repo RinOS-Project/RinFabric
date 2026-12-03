@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/memory_rpc.hpp>
 #include "cli_parse.hpp"
+#include "vector_add.hpp"
 #include <iostream>
 using namespace rinfabric;
 using namespace std::chrono_literals;
 int main(int argc,char** argv){
-  if(argc!=8){std::cerr<<"Usage: rinfabric-memory-client SERVER_IP PORT CA CERT KEY SERVER_DNS GPU_ORDINAL\n";return 2;}
+  const bool kernels=argc==9 && std::string_view(argv[8])=="--vector-add";
+  if(argc!=8 && !kernels){std::cerr<<"Usage: rinfabric-memory-client SERVER_IP PORT CA CERT KEY SERVER_DNS GPU_ORDINAL [--vector-add]\n";return 2;}
   std::uint16_t port=0;std::uint32_t ordinal=0;
   if(!parse_number(argv[2],port)||!port||!parse_number(argv[7],ordinal))return 2;
   auto deadline=std::chrono::steady_clock::now()+10s;
@@ -13,12 +15,17 @@ int main(int argc,char** argv){
   IoStatus status;
   auto tls=TlsStream::authenticate(std::move(tcp.stream),{TlsRole::client,argv[3],argv[4],argv[5],argv[6]},deadline,status);
   if(!tls)return 1;
-  auto n=negotiate_client(*tls,{1,feature_memory,1024*1024},feature_memory,deadline);
+  const auto features=feature_memory|(kernels?(feature_sync|feature_kernel):0u);
+  auto n=negotiate_client(*tls,{1,features,1024*1024},features,deadline);
   if(n.status!=IoStatus::ok||n.agreed.frame_limit<memory_min_frame)return 1;
   RemoteMemory remote(std::move(tls),n.agreed);
   auto ok=[](const auto& result){return result.io==IoStatus::ok&&result.status==MemoryStatus::ok;};
   deadline=std::chrono::steady_clock::now()+60s;
   if(!ok(remote.open(ordinal,deadline)))return 1;
+  if(kernels){
+    if(!smoke::vector_add(remote,deadline)||!ok(remote.close(deadline)))return 1;
+    std::cout<<"Remote GPU vector addition verified: 65539 elements\n";return 0;
+  }
   std::vector<std::uint8_t> input(3*1024*1024+17),output(input.size());
   for(std::size_t i=0;i<input.size();++i)input[i]=static_cast<std::uint8_t>((i*131u+i/256u)&255u);
   auto a=remote.allocate(input.size(),deadline);if(!ok(a))return 1;
