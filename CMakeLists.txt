@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.20)
 project(RinFabric VERSION 0.1.0 LANGUAGES CXX)
+# Apply the language contract to every target, including standalone proxy tests.
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 add_library(rinfabric STATIC src/protocol/header.cpp src/protocol/frame.cpp src/transport/tcp/tcp.cpp src/protocol/capabilities.cpp src/core/resource_ledger.cpp src/core/device_registry.cpp src/backend/cuda/device.cpp src/backend/cuda/native_va.cpp src/protocol/device_rpc.cpp src/backend/cuda/memory.cpp src/memory/session.cpp src/protocol/memory_dispatch.cpp src/protocol/module_image.cpp src/memory/virtual_address.cpp src/proxy/cuda/ptx_schema.cpp)
 target_include_directories(rinfabric PUBLIC include)
 find_package(Threads REQUIRED)
