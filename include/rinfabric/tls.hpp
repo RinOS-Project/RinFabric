@@ -2,6 +2,7 @@
 #pragma once
 #include <rinfabric/tcp.hpp>
 #include <string>
+#include <functional>
 namespace rinfabric {
 enum class TlsRole { client, server };
 struct TlsConfig {
@@ -17,6 +18,8 @@ public:
   TlsStream(const TlsStream&)=delete;
   TlsStream& operator=(const TlsStream&)=delete;
   void set_deadline(TcpDeadline);
+  // Called on the reading thread during idle TCP waits; false aborts TLS.
+  void set_read_maintenance(std::function<bool()>);
   IoStatus read_exact(std::span<std::uint8_t>) override;
   IoStatus write_exact(std::span<const std::uint8_t>) override;
   // Consumes TCP ownership even on failure. No plaintext fallback.
