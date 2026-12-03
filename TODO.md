@@ -3,7 +3,8 @@
 - [x] Repository layout and protocol framing scaffold.
 - [x] Bounded frame codec and loopback TCP stream with I/O deadlines.
 - [x] GPU-free GitHub Actions core build/test matrix (Linux TLS on/off and Windows TLS off; run #4 passed, CUDA proxy excluded).
-- [ ] Verify CI results, Windows TLS and CUDA Toolkit-enabled builds on Ubuntu and Windows.
+- [x] Linux CUDA Toolkit 12.8.1 GPU-free proxy build/test workflow, including manual integration executable compilation and direct driver dependency check (workflow added; results pending).
+- [ ] Verify CUDA proxy CI results, Windows TLS and CUDA Toolkit-enabled Windows build; expand supported Toolkit versions.
 - [x] Numeric IPv4 TCP connect/listen with bounded setup deadlines and explicit bind address.
 - [x] TLS 1.3 transport with mandatory mutual certificate and DNS SAN verification (implementation only).
 - [ ] Execute TLS integration tests on Ubuntu and Windows; real LAN interoperability and IPv6.

@@ -1,0 +1,34 @@
+name: CUDA proxy build and GPU-free tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux-cuda:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container:
+      image: nvcr.io/nvidia/cuda:12.8.1-cudnn-devel-ubuntu24.04
+    steps:
+      - name: Install build dependencies
+        run: apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential cmake ninja-build git libssl-dev openssl ca-certificates
+      - uses: actions/checkout@v4
+      - name: Configure with official CUDA headers
+        run: cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCUDAToolkit_ROOT=/usr/local/cuda -DRINFABRIC_ENABLE_TLS=ON -DRINFABRIC_BUILD_CUDA_PROXY=ON -DBUILD_TESTING=ON
+      - name: Build proxy and all test executables
+        run: cmake --build build-cuda --parallel 2
+      - name: Run GPU-free tests
+        run: ctest --test-dir build-cuda --output-on-failure --timeout 60
+      - name: Verify proxy does not link a vendor driver
+        shell: bash
+        run: |
+          set -euo pipefail
+          readelf -d build-cuda/librinfabric_cuda_proxy.so > build-cuda/proxy-dynamic.txt
+          cat build-cuda/proxy-dynamic.txt
+          if grep -E 'NEEDED.*\[(libcuda\.so|libcudart\.so)' build-cuda/proxy-dynamic.txt; then
+            echo "Unexpected direct CUDA runtime or driver dependency"
+            exit 1
+          fi
