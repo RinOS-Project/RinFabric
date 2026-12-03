@@ -223,3 +223,7 @@
 - [ ] Verify private-event mode CI and actual GPU failure injection, PTDS owner exit and primary-context cleanup. Native private events remain experimental; bounded cleanup and query budgets require performance measurements. Windows idle lifecycle and fully asynchronous host submission remain pending.
 
 - [x] Move large transfer completion test ledgers to heap allocation, matching production context ownership, after Windows Core CI 532ef44 reported SEGFAULT in async_transfer_completion and async_transfer_budget_concurrency while both Linux jobs passed. Fixed-size dependency tables accumulating in the test main stack frame are the suspected cause; confirm in Windows CI before closing this regression.
+
+- [x] Core CI for 68d07ee passed on Windows and Linux (TLS on/off), including the heap-allocated completion ledger tests; no hardware validation implied.
+- [x] Implement standalone host submission lane: bounded FIFO (64 jobs including executing work), caller-selected byte budget, monotonic admission IDs, futures for submission outcome, queued cancellation and expiry, explicit close/stop/join, no automatic replay on exceptions. GPU-free FIFO/quota/cancel/expiry/shutdown tests.
+- [ ] Integrate one lane per remote context with owned staging payloads and transfer leases; define enqueue-vs-GPU completion, fence ordering and async error propagation, drain before reset/close, preserve deferred DtoH and PTDS identity. Do not enable proxy queued submissions or Windows DLL workers until lifecycle integration is complete.

@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <rinfabric/host_submission_queue.hpp>
+#include <atomic>
+#include <stdexcept>
+#include <vector>
+using namespace rinfabric;
+using namespace std::chrono_literals;
+int main(){
+ using Q=HostSubmissionQueue;
+ auto deadline=Q::Clock::now()+10s;
+ std::promise<void> entered,release;
+ auto ready=entered.get_future();auto unblock=release.get_future();
+ std::vector<int> order;
+ Q q(16);
+ auto first=q.enqueue(8,deadline,[&]{entered.set_value();unblock.wait();order.push_back(1);return Q::Dispatch::submitted;});
+ if(first.admission!=Q::Admission::accepted||ready.wait_for(2s)!=std::future_status::ready){release.set_value();return 1;}
+ auto task=[&]{order.push_back(2);return Q::Dispatch::submitted;};
+ auto cancelled=q.enqueue(4,deadline,task);
+ auto second=q.enqueue(4,deadline,[&]{order.push_back(3);return Q::Dispatch::rejected;});
+ bool ok=cancelled.admission==Q::Admission::accepted&&second.admission==Q::Admission::accepted&&
+         q.enqueue(1,deadline,task).admission==Q::Admission::full&&!q.cancel(first.id)&&
+         q.cancel(cancelled.id)&&!q.cancel(cancelled.id)&&cancelled.result.get()==Q::Outcome::cancelled;
+ auto third=q.enqueue(4,deadline,[&]()->Q::Dispatch{order.push_back(4);throw std::runtime_error("ambiguous");});
+ ok=ok&&third.admission==Q::Admission::accepted&&first.id<cancelled.id&&cancelled.id<second.id&&second.id<third.id;
+ release.set_value();
+ if(!ok)return 2;
+ if(first.result.get()!=Q::Outcome::submitted||second.result.get()!=Q::Outcome::rejected||third.result.get()!=Q::Outcome::uncertain||
+    order!=std::vector<int>{1,3,4})return 3;
+ if(q.enqueue(17,deadline,task).admission!=Q::Admission::invalid||
+    q.enqueue(1,Q::Clock::now(),task).admission!=Q::Admission::expired)return 4;
+ // Fill by count even with zero byte control operations. Running work counts.
+ std::promise<void> entered2,release2;
+ auto ready2=entered2.get_future();auto unblock2=release2.get_future();
+ auto running=q.enqueue(0,deadline,[&]{entered2.set_value();unblock2.wait();return Q::Dispatch::submitted;});
+ if(running.admission!=Q::Admission::accepted||ready2.wait_for(2s)!=std::future_status::ready){release2.set_value();return 5;}
+ std::array<Q::Receipt,Q::capacity-1> pending;
+ bool filled=true;
+ for(auto& r:pending){r=q.enqueue(0,deadline,task);filled=filled&&r.admission==Q::Admission::accepted;}
+ filled=filled&&q.enqueue(0,deadline,task).admission==Q::Admission::full;
+ q.request_stop();
+ filled=filled&&q.enqueue(0,deadline,task).admission==Q::Admission::closed;
+ release2.set_value();q.stop();
+ if(!filled||running.result.get()!=Q::Outcome::submitted)return 6;
+ for(auto& r:pending)if(r.result.get()!=Q::Outcome::cancelled)return 7;
+ if(order!=std::vector<int>{1,3,4})return 8;
+ // A queued deadline expires without invoking its callback.
+ Q expiry(8);
+ std::promise<void> entered3,release3;
+ auto ready3=entered3.get_future();auto unblock3=release3.get_future();
+ auto block=expiry.enqueue(1,deadline,[&]{entered3.set_value();unblock3.wait();return Q::Dispatch::submitted;});
+ if(block.admission!=Q::Admission::accepted||ready3.wait_for(2s)!=std::future_status::ready){release3.set_value();return 9;}
+ std::atomic<bool> ran=false;
+ const auto cutoff=Q::Clock::now()+100ms;
+ auto late=expiry.enqueue(1,cutoff,[&]{ran=true;return Q::Dispatch::submitted;});
+ std::this_thread::sleep_until(cutoff+5ms);release3.set_value();
+ if(late.admission!=Q::Admission::accepted||block.result.get()!=Q::Outcome::submitted||
+    late.result.get()!=Q::Outcome::expired||ran)return 10;
+ return 0;
+}
