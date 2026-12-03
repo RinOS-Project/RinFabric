@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <span>
 #include <cstring>
+#include <cstdlib>
+#include <rinfabric/async_upload_chunks.hpp>
 namespace rinfabric {
 class PinnedBudget {
  std::atomic<std::size_t> used_{0};
@@ -24,11 +26,19 @@ class PinnedSessionBudget {
  std::size_t used_=0;
 public:
  static constexpr std::size_t limit=16*PinnedBudget::chunk;
+ static std::size_t configured_limit()noexcept{
+   static const auto value=[](){
+     const char* raw=std::getenv("RINFABRIC_PINNED_SESSION_MAX_BYTES");
+     if(!raw||!*raw)return limit;
+     return parse_async_byte_limit(raw,PinnedBudget::limit)/PinnedBudget::chunk*PinnedBudget::chunk;
+   }();
+   return value;
+ }
  explicit PinnedSessionBudget(PinnedBudget& global):global_(global){}
  PinnedSessionBudget(const PinnedSessionBudget&)=delete;
  PinnedSessionBudget& operator=(const PinnedSessionBudget&)=delete;
  bool reserve()noexcept{
-   if(used_>=limit||!global_.reserve())return false;
+   if(used_>=configured_limit()||!global_.reserve())return false;
    used_+=PinnedBudget::chunk;return true;
  }
  void release()noexcept{used_-=PinnedBudget::chunk;global_.release();}
