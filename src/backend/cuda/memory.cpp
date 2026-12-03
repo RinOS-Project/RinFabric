@@ -70,6 +70,17 @@ public:
   PinnedStaging staging{staging_budget};
   struct UploadSlot {void* pointer=nullptr;void* event=nullptr;bool busy=false;bool quarantined=false;std::uint64_t tracker_ticket=0;};
   std::array<UploadSlot,8> uploads{};
+  struct CopySlot {void* event=nullptr;std::uint64_t ticket=0;bool quarantined=false;};
+  std::array<CopySlot,32> copies{};
+  bool release_copies(){
+    bool ok=true;
+    for(auto& slot:copies){
+      if(slot.quarantined){ok=false;continue;}
+      if(slot.event&&invoke([&]{return event_destroy(slot.event);})!=MemoryStatus::ok){slot.quarantined=true;ok=false;continue;}
+      slot={};
+    }
+    return ok;
+  }
   struct DownloadSlot {void* pointer=nullptr;void* event=nullptr;std::uint64_t ticket=0;std::size_t bytes=0;bool quarantined=false;};
   std::array<DownloadSlot,8> downloads{};
   bool release_downloads(){
@@ -95,7 +106,7 @@ public:
   }
   ~CudaMemory() override {
     if(ctx&&destroy){
-      if(use_staging&&synchronize_context()==MemoryStatus::ok){release_downloads();release_uploads();release_staging();}
+      if(synchronize_context()==MemoryStatus::ok){release_copies();if(use_staging){release_downloads();release_uploads();release_staging();}}
       destroy(ctx);
     }
   }
@@ -214,6 +225,7 @@ public:
     // Synchronize before destroying the private server context. Do not create
     // another context if teardown failed; caller must terminate this session.
     if(synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
+    if(!release_copies())return MemoryStatus::driver_error;
     if(use_staging&&(!release_downloads()||!release_uploads()||!release_staging()))return MemoryStatus::driver_error;
     if(destroy(ctx)!=0){poisoned=true;return MemoryStatus::driver_error;}
     ctx=nullptr;
@@ -385,8 +397,42 @@ public:
     }
     return MemoryStatus::limit; // no DMA submitted for this request
   }
+  MemoryStatus reap_copies(std::array<std::uint64_t,32>& ids)override{
+    ids={};std::size_t count=0;
+    for(auto& slot:copies){
+      if(!slot.ticket||slot.quarantined)continue;
+      int result=-1;
+      auto rc=invoke([&]{result=event_query(slot.event);return result==600?0:result;});
+      if(rc!=MemoryStatus::ok){slot.quarantined=true;return rc;}
+      if(result==600)continue;
+      ids[count++]=slot.ticket;slot.ticket=0;
+    }
+    return MemoryStatus::ok;
+  }
   MemoryStatus copy_async(DeviceAddress d,DeviceAddress s,std::size_t n,NativeObject stream)override{
     return dtd_async?invoke([&]{return dtd_async(d,s,n,reinterpret_cast<void*>(stream));}):MemoryStatus::unavailable;
+  }
+  MemoryStatus copy_tracked(DeviceAddress d,DeviceAddress s,std::size_t n,NativeObject stream,std::uint64_t ticket)override{
+    if(!ticket)return MemoryStatus::invalid;
+    if(!dtd_async)return MemoryStatus::unavailable;
+    // Preserve explicit-fence backend behavior when private events unavailable.
+    if(!event_create||!event_destroy||!event_record||!event_query)return copy_async(d,s,n,stream);
+    for(auto& slot:copies){
+      if(slot.ticket||slot.quarantined)continue;
+      if(!slot.event){
+        auto rc=invoke([&]{return event_create(&slot.event,2u);});
+        if(rc!=MemoryStatus::ok||!slot.event){slot.quarantined=true;return MemoryStatus::driver_error;}
+      }
+      slot.ticket=ticket;
+      auto rc=copy_async(d,s,n,stream);
+      if(rc!=MemoryStatus::ok){slot.quarantined=true;return rc;}
+      rc=invoke([&]{return event_record(slot.event,reinterpret_cast<void*>(stream));});
+      if(rc!=MemoryStatus::ok)slot.quarantined=true;
+      return rc;
+    }
+    // Full event pool: preserve the existing explicit-fence path rather than
+    // reduce the negotiated DtoD submission limit from 128 to 32.
+    return copy_async(d,s,n,stream);
   }
 };
 }

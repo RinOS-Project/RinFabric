@@ -169,3 +169,6 @@
 
 - [x] Server HtoD private-event completion reaps exact tracker tickets before slot reuse, restores upload credits without a context-wide fence, and ignores previously fence-retired IDs; GPU-free >128 submission test.
 - [ ] DtoD private completion reclamation, DtoH streaming and client-side logical ticket reclamation, actual TLS/GPU performance and fault testing.
+
+- [x] DtoD private-event auto retirement with bounded 32-event pool, exact monotonic ticket reporting and explicit-fence overflow fallback; GPU-free >128-copy and failure tests (initial implementation).
+- [ ] DtoH large streaming, client logical completion reclamation, overflow DtoD automatic recovery and real GPU validation.

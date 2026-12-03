@@ -26,6 +26,14 @@ struct Fake final:MemoryBackend{
   MemoryStatus transfer_credits(TransferCredits& c)override{c={8,8};return MemoryStatus::ok;}
   MemoryStatus upload_async(DeviceAddress,std::span<const std::uint8_t>,NativeObject)override{return MemoryStatus::ok;}
   MemoryStatus copy_async(DeviceAddress,DeviceAddress,std::size_t,NativeObject)override{return MemoryStatus::ok;}
+  std::uint64_t tracked_copy=0;bool copy_ready=true,copy_query_error=false;
+  MemoryStatus copy_tracked(DeviceAddress dst,DeviceAddress src,std::size_t bytes,NativeObject stream,std::uint64_t ticket)override{
+    auto rc=copy_async(dst,src,bytes,stream);if(auto_reap&&rc==MemoryStatus::ok)tracked_copy=ticket;return rc;
+  }
+  MemoryStatus reap_copies(std::array<std::uint64_t,32>& ids)override{
+    ids={};if(copy_query_error)return MemoryStatus::driver_error;
+    if(auto_reap&&copy_ready){ids[0]=tracked_copy;tracked_copy=0;}return MemoryStatus::ok;
+  }
   MemoryStatus create_sync(SyncKind,NativeObject& o)override{o=next++;return MemoryStatus::ok;}
   MemoryStatus destroy_sync(SyncKind,NativeObject)override{++destroyed;return MemoryStatus::ok;}
   MemoryStatus synchronize(SyncKind,NativeObject)override{return MemoryStatus::ok;}
@@ -148,6 +156,23 @@ int main(){
     if(session.upload_async(b.handle,0,bytes,0)!=MemoryStatus::ok||session.synchronize_context()!=MemoryStatus::ok)return 60;
     if(session.upload_async(b.handle,0,bytes,0)!=MemoryStatus::ok||session.free(b.handle)!=MemoryStatus::not_ready)return 61;
     if(session.transfer_credits(credits)!=MemoryStatus::ok||session.free(b.handle)!=MemoryStatus::ok)return 62;
+  }
+  {
+    auto backend=std::make_unique<Fake>(destroyed);auto* fake=backend.get();fake->auto_reap=true;
+    MemorySession session(std::move(backend),64,8,true,true);
+    auto a=session.allocate(16),b=session.allocate(16);
+    if(a.status!=MemoryStatus::ok||b.status!=MemoryStatus::ok)return 63;
+    for(unsigned i=0;i<300;++i)if(session.copy_async(b.handle,0,a.handle,0,16,0)!=MemoryStatus::ok)return 64;
+    if(session.free(a.handle)!=MemoryStatus::not_ready||session.free(b.handle)!=MemoryStatus::not_ready)return 65;
+    TransferCredits credits{};
+    fake->copy_ready=false;
+    if(session.transfer_credits(credits)!=MemoryStatus::ok||session.free(a.handle)!=MemoryStatus::not_ready)return 66;
+    fake->copy_query_error=true;
+    if(session.transfer_credits(credits)!=MemoryStatus::driver_error||session.free(b.handle)!=MemoryStatus::not_ready)return 67;
+    fake->copy_query_error=false;fake->copy_ready=true;
+    if(session.synchronize_context()!=MemoryStatus::ok||session.transfer_credits(credits)!=MemoryStatus::ok)return 68;
+    if(session.copy_async(b.handle,0,a.handle,0,16,0)!=MemoryStatus::ok)return 69;
+    if(session.transfer_credits(credits)!=MemoryStatus::ok||session.free(a.handle)!=MemoryStatus::ok||session.free(b.handle)!=MemoryStatus::ok)return 70;
   }
   return 0;
 }
