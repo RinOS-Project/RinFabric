@@ -21,6 +21,7 @@ struct TlsStream::Impl {
   Ssl ssl{nullptr,SSL_free};
   TcpDeadline deadline;
   bool failed=false;
+  std::function<bool()> read_maintenance;
   IoStatus flush(){
     std::array<std::uint8_t,16384> buf{};
     auto* bio=SSL_get_wbio(ssl.get());
@@ -35,7 +36,17 @@ struct TlsStream::Impl {
   IoStatus feed(){
     std::array<std::uint8_t,16384> buf{};
     std::size_t n=0;
-    auto status=tcp->read_some(buf,n);
+    IoStatus status;
+    for(;;){
+      const auto now=std::chrono::steady_clock::now();
+      if(now>=deadline)return IoStatus::timeout;
+      const auto slice=read_maintenance?std::min(deadline,now+std::chrono::seconds(1)):deadline;
+      tcp->set_deadline(slice);
+      status=tcp->read_some(buf,n);
+      tcp->set_deadline(deadline);
+      if(status!=IoStatus::timeout||!read_maintenance||std::chrono::steady_clock::now()>=deadline)break;
+      if(!read_maintenance())return IoStatus::error;
+    }
     // TCP EOF without TLS close_notify is a truncation error.
     if(status==IoStatus::closed) return IoStatus::error;
     if(status!=IoStatus::ok) return status;
@@ -61,6 +72,7 @@ struct TlsStream::Impl {
 };
 TlsStream::TlsStream(std::unique_ptr<Impl> p):impl_(std::move(p)){}
 TlsStream::~TlsStream()=default;
+void TlsStream::set_read_maintenance(std::function<bool()> callback){impl_->read_maintenance=std::move(callback);}
 void TlsStream::set_deadline(TcpDeadline d){impl_->deadline=d;impl_->tcp->set_deadline(d);}
 std::unique_ptr<TlsStream> TlsStream::authenticate(std::unique_ptr<TcpStream> tcp,const TlsConfig& cfg,TcpDeadline deadline,IoStatus& status){
   status=IoStatus::error;
