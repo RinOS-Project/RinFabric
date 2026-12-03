@@ -7,7 +7,9 @@ namespace rinfabric {
 MemorySession::MemorySession(std::unique_ptr<MemoryBackend> b,std::uint64_t bytes,std::size_t objects,bool legacy_stream):legacy_stream_(legacy_stream),backend_(std::move(b)),ledger_(bytes,objects){}
 MemorySession::~MemorySession(){
   if(backend_){
-    if(!sync_.empty()||!modules_.empty())backend_->synchronize_context();
+    if(!async_transfers_.empty()||!sync_.empty()||!modules_.empty()){
+      if(synchronize_context()!=MemoryStatus::ok)return; // leave cleanup to private context destruction
+    }
     for(auto& [id,m]:modules_)backend_->unload_module(m);
     for(auto& [id,o]:sync_)backend_->destroy_sync(o.kind,o.native);
     for(auto& [id,a]:allocations_)backend_->free(a.address);
@@ -15,6 +17,7 @@ MemorySession::~MemorySession(){
 }
 MemoryStatus MemorySession::reset_context(){
   if(!backend_)return MemoryStatus::unavailable;
+  if(!async_transfers_.empty()&&synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
   auto status=backend_->reset_context();
   if(status==MemoryStatus::ok){
     allocations_.clear();sync_.clear();modules_.clear();functions_.clear();ledger_.clear();
@@ -47,7 +50,8 @@ AllocationResult MemorySession::allocate(std::uint64_t n){
 }
 MemoryStatus MemorySession::free(std::uint64_t id){
   auto i=allocations_.find(id);if(i==allocations_.end())return MemoryStatus::invalid;
-  if(!modules_.empty() && backend_->synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
+  if(async_leases_.busy(id))return MemoryStatus::not_ready;
+  if(!modules_.empty() && synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
   auto status=backend_->free(i->second.address);
   if(status==MemoryStatus::ok){allocations_.erase(i);ledger_.release(id);}
   return status;
@@ -74,6 +78,26 @@ MemoryStatus MemorySession::copy(std::uint64_t dst,std::uint64_t d,std::uint64_t
   if((*a>*b?*a-*b:*b-*a)<n)return MemoryStatus::invalid;
   return backend_->copy(*a,*b,static_cast<std::size_t>(n));
 }
+MemoryStatus MemorySession::copy_async(std::uint64_t dst,std::uint64_t d,std::uint64_t src,std::uint64_t s,std::uint64_t n,std::uint64_t stream){
+  auto a=resolve(dst,d,n),b=resolve(src,s,n),native=operation_stream(stream);
+  if(!a||!b||!native||n>std::numeric_limits<std::size_t>::max())return MemoryStatus::invalid;
+  if(!n||*a==*b)return MemoryStatus::ok;
+  if((*a>*b?*a-*b:*b-*a)<n)return MemoryStatus::invalid;
+  TransferCompletion::Resources resources;
+  // Both wire allocation handles were range-checked above. Use those handles
+  // as the ledger identities, independent of potentially reused native VAs.
+  auto identity=[](std::uint64_t id,std::uint64_t)->std::optional<std::uint64_t>{return id;};
+  resources.source=async_leases_.acquire(src,1,identity);
+  resources.destination=async_leases_.acquire(dst,1,identity);
+  if(!resources.source||!resources.destination)return MemoryStatus::limit;
+  auto ticket=async_transfers_.reserve(stream_identity(stream),std::move(resources));
+  if(!ticket)return MemoryStatus::limit;
+  auto result=backend_->copy_async(*a,*b,static_cast<std::size_t>(n),*native);
+  if(result==MemoryStatus::ok)async_transfers_.submitted(*ticket);
+  else if(result==MemoryStatus::unavailable)async_transfers_.cancel_unsubmitted(*ticket);
+  else async_transfers_.uncertain(*ticket);
+  return result;
+}
 AllocationResult MemorySession::create_sync(SyncKind kind){
   if(!backend_)return {MemoryStatus::unavailable};
   auto id=ledger_.reserve_object();if(!id)return {MemoryStatus::limit};
@@ -98,26 +122,41 @@ std::optional<NativeObject> MemorySession::operation_stream(std::uint64_t id) co
 }
 MemoryStatus MemorySession::destroy_sync(SyncKind kind,std::uint64_t id){
   auto object=sync_object(kind,id);if(!object)return MemoryStatus::invalid;
+  if(kind==SyncKind::stream&&async_transfers_.pending_stream(stream_identity(id)))return MemoryStatus::not_ready;
   auto status=backend_->destroy_sync(kind,*object);
   if(status==MemoryStatus::ok){sync_.erase(id);ledger_.release(id);}
   return status;
 }
 MemoryStatus MemorySession::synchronize(SyncKind kind,std::uint64_t id){
-  auto object=kind==SyncKind::stream?operation_stream(id):sync_object(kind,id);return object?backend_->synchronize(kind,*object):MemoryStatus::invalid;
+  auto object=kind==SyncKind::stream?operation_stream(id):sync_object(kind,id);
+  if(!object)return MemoryStatus::invalid;
+  auto result=backend_->synchronize(kind,*object);if(result==MemoryStatus::ok)confirm_sync(kind,id);else async_transfers_.mark_uncertain();return result;
 }
 MemoryStatus MemorySession::query(SyncKind kind,std::uint64_t id){
   auto object=kind==SyncKind::stream?operation_stream(id):sync_object(kind,id);
-  return object?backend_->query(kind,*object):MemoryStatus::invalid;
+  if(!object)return MemoryStatus::invalid;
+  auto result=backend_->query(kind,*object);if(result==MemoryStatus::ok)confirm_sync(kind,id);else if(result!=MemoryStatus::not_ready)async_transfers_.mark_uncertain();return result;
 }
 MemoryStatus MemorySession::record(std::uint64_t e,std::uint64_t s){
   auto event=sync_object(SyncKind::event,e),stream=operation_stream(s);
-  return event&&stream?backend_->record(*event,*stream):MemoryStatus::invalid;
+  if(!event||!stream)return MemoryStatus::invalid;
+  auto& object=sync_.at(e);object.fence.reset();
+  auto fence=async_transfers_.snapshot(stream_identity(s));
+  auto result=backend_->record(*event,*stream);
+  if(result==MemoryStatus::ok)object.fence=fence;else async_transfers_.mark_uncertain();return result;
 }
 MemoryStatus MemorySession::wait_event(std::uint64_t s,std::uint64_t e){
   auto stream=operation_stream(s),event=sync_object(SyncKind::event,e);
   return stream&&event?backend_->wait_event(*stream,*event):MemoryStatus::invalid;
 }
-MemoryStatus MemorySession::synchronize_context(){return backend_?backend_->synchronize_context():MemoryStatus::unavailable;}
+void MemorySession::confirm_sync(SyncKind kind,std::uint64_t id){
+  if(kind==SyncKind::stream)async_transfers_.confirm_stream(stream_identity(id));
+  else if(auto& fence=sync_.at(id).fence;fence)async_transfers_.confirm_event(*fence);
+}
+MemoryStatus MemorySession::synchronize_context(){
+  if(!backend_)return MemoryStatus::unavailable;
+  auto result=backend_->synchronize_context();if(result==MemoryStatus::ok)async_transfers_.confirm_context();else async_transfers_.mark_uncertain();return result;
+}
 AllocationResult MemorySession::load_ptx(std::string_view text){
   if(!backend_)return {MemoryStatus::unavailable};
   if(text.empty()||text.size()>max_ptx_bytes||text.find('\0')!=std::string_view::npos)return {MemoryStatus::invalid};

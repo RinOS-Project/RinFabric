@@ -59,6 +59,12 @@ MemoryReply RemotePointers::copy(std::uint64_t dst,std::uint64_t src,std::uint64
   auto reply=remote_->copy(a->handle,a->offset,b->handle,b->offset,bytes,d);
   if(reply.io!=IoStatus::ok)invalidate();return reply;
 }
+MemoryReply RemotePointers::copy_async(std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,std::uint64_t stream,TcpDeadline d){
+  auto a=space_.resolve(session_,dst,bytes),b=space_.resolve(session_,src,bytes);
+  if(!remote_||!a||!b)return invalid();
+  auto reply=remote_->copy_async(a->handle,a->offset,b->handle,b->offset,bytes,stream,d);
+  if(reply.io!=IoStatus::ok)invalidate();return reply;
+}
 std::optional<KernelArg> RemotePointers::buffer_arg(std::uint64_t ptr) const{
   auto r=space_.resolve(session_,ptr,1);if(!remote_||!r)return {};
   return KernelArg{ArgKind::buffer,r->handle,r->offset};

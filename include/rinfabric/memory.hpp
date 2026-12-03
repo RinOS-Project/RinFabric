@@ -7,6 +7,7 @@
 #include <thread>
 #include <array>
 #include <string_view>
+#include <rinfabric/transfer_completion.hpp>
 namespace rinfabric {
 enum class MemoryStatus { ok, unavailable, driver_error, invalid, limit, not_ready };
 using DeviceAddress=std::uint64_t;
@@ -29,6 +30,7 @@ public:
   virtual MemoryStatus upload(DeviceAddress,std::span<const std::uint8_t>)=0;
   virtual MemoryStatus download(DeviceAddress,std::span<std::uint8_t>)=0;
   virtual MemoryStatus copy(DeviceAddress dst,DeviceAddress src,std::size_t)=0;
+  virtual MemoryStatus copy_async(DeviceAddress,DeviceAddress,std::size_t,NativeObject) {return MemoryStatus::unavailable;}
   virtual MemoryStatus create_sync(SyncKind,NativeObject&) {return MemoryStatus::unavailable;}
   virtual MemoryStatus destroy_sync(SyncKind,NativeObject) {return MemoryStatus::unavailable;}
   virtual MemoryStatus synchronize(SyncKind,NativeObject) {return MemoryStatus::unavailable;}
@@ -60,6 +62,7 @@ public:
   MemoryStatus upload(std::uint64_t handle,std::uint64_t offset,std::span<const std::uint8_t>);
   MemoryStatus download(std::uint64_t handle,std::uint64_t offset,std::span<std::uint8_t>);
   MemoryStatus copy(std::uint64_t dst,std::uint64_t dst_offset,std::uint64_t src,std::uint64_t src_offset,std::uint64_t bytes);
+  MemoryStatus copy_async(std::uint64_t dst,std::uint64_t dst_offset,std::uint64_t src,std::uint64_t src_offset,std::uint64_t bytes,std::uint64_t stream);
   AllocationResult create_sync(SyncKind);
   MemoryStatus destroy_sync(SyncKind,std::uint64_t);
   MemoryStatus synchronize(SyncKind,std::uint64_t);
@@ -78,7 +81,11 @@ public:
 private:
   struct Allocation {DeviceAddress address;std::uint64_t bytes;};
   std::optional<DeviceAddress> resolve(std::uint64_t,std::uint64_t,std::uint64_t) const;
-  struct SyncObject {SyncKind kind;NativeObject native;};
+  struct SyncObject {SyncKind kind;NativeObject native;std::optional<TransferCompletion::EventFence> fence{};};
+  DeviceLeases async_leases_;
+  TransferCompletion async_transfers_;
+  void confirm_sync(SyncKind,std::uint64_t);
+  static CompletionStream stream_identity(std::uint64_t id){return id?CompletionStream::object(id):CompletionStream::legacy();}
   std::optional<NativeObject> sync_object(SyncKind,std::uint64_t) const;
   bool legacy_stream_=false;
   std::optional<NativeObject> operation_stream(std::uint64_t) const;

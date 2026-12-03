@@ -124,3 +124,6 @@
 
 - [x] Negotiated remote stream/event query RPC (feature_sync_query), typed NOT_READY wire result, dispatcher/session/backend/client/proxy wiring and GPU-free protocol tests (implementation only).
 - [ ] Remote async enqueue/data collection protocol and server-side DMA lifetime tracking; real TLS/GPU query test and fault injection.
+
+- [x] Negotiated remote DtoD async enqueue opcode, typed native CUDA dispatch, bounded server and client lease tracking, query/event/context retirement and free/stream guards (implementation only).
+- [ ] Real GPU/TLS DtoD async test, disconnect and uncertain completion recovery, remote HtoD/DtoH staging protocol and server-side host lifetime management.

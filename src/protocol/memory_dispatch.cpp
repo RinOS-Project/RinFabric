@@ -19,6 +19,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
   if(f.header.opcode>=40 && !(caps_.features&feature_sync))return {};
   if(f.header.opcode>=49 && f.header.opcode<=55 && (caps_.features&(feature_sync|feature_kernel))!=(feature_sync|feature_kernel))return {};
   if((op==MemoryOp::stream_query||op==MemoryOp::event_query)&&!(caps_.features&feature_sync_query))return {};
+  if(op==MemoryOp::copy_async&&(!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query)))return {};
   if(op==MemoryOp::function_param_info && !(caps_.features&feature_param_info))return {};
   if(op==MemoryOp::module_image_load && !(caps_.features&feature_binary_module))return {};
   switch(op){
@@ -28,6 +29,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
     case MemoryOp::upload:if(b.size()<16)return {};break;
     case MemoryOp::download:if(b.size()!=24||get(b,16)>caps_.frame_limit-4)return {};break;
     case MemoryOp::copy:if(b.size()!=40)return {};break;
+    case MemoryOp::copy_async:if(b.size()!=48)return {};break;
     case MemoryOp::context_reset:case MemoryOp::memory_info:case MemoryOp::close:case MemoryOp::stream_create:case MemoryOp::event_create:case MemoryOp::context_sync:if(!b.empty())return {};break;
     case MemoryOp::stream_destroy:case MemoryOp::stream_sync:case MemoryOp::event_destroy:case MemoryOp::event_sync:case MemoryOp::stream_query:case MemoryOp::event_query:if(b.size()!=8)return {};break;
     case MemoryOp::event_record:case MemoryOp::stream_wait_event:if(b.size()!=16)return {};break;
@@ -82,6 +84,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
       auto status=session_->download(get(b,0),get(b,8),data);return reply(id,status,std::move(data));
     }
     case MemoryOp::copy:return reply(id,session_->copy(get(b,0),get(b,8),get(b,16),get(b,24),get(b,32)));
+    case MemoryOp::copy_async:return reply(id,session_->copy_async(get(b,0),get(b,8),get(b,16),get(b,24),get(b,32),get(b,40)));
     case MemoryOp::stream_create:case MemoryOp::event_create:{
       auto a=session_->create_sync(op==MemoryOp::stream_create?SyncKind::stream:SyncKind::event);
       return reply(id,a.status,words({a.handle}));

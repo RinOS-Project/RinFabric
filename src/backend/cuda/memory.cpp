@@ -24,6 +24,7 @@ using Free=int(RF_CUDA_CALL*)(DeviceAddress);
 using HtoD=int(RF_CUDA_CALL*)(DeviceAddress,const void*,std::size_t);
 using DtoH=int(RF_CUDA_CALL*)(void*,DeviceAddress,std::size_t);
 using DtoD=int(RF_CUDA_CALL*)(DeviceAddress,DeviceAddress,std::size_t);
+using DtoDAsync=int(RF_CUDA_CALL*)(DeviceAddress,DeviceAddress,std::size_t,void*);
 using ObjectCreate=int(RF_CUDA_CALL*)(void**,unsigned);
 using ObjectCall=int(RF_CUDA_CALL*)(void*);
 using ObjectPair=int(RF_CUDA_CALL*)(void*,void*);
@@ -47,6 +48,7 @@ public:
   CurrentDevice current_device=nullptr;
   MemInfo mem_info=nullptr;
   Alloc alloc=nullptr; Free release=nullptr; HtoD htd=nullptr; DtoH dth=nullptr; DtoD dtd=nullptr;
+  DtoDAsync dtd_async=nullptr;
   ObjectCreate stream_create=nullptr,event_create=nullptr;
   ObjectCall stream_destroy=nullptr,event_destroy=nullptr,stream_sync=nullptr,event_sync=nullptr,stream_query=nullptr,event_query=nullptr;
   ObjectPair event_record=nullptr;
@@ -229,6 +231,9 @@ public:
     return MemoryStatus::ok;
   }
   MemoryStatus copy(DeviceAddress d,DeviceAddress s,std::size_t n)override{return invoke([&]{return dtd(d,s,n);});}
+  MemoryStatus copy_async(DeviceAddress d,DeviceAddress s,std::size_t n,NativeObject stream)override{
+    return dtd_async?invoke([&]{return dtd_async(d,s,n,reinterpret_cast<void*>(stream));}):MemoryStatus::unavailable;
+  }
 };
 }
 std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStatus& status,bool pinned_staging){
@@ -250,6 +255,7 @@ std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStat
   b->mem_info=b->lib.symbol<MemInfo>("cuMemGetInfo_v2");
   b->alloc=b->lib.symbol<Alloc>("cuMemAlloc_v2");b->release=b->lib.symbol<Free>("cuMemFree_v2");
   b->htd=b->lib.symbol<HtoD>("cuMemcpyHtoD_v2");b->dth=b->lib.symbol<DtoH>("cuMemcpyDtoH_v2");b->dtd=b->lib.symbol<DtoD>("cuMemcpyDtoD_v2");
+  b->dtd_async=b->lib.symbol<DtoDAsync>("cuMemcpyDtoDAsync_v2");
   b->stream_create=b->lib.symbol<ObjectCreate>("cuStreamCreate");
   b->event_create=b->lib.symbol<ObjectCreate>("cuEventCreate");
   b->stream_destroy=b->lib.symbol<ObjectCall>("cuStreamDestroy_v2");

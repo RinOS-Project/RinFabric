@@ -252,7 +252,7 @@ RF_EXPORT CUresult CUDAAPI cuInit(unsigned int flags){
       reservation=NativeVaReservation::reserve(*va_bytes);
       if(!reservation)return CUDA_ERROR_NOT_SUPPORTED;
     }
-    s.requested_features=feature_memory|feature_device_list|feature_device_uuid|feature_uuid_open|feature_memory_info|feature_context_reset|feature_sync|feature_legacy_stream|feature_thread_streams|feature_sync_query|
+    s.requested_features=feature_memory|feature_device_list|feature_device_uuid|feature_uuid_open|feature_memory_info|feature_context_reset|feature_sync|feature_legacy_stream|feature_thread_streams|feature_sync_query|feature_async_d2d|
       (env("RINFABRIC_TRUSTED_KERNEL")&&std::strcmp(env("RINFABRIC_TRUSTED_KERNEL"),"1")==0?(feature_kernel|feature_small_scalar|feature_param_info|feature_binary_module):0u);
     std::vector<RemoteDevice> candidates;candidates.reserve(endpoints->size());
     auto d=deadline();
@@ -779,9 +779,12 @@ CUresult resolve_stream(State& s,CUstream stream,std::uint64_t& handle,Completio
 enum class AsyncCopyKind {upload,download,device};
 CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdeviceptr src,void* host_dst,const void* host_src,std::size_t bytes,CUstream stream){
   auto c=bound(s);
-  if(!c->native)return CUDA_ERROR_NOT_SUPPORTED;
-  auto& d=*s.native_driver;
-  if((kind==AsyncCopyKind::upload&&!d.upload_async)||(kind==AsyncCopyKind::download&&!d.download_async)||(kind==AsyncCopyKind::device&&!d.copy_async))return CUDA_ERROR_NOT_SUPPORTED;
+  if(!c->native){
+    if(kind!=AsyncCopyKind::device||(c->features&(feature_async_d2d|feature_sync_query))!=(feature_async_d2d|feature_sync_query)||c->frame_limit<48)return CUDA_ERROR_NOT_SUPPORTED;
+  }else{
+    auto& d=*s.native_driver;
+    if((kind==AsyncCopyKind::upload&&!d.upload_async)||(kind==AsyncCopyKind::download&&!d.download_async)||(kind==AsyncCopyKind::device&&!d.copy_async))return CUDA_ERROR_NOT_SUPPORTED;
+  }
   if(kind!=AsyncCopyKind::download&&!valid_range(s,*c,dst,bytes))return CUDA_ERROR_INVALID_VALUE;
   if(kind!=AsyncCopyKind::upload&&!valid_range(s,*c,src,bytes))return CUDA_ERROR_INVALID_VALUE;
   if(kind==AsyncCopyKind::device&&bytes&&dst!=src&&(dst>src?dst-src:src-dst)<bytes)return CUDA_ERROR_INVALID_VALUE;
@@ -808,6 +811,14 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
     }
     ticket=c->transfers.reserve(identity,std::move(resources));
     if(!ticket)return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  if(!c->native){
+    auto result=c->pointers->copy_async(dst,src,bytes,handle,deadline());rc=status(result.io,result.status);
+    std::lock_guard lock(s.host_lease_mutex);
+    if(rc==CUDA_SUCCESS)c->transfers.submitted(*ticket);
+    else if(result.io==IoStatus::ok&&(result.status==MemoryStatus::invalid||result.status==MemoryStatus::limit||result.status==MemoryStatus::unavailable))c->transfers.cancel_unsubmitted(*ticket);
+    else c->transfers.uncertain(*ticket);
+    return rc;
   }
   bool entered=false;
   rc=c->native->invoke([&](NativeDriver& driver){

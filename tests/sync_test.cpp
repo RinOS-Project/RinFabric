@@ -6,11 +6,13 @@ using namespace rinfabric::memory_wire;
 struct Fake final:MemoryBackend{
   unsigned& destroyed;NativeObject next=10;
   explicit Fake(unsigned& d):destroyed(d){}
-  MemoryStatus allocate(std::size_t,DeviceAddress& p)override{p=1;return MemoryStatus::ok;}
+  DeviceAddress address=4096;
+  MemoryStatus allocate(std::size_t n,DeviceAddress& p)override{p=address;address+=n+4096;return MemoryStatus::ok;}
   MemoryStatus free(DeviceAddress)override{return MemoryStatus::ok;}
   MemoryStatus upload(DeviceAddress,std::span<const std::uint8_t>)override{return MemoryStatus::ok;}
   MemoryStatus download(DeviceAddress,std::span<std::uint8_t>)override{return MemoryStatus::ok;}
   MemoryStatus copy(DeviceAddress,DeviceAddress,std::size_t)override{return MemoryStatus::ok;}
+  MemoryStatus copy_async(DeviceAddress,DeviceAddress,std::size_t,NativeObject)override{return MemoryStatus::ok;}
   MemoryStatus create_sync(SyncKind,NativeObject& o)override{o=next++;return MemoryStatus::ok;}
   MemoryStatus destroy_sync(SyncKind,NativeObject)override{++destroyed;return MemoryStatus::ok;}
   MemoryStatus synchronize(SyncKind,NativeObject)override{return MemoryStatus::ok;}
@@ -68,5 +70,20 @@ int main(){
     if(send(MemoryOp::stream_query,{}))return 22;
     if(!is(send(MemoryOp::close),MemoryStatus::ok))return 23;
   }
-  return destroyed==8?0:24;
+  if(destroyed!=8)return 24;
+  MemoryDispatcher d({1,feature_memory|feature_sync|feature_sync_query|feature_async_d2d|feature_legacy_stream,64},[&](std::uint32_t,MemoryStatus& s){s=MemoryStatus::ok;return std::make_unique<Fake>(destroyed);},64,8);
+  std::uint32_t id=2;
+  auto send=[&](MemoryOp op,std::vector<std::uint8_t> b={}){return d.dispatch({{static_cast<std::uint32_t>(op),id++,static_cast<std::uint32_t>(b.size())},std::move(b)});};
+  auto is=[](const std::optional<Frame>& r,MemoryStatus s){return r&&r->payload.size()>=4&&get(r->payload,0,4)==static_cast<unsigned>(s);};
+  if(!is(send(MemoryOp::open,{0,0,0,0}),MemoryStatus::ok))return 25;
+  auto a=send(MemoryOp::allocate,words({16})),b=send(MemoryOp::allocate,words({16})),stream=send(MemoryOp::stream_create),event=send(MemoryOp::event_create);
+  if(!is(a,MemoryStatus::ok)||!is(b,MemoryStatus::ok)||!is(stream,MemoryStatus::ok)||!is(event,MemoryStatus::ok))return 26;
+  auto ah=get(a->payload,4),bh=get(b->payload,4),sh=get(stream->payload,4),eh=get(event->payload,4);
+  if(!is(send(MemoryOp::copy_async,words({bh,0,ah,0,17,sh})),MemoryStatus::invalid))return 27;
+  if(!is(send(MemoryOp::copy_async,words({bh,0,ah,0,16,sh})),MemoryStatus::ok))return 28;
+  if(!is(send(MemoryOp::free,words({ah})),MemoryStatus::not_ready)||!is(send(MemoryOp::stream_destroy,words({sh})),MemoryStatus::not_ready))return 29;
+  if(!is(send(MemoryOp::stream_query,words({sh})),MemoryStatus::not_ready)||!is(send(MemoryOp::event_record,words({eh,sh})),MemoryStatus::ok)||!is(send(MemoryOp::event_query,words({eh})),MemoryStatus::ok))return 30;
+  if(!is(send(MemoryOp::free,words({ah})),MemoryStatus::ok)||!is(send(MemoryOp::free,words({bh})),MemoryStatus::ok)||!is(send(MemoryOp::stream_destroy,words({sh})),MemoryStatus::ok))return 31;
+  if(!is(send(MemoryOp::close),MemoryStatus::ok))return 32;
+  return 0;
 }
