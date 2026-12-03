@@ -15,6 +15,7 @@
 #include <rinfabric/locked_host.hpp>
 #include <rinfabric/device_leases.hpp>
 #include <rinfabric/transfer_completion.hpp>
+#include <rinfabric/async_upload_chunks.hpp>
 #include "native_context.hpp"
 #include <cuda.h>
 #include <rinfabric/proxy_launch.hpp>
@@ -836,7 +837,7 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
   auto c=bound(s);
   if(!c->native){
     if((c->features&(feature_async_d2d|feature_sync_query))!=(feature_async_d2d|feature_sync_query)||c->frame_limit<48)return CUDA_ERROR_NOT_SUPPORTED;
-    if(kind==AsyncCopyKind::upload&&(!(c->features&feature_async_h2d)||bytes>c->frame_limit-24||bytes>1024*1024))return CUDA_ERROR_NOT_SUPPORTED;
+    if(kind==AsyncCopyKind::upload&&(!(c->features&feature_async_h2d)||(bytes&&!async_upload_fits(bytes,async_upload_chunk_limit(c->frame_limit)))))return CUDA_ERROR_NOT_SUPPORTED;
     if(kind==AsyncCopyKind::download&&(!(c->features&feature_async_d2h)||bytes>c->frame_limit-4||bytes>1024*1024))return CUDA_ERROR_NOT_SUPPORTED;
   }else{
     auto& d=*s.native_driver;
@@ -873,8 +874,24 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
     if(!ticket)return CUDA_ERROR_OUT_OF_MEMORY;
     if(!c->native&&kind==AsyncCopyKind::download&&!c->transfers.prepare_writeback(*ticket,host_dst,bytes)){c->transfers.cancel_unsubmitted(*ticket);return CUDA_ERROR_INVALID_VALUE;}
   }
+  if(!c->native&&kind==AsyncCopyKind::upload){
+    auto result=c->pointers->upload_async_all(dst,{static_cast<const std::uint8_t*>(host_src),bytes},handle,deadline());
+    rc=status(result.io,result.status);
+    std::lock_guard lock(s.host_lease_mutex);
+    if(rc==CUDA_SUCCESS&&result.completed==bytes){
+      c->transfers.submitted(*ticket);c->transfers.publish_command(identity,*command);return CUDA_SUCCESS;
+    }
+    // Only cancel if the server definitively rejected the very first chunk.
+    // Acknowledged bytes may already be in VRAM; no rollback or replay.
+    if(!result.completed&&result.io==IoStatus::ok&&(result.status==MemoryStatus::invalid||result.status==MemoryStatus::limit||result.status==MemoryStatus::unavailable)){
+      c->transfers.cancel_unsubmitted(*ticket);
+    }else{
+      c->transfers.uncertain(*ticket);c->writeback_order_uncertain=true;
+    }
+    return rc==CUDA_SUCCESS?CUDA_ERROR_UNKNOWN:rc;
+  }
   if(!c->native){
-    auto result=kind==AsyncCopyKind::download?c->pointers->download_async(src,bytes,handle,deadline()):kind==AsyncCopyKind::upload?c->pointers->upload_async(dst,{static_cast<const std::uint8_t*>(host_src),bytes},handle,deadline()):c->pointers->copy_async(dst,src,bytes,handle,deadline());rc=status(result.io,result.status);
+    auto result=kind==AsyncCopyKind::download?c->pointers->download_async(src,bytes,handle,deadline()):c->pointers->copy_async(dst,src,bytes,handle,deadline());rc=status(result.io,result.status);
     std::lock_guard lock(s.host_lease_mutex);
     if(rc==CUDA_SUCCESS){
       if(kind==AsyncCopyKind::download&&!c->transfers.set_remote_ticket(*ticket,result.handle)){c->transfers.uncertain(*ticket);return CUDA_ERROR_UNKNOWN;}

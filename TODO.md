@@ -148,3 +148,6 @@
 
 - [x] Remote synchronous HtoD/DtoH/DtoD conservatively drain pending tracked work and host writebacks before copy, post-copy context fence, negotiated server fence and single client deadline (implementation only).
 - [ ] Optimize synchronous ordering to stream-scoped fences where safe; multi-frame async transfer, network/hardware validation and disconnect recovery.
+
+- [x] Bounded multi-frame remote HtoD async upload (up to eight chunks, one absolute deadline, acknowledged prefix accounting and whole-range lease on partial/uncertain failure; initial implementation).
+- [ ] Large HtoD beyond eight chunks, pool backpressure/credit protocol without partial submission, multi-frame DtoH, real GPU/TLS tests and bandwidth measurements.

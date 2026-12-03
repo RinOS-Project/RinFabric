@@ -70,6 +70,12 @@ MemoryReply RemotePointers::collect_download(std::uint64_t ticket,std::uint64_t 
   auto reply=remote_->collect_download(ticket,bytes,d);
   if(reply.io!=IoStatus::ok)invalidate();return reply;
 }
+TransferResult RemotePointers::upload_async_all(std::uint64_t dst,std::span<const std::uint8_t> data,std::uint64_t stream,TcpDeadline d){
+  auto a=space_.resolve(session_,dst,data.size());
+  if(!remote_||!a)return {IoStatus::ok,MemoryStatus::invalid,0};
+  auto result=remote_->upload_async_all(a->handle,a->offset,data,stream,d);
+  if(result.io!=IoStatus::ok)invalidate();return result;
+}
 MemoryReply RemotePointers::upload_async(std::uint64_t dst,std::span<const std::uint8_t> data,std::uint64_t stream,TcpDeadline d){
   auto a=space_.resolve(session_,dst,data.size());
   if(!remote_||!a)return invalid();

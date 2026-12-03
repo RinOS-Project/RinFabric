@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/memory_rpc.hpp>
+#include <rinfabric/async_upload_chunks.hpp>
 #include "../protocol/memory_wire.hpp"
 #include <utility>
 #include <algorithm>
@@ -74,6 +75,17 @@ MemoryReply RemoteMemory::upload_async(std::uint64_t dst,std::uint64_t offset,st
 MemoryReply RemoteMemory::copy_async(std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t n,std::uint64_t stream,TcpDeadline d){
   if(!stream&&!(caps_.features&feature_legacy_stream))return {IoStatus::ok,MemoryStatus::unavailable};
   return call(MemoryOp::copy_async,words({dst,doff,src,soff,n,stream}),0,d);
+}
+TransferResult RemoteMemory::upload_async_all(std::uint64_t h,std::uint64_t offset,std::span<const std::uint8_t> data,std::uint64_t stream,TcpDeadline d){
+  auto chunk=async_upload_chunk_limit(caps_.frame_limit);
+  if(!async_upload_fits(data.size(),chunk)||data.size()>std::numeric_limits<std::uint64_t>::max()-offset)return {IoStatus::ok,MemoryStatus::invalid,0};
+  TransferResult result{IoStatus::ok,MemoryStatus::ok,0};
+  result.completed=submit_upload_chunks(offset,data,chunk,[&](std::uint64_t at,std::span<const std::uint8_t> part){
+    auto reply=upload_async(h,at,part,stream,d);
+    result.io=reply.io;result.status=reply.status;
+    return reply.io==IoStatus::ok&&reply.status==MemoryStatus::ok;
+  });
+  return result;
 }
 TransferResult RemoteMemory::upload_all(std::uint64_t h,std::uint64_t offset,std::span<const std::uint8_t> data,TcpDeadline d){
   if(!enabled(caps_)||data.size()>std::numeric_limits<std::uint64_t>::max()-offset)return {IoStatus::invalid_frame,MemoryStatus::invalid,0};

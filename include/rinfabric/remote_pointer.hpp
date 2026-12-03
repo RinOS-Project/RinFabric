@@ -21,6 +21,7 @@ public:
   MemoryReply copy(std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,TcpDeadline);
   MemoryReply download_async(std::uint64_t src,std::uint64_t bytes,std::uint64_t stream,TcpDeadline);
   MemoryReply collect_download(std::uint64_t ticket,std::uint64_t bytes,TcpDeadline);
+  TransferResult upload_async_all(std::uint64_t dst,std::span<const std::uint8_t>,std::uint64_t stream,TcpDeadline);
   MemoryReply upload_async(std::uint64_t dst,std::span<const std::uint8_t>,std::uint64_t stream,TcpDeadline);
   MemoryReply copy_async(std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,std::uint64_t stream,TcpDeadline);
   std::optional<KernelArg> buffer_arg(std::uint64_t) const;
