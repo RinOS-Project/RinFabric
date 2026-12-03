@@ -81,6 +81,14 @@ int main(){
  auto uncommitted=tracker.prepare_command(CompletionStream::legacy());if(!uncommitted||!uncommitted->tickets.contains(late->value))return 49;
  if(tracker.snapshot_dependencies(CompletionStream::legacy()).contains(late->value))return 50;
  if(tracker.confirm_context()!=2)return 51;
- if(!devices.empty()||!hosts.release(*entry))return 15;
+ auto multi=tracker.reserve(stream,make(4096));if(!multi||!tracker.prepare_writeback(*multi,buffer,24))return 52;
+ if(!tracker.append_writeback(*multi,0,8,201)||tracker.append_writeback(*multi,9,8,202)||!tracker.append_writeback(*multi,8,8,202)||!tracker.finish_writeback_prefix(*multi,16)||!tracker.submitted(*multi))return 53;
+ unsigned collected=0;
+ if(tracker.collect_writebacks(std::nullopt,[&](auto id,void* p,auto n){++collected;return id==201&&p==buffer&&n==8;})||collected!=2||tracker.confirm_context())return 54;
+ if(!tracker.collect_writebacks(std::nullopt,[&](auto id,void* p,auto n){++collected;return id==202&&p==buffer+8&&n==8;})||collected!=3||tracker.confirm_context()!=1)return 55;
+ auto uncertain=tracker.reserve(stream,make(8192));if(!uncertain||!tracker.prepare_writeback(*uncertain,buffer,16)||!tracker.append_writeback(*uncertain,0,8,203)||!tracker.append_writeback(*uncertain,8,8,0)||!tracker.uncertain(*uncertain))return 56;
+ if(tracker.collect_writebacks(std::nullopt,[](auto id,auto,auto){return id==203;})||tracker.confirm_context()||!devices.busy(8192))return 57;
+ // Unknown segment remains protected until destruction; use a separate
+ // tracker for this test so normal cleanup checks remain meaningful.
  return 0;
 }

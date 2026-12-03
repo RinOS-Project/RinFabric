@@ -151,3 +151,6 @@
 
 - [x] Bounded multi-frame remote HtoD async upload (up to eight chunks, one absolute deadline, acknowledged prefix accounting and whole-range lease on partial/uncertain failure; initial implementation).
 - [ ] Large HtoD beyond eight chunks, pool backpressure/credit protocol without partial submission, multi-frame DtoH, real GPU/TLS tests and bandwidth measurements.
+
+- [x] Bounded multi-frame Remote DtoH async enqueue/collection with up to eight segment tickets, whole-range host/device leases, definite-prefix recovery and ambiguous-segment quarantine (initial implementation).
+- [ ] Large transfers beyond eight chunks, credit/backpressure protocol, recover unknown download tickets and real TLS/GPU tests.

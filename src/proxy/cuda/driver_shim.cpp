@@ -838,7 +838,7 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
   if(!c->native){
     if((c->features&(feature_async_d2d|feature_sync_query))!=(feature_async_d2d|feature_sync_query)||c->frame_limit<48)return CUDA_ERROR_NOT_SUPPORTED;
     if(kind==AsyncCopyKind::upload&&(!(c->features&feature_async_h2d)||(bytes&&!async_upload_fits(bytes,async_upload_chunk_limit(c->frame_limit)))))return CUDA_ERROR_NOT_SUPPORTED;
-    if(kind==AsyncCopyKind::download&&(!(c->features&feature_async_d2h)||bytes>c->frame_limit-4||bytes>1024*1024))return CUDA_ERROR_NOT_SUPPORTED;
+    if(kind==AsyncCopyKind::download&&(!(c->features&feature_async_d2h)||(bytes&&!async_upload_fits(bytes,async_download_chunk_limit(c->frame_limit)))))return CUDA_ERROR_NOT_SUPPORTED;
   }else{
     auto& d=*s.native_driver;
     if((kind==AsyncCopyKind::upload&&!d.upload_async)||(kind==AsyncCopyKind::download&&!d.download_async)||(kind==AsyncCopyKind::device&&!d.copy_async))return CUDA_ERROR_NOT_SUPPORTED;
@@ -890,11 +890,35 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
     }
     return rc==CUDA_SUCCESS?CUDA_ERROR_UNKNOWN:rc;
   }
+  if(!c->native&&kind==AsyncCopyKind::download){
+    auto d=deadline();auto chunk=async_download_chunk_limit(c->frame_limit);
+    std::size_t acknowledged=0;
+    while(acknowledged<bytes){
+      auto n=std::min(chunk,bytes-acknowledged);
+      auto result=c->pointers->download_async(src+acknowledged,n,handle,d);
+      rc=status(result.io,result.status);
+      if(rc==CUDA_SUCCESS&&result.handle){
+        if(!c->transfers.append_writeback(*ticket,acknowledged,n,result.handle)){
+          c->transfers.uncertain(*ticket);c->writeback_order_uncertain=true;return CUDA_ERROR_UNKNOWN;
+        }
+        acknowledged+=n;continue;
+      }
+      const bool rejected=result.io==IoStatus::ok&&(result.status==MemoryStatus::invalid||result.status==MemoryStatus::limit||result.status==MemoryStatus::unavailable);
+      std::lock_guard lock(s.host_lease_mutex);
+      if(rejected&&!acknowledged)c->transfers.cancel_unsubmitted(*ticket);
+      else{
+        if(rejected)c->transfers.finish_writeback_prefix(*ticket,acknowledged);
+        else c->transfers.append_writeback(*ticket,acknowledged,n,0);
+        c->transfers.uncertain(*ticket);c->writeback_order_uncertain=true;
+      }
+      return rc==CUDA_SUCCESS?CUDA_ERROR_UNKNOWN:rc;
+    }
+    c->transfers.submitted(*ticket);c->transfers.publish_command(identity,*command);return CUDA_SUCCESS;
+  }
   if(!c->native){
-    auto result=kind==AsyncCopyKind::download?c->pointers->download_async(src,bytes,handle,deadline()):c->pointers->copy_async(dst,src,bytes,handle,deadline());rc=status(result.io,result.status);
+    auto result=c->pointers->copy_async(dst,src,bytes,handle,deadline());rc=status(result.io,result.status);
     std::lock_guard lock(s.host_lease_mutex);
     if(rc==CUDA_SUCCESS){
-      if(kind==AsyncCopyKind::download&&!c->transfers.set_remote_ticket(*ticket,result.handle)){c->transfers.uncertain(*ticket);return CUDA_ERROR_UNKNOWN;}
       c->transfers.submitted(*ticket);
       c->transfers.publish_command(identity,*command);
     }

@@ -13,6 +13,9 @@ inline constexpr std::size_t async_upload_max_chunks=8;
 constexpr std::size_t async_upload_chunk_limit(std::uint32_t frame)noexcept{
  return frame>24?std::min<std::size_t>(frame-24,async_upload_chunk_bytes):0;
 }
+constexpr std::size_t async_download_chunk_limit(std::uint32_t frame)noexcept{
+ return frame>4?std::min<std::size_t>(frame-4,async_upload_chunk_bytes):0;
+}
 constexpr bool async_upload_fits(std::size_t bytes,std::size_t chunk)noexcept{
  return chunk&&bytes&&1+(bytes-1)/chunk<=async_upload_max_chunks;
 }

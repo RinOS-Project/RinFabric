@@ -45,7 +45,9 @@ private:
    Resources resources{};
    void* writeback=nullptr;
    std::size_t writeback_bytes=0;
-   std::uint64_t remote_ticket=0;
+   struct Segment {std::size_t offset=0,bytes=0;std::uint64_t remote=0;};
+   std::array<Segment,8> segments{};
+   std::size_t segment_count=0;
  };
  std::array<Slot,capacity> slots_{};
  struct Dependency {CompletionStream stream{};TicketSet tickets{};};
@@ -131,8 +133,7 @@ public:
  }
  template<class Collect> bool collect_dependencies(const TicketSet& tickets,Collect&& collect){
    for(auto& slot:slots_)if(slot.ticket.value&&slot.writeback&&tickets.contains(slot.ticket.value)){
-     if(!slot.remote_ticket||!collect(slot.remote_ticket,slot.writeback,slot.writeback_bytes))return false;
-     slot.writeback=nullptr;slot.writeback_bytes=0;slot.remote_ticket=0;
+     if(!collect_slot(slot,collect))return false;
    }
    return true;
  }
@@ -155,17 +156,43 @@ public:
    if(!s||s->phase!=Phase::reserved||!s->resources.host||!destination||!bytes||overlaps_writeback(destination,bytes))return false;
    s->writeback=destination;s->writeback_bytes=bytes;return true;
  }
- bool set_remote_ticket(Ticket t,std::uint64_t remote)noexcept{
-   auto s=find(t);if(!s||!s->writeback||!remote||s->remote_ticket)return false;
-   s->remote_ticket=remote;return true;
+ // Segment offsets must form a contiguous prefix; zero remote ID means
+ // an ambiguous submission and must never be treated as completed.
+ bool append_writeback(Ticket t,std::size_t offset,std::size_t bytes,std::uint64_t remote)noexcept{
+   auto s=find(t);if(!s||s->phase!=Phase::reserved||!s->writeback||!bytes||s->segment_count==s->segments.size())return false;
+   const auto expected=s->segment_count?s->segments[s->segment_count-1].offset+s->segments[s->segment_count-1].bytes:0;
+   if(offset!=expected||offset>s->writeback_bytes||bytes>s->writeback_bytes-offset)return false;
+   for(std::size_t i=0;i<s->segment_count;++i)if(!s->segments[i].remote)return false;
+   s->segments[s->segment_count++]={offset,bytes,remote};return true;
  }
+ bool set_remote_ticket(Ticket t,std::uint64_t remote)noexcept{
+   auto s=find(t);return s&&remote&&!s->segment_count&&append_writeback(t,0,s->writeback_bytes,remote);
+ }
+ // A definite rejection leaves only the acknowledged prefix. No suffix
+ // writeback is invented. Keep the original range lease until fence.
+ bool finish_writeback_prefix(Ticket t,std::size_t bytes)noexcept{
+   auto s=find(t);if(!s||s->phase!=Phase::reserved||!s->segment_count)return false;
+   const auto& last=s->segments[s->segment_count-1];
+   return bytes==last.offset+last.bytes&&bytes<=s->writeback_bytes;
+ }
+private:
+ template<class Collect> static bool collect_slot(Slot& s,Collect& collect){
+   if(!s.segment_count)return false;
+   for(std::size_t i=0;i<s.segment_count;++i){
+     auto& part=s.segments[i];
+     if(!part.bytes)continue; // already collected, never replay
+     if(!part.remote||!collect(part.remote,static_cast<unsigned char*>(s.writeback)+part.offset,part.bytes))return false;
+     part.bytes=0;
+   }
+   s.writeback=nullptr;s.writeback_bytes=0;s.segment_count=0;return true;
+ }
+public:
  // Called under context lock, NOT host ledger lock, after a positive GPU fence.
  // Successful collection clears the writeback marker, not the resource leases.
  // Retrying a consumed ticket is forbidden; failed slots remain protected.
  template<class Collect> bool collect_writebacks(std::optional<EventFence> fence,Collect&& collect){
    for(auto& s:slots_)if(s.ticket.value&&s.writeback&&(!fence||(s.stream==fence->stream&&s.ticket.value<=fence->through))){
-     if(!s.remote_ticket||!collect(s.remote_ticket,s.writeback,s.writeback_bytes))return false;
-     s.writeback=nullptr;s.writeback_bytes=0;s.remote_ticket=0;
+     if(!collect_slot(s,collect))return false;
    }
    return true;
  }
