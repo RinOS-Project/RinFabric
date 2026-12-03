@@ -299,9 +299,21 @@ public:
       if(rc!=MemoryStatus::ok){slot.quarantined=true;return rc;}
       if(result==600)return MemoryStatus::not_ready;
       std::memcpy(out.data(),slot.pointer,out.size());
-      slot.ticket=0;slot.bytes=0;return MemoryStatus::ok;
+      slot.ticket=0;slot.bytes=0;reclaim_completed_staging(slot);return MemoryStatus::ok;
     }
     return MemoryStatus::invalid;
+  }
+  // Reclaim only positively completed slots, never an unconsumed download
+  // or a reservation awaiting its first submission. Keep events for reuse.
+  template<class Slot> void reclaim_completed_staging(Slot& slot){
+    if(slot.quarantined||!slot.pointer)return;
+    if(staging_budget.used()<PinnedBudget::limit-PinnedBudget::limit/4)return;
+    if(invoke([&]{return host_free(slot.pointer);})!=MemoryStatus::ok){
+      // The driver may have freed before a failed context pop. Never retry.
+      slot.quarantined=true;return;
+    }
+    slot.pointer=nullptr;
+    staging_budget.release();
   }
   template<class Slot> MemoryStatus materialize_staging(Slot& slot){
     if(!slot.pointer){
@@ -351,6 +363,7 @@ public:
       if(result==600)continue;
       if(slot.tracker_ticket)ids[count++]=slot.tracker_ticket;
       slot.tracker_ticket=0;slot.busy=false;
+      reclaim_completed_staging(slot);
     }
     return MemoryStatus::ok;
   }
