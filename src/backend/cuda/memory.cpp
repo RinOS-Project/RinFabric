@@ -70,6 +70,7 @@ public:
   HostAlloc host_alloc=nullptr;HostFree host_free=nullptr;
   PinnedStaging staging{staging_budget};
   using StagingClock=std::chrono::steady_clock;
+  StagingClock::time_point sync_idle_since{};
   struct UploadSlot {void* pointer=nullptr;void* event=nullptr;bool busy=false;bool quarantined=false;std::uint64_t tracker_ticket=0;StagingClock::time_point idle_since{};};
   std::array<UploadSlot,8> uploads{};
   struct CopySlot {void* event=nullptr;std::uint64_t ticket=0;bool quarantined=false;};
@@ -113,10 +114,12 @@ public:
     }
   }
   bool release_staging(){
+    sync_idle_since={};
     staging.confirm_idle();
     return staging.close([&](void* p){return invoke([&]{return host_free(p);})==MemoryStatus::ok;});
   }
   bool ensure_staging(){
+    sync_idle_since={};
     return host_alloc&&host_free&&staging.ensure([&](void** p){return invoke([&]{return host_alloc(p,PinnedBudget::chunk,0);})==MemoryStatus::ok;});
   }
   template<class F> MemoryStatus invoke(F f){
@@ -258,6 +261,7 @@ public:
       if(rc!=MemoryStatus::ok||synchronize_context()!=MemoryStatus::ok){staging.mark_uncertain();return MemoryStatus::driver_error;}
       offset+=chunk.size();
     }
+    sync_idle_since=StagingClock::now();
     return MemoryStatus::ok;
   }
   MemoryStatus download(DeviceAddress p,std::span<std::uint8_t> b)override{
@@ -271,6 +275,7 @@ public:
       std::memcpy(b.data()+offset,chunk.data(),chunk.size());
       offset+=chunk.size();
     }
+    sync_idle_since=StagingClock::now();
     return MemoryStatus::ok;
   }
   MemoryStatus copy(DeviceAddress d,DeviceAddress s,std::size_t n)override{return invoke([&]{return dtd(d,s,n);});}
@@ -306,7 +311,7 @@ public:
     return MemoryStatus::invalid;
   }
   // Reclaim only positively completed slots, never an unconsumed download
-  // or a reservation awaiting its first submission. Keep events for reuse.
+  // or an unexpired reservation awaiting its first submission. Keep events for reuse.
   template<class Slot> void reclaim_completed_staging(Slot& slot,bool expired=false){
     if(slot.quarantined||!slot.pointer)return;
     if(!expired&&staging_budget.used()<PinnedBudget::limit-PinnedBudget::limit/4)return;
@@ -346,6 +351,8 @@ public:
       for(bool existing:{true,false})for(auto& slot:slots){
         if(!idle(slot)||bool(slot.pointer)!=existing)continue;
         auto status=materialize_staging(slot);if(status!=MemoryStatus::ok)return status;
+        // Preallocation has not submitted DMA; expire abandoned reservations.
+        slot.idle_since=StagingClock::now();
         if(++ready==count)return MemoryStatus::ok;
       }
       return MemoryStatus::limit;
@@ -374,12 +381,16 @@ public:
   MemoryStatus maintain_idle_staging()override{
     if(!use_staging)return MemoryStatus::ok;
     if(poisoned||std::this_thread::get_id()!=owner)return MemoryStatus::driver_error;
-    // Only reclaim slots with a proven completion timestamp. Reservation
-    // materialization clears that timestamp, so pending grants remain intact.
+    // Only completed or never-submitted reservations have idle timestamps.
+    // Active submission clears the timestamp before touching DMA.
     const auto now=StagingClock::now();
     auto expired=[&](const auto& slot){return slot.idle_since!=StagingClock::time_point{}&&now-slot.idle_since>=std::chrono::seconds(30);};
     for(auto& slot:uploads)if(!slot.busy&&expired(slot))reclaim_completed_staging(slot,true);
     for(auto& slot:downloads)if(!slot.ticket&&expired(slot))reclaim_completed_staging(slot,true);
+    if(sync_idle_since!=StagingClock::time_point{}&&now-sync_idle_since>=std::chrono::seconds(30)){
+      sync_idle_since={};
+      if(!staging.close([&](void* p){return invoke([&]{return host_free(p);})==MemoryStatus::ok;}))return MemoryStatus::driver_error;
+    }
     if(poisoned)return MemoryStatus::driver_error;
     return MemoryStatus::ok;
   }
