@@ -192,6 +192,27 @@ template<class F> CUresult guarded_pair(CUcontext dst,CUcontext src,F&& f) noexc
   catch(...){return CUDA_ERROR_UNKNOWN;}
 }
 const char* env(const char* key){auto p=std::getenv(key);return p&&*p?p:nullptr;}
+ // Read once per process; invalid or overflowing settings fail closed.
+ std::size_t transfer_byte_limit(const char* key,std::size_t maximum){
+    const char* p=env(key);if(!p)return maximum;
+    std::size_t value=0;
+    for(;*p;++p){
+      if(*p<'0'||*p>'9')return 0;
+      const auto digit=static_cast<std::size_t>(*p-'0');
+      if(value>maximum/10||(value==maximum/10&&digit>maximum%10))return 0;
+      value=value*10+digit;
+    }
+    return value;
+ }
+ std::size_t upload_byte_limit(){
+    static const auto limit=transfer_byte_limit("RINFABRIC_ASYNC_UPLOAD_MAX_BYTES",rinfabric::async_stream_upload_max_bytes);
+    return limit;
+ }
+ std::size_t download_byte_limit(){
+    static const auto limit=transfer_byte_limit("RINFABRIC_ASYNC_DOWNLOAD_MAX_BYTES",rinfabric::async_stream_download_max_bytes);
+    return limit;
+ }
+
 bool number(const char* p,std::uint16_t& out){
   if(!p)return false;
   std::string_view v(p);auto [end,ec]=std::from_chars(v.data(),v.data()+v.size(),out);
@@ -877,7 +898,9 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
     if((c->features&(feature_async_d2d|feature_sync_query))!=(feature_async_d2d|feature_sync_query)||c->frame_limit<48)return CUDA_ERROR_NOT_SUPPORTED;
     constexpr auto flow=feature_transfer_credits|feature_staging_reserve;
     const bool streaming=(c->features&flow)==flow;
+    if(kind==AsyncCopyKind::upload&&bytes>upload_byte_limit())return CUDA_ERROR_NOT_SUPPORTED;
     if(kind==AsyncCopyKind::upload&&(!(c->features&feature_async_h2d)||(bytes&&!(streaming?async_stream_upload_fits(bytes,async_upload_chunk_limit(c->frame_limit)):async_upload_fits(bytes,async_upload_chunk_limit(c->frame_limit))))))return CUDA_ERROR_NOT_SUPPORTED;
+    if(kind==AsyncCopyKind::download&&bytes>download_byte_limit())return CUDA_ERROR_NOT_SUPPORTED;
     if(kind==AsyncCopyKind::download&&(!(c->features&feature_async_d2h)||(bytes&&!(streaming?async_stream_download_fits(bytes,async_download_chunk_limit(c->frame_limit)):async_upload_fits(bytes,async_download_chunk_limit(c->frame_limit))))))return CUDA_ERROR_NOT_SUPPORTED;
   }else{
     auto& d=*s.native_driver;
