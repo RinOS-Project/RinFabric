@@ -8,7 +8,7 @@
 #include <array>
 #include <string_view>
 namespace rinfabric {
-enum class MemoryStatus { ok, unavailable, driver_error, invalid, limit };
+enum class MemoryStatus { ok, unavailable, driver_error, invalid, limit, not_ready };
 using DeviceAddress=std::uint64_t;
 using NativeObject=std::uintptr_t;
 enum class SyncKind { stream, event };
@@ -32,6 +32,7 @@ public:
   virtual MemoryStatus create_sync(SyncKind,NativeObject&) {return MemoryStatus::unavailable;}
   virtual MemoryStatus destroy_sync(SyncKind,NativeObject) {return MemoryStatus::unavailable;}
   virtual MemoryStatus synchronize(SyncKind,NativeObject) {return MemoryStatus::unavailable;}
+  virtual MemoryStatus query(SyncKind,NativeObject) {return MemoryStatus::unavailable;}
   virtual MemoryStatus record(NativeObject,NativeObject) {return MemoryStatus::unavailable;}
   virtual MemoryStatus wait_event(NativeObject,NativeObject) {return MemoryStatus::unavailable;}
   virtual MemoryStatus load_ptx(std::string_view,NativeObject&) {return MemoryStatus::unavailable;}
@@ -62,6 +63,7 @@ public:
   AllocationResult create_sync(SyncKind);
   MemoryStatus destroy_sync(SyncKind,std::uint64_t);
   MemoryStatus synchronize(SyncKind,std::uint64_t);
+  MemoryStatus query(SyncKind,std::uint64_t);
   MemoryStatus record(std::uint64_t event,std::uint64_t stream);
   MemoryStatus wait_event(std::uint64_t stream,std::uint64_t event);
   MemoryStatus synchronize_context();

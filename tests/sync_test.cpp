@@ -14,6 +14,7 @@ struct Fake final:MemoryBackend{
   MemoryStatus create_sync(SyncKind,NativeObject& o)override{o=next++;return MemoryStatus::ok;}
   MemoryStatus destroy_sync(SyncKind,NativeObject)override{++destroyed;return MemoryStatus::ok;}
   MemoryStatus synchronize(SyncKind,NativeObject)override{return MemoryStatus::ok;}
+  MemoryStatus query(SyncKind kind,NativeObject o)override{return kind==SyncKind::stream&&o?MemoryStatus::not_ready:MemoryStatus::ok;}
   MemoryStatus record(NativeObject,NativeObject)override{return MemoryStatus::ok;}
   MemoryStatus wait_event(NativeObject,NativeObject)override{return MemoryStatus::ok;}
   MemoryStatus synchronize_context()override{return MemoryStatus::ok;}
@@ -50,5 +51,22 @@ int main(){
     if(!is(send(MemoryOp::stream_destroy,words({0})),MemoryStatus::invalid)||!is(send(MemoryOp::event_sync,words({0})),MemoryStatus::invalid))return 14;
     if(!is(send(MemoryOp::close),MemoryStatus::ok))return 15;
   }
-  return destroyed==4?0:16;
+  if(destroyed!=4)return 16;
+  for(bool enabled:{false,true}){
+    MemoryDispatcher d({1,feature_memory|feature_sync|feature_legacy_stream|(enabled?feature_sync_query:0u),64},[&](std::uint32_t,MemoryStatus& s){s=MemoryStatus::ok;return std::make_unique<Fake>(destroyed);},16,2);
+    std::uint32_t id=2;
+    auto send=[&](MemoryOp op,std::vector<std::uint8_t> b={}){return d.dispatch({{static_cast<std::uint32_t>(op),id++,static_cast<std::uint32_t>(b.size())},std::move(b)});};
+    auto is=[](const std::optional<Frame>& r,MemoryStatus s){return r&&r->payload.size()==4&&get(r->payload,0,4)==static_cast<unsigned>(s);};
+    if(!is(send(MemoryOp::open,{0,0,0,0}),MemoryStatus::ok))return 17;
+    auto s=send(MemoryOp::stream_create),e=send(MemoryOp::event_create);
+    if(!s||!e||s->payload.size()!=12||e->payload.size()!=12)return 18;
+    auto sh=get(s->payload,4),eh=get(e->payload,4);
+    auto query=send(MemoryOp::stream_query,words({sh}));
+    if(!enabled){if(query)return 19;continue;}
+    if(!is(query,MemoryStatus::not_ready)||!is(send(MemoryOp::event_query,words({eh})),MemoryStatus::ok))return 20;
+    if(!is(send(MemoryOp::stream_query,words({0})),MemoryStatus::ok)||!is(send(MemoryOp::event_query,words({sh})),MemoryStatus::invalid))return 21;
+    if(send(MemoryOp::stream_query,{}))return 22;
+    if(!is(send(MemoryOp::close),MemoryStatus::ok))return 23;
+  }
+  return destroyed==8?0:24;
 }

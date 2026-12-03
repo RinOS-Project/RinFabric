@@ -121,3 +121,6 @@
 
 - [x] Opt-in remote client OS-locked host allocation, page-rounded quota, distinct CUDA/OS allocation kind and cleanup after disconnect; GPU-free OS tests (implementation only).
 - [ ] Remote async transfer protocol and DMA staging; no CUDA or RDMA registration of client OS-locked pages, hardware and network tests pending.
+
+- [x] Negotiated remote stream/event query RPC (feature_sync_query), typed NOT_READY wire result, dispatcher/session/backend/client/proxy wiring and GPU-free protocol tests (implementation only).
+- [ ] Remote async enqueue/data collection protocol and server-side DMA lifetime tracking; real TLS/GPU query test and fault injection.

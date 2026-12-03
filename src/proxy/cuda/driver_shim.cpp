@@ -141,6 +141,7 @@ CUresult status(IoStatus io,MemoryStatus s){
     case MemoryStatus::invalid:return CUDA_ERROR_INVALID_VALUE;
     case MemoryStatus::limit:return CUDA_ERROR_OUT_OF_MEMORY;
     case MemoryStatus::unavailable:return CUDA_ERROR_NOT_SUPPORTED;
+    case MemoryStatus::not_ready:return CUDA_ERROR_NOT_READY;
     default:return CUDA_ERROR_UNKNOWN;
   }
 }
@@ -251,7 +252,7 @@ RF_EXPORT CUresult CUDAAPI cuInit(unsigned int flags){
       reservation=NativeVaReservation::reserve(*va_bytes);
       if(!reservation)return CUDA_ERROR_NOT_SUPPORTED;
     }
-    s.requested_features=feature_memory|feature_device_list|feature_device_uuid|feature_uuid_open|feature_memory_info|feature_context_reset|feature_sync|feature_legacy_stream|feature_thread_streams|
+    s.requested_features=feature_memory|feature_device_list|feature_device_uuid|feature_uuid_open|feature_memory_info|feature_context_reset|feature_sync|feature_legacy_stream|feature_thread_streams|feature_sync_query|
       (env("RINFABRIC_TRUSTED_KERNEL")&&std::strcmp(env("RINFABRIC_TRUSTED_KERNEL"),"1")==0?(feature_kernel|feature_small_scalar|feature_param_info|feature_binary_module):0u);
     std::vector<RemoteDevice> candidates;candidates.reserve(endpoints->size());
     auto d=deadline();
@@ -897,11 +898,11 @@ RF_EXPORT CUresult CUDAAPI cuStreamSynchronize(CUstream stream){
 RF_EXPORT CUresult CUDAAPI cuStreamQuery(CUstream stream){
   return guarded_context([&](State& s){
     auto c=bound(s);
-    // Do not replace a query with a blocking remote synchronization.
-    if(!c->native||!s.native_driver->stream_query)return CUDA_ERROR_NOT_SUPPORTED;
+    if(c->native?!s.native_driver->stream_query:!(c->features&feature_sync_query))return CUDA_ERROR_NOT_SUPPORTED;
     std::uint64_t h=0;CompletionStream identity;
     auto rc=resolve_stream(s,stream,h,&identity);if(rc!=CUDA_SUCCESS)return rc;
-    rc=c->native->invoke([&](NativeDriver& d){return d.stream_query(reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(h)));});
+    if(c->native)rc=c->native->invoke([&](NativeDriver& d){return d.stream_query(reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(h)));});
+    else{auto r=c->pointers->stream_query(h,deadline());rc=status(r.io,r.status);}
     if(rc!=CUDA_ERROR_NOT_READY){
       std::lock_guard lock(s.host_lease_mutex);
       if(rc==CUDA_SUCCESS)c->transfers.confirm_stream(identity);
@@ -932,9 +933,11 @@ RF_EXPORT CUresult CUDAAPI cuEventQuery(CUevent event){
   return guarded_context([&](State& s){
     auto c=bound(s);auto i=c->objects.find(reinterpret_cast<std::uintptr_t>(event));
     if(i==c->objects.end()||i->second.kind!=SyncKind::event)return CUDA_ERROR_INVALID_HANDLE;
-    if(!c->native||!s.native_driver->event_query)return CUDA_ERROR_NOT_SUPPORTED;
+    if(c->native?!s.native_driver->event_query:!(c->features&feature_sync_query))return CUDA_ERROR_NOT_SUPPORTED;
     auto h=i->second.remote;
-    auto rc=c->native->invoke([&](NativeDriver& d){return d.event_query(reinterpret_cast<CUevent>(static_cast<std::uintptr_t>(h)));});
+    CUresult rc;
+    if(c->native)rc=c->native->invoke([&](NativeDriver& d){return d.event_query(reinterpret_cast<CUevent>(static_cast<std::uintptr_t>(h)));});
+    else{auto r=c->pointers->event_query(h,deadline());rc=status(r.io,r.status);}
     if(rc!=CUDA_ERROR_NOT_READY){
       std::lock_guard lock(s.host_lease_mutex);
       if(rc==CUDA_SUCCESS){if(i->second.fence)c->transfers.confirm_event(*i->second.fence);}

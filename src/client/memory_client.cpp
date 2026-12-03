@@ -12,8 +12,9 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
   if(!stream_||!enabled(caps_)||!next_||b.size()>caps_.frame_limit){r.io=IoStatus::invalid_frame;return r;}
   if(op==MemoryOp::context_reset && !(caps_.features&feature_context_reset)){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if(op==MemoryOp::memory_info && !(caps_.features&feature_memory_info)){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
+  if((op==MemoryOp::stream_query||op==MemoryOp::event_query)&&!(caps_.features&feature_sync_query)){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if(static_cast<std::uint32_t>(op)>=40 && !(caps_.features&feature_sync)){r.io=IoStatus::invalid_frame;return r;}
-  if(static_cast<std::uint32_t>(op)>=49 && (caps_.features&(feature_sync|feature_kernel))!=(feature_sync|feature_kernel)){r.io=IoStatus::invalid_frame;return r;}
+  if(static_cast<std::uint32_t>(op)>=49 && static_cast<std::uint32_t>(op)<=55 && (caps_.features&(feature_sync|feature_kernel))!=(feature_sync|feature_kernel)){r.io=IoStatus::invalid_frame;return r;}
   if(op==MemoryOp::module_image_load && !(caps_.features&feature_binary_module)){r.io=IoStatus::invalid_frame;return r;}
   if(op==MemoryOp::function_param_info && !(caps_.features&feature_param_info)){r.io=IoStatus::invalid_frame;return r;}
   auto id=next_++;stream_->set_deadline(deadline);
@@ -21,10 +22,11 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
   r.io=write_frame(*stream_,f,caps_.frame_limit);
   if(r.io==IoStatus::ok)r.io=read_frame(*stream_,f,caps_.frame_limit);
   if(r.io!=IoStatus::ok){stream_.reset();return r;}
-  if(f.header.opcode!=memory_reply_opcode||f.header.request_id!=id||f.payload.size()<4||get(f.payload,0,4)>static_cast<unsigned>(MemoryStatus::limit)){
+  if(f.header.opcode!=memory_reply_opcode||f.header.request_id!=id||f.payload.size()<4||get(f.payload,0,4)>static_cast<unsigned>(MemoryStatus::not_ready)){
     r.io=IoStatus::invalid_frame;stream_.reset();return r;
   }
   r.status=static_cast<MemoryStatus>(get(f.payload,0,4));
+  if(r.status==MemoryStatus::not_ready&&(!(caps_.features&feature_sync_query)||(op!=MemoryOp::stream_query&&op!=MemoryOp::event_query))){r.io=IoStatus::invalid_frame;stream_.reset();return r;}
   if(f.payload.size()!=4+(r.status==MemoryStatus::ok?expected:0)){r.io=IoStatus::invalid_frame;stream_.reset();return r;}
   if(r.status==MemoryStatus::ok){
     if(op==MemoryOp::allocate||op==MemoryOp::stream_create||op==MemoryOp::event_create||op==MemoryOp::module_load||op==MemoryOp::function_get||op==MemoryOp::module_image_load){r.handle=get(f.payload,4);if(!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}}
@@ -81,6 +83,8 @@ MemoryReply RemoteMemory::close(TcpDeadline d){auto r=call(MemoryOp::close,{},0,
 MemoryReply RemoteMemory::stream_create(TcpDeadline d){return call(MemoryOp::stream_create,{},8,d);}
 MemoryReply RemoteMemory::stream_destroy(std::uint64_t a,TcpDeadline d){return call(MemoryOp::stream_destroy,words({a}),0,d);}
 MemoryReply RemoteMemory::stream_sync(std::uint64_t a,TcpDeadline d){if(!a&&!(caps_.features&feature_legacy_stream))return {IoStatus::ok,MemoryStatus::unavailable};return call(MemoryOp::stream_sync,words({a}),0,d);}
+MemoryReply RemoteMemory::stream_query(std::uint64_t a,TcpDeadline d){if(!a&&!(caps_.features&feature_legacy_stream))return {IoStatus::ok,MemoryStatus::unavailable};return call(MemoryOp::stream_query,words({a}),0,d);}
+MemoryReply RemoteMemory::event_query(std::uint64_t a,TcpDeadline d){return call(MemoryOp::event_query,words({a}),0,d);}
 MemoryReply RemoteMemory::event_create(TcpDeadline d){return call(MemoryOp::event_create,{},8,d);}
 MemoryReply RemoteMemory::event_destroy(std::uint64_t a,TcpDeadline d){return call(MemoryOp::event_destroy,words({a}),0,d);}
 MemoryReply RemoteMemory::event_record(std::uint64_t a,std::uint64_t b,TcpDeadline d){if(!b&&!(caps_.features&feature_legacy_stream))return {IoStatus::ok,MemoryStatus::unavailable};return call(MemoryOp::event_record,words({a,b}),0,d);}

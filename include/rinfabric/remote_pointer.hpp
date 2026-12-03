@@ -24,9 +24,11 @@ public:
   MemoryReply stream_create(TcpDeadline);
   MemoryReply stream_destroy(std::uint64_t,TcpDeadline);
   MemoryReply stream_sync(std::uint64_t,TcpDeadline);
+  MemoryReply stream_query(std::uint64_t,TcpDeadline);
   MemoryReply event_create(TcpDeadline);
   MemoryReply event_destroy(std::uint64_t,TcpDeadline);
   MemoryReply event_sync(std::uint64_t,TcpDeadline);
+  MemoryReply event_query(std::uint64_t,TcpDeadline);
   MemoryReply event_record(std::uint64_t,std::uint64_t,TcpDeadline);
   MemoryReply stream_wait_event(std::uint64_t,std::uint64_t,TcpDeadline);
   MemoryReply context_sync(TcpDeadline);

@@ -85,6 +85,14 @@ MemoryReply RemotePointers::stream_sync(std::uint64_t a,TcpDeadline d){
   if(r.io!=IoStatus::ok)invalidate();
   return r;
 }
+MemoryReply RemotePointers::stream_query(std::uint64_t a,TcpDeadline d){
+  if(!remote_)return invalid();
+  auto r=remote_->stream_query(a,d);if(r.io!=IoStatus::ok)invalidate();return r;
+}
+MemoryReply RemotePointers::event_query(std::uint64_t a,TcpDeadline d){
+  if(!remote_)return invalid();
+  auto r=remote_->event_query(a,d);if(r.io!=IoStatus::ok)invalidate();return r;
+}
 MemoryReply RemotePointers::event_create(TcpDeadline d){
   if(!remote_)return invalid();
   auto r=remote_->event_create(d);

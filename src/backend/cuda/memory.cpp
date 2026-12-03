@@ -48,7 +48,7 @@ public:
   MemInfo mem_info=nullptr;
   Alloc alloc=nullptr; Free release=nullptr; HtoD htd=nullptr; DtoH dth=nullptr; DtoD dtd=nullptr;
   ObjectCreate stream_create=nullptr,event_create=nullptr;
-  ObjectCall stream_destroy=nullptr,event_destroy=nullptr,stream_sync=nullptr,event_sync=nullptr;
+  ObjectCall stream_destroy=nullptr,event_destroy=nullptr,stream_sync=nullptr,event_sync=nullptr,stream_query=nullptr,event_query=nullptr;
   ObjectPair event_record=nullptr;
   Wait stream_wait=nullptr;
   ContextSync context_sync=nullptr;
@@ -95,6 +95,14 @@ public:
   MemoryStatus synchronize(SyncKind k,NativeObject o) override {
     auto fn=k==SyncKind::stream?stream_sync:event_sync;
     return fn?invoke([&]{return fn(reinterpret_cast<void*>(o));}):MemoryStatus::unavailable;
+  }
+  MemoryStatus query(SyncKind k,NativeObject o) override {
+    auto fn=k==SyncKind::stream?stream_query:event_query;
+    if(!fn)return MemoryStatus::unavailable;
+    int result=-1;
+    // Only translate NOT_READY after successful context restoration.
+    auto status=invoke([&]{result=fn(reinterpret_cast<void*>(o));return result==600?0:result;});
+    return status==MemoryStatus::ok&&result==600?MemoryStatus::not_ready:status;
   }
   MemoryStatus record(NativeObject e,NativeObject s) override {
     return event_record?invoke([&]{return event_record(reinterpret_cast<void*>(e),reinterpret_cast<void*>(s));}):MemoryStatus::unavailable;
@@ -248,6 +256,8 @@ std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStat
   b->event_destroy=b->lib.symbol<ObjectCall>("cuEventDestroy_v2");
   b->stream_sync=b->lib.symbol<ObjectCall>("cuStreamSynchronize");
   b->event_sync=b->lib.symbol<ObjectCall>("cuEventSynchronize");
+  b->stream_query=b->lib.symbol<ObjectCall>("cuStreamQuery");
+  b->event_query=b->lib.symbol<ObjectCall>("cuEventQuery");
   b->event_record=b->lib.symbol<ObjectPair>("cuEventRecord");
   b->stream_wait=b->lib.symbol<Wait>("cuStreamWaitEvent");
   b->context_sync=b->lib.symbol<ContextSync>("cuCtxSynchronize");

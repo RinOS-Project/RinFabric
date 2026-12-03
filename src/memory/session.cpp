@@ -105,6 +105,10 @@ MemoryStatus MemorySession::destroy_sync(SyncKind kind,std::uint64_t id){
 MemoryStatus MemorySession::synchronize(SyncKind kind,std::uint64_t id){
   auto object=kind==SyncKind::stream?operation_stream(id):sync_object(kind,id);return object?backend_->synchronize(kind,*object):MemoryStatus::invalid;
 }
+MemoryStatus MemorySession::query(SyncKind kind,std::uint64_t id){
+  auto object=kind==SyncKind::stream?operation_stream(id):sync_object(kind,id);
+  return object?backend_->query(kind,*object):MemoryStatus::invalid;
+}
 MemoryStatus MemorySession::record(std::uint64_t e,std::uint64_t s){
   auto event=sync_object(SyncKind::event,e),stream=operation_stream(s);
   return event&&stream?backend_->record(*event,*stream):MemoryStatus::invalid;
