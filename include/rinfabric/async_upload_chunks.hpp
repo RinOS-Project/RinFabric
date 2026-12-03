@@ -14,6 +14,18 @@ inline constexpr std::size_t async_stream_upload_max_chunks=1024;
 inline constexpr std::size_t async_stream_upload_max_bytes=256ull*1024*1024;
 inline constexpr std::size_t async_stream_download_max_bytes=128ull*1024*1024;
 inline constexpr std::size_t async_stream_download_max_chunks=512;
+// Null means unset; malformed or out-of-range values disable transfers.
+constexpr std::size_t parse_async_byte_limit(const char* p,std::size_t maximum)noexcept{
+ if(!p||!*p)return maximum;
+ std::size_t value=0;
+ for(;*p;++p){
+   if(*p<'0'||*p>'9')return 0;
+   const auto digit=static_cast<std::size_t>(*p-'0');
+   if(value>maximum/10||(value==maximum/10&&digit>maximum%10))return 0;
+   value=value*10+digit;
+ }
+ return value;
+}
 constexpr std::size_t async_upload_chunk_limit(std::uint32_t frame)noexcept{
  return frame>24?std::min<std::size_t>(frame-24,async_upload_chunk_bytes):0;
 }
