@@ -90,5 +90,20 @@ int main(){
  if(tracker.collect_writebacks(std::nullopt,[](auto id,auto,auto){return id==203;})||tracker.confirm_context()||!devices.busy(8192))return 57;
  // Unknown segment remains protected until destruction; use a separate
  // tracker for this test so normal cleanup checks remain meaningful.
+ {
+   HostAllocations staging_hosts;DeviceLeases staging_devices;TransferCompletion staging_tracker;
+   unsigned char target[24]{};
+   auto host=staging_hosts.reserve(2,sizeof(target));if(!host)return 58;host->pointer=target;
+   auto resolve=[](std::uint64_t p,std::uint64_t)->std::optional<std::uint64_t>{return p;};
+   auto ticket=staging_tracker.reserve(stream,{staging_hosts.acquire(2,target,sizeof(target)),staging_devices.acquire(4096,sizeof(target),resolve),{}});
+   if(!ticket||!staging_tracker.prepare_writeback(*ticket,target,24)||!staging_tracker.prepare_streaming_writeback(*ticket))return 59;
+   if(!staging_tracker.append_writeback(*ticket,0,8,301)||!staging_tracker.append_writeback(*ticket,8,8,302))return 60;
+   if(!staging_tracker.stage_writeback_wave(*ticket,[](auto id,void* p,auto n){std::memset(p,id==301?1:2,n);return true;}))return 61;
+   for(auto byte:target)if(byte)return 62;
+   if(!staging_tracker.append_writeback(*ticket,16,8,303)||!staging_tracker.submitted(*ticket))return 63;
+   if(!staging_tracker.collect_writebacks(std::nullopt,[](auto id,void* p,auto n){if(id!=303)return false;std::memset(p,3,n);return true;})||staging_tracker.confirm_context()!=1)return 64;
+   for(unsigned i=0;i<24;++i)if(target[i]!=1+i/8)return 65;
+   if(!staging_hosts.release(*host)||!staging_devices.empty())return 66;
+ }
  return 0;
 }

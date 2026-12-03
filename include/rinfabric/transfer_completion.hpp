@@ -7,6 +7,10 @@
 #include <limits>
 #include <optional>
 #include <utility>
+#include <atomic>
+#include <memory>
+#include <new>
+#include <cstring>
 namespace rinfabric {
 // Context-owned ledger. All operations and destruction require external
 // serialization, including the shared host ledger. Reserve BEFORE submitting.
@@ -20,6 +24,38 @@ struct CompletionStream {
  static constexpr CompletionStream thread(std::uint64_t id)noexcept{return {Kind::per_thread,id};}
  constexpr bool valid()const noexcept{return kind==Kind::legacy? id==0 : (kind==Kind::explicit_object||kind==Kind::per_thread)&&id!=0;}
  constexpr bool operator==(const CompletionStream&)const noexcept=default;
+};
+// Shared process-wide budget for early-collected download bytes. Allocation
+// happens before any DMA is submitted; move-only ownership releases on retirement.
+class DeferredDownload {
+ static inline std::atomic<std::size_t> used_{0};
+ std::unique_ptr<unsigned char[]> data_;
+ std::size_t size_=0;
+public:
+ static constexpr std::size_t limit=256ull*1024*1024;
+ DeferredDownload()=default;
+ DeferredDownload(const DeferredDownload&)=delete;
+ DeferredDownload& operator=(const DeferredDownload&)=delete;
+ DeferredDownload(DeferredDownload&& x)noexcept:data_(std::move(x.data_)),size_(std::exchange(x.size_,0)){}
+ DeferredDownload& operator=(DeferredDownload&& x)noexcept{
+   if(this!=&x){reset();data_=std::move(x.data_);size_=std::exchange(x.size_,0);}return *this;
+ }
+ ~DeferredDownload(){reset();}
+ void reset()noexcept{data_.reset();if(size_)used_.fetch_sub(std::exchange(size_,0));}
+ bool allocate(std::size_t n)noexcept{
+   if(!n||n>limit||size_)return false;
+   auto used=used_.load();
+   while(used<=limit-n){
+     if(used_.compare_exchange_weak(used,used+n)){
+       data_.reset(new(std::nothrow) unsigned char[n]);
+       if(!data_){used_.fetch_sub(n);return false;}
+       size_=n;return true;
+     }
+   }
+   return false;
+ }
+ unsigned char* data()noexcept{return data_.get();}
+ std::size_t size()const noexcept{return size_;}
 };
 class TransferCompletion {
 public:
@@ -48,6 +84,8 @@ private:
    struct Segment {std::size_t offset=0,bytes=0;std::uint64_t remote=0;};
    std::array<Segment,8> segments{};
    std::size_t segment_count=0;
+   std::size_t staged_prefix=0;
+   DeferredDownload staged;
  };
  std::array<Slot,capacity> slots_{};
  struct Dependency {CompletionStream stream{};TicketSet tickets{};};
@@ -156,11 +194,24 @@ public:
    if(!s||s->phase!=Phase::reserved||!s->resources.host||!destination||!bytes||overlaps_writeback(destination,bytes))return false;
    s->writeback=destination;s->writeback_bytes=bytes;return true;
  }
+ // Preallocate scratch before enqueue; early collection never writes user memory.
+ bool prepare_streaming_writeback(Ticket t)noexcept{
+   auto s=find(t);return s&&s->phase==Phase::reserved&&s->writeback&&!s->segment_count&&s->staged.allocate(s->writeback_bytes);
+ }
+ template<class Collect> bool stage_writeback_wave(Ticket t,Collect&& collect){
+   auto s=find(t);if(!s||s->phase!=Phase::reserved||!s->staged.size()||!s->segment_count)return false;
+   for(std::size_t i=0;i<s->segment_count;++i){
+     auto& part=s->segments[i];if(!part.bytes)continue;
+     if(part.offset!=s->staged_prefix||!part.remote||!collect(part.remote,s->staged.data()+part.offset,part.bytes))return false;
+     s->staged_prefix+=part.bytes;part.bytes=0;
+   }
+   s->segment_count=0;return true;
+ }
  // Segment offsets must form a contiguous prefix; zero remote ID means
  // an ambiguous submission and must never be treated as completed.
  bool append_writeback(Ticket t,std::size_t offset,std::size_t bytes,std::uint64_t remote)noexcept{
    auto s=find(t);if(!s||s->phase!=Phase::reserved||!s->writeback||!bytes||s->segment_count==s->segments.size())return false;
-   const auto expected=s->segment_count?s->segments[s->segment_count-1].offset+s->segments[s->segment_count-1].bytes:0;
+   const auto expected=s->segment_count?s->segments[s->segment_count-1].offset+s->segments[s->segment_count-1].bytes:s->staged_prefix;
    if(offset!=expected||offset>s->writeback_bytes||bytes>s->writeback_bytes-offset)return false;
    for(std::size_t i=0;i<s->segment_count;++i)if(!s->segments[i].remote)return false;
    s->segments[s->segment_count++]={offset,bytes,remote};return true;
@@ -171,20 +222,22 @@ public:
  // A definite rejection leaves only the acknowledged prefix. No suffix
  // writeback is invented. Keep the original range lease until fence.
  bool finish_writeback_prefix(Ticket t,std::size_t bytes)noexcept{
-   auto s=find(t);if(!s||s->phase!=Phase::reserved||!s->segment_count)return false;
+   auto s=find(t);if(!s||s->phase!=Phase::reserved)return false;
+   if(!s->segment_count)return bytes==s->staged_prefix&&bytes!=0;
    const auto& last=s->segments[s->segment_count-1];
    return bytes==last.offset+last.bytes&&bytes<=s->writeback_bytes;
  }
 private:
  template<class Collect> static bool collect_slot(Slot& s,Collect& collect){
-   if(!s.segment_count)return false;
+   if(!s.segment_count&&!s.staged_prefix)return false;
+   if(s.staged_prefix){std::memcpy(s.writeback,s.staged.data(),s.staged_prefix);s.staged_prefix=0;}
    for(std::size_t i=0;i<s.segment_count;++i){
      auto& part=s.segments[i];
      if(!part.bytes)continue; // already collected, never replay
      if(!part.remote||!collect(part.remote,static_cast<unsigned char*>(s.writeback)+part.offset,part.bytes))return false;
      part.bytes=0;
    }
-   s.writeback=nullptr;s.writeback_bytes=0;s.segment_count=0;return true;
+   s.writeback=nullptr;s.writeback_bytes=0;s.segment_count=0;s.staged.reset();return true;
  }
 public:
  // Called under context lock, NOT host ledger lock, after a positive GPU fence.

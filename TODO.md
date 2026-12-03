@@ -172,3 +172,6 @@
 
 - [x] DtoD private-event auto retirement with bounded 32-event pool, exact monotonic ticket reporting and explicit-fence overflow fallback; GPU-free >128-copy and failure tests (initial implementation).
 - [ ] DtoH large streaming, client logical completion reclamation, overflow DtoD automatic recovery and real GPU validation.
+
+- [x] Credit-driven DtoH streaming up to 64 chunks, early private-ticket collection into bounded client scratch, deferred host visibility and whole-range lease protection (initial implementation).
+- [ ] Client logical ticket reclamation, larger transfer caps, full asynchronous host progress, idle pool reclamation, real GPU/TLS and failure testing.

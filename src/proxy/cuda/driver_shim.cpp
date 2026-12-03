@@ -16,6 +16,8 @@
 #include <rinfabric/device_leases.hpp>
 #include <rinfabric/transfer_completion.hpp>
 #include <rinfabric/async_upload_chunks.hpp>
+#include <thread>
+#include <chrono>
 #include "native_context.hpp"
 #include <cuda.h>
 #include <rinfabric/proxy_launch.hpp>
@@ -840,7 +842,7 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
     constexpr auto flow=feature_transfer_credits|feature_staging_reserve;
     const bool streaming=(c->features&flow)==flow;
     if(kind==AsyncCopyKind::upload&&(!(c->features&feature_async_h2d)||(bytes&&!(streaming?async_stream_upload_fits(bytes,async_upload_chunk_limit(c->frame_limit)):async_upload_fits(bytes,async_upload_chunk_limit(c->frame_limit))))))return CUDA_ERROR_NOT_SUPPORTED;
-    if(kind==AsyncCopyKind::download&&(!(c->features&feature_async_d2h)||(bytes&&!async_upload_fits(bytes,async_download_chunk_limit(c->frame_limit)))))return CUDA_ERROR_NOT_SUPPORTED;
+    if(kind==AsyncCopyKind::download&&(!(c->features&feature_async_d2h)||(bytes&&!(streaming?async_stream_upload_fits(bytes,async_download_chunk_limit(c->frame_limit)):async_upload_fits(bytes,async_download_chunk_limit(c->frame_limit))))))return CUDA_ERROR_NOT_SUPPORTED;
   }else{
     auto& d=*s.native_driver;
     if((kind==AsyncCopyKind::upload&&!d.upload_async)||(kind==AsyncCopyKind::download&&!d.download_async)||(kind==AsyncCopyKind::device&&!d.copy_async))return CUDA_ERROR_NOT_SUPPORTED;
@@ -881,7 +883,11 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
   // cancel this local ticket. Connection invalidation still happens in RPC.
   auto transfer_deadline=deadline();
   constexpr auto reservation_features=feature_transfer_credits|feature_staging_reserve;
-  if(!c->native&&kind==AsyncCopyKind::download&&(c->features&reservation_features)==reservation_features){
+  const bool streamed_download=!c->native&&kind==AsyncCopyKind::download&&(c->features&reservation_features)==reservation_features&&async_chunk_count(bytes,async_download_chunk_limit(c->frame_limit))>async_upload_max_chunks;
+  if(streamed_download&&!c->transfers.prepare_streaming_writeback(*ticket)){
+    std::lock_guard lock(s.host_lease_mutex);c->transfers.cancel_unsubmitted(*ticket);return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  if(!streamed_download&&!c->native&&kind==AsyncCopyKind::download&&(c->features&reservation_features)==reservation_features){
     auto chunk=kind==AsyncCopyKind::download?async_download_chunk_limit(c->frame_limit):async_upload_chunk_limit(c->frame_limit);
     auto count=async_chunk_count(bytes,chunk);
     auto reservation=c->pointers->reserve_staging(kind==AsyncCopyKind::download,count,transfer_deadline);
@@ -910,8 +916,22 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
   }
   if(!c->native&&kind==AsyncCopyKind::download){
     auto d=transfer_deadline;auto chunk=async_download_chunk_limit(c->frame_limit);
-    std::size_t acknowledged=0;
+    std::size_t acknowledged=0,wave_remaining=0;
     while(acknowledged<bytes){
+      if(streamed_download&&!wave_remaining){
+        TransferCredits credits{};auto query=c->pointers->transfer_credits(credits,d);rc=status(query.io,query.status);
+        if(rc==CUDA_SUCCESS&&!credits.download)rc=CUDA_ERROR_OUT_OF_MEMORY;
+        if(rc==CUDA_SUCCESS){
+          wave_remaining=std::min<std::size_t>(credits.download,async_chunk_count(bytes-acknowledged,chunk));
+          auto reservation=c->pointers->reserve_staging(true,wave_remaining,d);rc=status(reservation.io,reservation.status);
+        }
+        if(rc!=CUDA_SUCCESS){
+          std::lock_guard lock(s.host_lease_mutex);
+          if(!acknowledged)c->transfers.cancel_unsubmitted(*ticket);
+          else{c->transfers.uncertain(*ticket);c->writeback_order_uncertain=true;}
+          return rc;
+        }
+      }
       auto n=std::min(chunk,bytes-acknowledged);
       auto result=c->pointers->download_async(src+acknowledged,n,handle,d);
       rc=status(result.io,result.status);
@@ -919,7 +939,23 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
         if(!c->transfers.append_writeback(*ticket,acknowledged,n,result.handle)){
           c->transfers.uncertain(*ticket);c->writeback_order_uncertain=true;return CUDA_ERROR_UNKNOWN;
         }
-        acknowledged+=n;continue;
+        acknowledged+=n;
+        if(streamed_download&&!--wave_remaining&&acknowledged<bytes){
+          // Poll only these private download tickets. Early data stays in
+          // scratch until a public fence, preserving deferred host visibility.
+          auto staged=c->transfers.stage_writeback_wave(*ticket,[&](std::uint64_t id,void* dst,std::size_t count){
+            auto stop=std::min(d,std::chrono::steady_clock::now()+std::chrono::milliseconds(250));
+            do{
+              auto reply=c->pointers->collect_download(id,count,stop);rc=status(reply.io,reply.status);
+              if(rc==CUDA_SUCCESS){if(reply.data.size()!=count){rc=CUDA_ERROR_UNKNOWN;return false;}std::memcpy(dst,reply.data.data(),count);return true;}
+              if(rc!=CUDA_ERROR_NOT_READY)return false;
+              std::this_thread::sleep_until(std::min(stop,std::chrono::steady_clock::now()+std::chrono::milliseconds(1)));
+            }while(std::chrono::steady_clock::now()<stop);
+            return false;
+          });
+          if(!staged){c->transfers.uncertain(*ticket);c->writeback_order_uncertain=true;return rc==CUDA_SUCCESS?CUDA_ERROR_UNKNOWN:rc;}
+        }
+        continue;
       }
       const bool rejected=result.io==IoStatus::ok&&(result.status==MemoryStatus::invalid||result.status==MemoryStatus::limit||result.status==MemoryStatus::unavailable);
       std::lock_guard lock(s.host_lease_mutex);

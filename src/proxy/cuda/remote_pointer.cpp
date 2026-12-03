@@ -59,6 +59,10 @@ MemoryReply RemotePointers::copy(std::uint64_t dst,std::uint64_t src,std::uint64
   auto reply=remote_->copy(a->handle,a->offset,b->handle,b->offset,bytes,d);
   if(reply.io!=IoStatus::ok)invalidate();return reply;
 }
+MemoryReply RemotePointers::transfer_credits(TransferCredits& out,TcpDeadline d){
+  if(!remote_){out={};return invalid();}
+  auto reply=remote_->transfer_credits(out,d);if(reply.io!=IoStatus::ok)invalidate();return reply;
+}
 MemoryReply RemotePointers::reserve_staging(bool download,std::uint64_t count,TcpDeadline d){
   if(!remote_)return invalid();
   auto reply=remote_->reserve_staging(download,count,d);
