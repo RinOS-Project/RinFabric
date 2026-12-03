@@ -20,6 +20,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
   if(f.header.opcode>=49 && f.header.opcode<=55 && (caps_.features&(feature_sync|feature_kernel))!=(feature_sync|feature_kernel))return {};
   if((op==MemoryOp::stream_query||op==MemoryOp::event_query)&&!(caps_.features&feature_sync_query))return {};
   if((op==MemoryOp::download_async||op==MemoryOp::download_collect)&&(!(caps_.features&feature_async_d2h)||!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query)))return {};
+  if(op==MemoryOp::transfer_credits&&(!(caps_.features&feature_transfer_credits)||!(caps_.features&feature_sync_query)||!(caps_.features&feature_async_d2d)||!(caps_.features&(feature_async_h2d|feature_async_d2h))))return {};
   if(op==MemoryOp::upload_async&&(!(caps_.features&feature_async_h2d)||!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query)))return {};
   if(op==MemoryOp::copy_async&&(!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query)))return {};
   if(op==MemoryOp::function_param_info && !(caps_.features&feature_param_info))return {};
@@ -35,7 +36,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
     case MemoryOp::download_async:if(b.size()!=32||!get(b,16)||get(b,16)>caps_.frame_limit-4||get(b,16)>1024*1024)return {};break;
     case MemoryOp::download_collect:if(b.size()!=16||!get(b,8)||get(b,8)>caps_.frame_limit-4||get(b,8)>1024*1024)return {};break;
     case MemoryOp::upload_async:if(b.size()<=24||b.size()-24>1024*1024)return {};break;
-    case MemoryOp::context_reset:case MemoryOp::memory_info:case MemoryOp::close:case MemoryOp::stream_create:case MemoryOp::event_create:case MemoryOp::context_sync:if(!b.empty())return {};break;
+    case MemoryOp::transfer_credits:case MemoryOp::context_reset:case MemoryOp::memory_info:case MemoryOp::close:case MemoryOp::stream_create:case MemoryOp::event_create:case MemoryOp::context_sync:if(!b.empty())return {};break;
     case MemoryOp::stream_destroy:case MemoryOp::stream_sync:case MemoryOp::event_destroy:case MemoryOp::event_sync:case MemoryOp::stream_query:case MemoryOp::event_query:if(b.size()!=8)return {};break;
     case MemoryOp::event_record:case MemoryOp::stream_wait_event:if(b.size()!=16)return {};break;
     case MemoryOp::module_load:if(b.empty()||b.size()>max_ptx_bytes)return {};break;
@@ -78,6 +79,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
       if(status!=MemoryStatus::ok){session_.reset();closed_=true;return {};} // uncertain state: disconnect
       return reply(id,status);
     }
+    case MemoryOp::transfer_credits:{TransferCredits credits{};auto status=session_->transfer_credits(credits);if(!(caps_.features&feature_async_h2d))credits.upload=0;if(!(caps_.features&feature_async_d2h))credits.download=0;return reply(id,status,words({credits.upload,credits.download}));}
     case MemoryOp::memory_info:{MemoryInfo info{};auto status=session_->memory_info(info);return reply(id,status,words({info.free_bytes,info.total_bytes}));}
     case MemoryOp::allocate:{
       auto a=session_->allocate(get(b,0));return reply(id,a.status,words({a.handle}));

@@ -260,6 +260,9 @@ public:
    for(const auto& s:slots_)if(s.ticket.value&&s.stream==stream)return true;
    return false;
  }
+ std::size_t available()const noexcept{
+   std::size_t n=0;for(const auto& s:slots_)if(!s.ticket.value)++n;return n;
+ }
  bool empty()const noexcept{
    for(const auto& s:slots_)if(s.ticket.value)return false;
    return true;

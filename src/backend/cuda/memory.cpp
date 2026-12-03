@@ -299,6 +299,34 @@ public:
     }
     return MemoryStatus::invalid;
   }
+  MemoryStatus transfer_credits(TransferCredits& out)override{
+    out={};
+    if(!use_staging||!host_alloc||!host_free||!event_query||!event_record||!event_create||!event_destroy)return MemoryStatus::unavailable;
+    if(poisoned)return MemoryStatus::driver_error;
+    // Count already allocated, reusable slots separately from potential new
+    // allocations. Global budget is shared, so this is a snapshot, not a grant.
+    std::uint64_t upload_ready=0,download_ready=0,upload_new=0,download_new=0;
+    if(htd_async)for(auto& slot:uploads){
+      if(slot.quarantined)continue;
+      if(slot.busy){
+        int result=-1;
+        auto rc=invoke([&]{result=event_query(slot.event);return result==600?0:result;});
+        if(rc!=MemoryStatus::ok){slot.quarantined=true;return rc;}
+        if(result==600)continue;
+        slot.busy=false;
+      }
+      if(slot.pointer)++upload_ready;else ++upload_new;
+    }
+    if(dth_async)for(const auto& slot:downloads){
+      if(slot.quarantined||slot.ticket)continue;
+      if(slot.pointer)++download_ready;else ++download_new;
+    }
+    auto used=staging_budget.used();
+    auto free=used<=PinnedBudget::limit?(PinnedBudget::limit-used)/PinnedBudget::chunk:0;
+    out.upload=upload_ready+std::min<std::uint64_t>(upload_new,free);
+    out.download=download_ready+std::min<std::uint64_t>(download_new,free);
+    return MemoryStatus::ok;
+  }
   MemoryStatus upload_async(DeviceAddress dst,std::span<const std::uint8_t> data,NativeObject stream)override{
     if(!use_staging||!htd_async||!host_alloc||!host_free||!event_query||!event_record||!event_create||!event_destroy)return MemoryStatus::unavailable;
     if(data.empty()||data.size()>PinnedBudget::chunk)return MemoryStatus::invalid;

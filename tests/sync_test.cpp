@@ -15,6 +15,7 @@ struct Fake final:MemoryBackend{
   std::uint64_t pending_download=0;bool ready=false;
   MemoryStatus download_async(DeviceAddress,std::size_t,NativeObject,std::uint64_t t)override{pending_download=t;ready=false;return MemoryStatus::ok;}
   MemoryStatus collect_download(std::uint64_t t,std::span<std::uint8_t> b)override{if(t!=pending_download)return MemoryStatus::invalid;if(!ready){ready=true;return MemoryStatus::not_ready;}for(auto& byte:b)byte=0x5a;pending_download=0;return MemoryStatus::ok;}
+  MemoryStatus transfer_credits(TransferCredits& c)override{c={8,8};return MemoryStatus::ok;}
   MemoryStatus upload_async(DeviceAddress,std::span<const std::uint8_t>,NativeObject)override{return MemoryStatus::ok;}
   MemoryStatus copy_async(DeviceAddress,DeviceAddress,std::size_t,NativeObject)override{return MemoryStatus::ok;}
   MemoryStatus create_sync(SyncKind,NativeObject& o)override{o=next++;return MemoryStatus::ok;}
@@ -75,7 +76,7 @@ int main(){
     if(!is(send(MemoryOp::close),MemoryStatus::ok))return 23;
   }
   if(destroyed!=8)return 24;
-  MemoryDispatcher d({1,feature_memory|feature_sync|feature_sync_query|feature_async_d2d|feature_async_h2d|feature_async_d2h|feature_dependency_retire|feature_legacy_stream,64},[&](std::uint32_t,MemoryStatus& s){s=MemoryStatus::ok;return std::make_unique<Fake>(destroyed);},64,8);
+  MemoryDispatcher d({1,feature_memory|feature_sync|feature_sync_query|feature_async_d2d|feature_async_h2d|feature_async_d2h|feature_dependency_retire|feature_transfer_credits|feature_legacy_stream,64},[&](std::uint32_t,MemoryStatus& s){s=MemoryStatus::ok;return std::make_unique<Fake>(destroyed);},64,8);
   std::uint32_t id=2;
   auto send=[&](MemoryOp op,std::vector<std::uint8_t> b={}){return d.dispatch({{static_cast<std::uint32_t>(op),id++,static_cast<std::uint32_t>(b.size())},std::move(b)});};
   auto is=[](const std::optional<Frame>& r,MemoryStatus s){return r&&r->payload.size()>=4&&get(r->payload,0,4)==static_cast<unsigned>(s);};
@@ -93,16 +94,20 @@ int main(){
   auto upload=words({th,0,0});upload.insert(upload.end(),16,0x5a);
   if(!is(send(MemoryOp::upload_async,upload),MemoryStatus::ok)||!is(send(MemoryOp::free,words({th})),MemoryStatus::not_ready))return 34;
   if(!is(send(MemoryOp::context_sync),MemoryStatus::ok)||!is(send(MemoryOp::free,words({th})),MemoryStatus::ok))return 35;
+  auto credits=send(MemoryOp::transfer_credits);
+  if(!is(credits,MemoryStatus::ok)||credits->payload.size()!=20||get(credits->payload,4)!=8||get(credits->payload,12)!=8)return 49;
   auto source=send(MemoryOp::allocate,words({16}));if(!is(source,MemoryStatus::ok))return 36;
   auto dh=get(source->payload,4);
   auto enqueue=send(MemoryOp::download_async,words({dh,0,16,0}));
   if(!is(enqueue,MemoryStatus::ok)||enqueue->payload.size()!=12)return 37;
   auto ticket=get(enqueue->payload,4);
+  credits=send(MemoryOp::transfer_credits);if(!is(credits,MemoryStatus::ok)||get(credits->payload,12)!=7)return 50;
   if(!is(send(MemoryOp::free,words({dh})),MemoryStatus::not_ready)||!is(send(MemoryOp::download_collect,words({ticket,15})),MemoryStatus::invalid))return 38;
   if(!is(send(MemoryOp::download_collect,words({ticket,16})),MemoryStatus::not_ready))return 39;
   auto result=send(MemoryOp::download_collect,words({ticket,16}));
   if(!is(result,MemoryStatus::ok)||result->payload.size()!=20)return 40;
   for(unsigned i=4;i<20;++i)if(result->payload[i]!=0x5a)return 41;
+  credits=send(MemoryOp::transfer_credits);if(!is(credits,MemoryStatus::ok)||get(credits->payload,12)!=8)return 51;
   if(!is(send(MemoryOp::download_collect,words({ticket,16})),MemoryStatus::invalid)||!is(send(MemoryOp::free,words({dh})),MemoryStatus::ok))return 42;
   auto a2=send(MemoryOp::allocate,words({16})),b2=send(MemoryOp::allocate,words({16})),s2=send(MemoryOp::stream_create),s3=send(MemoryOp::stream_create);
   if(!is(a2,MemoryStatus::ok)||!is(b2,MemoryStatus::ok)||!is(s2,MemoryStatus::ok)||!is(s3,MemoryStatus::ok))return 43;

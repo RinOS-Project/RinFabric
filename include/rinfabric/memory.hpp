@@ -13,6 +13,7 @@ enum class MemoryStatus { ok, unavailable, driver_error, invalid, limit, not_rea
 using DeviceAddress=std::uint64_t;
 using NativeObject=std::uintptr_t;
 enum class SyncKind { stream, event };
+struct TransferCredits {std::uint64_t upload=0,download=0;};
 struct MemoryInfo {std::uint64_t free_bytes=0,total_bytes=0;};
 struct ParameterInfo {std::uint64_t offset=0,size=0;};
 struct LaunchShape {std::array<std::uint32_t,3> grid,block;std::uint32_t shared_bytes=0;};
@@ -32,6 +33,7 @@ public:
   virtual MemoryStatus copy(DeviceAddress dst,DeviceAddress src,std::size_t)=0;
   virtual MemoryStatus download_async(DeviceAddress,std::size_t,NativeObject,std::uint64_t) {return MemoryStatus::unavailable;}
   virtual MemoryStatus collect_download(std::uint64_t,std::span<std::uint8_t>) {return MemoryStatus::unavailable;}
+  virtual MemoryStatus transfer_credits(TransferCredits&) {return MemoryStatus::unavailable;}
   virtual MemoryStatus upload_async(DeviceAddress,std::span<const std::uint8_t>,NativeObject) {return MemoryStatus::unavailable;}
   virtual MemoryStatus copy_async(DeviceAddress,DeviceAddress,std::size_t,NativeObject) {return MemoryStatus::unavailable;}
   virtual MemoryStatus create_sync(SyncKind,NativeObject&) {return MemoryStatus::unavailable;}
@@ -67,6 +69,7 @@ public:
   MemoryStatus copy(std::uint64_t dst,std::uint64_t dst_offset,std::uint64_t src,std::uint64_t src_offset,std::uint64_t bytes);
   AllocationResult download_async(std::uint64_t handle,std::uint64_t offset,std::uint64_t bytes,std::uint64_t stream);
   MemoryStatus collect_download(std::uint64_t ticket,std::span<std::uint8_t>);
+  MemoryStatus transfer_credits(TransferCredits&);
   MemoryStatus upload_async(std::uint64_t handle,std::uint64_t offset,std::span<const std::uint8_t>,std::uint64_t stream);
   MemoryStatus copy_async(std::uint64_t dst,std::uint64_t dst_offset,std::uint64_t src,std::uint64_t src_offset,std::uint64_t bytes,std::uint64_t stream);
   AllocationResult create_sync(SyncKind);

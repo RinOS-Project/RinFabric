@@ -154,3 +154,6 @@
 
 - [x] Bounded multi-frame Remote DtoH async enqueue/collection with up to eight segment tickets, whole-range host/device leases, definite-prefix recovery and ambiguous-segment quarantine (initial implementation).
 - [ ] Large transfers beyond eight chunks, credit/backpressure protocol, recover unknown download tickets and real TLS/GPU tests.
+
+- [x] Negotiated transfer-credit observation RPC, reusable upload slots and download collection capacity, tracker/global pinned-budget limits, validated client response (initial implementation).
+- [ ] Actual credit reservations/backpressure, client integration and streaming transfers beyond eight chunks; credit observations are advisory, not grants.

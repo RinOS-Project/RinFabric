@@ -118,6 +118,17 @@ MemoryStatus MemorySession::collect_download(std::uint64_t ticket,std::span<std:
   }
   return MemoryStatus::invalid;
 }
+MemoryStatus MemorySession::transfer_credits(TransferCredits& out){
+  out={};
+  if(!backend_)return MemoryStatus::unavailable;
+  if(ordering_uncertain_)return MemoryStatus::unavailable;
+  TransferCredits observed{};
+  auto rc=backend_->transfer_credits(observed);if(rc!=MemoryStatus::ok)return rc;
+  std::uint64_t free_downloads=0;for(const auto& slot:downloads_)if(!slot.id)++free_downloads;
+  out.upload=std::min<std::uint64_t>({observed.upload,async_transfers_.available(),8});
+  out.download=std::min<std::uint64_t>({observed.download,free_downloads,8});
+  return MemoryStatus::ok;
+}
 MemoryStatus MemorySession::upload_async(std::uint64_t id,std::uint64_t offset,std::span<const std::uint8_t> data,std::uint64_t stream){
   auto dst=resolve(id,offset,data.size()),native=operation_stream(stream);
   if(!dst||!native||data.empty()||data.size()>1024*1024)return MemoryStatus::invalid;
