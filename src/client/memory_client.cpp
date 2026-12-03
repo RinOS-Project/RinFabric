@@ -17,7 +17,8 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
   if(op==MemoryOp::memory_info && !(caps_.features&feature_memory_info)){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if((op==MemoryOp::stream_query||op==MemoryOp::event_query)&&!(caps_.features&feature_sync_query)){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if((op==MemoryOp::download_async||op==MemoryOp::download_collect)&&(!(caps_.features&feature_async_d2h)||!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query))){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
-  if(op==MemoryOp::staging_reserve&&(!(caps_.features&feature_staging_reserve)||!(caps_.features&feature_transfer_credits)||!(caps_.features&feature_sync_query)||!(caps_.features&feature_async_d2d))){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
+  if(op==MemoryOp::staging_cancel&&(!(caps_.features&feature_staging_control)||!(caps_.features&feature_staging_reserve)||!(caps_.features&(feature_async_h2d|feature_async_d2h)))){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
+  if((op==MemoryOp::staging_reserve||op==MemoryOp::staging_cancel)&&(!(caps_.features&feature_staging_reserve)||!(caps_.features&feature_transfer_credits)||!(caps_.features&feature_sync_query)||!(caps_.features&feature_async_d2d))){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if(op==MemoryOp::transfer_credits&&(!(caps_.features&feature_transfer_credits)||!(caps_.features&feature_sync_query)||!(caps_.features&feature_async_d2d)||!(caps_.features&(feature_async_h2d|feature_async_d2h)))){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if(op==MemoryOp::upload_async&&(!(caps_.features&feature_async_h2d)||!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query))){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if(op==MemoryOp::copy_async&&(!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query))){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
@@ -30,10 +31,11 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
   r.io=write_frame(*stream_,f,caps_.frame_limit);
   if(r.io==IoStatus::ok)r.io=read_frame(*stream_,f,caps_.frame_limit);
   if(r.io!=IoStatus::ok){stream_.reset();return r;}
-  if(f.header.opcode!=memory_reply_opcode||f.header.request_id!=id||f.payload.size()<4||get(f.payload,0,4)>static_cast<unsigned>(MemoryStatus::not_ready)){
+  if(f.header.opcode!=memory_reply_opcode||f.header.request_id!=id||f.payload.size()<4||get(f.payload,0,4)>static_cast<unsigned>(MemoryStatus::staging_busy)){
     r.io=IoStatus::invalid_frame;stream_.reset();return r;
   }
   r.status=static_cast<MemoryStatus>(get(f.payload,0,4));
+  if(r.status==MemoryStatus::staging_busy&&(op!=MemoryOp::staging_reserve||!(caps_.features&feature_staging_control))){r.io=IoStatus::invalid_frame;stream_.reset();return r;}
   if(r.status==MemoryStatus::not_ready&&(!(caps_.features&feature_sync_query)||(op!=MemoryOp::stream_query&&op!=MemoryOp::event_query&&!(op==MemoryOp::download_collect&&(caps_.features&feature_async_d2h))&&(!(caps_.features&feature_async_d2d)||(op!=MemoryOp::free&&op!=MemoryOp::stream_destroy))))){r.io=IoStatus::invalid_frame;stream_.reset();return r;}
   if(f.payload.size()!=4+(r.status==MemoryStatus::ok?expected:0)){r.io=IoStatus::invalid_frame;stream_.reset();return r;}
   if(r.status==MemoryStatus::ok){
@@ -43,16 +45,26 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
   return r;
 }
 MemoryReply RemoteMemory::reset_context(TcpDeadline d){return call(MemoryOp::context_reset,{},0,d);}
+MemoryReply RemoteMemory::cancel_staging_wait(TcpDeadline d){return call(MemoryOp::staging_cancel,{},0,d);}
 MemoryReply RemoteMemory::reserve_staging(bool download,std::uint64_t count,TcpDeadline d){
   if(!count||count>8)return {IoStatus::ok,MemoryStatus::invalid};
   if(!(caps_.features&(download?feature_async_d2h:feature_async_h2d)))return {IoStatus::ok,MemoryStatus::unavailable};
   const auto stop=std::min(d,std::chrono::steady_clock::now()+std::chrono::milliseconds(2500));
+  const bool control=(caps_.features&feature_staging_control)!=0;
+  const auto retry_status=control?MemoryStatus::staging_busy:MemoryStatus::limit;
   for(;;){
     auto result=call(MemoryOp::staging_reserve,words({download?1u:0u,count}),0,stop);
-    if(result.io!=IoStatus::ok||result.status!=MemoryStatus::limit)return result;
-    if(std::chrono::steady_clock::now()>=stop)return result;
-    std::this_thread::sleep_until(std::min(stop,std::chrono::steady_clock::now()+std::chrono::milliseconds(5)));
-    if(std::chrono::steady_clock::now()>=stop)return result;
+    if(result.io!=IoStatus::ok||result.status!=retry_status)return result;
+    if(std::chrono::steady_clock::now()<stop)
+      std::this_thread::sleep_until(std::min(stop,std::chrono::steady_clock::now()+std::chrono::milliseconds(5)));
+    if(std::chrono::steady_clock::now()<stop)continue;
+    // Cancel the outstanding FIFO entry if there is time left on the caller's deadline.
+    // If not, server-side expiry/disconnect remains the backstop.
+    if(control&&std::chrono::steady_clock::now()<d){
+      auto cancelled=cancel_staging_wait(d);
+      if(cancelled.io!=IoStatus::ok||cancelled.status!=MemoryStatus::ok)return cancelled;
+    }
+    return result;
   }
 }
 MemoryReply RemoteMemory::transfer_credits(TransferCredits& out,TcpDeadline d){

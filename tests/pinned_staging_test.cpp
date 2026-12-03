@@ -32,6 +32,22 @@ int main(){
    for(std::size_t i=0;i<cap;++i)quota.release();
    if(b.used())return 33;
  }
+ // Distinguish local quota denial from shared pressure; cancellation is idempotent
+ // and does not return any bytes that were already admitted.
+ {
+   PinnedBudget global;PinnedSessionBudget session(global);
+   const auto cap=session.effective_limit()/PinnedBudget::chunk;
+   if(session.reserve_ordered_result(cap+1,1)!=PinnedAdmission::quota_limit||global.has_waiters())return 44;
+   if(!global.reserve(64))return 45;
+   if(session.reserve_ordered_result(1,1)!=PinnedAdmission::contended||!global.has_waiters()||session.used())return 46;
+   session.cancel_wait();session.cancel_wait();
+   if(global.has_waiters()||global.used()!=PinnedBudget::limit)return 47;
+   global.release();
+   if(session.reserve_ordered_result(1,1)!=PinnedAdmission::admitted||session.used()!=PinnedBudget::chunk)return 48;
+   session.cancel_wait();if(session.used()!=PinnedBudget::chunk||global.used()!=PinnedBudget::limit)return 49;
+   session.release();for(unsigned i=0;i<63;++i)global.release();
+   if(global.used())return 50;
+ }
  // A smaller newcomer cannot jump a blocked head; retries do not renew expiry.
  {
    PinnedBudget fifo;int a=0,c=0;

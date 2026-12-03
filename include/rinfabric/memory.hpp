@@ -9,7 +9,7 @@
 #include <string_view>
 #include <rinfabric/transfer_completion.hpp>
 namespace rinfabric {
-enum class MemoryStatus { ok, unavailable, driver_error, invalid, limit, not_ready };
+enum class MemoryStatus { ok, unavailable, driver_error, invalid, limit, not_ready, staging_busy };
 using DeviceAddress=std::uint64_t;
 using NativeObject=std::uintptr_t;
 enum class SyncKind { stream, event };
@@ -79,6 +79,7 @@ public:
   AllocationResult download_async(std::uint64_t handle,std::uint64_t offset,std::uint64_t bytes,std::uint64_t stream);
   MemoryStatus collect_download(std::uint64_t ticket,std::span<std::uint8_t>);
   MemoryStatus reserve_staging(bool download,std::uint64_t count);
+  MemoryStatus cancel_staging_wait() noexcept;
   MemoryStatus maintain_idle_staging(){
     if(!backend_)return MemoryStatus::unavailable;
     auto rc=reap_uploads();if(rc!=MemoryStatus::ok)return rc;

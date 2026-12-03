@@ -145,7 +145,7 @@ CUresult status(IoStatus io,MemoryStatus s){
     case MemoryStatus::invalid:return CUDA_ERROR_INVALID_VALUE;
     case MemoryStatus::limit:return CUDA_ERROR_OUT_OF_MEMORY;
     case MemoryStatus::unavailable:return CUDA_ERROR_NOT_SUPPORTED;
-    case MemoryStatus::not_ready:return CUDA_ERROR_NOT_READY;
+    case MemoryStatus::not_ready:case MemoryStatus::staging_busy:return CUDA_ERROR_NOT_READY;
     default:return CUDA_ERROR_UNKNOWN;
   }
 }
@@ -277,7 +277,7 @@ RF_EXPORT CUresult CUDAAPI cuInit(unsigned int flags){
       reservation=NativeVaReservation::reserve(*va_bytes);
       if(!reservation)return CUDA_ERROR_NOT_SUPPORTED;
     }
-    s.requested_features=feature_memory|feature_device_list|feature_device_uuid|feature_uuid_open|feature_memory_info|feature_context_reset|feature_sync|feature_legacy_stream|feature_thread_streams|feature_sync_query|feature_async_d2d|feature_async_h2d|feature_async_d2h|feature_dependency_retire|feature_transfer_credits|feature_staging_reserve|
+    s.requested_features=feature_memory|feature_device_list|feature_device_uuid|feature_uuid_open|feature_memory_info|feature_context_reset|feature_sync|feature_legacy_stream|feature_thread_streams|feature_sync_query|feature_async_d2d|feature_async_h2d|feature_async_d2h|feature_dependency_retire|feature_transfer_credits|feature_staging_reserve|feature_staging_control|
       (env("RINFABRIC_TRUSTED_KERNEL")&&std::strcmp(env("RINFABRIC_TRUSTED_KERNEL"),"1")==0?(feature_kernel|feature_small_scalar|feature_param_info|feature_binary_module):0u);
     std::vector<RemoteDevice> candidates;candidates.reserve(endpoints->size());
     auto d=deadline();

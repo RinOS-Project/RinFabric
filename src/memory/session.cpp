@@ -18,6 +18,7 @@ MemorySession::~MemorySession(){
 MemoryStatus MemorySession::reset_context(){
   if(!backend_)return MemoryStatus::unavailable;
   if(!async_leases_.empty()&&synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
+  backend_->cancel_staging_wait();
   auto status=backend_->reset_context();
   if(status==MemoryStatus::ok){
     for(auto& download:downloads_)download=Download{};
@@ -117,6 +118,10 @@ MemoryStatus MemorySession::collect_download(std::uint64_t ticket,std::span<std:
     return result;
   }
   return MemoryStatus::invalid;
+}
+MemoryStatus MemorySession::cancel_staging_wait() noexcept{
+  if(!backend_)return MemoryStatus::unavailable;
+  backend_->cancel_staging_wait();return MemoryStatus::ok;
 }
 MemoryStatus MemorySession::reserve_staging(bool download,std::uint64_t count){
   if(!count||count>8)return MemoryStatus::invalid;

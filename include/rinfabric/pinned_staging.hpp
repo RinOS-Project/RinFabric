@@ -76,6 +76,7 @@ public:
  void release()noexcept{used_.fetch_sub(chunk);}
  std::size_t used()const noexcept{return used_.load();}
 };
+enum class PinnedAdmission { admitted, quota_limit, contended };
 // Owner-thread quota layered over the process-wide atomic budget.
 class PinnedSessionBudget {
  PinnedBudget& global_;
@@ -110,10 +111,13 @@ public:
    if(!global_.reserve(chunks,this))return false;
    used_+=chunks*PinnedBudget::chunk;return true;
  }
+ PinnedAdmission reserve_ordered_result(std::size_t chunks,std::size_t key)noexcept{
+   if(chunks>available()/PinnedBudget::chunk){cancel_wait();return PinnedAdmission::quota_limit;}
+   if(!global_.reserve_ordered(this,key,chunks))return PinnedAdmission::contended;
+   used_+=chunks*PinnedBudget::chunk;return PinnedAdmission::admitted;
+ }
  bool reserve_ordered(std::size_t chunks,std::size_t key)noexcept{
-   if(chunks>available()/PinnedBudget::chunk){cancel_wait();return false;}
-   if(!global_.reserve_ordered(this,key,chunks))return false;
-   used_+=chunks*PinnedBudget::chunk;return true;
+   return reserve_ordered_result(chunks,key)==PinnedAdmission::admitted;
  }
  void cancel_wait()noexcept{global_.cancel(this);}
  void release()noexcept{used_-=PinnedBudget::chunk;global_.release();}

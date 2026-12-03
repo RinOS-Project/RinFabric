@@ -23,8 +23,13 @@ struct Fake final:MemoryBackend{
     auto rc=upload_async(p,b,stream);if(auto_reap&&rc==MemoryStatus::ok)tracked_upload=ticket;return rc;
   }
   MemoryStatus reap_uploads(std::array<std::uint64_t,8>& ids)override{ids={};if(auto_reap){ids[0]=tracked_upload;tracked_upload=0;}return MemoryStatus::ok;}
-  unsigned reserved_upload=0,reserved_download=0;
-  MemoryStatus reserve_staging(bool download,std::uint64_t count)override{(download?reserved_download:reserved_upload)=static_cast<unsigned>(count);return MemoryStatus::ok;}
+  unsigned reserved_upload=0,reserved_download=0,cancel_calls=0;
+  MemoryStatus reservation_status=MemoryStatus::ok;
+  MemoryStatus reserve_staging(bool download,std::uint64_t count)override{
+    if(reservation_status!=MemoryStatus::ok)return reservation_status;
+    (download?reserved_download:reserved_upload)=static_cast<unsigned>(count);return MemoryStatus::ok;
+  }
+  void cancel_staging_wait()noexcept override{++cancel_calls;}
   bool zero_credits=false;
   MemoryStatus transfer_credits(TransferCredits& c)override{c=zero_credits?TransferCredits{}:TransferCredits{8,8};return MemoryStatus::ok;}
   MemoryStatus upload_async(DeviceAddress,std::span<const std::uint8_t>,NativeObject)override{return MemoryStatus::ok;}
@@ -47,6 +52,35 @@ struct Fake final:MemoryBackend{
 };
 int main(){
   unsigned destroyed=0;
+  // The new wire status and cancel opcode are strictly capability-gated.
+  for(bool control:{false,true}){
+    Fake* fake=nullptr;
+    const auto features=feature_memory|feature_sync|feature_sync_query|feature_async_d2d|feature_async_h2d|feature_transfer_credits|feature_staging_reserve|(control?feature_staging_control:0u);
+    MemoryDispatcher dispatcher({1,features,64},[&](std::uint32_t,MemoryStatus& s){
+      s=MemoryStatus::ok;auto backend=std::make_unique<Fake>(destroyed);fake=backend.get();return backend;
+    },64,8);
+    std::uint32_t request=2;
+    auto send=[&](MemoryOp op,std::vector<std::uint8_t> payload={}){
+      return dispatcher.dispatch({{static_cast<std::uint32_t>(op),request++,static_cast<std::uint32_t>(payload.size())},std::move(payload)});
+    };
+    auto is=[](const std::optional<Frame>& r,MemoryStatus status){
+      return r&&r->payload.size()==4&&get(r->payload,0,4)==static_cast<unsigned>(status);
+    };
+    if(!is(send(MemoryOp::open,{0,0,0,0}),MemoryStatus::ok)||!fake)return 81;
+    fake->reservation_status=MemoryStatus::staging_busy;
+    if(!is(send(MemoryOp::staging_reserve,words({0,1})),control?MemoryStatus::staging_busy:MemoryStatus::limit))return 82;
+    if(send(MemoryOp::staging_cancel,{1})||fake->cancel_calls)return 83;
+    auto cancelled=send(MemoryOp::staging_cancel);
+    if(control){
+      if(!is(cancelled,MemoryStatus::ok)||fake->cancel_calls!=1)return 84;
+      if(!is(send(MemoryOp::staging_cancel),MemoryStatus::ok)||fake->cancel_calls!=2)return 85;
+      fake->reservation_status=MemoryStatus::limit;
+      if(!is(send(MemoryOp::staging_reserve,words({0,1})),MemoryStatus::limit))return 86;
+    }else if(cancelled||fake->cancel_calls)return 87;
+    fake->reservation_status=MemoryStatus::ok;
+    if(!is(send(MemoryOp::staging_reserve,words({0,1})),MemoryStatus::ok)||fake->reserved_upload!=1)return 88;
+    if(!is(send(MemoryOp::close),MemoryStatus::ok))return 89;
+  }
   {
     auto backend=std::make_unique<Fake>(destroyed);auto* fake=backend.get();fake->zero_credits=true;
     MemorySession session(std::move(backend),64,8,true,true);

@@ -243,6 +243,7 @@ public:
     out=result;return MemoryStatus::ok;
   }
   MemoryStatus reset_context() override{
+    session_budget.cancel_wait();
     if(poisoned||!ctx||!create_context||std::this_thread::get_id()!=owner)return MemoryStatus::driver_error;
     // Synchronize before destroying the private server context. Do not create
     // another context if teardown failed; caller must terminate this session.
@@ -377,7 +378,9 @@ public:
         if(existing)++existing_count;
       }
       if(ready!=count){cancel_staging_wait();return MemoryStatus::limit;}
-      if(!session_budget.reserve_ordered(ready-existing_count,count+(download?8:0)))return MemoryStatus::limit;
+      auto admission=session_budget.reserve_ordered_result(ready-existing_count,count+(download?8:0));
+      if(admission==PinnedAdmission::quota_limit)return MemoryStatus::limit;
+      if(admission==PinnedAdmission::contended)return MemoryStatus::staging_busy;
       for(std::size_t i=existing_count;i<ready;++i){
         auto status=materialize_staging(slots[selected[i]],true);
         if(status==MemoryStatus::ok)continue;
