@@ -68,7 +68,8 @@ public:
   bool poisoned=false;
   bool use_staging=false;
   HostAlloc host_alloc=nullptr;HostFree host_free=nullptr;
-  PinnedStaging staging{staging_budget};
+  PinnedSessionBudget session_budget{staging_budget};
+  PinnedStaging<PinnedSessionBudget> staging{session_budget};
   using StagingClock=std::chrono::steady_clock;
   StagingClock::time_point sync_idle_since{};
   struct UploadSlot {void* pointer=nullptr;void* event=nullptr;bool busy=false;bool quarantined=false;std::uint64_t tracker_ticket=0;StagingClock::time_point idle_since{};};
@@ -91,7 +92,7 @@ public:
     for(auto& slot:downloads){
       if(slot.quarantined){ok=false;continue;}
       if(slot.event){if(invoke([&]{return event_destroy(slot.event);})!=MemoryStatus::ok){slot.quarantined=true;ok=false;continue;}slot.event=nullptr;}
-      if(slot.pointer){if(invoke([&]{return host_free(slot.pointer);})!=MemoryStatus::ok){slot.quarantined=true;ok=false;continue;}slot.pointer=nullptr;staging_budget.release();}
+      if(slot.pointer){if(invoke([&]{return host_free(slot.pointer);})!=MemoryStatus::ok){slot.quarantined=true;ok=false;continue;}slot.pointer=nullptr;session_budget.release();}
       slot={};
     }
     return ok;
@@ -102,7 +103,7 @@ public:
     for(auto& slot:uploads){
       if(slot.quarantined){ok=false;continue;}
       if(slot.event){if(invoke([&]{return event_destroy(slot.event);})!=MemoryStatus::ok){slot.quarantined=true;ok=false;continue;}slot.event=nullptr;}
-      if(slot.pointer){if(invoke([&]{return host_free(slot.pointer);})!=MemoryStatus::ok){slot.quarantined=true;ok=false;continue;}slot.pointer=nullptr;staging_budget.release();}
+      if(slot.pointer){if(invoke([&]{return host_free(slot.pointer);})!=MemoryStatus::ok){slot.quarantined=true;ok=false;continue;}slot.pointer=nullptr;session_budget.release();}
       slot.busy=false;slot.tracker_ticket=0;
     }
     return ok;
@@ -320,15 +321,15 @@ public:
       slot.quarantined=true;return;
     }
     slot.pointer=nullptr;
-    staging_budget.release();
+    session_budget.release();
   }
   template<class Slot> MemoryStatus materialize_staging(Slot& slot){
     slot.idle_since={};
     if(!slot.pointer){
-      if(!staging_budget.reserve())return MemoryStatus::limit;
+      if(!session_budget.reserve())return MemoryStatus::limit;
       auto rc=invoke([&]{return host_alloc(&slot.pointer,PinnedBudget::chunk,0);});
       if(rc!=MemoryStatus::ok||!slot.pointer){
-        if(slot.pointer)slot.quarantined=true;else staging_budget.release();
+        if(slot.pointer)slot.quarantined=true;else session_budget.release();
         return MemoryStatus::driver_error;
       }
     }
@@ -413,6 +414,7 @@ public:
     }
     auto used=staging_budget.used();
     auto free=used<=PinnedBudget::limit?(PinnedBudget::limit-used)/PinnedBudget::chunk:0;
+    free=std::min(free,(PinnedSessionBudget::limit-session_budget.used())/PinnedBudget::chunk);
     out.upload=upload_ready+std::min<std::uint64_t>(upload_new,free);
     out.download=download_ready+std::min<std::uint64_t>(download_new,free);
     return MemoryStatus::ok;
