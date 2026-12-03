@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/pinned_staging.hpp>
 #include <memory>
+#include <array>
+#include <barrier>
+#include <thread>
 using namespace rinfabric;
 int main(){
  PinnedBudget b;
@@ -33,5 +36,25 @@ int main(){
  if(local.close([](void*){return true;})||first.used()!=PinnedBudget::chunk)return 16;
  local.confirm_idle();
  if(!local.close([](void*){return true;})||first.used()||b.used())return 17;
+ // Eight independent owner threads compete for the same global budget.
+ std::array<unsigned,8> acquired{};
+ std::barrier phase(9);
+ std::array<std::jthread,8> workers;
+ for(std::size_t i=0;i<workers.size();++i)workers[i]=std::jthread([&,i]{
+   PinnedSessionBudget quota(b);
+   phase.arrive_and_wait();
+   while(quota.reserve())++acquired[i];
+   phase.arrive_and_wait();
+   phase.arrive_and_wait();
+   for(unsigned n=0;n<acquired[i];++n)quota.release();
+ });
+ phase.arrive_and_wait();
+ phase.arrive_and_wait();
+ unsigned total=0;bool valid=true;
+ for(auto n:acquired){total+=n;if(n>16)valid=false;}
+ valid=valid&&total==64&&b.used()==PinnedBudget::limit;
+ phase.arrive_and_wait();
+ for(auto& worker:workers)worker.join();
+ if(!valid||b.used())return 18;
  return 0;
 }
