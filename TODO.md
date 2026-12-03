@@ -160,3 +160,6 @@
 
 - [x] Negotiated staging reservation RPC materializes session-owned idle pinned buffers and private events under atomic global budget; enqueue prefers existing allocations, validates session capacity (initial preallocation phase).
 - [ ] Client-side reservation integration, stream-aware transfer credit consumption and backpressure, larger-than-eight-chunk streaming and idle pool reclamation.
+
+- [x] CUDA proxy automatic negotiated pinned staging preallocation before remote HtoD/DtoH submission, exact chunk counts, common RPC deadline and safe cancellation on preallocation failure.
+- [ ] Dynamic bounded backpressure and larger streaming transfers; integration fault-injection and real GPU verification.

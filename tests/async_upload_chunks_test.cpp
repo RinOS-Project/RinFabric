@@ -5,6 +5,8 @@ using namespace rinfabric;
 int main(){
  std::array<std::uint8_t,23> data{};
  if(async_upload_chunk_limit(24)||async_upload_chunk_limit(40)!=16||async_upload_chunk_limit(2*1024*1024)!=1024*1024)return 1;
+ if(async_chunk_count(0,8)||async_chunk_count(8,0)||async_chunk_count(8,8)!=1||async_chunk_count(9,8)!=2||async_chunk_count(64,8)!=8||async_chunk_count(SIZE_MAX,1)!=SIZE_MAX)return 8;
+ if(async_download_chunk_limit(4)||async_download_chunk_limit(40)!=36)return 9;
  if(!async_upload_fits(64,8)||async_upload_fits(65,8)||async_upload_fits(0,8)||async_upload_fits(1,0))return 2;
  unsigned calls=0;
  auto completed=submit_upload_chunks(100,data,8,[&](auto offset,auto part){

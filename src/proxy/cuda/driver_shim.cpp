@@ -254,7 +254,7 @@ RF_EXPORT CUresult CUDAAPI cuInit(unsigned int flags){
       reservation=NativeVaReservation::reserve(*va_bytes);
       if(!reservation)return CUDA_ERROR_NOT_SUPPORTED;
     }
-    s.requested_features=feature_memory|feature_device_list|feature_device_uuid|feature_uuid_open|feature_memory_info|feature_context_reset|feature_sync|feature_legacy_stream|feature_thread_streams|feature_sync_query|feature_async_d2d|feature_async_h2d|feature_async_d2h|feature_dependency_retire|
+    s.requested_features=feature_memory|feature_device_list|feature_device_uuid|feature_uuid_open|feature_memory_info|feature_context_reset|feature_sync|feature_legacy_stream|feature_thread_streams|feature_sync_query|feature_async_d2d|feature_async_h2d|feature_async_d2h|feature_dependency_retire|feature_transfer_credits|feature_staging_reserve|
       (env("RINFABRIC_TRUSTED_KERNEL")&&std::strcmp(env("RINFABRIC_TRUSTED_KERNEL"),"1")==0?(feature_kernel|feature_small_scalar|feature_param_info|feature_binary_module):0u);
     std::vector<RemoteDevice> candidates;candidates.reserve(endpoints->size());
     auto d=deadline();
@@ -874,8 +874,24 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
     if(!ticket)return CUDA_ERROR_OUT_OF_MEMORY;
     if(!c->native&&kind==AsyncCopyKind::download&&!c->transfers.prepare_writeback(*ticket,host_dst,bytes)){c->transfers.cancel_unsubmitted(*ticket);return CUDA_ERROR_INVALID_VALUE;}
   }
+  // Reserve after full range/lease validation and before sending any data.
+  // Reservation never enqueues DMA, so even a lost reservation reply can
+  // cancel this local ticket. Connection invalidation still happens in RPC.
+  auto transfer_deadline=deadline();
+  constexpr auto reservation_features=feature_transfer_credits|feature_staging_reserve;
+  if(!c->native&&kind!=AsyncCopyKind::device&&(c->features&reservation_features)==reservation_features){
+    auto chunk=kind==AsyncCopyKind::download?async_download_chunk_limit(c->frame_limit):async_upload_chunk_limit(c->frame_limit);
+    auto count=async_chunk_count(bytes,chunk);
+    auto reservation=c->pointers->reserve_staging(kind==AsyncCopyKind::download,count,transfer_deadline);
+    rc=status(reservation.io,reservation.status);
+    if(rc!=CUDA_SUCCESS){
+      std::lock_guard lock(s.host_lease_mutex);
+      c->transfers.cancel_unsubmitted(*ticket);
+      return rc;
+    }
+  }
   if(!c->native&&kind==AsyncCopyKind::upload){
-    auto result=c->pointers->upload_async_all(dst,{static_cast<const std::uint8_t*>(host_src),bytes},handle,deadline());
+    auto result=c->pointers->upload_async_all(dst,{static_cast<const std::uint8_t*>(host_src),bytes},handle,transfer_deadline);
     rc=status(result.io,result.status);
     std::lock_guard lock(s.host_lease_mutex);
     if(rc==CUDA_SUCCESS&&result.completed==bytes){
@@ -891,7 +907,7 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
     return rc==CUDA_SUCCESS?CUDA_ERROR_UNKNOWN:rc;
   }
   if(!c->native&&kind==AsyncCopyKind::download){
-    auto d=deadline();auto chunk=async_download_chunk_limit(c->frame_limit);
+    auto d=transfer_deadline;auto chunk=async_download_chunk_limit(c->frame_limit);
     std::size_t acknowledged=0;
     while(acknowledged<bytes){
       auto n=std::min(chunk,bytes-acknowledged);
@@ -916,7 +932,7 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
     c->transfers.submitted(*ticket);c->transfers.publish_command(identity,*command);return CUDA_SUCCESS;
   }
   if(!c->native){
-    auto result=c->pointers->copy_async(dst,src,bytes,handle,deadline());rc=status(result.io,result.status);
+    auto result=c->pointers->copy_async(dst,src,bytes,handle,transfer_deadline);rc=status(result.io,result.status);
     std::lock_guard lock(s.host_lease_mutex);
     if(rc==CUDA_SUCCESS){
       c->transfers.submitted(*ticket);
