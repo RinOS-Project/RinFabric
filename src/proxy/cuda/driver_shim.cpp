@@ -90,6 +90,7 @@ struct State {
   struct PrimarySlot {std::uintptr_t id=0;unsigned int retains=0;};
   std::vector<PrimarySlot> native_primary;
   std::uint32_t requested_features=0;
+  std::mutex token_mutex;
   std::uintptr_t next_object=first_object_token;
   std::uint64_t next_thread=1;
   bool initialized=false;
@@ -595,6 +596,7 @@ CUresult resolve_stream(State& s,CUstream stream,std::uint64_t& handle){
   }
   if((c->features&(feature_thread_streams|feature_legacy_stream))!=(feature_thread_streams|feature_legacy_stream))return CUDA_ERROR_NOT_SUPPORTED;
   if(!client_thread){
+    std::lock_guard lock(s.token_mutex);
     if(!s.next_thread)return CUDA_ERROR_OUT_OF_MEMORY;
     client_thread=s.next_thread++;
   }
@@ -609,8 +611,12 @@ template<class T> CUresult create_object(State& s,T* out,SyncKind kind){
   if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
   if(!out)return CUDA_ERROR_INVALID_VALUE;
   *out=nullptr;
-  if(!s.next_object||s.next_object==std::numeric_limits<std::uintptr_t>::max())return CUDA_ERROR_OUT_OF_MEMORY;
-  auto id=s.next_object++;
+  std::uintptr_t id=0;
+  {
+    std::lock_guard lock(s.token_mutex);
+    if(!s.next_object||s.next_object==std::numeric_limits<std::uintptr_t>::max())return CUDA_ERROR_OUT_OF_MEMORY;
+    id=s.next_object++;
+  }
   auto [i,inserted]=bound(s)->objects.emplace(id,Context::Object{kind,0});
   if(!inserted)return CUDA_ERROR_UNKNOWN;
   if(auto c=bound(s);c->native){
@@ -642,24 +648,24 @@ template<class T> CUresult destroy_object(State& s,T t,SyncKind kind){
 }
 }
 RF_EXPORT CUresult CUDAAPI cuStreamCreate(CUstream* out,unsigned int flags){
-  return guarded([&](State& s){if(flags!=CU_STREAM_DEFAULT)return CUDA_ERROR_NOT_SUPPORTED;return create_object(s,out,SyncKind::stream);});
+  return guarded_context([&](State& s){if(flags!=CU_STREAM_DEFAULT)return CUDA_ERROR_NOT_SUPPORTED;return create_object(s,out,SyncKind::stream);});
 }
-RF_EXPORT CUresult CUDAAPI cuStreamDestroy_v2(CUstream stream){return guarded([&](State& s){return destroy_object(s,stream,SyncKind::stream);});}
+RF_EXPORT CUresult CUDAAPI cuStreamDestroy_v2(CUstream stream){return guarded_context([&](State& s){return destroy_object(s,stream,SyncKind::stream);});}
 RF_EXPORT CUresult CUDAAPI cuStreamSynchronize(CUstream stream){
-  return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;std::uint64_t h=0;auto rc=resolve_stream(s,stream,h);if(rc!=CUDA_SUCCESS)return rc;if(auto c=bound(s);c->native)return c->native->invoke([&](NativeDriver& d){return d.stream_sync(reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(h)));});auto r=bound(s)->pointers->stream_sync(h,deadline());return status(r.io,r.status);});
+  return guarded_context([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;std::uint64_t h=0;auto rc=resolve_stream(s,stream,h);if(rc!=CUDA_SUCCESS)return rc;if(auto c=bound(s);c->native)return c->native->invoke([&](NativeDriver& d){return d.stream_sync(reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(h)));});auto r=bound(s)->pointers->stream_sync(h,deadline());return status(r.io,r.status);});
 }
 RF_EXPORT CUresult CUDAAPI cuEventCreate(CUevent* out,unsigned int flags){
-  return guarded([&](State& s){if(flags!=CU_EVENT_DISABLE_TIMING)return CUDA_ERROR_NOT_SUPPORTED;return create_object(s,out,SyncKind::event);});
+  return guarded_context([&](State& s){if(flags!=CU_EVENT_DISABLE_TIMING)return CUDA_ERROR_NOT_SUPPORTED;return create_object(s,out,SyncKind::event);});
 }
-RF_EXPORT CUresult CUDAAPI cuEventDestroy_v2(CUevent event){return guarded([&](State& s){return destroy_object(s,event,SyncKind::event);});}
+RF_EXPORT CUresult CUDAAPI cuEventDestroy_v2(CUevent event){return guarded_context([&](State& s){return destroy_object(s,event,SyncKind::event);});}
 RF_EXPORT CUresult CUDAAPI cuEventSynchronize(CUevent event){
-  return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;auto h=lookup(s,event,SyncKind::event);if(!h)return CUDA_ERROR_INVALID_HANDLE;if(auto c=bound(s);c->native)return c->native->invoke([&](NativeDriver& d){return d.event_sync(reinterpret_cast<CUevent>(static_cast<std::uintptr_t>(*h)));});auto r=bound(s)->pointers->event_sync(*h,deadline());return status(r.io,r.status);});
+  return guarded_context([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;auto h=lookup(s,event,SyncKind::event);if(!h)return CUDA_ERROR_INVALID_HANDLE;if(auto c=bound(s);c->native)return c->native->invoke([&](NativeDriver& d){return d.event_sync(reinterpret_cast<CUevent>(static_cast<std::uintptr_t>(*h)));});auto r=bound(s)->pointers->event_sync(*h,deadline());return status(r.io,r.status);});
 }
 RF_EXPORT CUresult CUDAAPI cuEventRecord(CUevent event,CUstream stream){
-  return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;auto e=lookup(s,event,SyncKind::event);if(!e)return CUDA_ERROR_INVALID_HANDLE;std::uint64_t t=0;auto rc=resolve_stream(s,stream,t);if(rc!=CUDA_SUCCESS)return rc;if(auto c=bound(s);c->native)return c->native->invoke([&](NativeDriver& d){return d.event_record(reinterpret_cast<CUevent>(static_cast<std::uintptr_t>(*e)),reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(t)));});auto r=bound(s)->pointers->event_record(*e,t,deadline());return status(r.io,r.status);});
+  return guarded_context([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;auto e=lookup(s,event,SyncKind::event);if(!e)return CUDA_ERROR_INVALID_HANDLE;std::uint64_t t=0;auto rc=resolve_stream(s,stream,t);if(rc!=CUDA_SUCCESS)return rc;if(auto c=bound(s);c->native)return c->native->invoke([&](NativeDriver& d){return d.event_record(reinterpret_cast<CUevent>(static_cast<std::uintptr_t>(*e)),reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(t)));});auto r=bound(s)->pointers->event_record(*e,t,deadline());return status(r.io,r.status);});
 }
 RF_EXPORT CUresult CUDAAPI cuStreamWaitEvent(CUstream stream,CUevent event,unsigned int flags){
-  return guarded([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(flags)return CUDA_ERROR_NOT_SUPPORTED;auto e=lookup(s,event,SyncKind::event);if(!e)return CUDA_ERROR_INVALID_HANDLE;std::uint64_t t=0;auto rc=resolve_stream(s,stream,t);if(rc!=CUDA_SUCCESS)return rc;if(auto c=bound(s);c->native)return c->native->invoke([&](NativeDriver& d){return d.stream_wait(reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(t)),reinterpret_cast<CUevent>(static_cast<std::uintptr_t>(*e)),0);});auto r=bound(s)->pointers->stream_wait_event(t,*e,deadline());return status(r.io,r.status);});
+  return guarded_context([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;if(flags)return CUDA_ERROR_NOT_SUPPORTED;auto e=lookup(s,event,SyncKind::event);if(!e)return CUDA_ERROR_INVALID_HANDLE;std::uint64_t t=0;auto rc=resolve_stream(s,stream,t);if(rc!=CUDA_SUCCESS)return rc;if(auto c=bound(s);c->native)return c->native->invoke([&](NativeDriver& d){return d.stream_wait(reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(t)),reinterpret_cast<CUevent>(static_cast<std::uintptr_t>(*e)),0);});auto r=bound(s)->pointers->stream_wait_event(t,*e,deadline());return status(r.io,r.status);});
 }
 RF_EXPORT CUresult CUDAAPI cuCtxSynchronize(){
   return guarded_context([&](State& s){return sync_context(*bound(s),deadline());});
@@ -916,7 +922,7 @@ RF_EXPORT CUresult CUDAAPI rinfabricRegisterKernelParams(CUfunction fn,const uns
   });
 }
 RF_EXPORT CUresult CUDAAPI cuLaunchKernel(CUfunction fn,unsigned int gx,unsigned int gy,unsigned int gz,unsigned int bx,unsigned int by,unsigned int bz,unsigned int shared,CUstream stream,void** params,void** extra){
-  return guarded([&](State& s){
+  return guarded_context([&](State& s){
     if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
     auto i=bound(s)->functions.find(reinterpret_cast<std::uintptr_t>(fn));
     if(i==bound(s)->functions.end())return CUDA_ERROR_INVALID_HANDLE;

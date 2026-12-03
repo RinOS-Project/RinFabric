@@ -72,7 +72,8 @@
 - [x] Shared/exclusive process gate and per-context native synchronization lock; independent native context sync can overlap (implementation only).
 - [x] Internally serialized remote VA registry; independent native/remote context synchronization under shared process gate and context mutex (implementation only).
 - [x] Context-local parallel memory info, allocation/free and synchronous HtoD/DtoH/DtoD with internally synchronized native ranges and serialized native allocation lifecycle (implementation only).
-- [ ] Verify concurrent memory and sync over TLS, fault isolation, and extend lock split to launch, peer transfers and resource lifetime management.
+- [x] Context-local stream/event lifecycle and kernel launch parallel dispatch with short token allocator lock (implementation only).
+- [ ] Verify concurrent memory, sync and launch over TLS, fault isolation, and extend lock split to peer transfers and module/context lifetime management.
 - [ ] Multi-GPU model/pipeline parallelism; NCCL interoperability.
 - [ ] RDMA and GPUDirect capability detection, fallback and benchmarks.
 - [ ] NVML proxy; Windows packaging; optional kernel modules only when justified.
