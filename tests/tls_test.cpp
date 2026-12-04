@@ -685,8 +685,23 @@ struct TreeOverlapGate {
   std::atomic<unsigned> copies{0},reductions{0};
   std::promise<void> promise;
   std::shared_future<void> reduced=promise.get_future().share();
-  bool fail=false;
-  bool enter_copy(){return copies.fetch_add(1)!=1||reduced.wait_for(3s)==std::future_status::ready;}
+  bool fail=false,cross_round=false;
+  std::atomic<bool> gated_fence{false};
+  std::promise<void> fifth_copy;
+  std::shared_future<void> next_round=fifth_copy.get_future().share();
+  bool enter_copy(){
+    auto previous=copies.fetch_add(1);
+    if(previous==4)fifth_copy.set_value();
+    return previous!=1||reduced.wait_for(3s)==std::future_status::ready;
+  }
+  bool enter_fence(){
+    // The first fence after the complete four-edge initial ring
+    // round waits for an independent pair in the following round.
+    // A matching-wide fence barrier would time out here.
+    if(cross_round&&copies.load()>=4&&!gated_fence.exchange(true))
+      return next_round.wait_for(3s)==std::future_status::ready;
+    return true;
+  }
   bool enter_reduce(){if(reductions.fetch_add(1)==0){promise.set_value();return !fail;}return true;}
 };
 struct AsyncCopyGate{std::promise<void> entered,release;std::shared_future<void> ready=release.get_future().share();};
@@ -763,7 +778,11 @@ struct ReduceBackend final:MemoryBackend{
   MemoryStatus synchronize_context()override{++trace.context_fences;return MemoryStatus::ok;}
   MemoryStatus create_sync(SyncKind,NativeObject& out)override{out=next_sync++;return MemoryStatus::ok;}
   MemoryStatus destroy_sync(SyncKind,NativeObject)override{return MemoryStatus::ok;}
-  MemoryStatus synchronize(SyncKind,NativeObject)override{++trace.stream_fences;return MemoryStatus::ok;}
+  MemoryStatus synchronize(SyncKind,NativeObject)override{
+    ++trace.stream_fences;
+    if(trace.overlap&&!trace.overlap->enter_fence())return MemoryStatus::driver_error;
+    return MemoryStatus::ok;
+  }
   MemoryStatus query(SyncKind,NativeObject)override{return MemoryStatus::not_ready;}
   MemoryStatus record(NativeObject,NativeObject)override{++trace.event_records;return MemoryStatus::ok;}
   MemoryStatus wait_event(NativeObject,NativeObject)override{return MemoryStatus::ok;}
@@ -1281,7 +1300,7 @@ bool tree_overlap_roundtrip(const TlsConfig& client,const TlsConfig& server,bool
   const auto features=feature_memory|feature_sync|feature_capability_extensions|feature_dependency_retire|feature_read_pipeline|feature_write_pipeline|
     (async?(feature_transfer_receipts|feature_sync_query|feature_async_d2d):0u);
   auto deadline=std::chrono::steady_clock::now()+15s;
-  TreeOverlapGate gate;gate.fail=fail;
+  TreeOverlapGate gate;gate.fail=fail;gate.cross_round=ring&&async&&!fail;
   std::array<ReduceTrace,ranks> traces{};
   std::array<std::future<bool>,ranks> workers{};
   std::array<std::unique_ptr<RemoteMemory>,ranks> remotes{};
@@ -1338,6 +1357,7 @@ bool tree_overlap_roundtrip(const TlsConfig& client,const TlsConfig& server,bool
   unsigned adds=0,fences=0;
   for(auto& trace:traces){ok=ok&&!trace.live;adds+=trace.async_adds;fences+=trace.stream_fences;}
   ok=ok&&adds==(async?(fail?1u:ring?12u:3u):0u)&&fences==adds;
+  if(gate.cross_round)ok=ok&&gate.gated_fence.load();
   if(!ok)std::cerr<<"collective overlap regression: ring="<<ring<<" fail="<<fail<<" copies="<<gate.copies<<" reductions="<<gate.reductions<<'\n';
   return ok;
 }

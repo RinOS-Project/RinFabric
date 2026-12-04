@@ -446,8 +446,9 @@ bool check_channel(RankTeam& team,TensorView src,TensorView dst,PeerDirectory fr
   return good;
 }
 struct DirectEdge {std::size_t source=0,destination=0;TensorView src{},dst{};};
-// Each wave is a matching over control sessions. Two lanes per edge,
-// all prepared before starting payload RPCs, all in-flight results join.
+// Each wave is a matching over control sessions. Two lanes per edge;
+// public edges prepare as a group, private edges admit per pair.
+// All in-flight results join before advancing the wave.
 // Multi-chunk edges retain their matching until completed.
 // Optional receiver continuation runs only after the entire edge has
 // been acknowledged by the receiver, in that receiver's exclusive lane.
@@ -476,10 +477,18 @@ bool direct_edges(RankTeam& team,std::span<const DirectEdge> edges,DirectTopolog
       occupied|=endpoints;selected[count++]=k;
     }
     if(!count){fail(0,IoStatus::error,MemoryStatus::driver_error);return false;}
-    // Only this matching needs completed prior compute. Join all
-    // endpoint fences before preparing any peer ticket, so no blocked
-    // receive can prevent its own producer from completing.
-    if(ready){
+    // Channel recovery remains a joined preflight: it uses the
+    // coordinator's RankTeam and cannot be nested in endpoint lanes.
+    // Otherwise private-scratch edges can admit independently.
+    bool channel_preflight=false;
+    for(std::size_t j=0;j<count;++j){
+      const auto& e=edges[selected[j]];
+      const auto bit=rank_bit(e.destination);
+      channel_preflight=channel_preflight||
+        (!(topology.checked_channels[e.source]&bit)&&!topology.same_group(e.source,e.destination)&&
+         reuse_edge(e.src,e.dst,topology.nodes[e.source],topology.nodes[e.destination]));
+    }
+    if(ready&&channel_preflight){
       std::array<Attempt,max_edges*2> readiness{};
       team.run(count*2,[&](std::size_t lane)noexcept{
         const auto& e=edges[selected[lane/2]];
@@ -508,7 +517,18 @@ bool direct_edges(RankTeam& team,std::span<const DirectEdge> edges,DirectTopolog
       std::array<std::uint64_t,max_edges> sizes{};
       std::array<bool,max_edges> reuse{},prepared{};
       std::array<Attempt,max_edges*2> results{};
-      std::array<Attempt,max_edges> continuations{};
+      std::array<Attempt,max_edges> continuations{},preparations{};
+      std::array<Attempt,max_edges*2> readiness{};
+      // Two endpoint lanes share only this per-edge admission gate.
+      // No task is detached and all state outlives the joined wave.
+      struct AdmissionGate {
+        std::mutex mutex;
+        std::condition_variable cv;
+        unsigned arrived=0;
+        bool prepared=false,decided=false;
+      };
+      std::array<AdmissionGate,max_edges> gates{};
+      const bool private_admission=static_cast<bool>(ready);
       bool any=false;
       for(std::size_t j=0;j<count;++j){
         const auto& e=edges[selected[j]];
@@ -522,17 +542,50 @@ bool direct_edges(RankTeam& team,std::span<const DirectEdge> edges,DirectTopolog
         }
       };
       try{
-        // Prepare sequentially, then issue all send and receive RPCs
-        // together. No peer receive is blocked during another prepare.
-        for(std::size_t j=0;j<count;++j)if(sizes[j]){
+        auto prepare=[&](std::size_t j){
           const auto& e=edges[selected[j]];
-          auto prep=e.dst.session->peer_prepare(e.dst.handle,e.dst.offset+offset[j],sizes[j],tickets[j],exec.deadline,topology.nodes[e.source].id,reuse[j],e.src.session->supports_peer_ipc_consent(),e.src.session->supports_peer_rdma(),e.src.session->supports_peer_rdma_reuse(),e.src.session->supports_peer_gdr(),e.src.session->supports_peer_gdr_reuse(),e.src.session->supports_peer_gdr_aead(),e.src.session->supports_peer_rdma_fragments());
-          if(prep.io!=IoStatus::ok||prep.status!=MemoryStatus::ok){fail(e.destination,prep.io,prep.status);cancel();return false;}
+          return rpc_result(e.dst.session->peer_prepare(e.dst.handle,e.dst.offset+offset[j],sizes[j],tickets[j],exec.deadline,topology.nodes[e.source].id,reuse[j],e.src.session->supports_peer_ipc_consent(),e.src.session->supports_peer_rdma(),e.src.session->supports_peer_rdma_reuse(),e.src.session->supports_peer_gdr(),e.src.session->supports_peer_gdr_reuse(),e.src.session->supports_peer_gdr_aead(),e.src.session->supports_peer_rdma_fragments()));
+        };
+        auto good=[](const TransferResult& r){return r.io==IoStatus::ok&&r.status==MemoryStatus::ok;};
+        // Public-output edges retain the original all-prepare-before-
+        // payload boundary. Only callers with private scratch and an
+        // explicit readiness callback may use independent admission.
+        if(!private_admission)for(std::size_t j=0;j<count;++j)if(sizes[j]){
+          const auto& e=edges[selected[j]];
+          auto prep=prepare(j);
+          if(!good(prep)){fail(e.destination,prep.io,prep.status);cancel();return false;}
           prepared[j]=true;
         }
         team.run(count*2,[&](std::size_t lane)noexcept{
           auto j=lane/2;if(!sizes[j])return;
           const auto& e=edges[selected[j]];
+          if(private_admission){
+            const bool sender=lane%2;
+            auto& gate=gates[j];
+            readiness[lane]=!channel_preflight&&!offset[j]
+              ?attempt(exec.deadline,[&]{return ready(sender?e.source:e.destination);})
+              :Attempt{{IoStatus::ok,MemoryStatus::ok,0},false};
+            std::unique_lock lock(gate.mutex);
+            ++gate.arrived;gate.cv.notify_all();
+            if(sender){
+              // Source never submits before the destination positively
+              // acknowledges its ticket and both dependencies pass.
+              gate.cv.wait(lock,[&]{return gate.decided;});
+              if(!gate.prepared)return;
+            }else{
+              gate.cv.wait(lock,[&]{return gate.arrived==2;});
+              const bool endpoints=good(readiness[2*j].transfer)&&good(readiness[2*j+1].transfer);
+              lock.unlock();
+              if(endpoints){
+                preparations[j]=attempt(exec.deadline,[&]{return prepare(j);});
+                prepared[j]=good(preparations[j].transfer);
+              }
+              lock.lock();
+              gate.prepared=prepared[j];gate.decided=true;gate.cv.notify_all();
+              if(!gate.prepared)return;
+            }
+            lock.unlock();
+          }
           results[lane]=attempt(exec.deadline,[&]{
             if(!(lane%2)&&receive)return receive(e);
             return rpc_result(lane%2?
@@ -551,6 +604,19 @@ bool direct_edges(RankTeam& team,std::span<const DirectEdge> edges,DirectTopolog
       bool ok=true;
       for(std::size_t j=0;j<count;++j)if(sizes[j]){
         const auto& e=edges[selected[j]];
+        if(private_admission){
+          bool endpoints=true;
+          for(std::size_t lane=0;lane<2;++lane){
+            const auto& r=readiness[2*j+lane].transfer;
+            if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok)continue;
+            fail(lane?e.source:e.destination,r.io,r.status);endpoints=false;ok=false;
+          }
+          if(!endpoints)continue;
+          const auto& prep=preparations[j].transfer;
+          if(prep.io!=IoStatus::ok||prep.status!=MemoryStatus::ok){
+            fail(e.destination,prep.io,prep.status);ok=false;continue;
+          }
+        }
         if(results[2*j].started)prepared[j]=false;
         bool edge_ok=true;
         for(std::size_t lane=0;lane<2;++lane){
