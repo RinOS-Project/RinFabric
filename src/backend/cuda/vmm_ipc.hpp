@@ -11,9 +11,24 @@ struct VmmLocation {int type=1,id=0;};
 struct VmmProp {int type=1,handles=1;VmmLocation location{};void* metadata=nullptr;unsigned char flags[8]{};};
 struct VmmAccess {VmmLocation location;int flags;};
 static_assert(sizeof(VmmProp)==32&&sizeof(VmmAccess)==12);
+// Driver ABI values, independent of CUDA Toolkit headers.
+inline constexpr int vmm_supported_attribute=102;
+inline constexpr int posix_fd_supported_attribute=103;
+using IpcAttribute=int(RF_CUDA_CALL*)(int*,int,int);
+using IpcGranularity=int(RF_CUDA_CALL*)(std::size_t*,const VmmProp*,int);
+inline bool vmm_ipc_device_supported(IpcAttribute attribute,IpcGranularity granularity,int device){
+  if(!attribute||!granularity)return false;
+  int supported=0;
+  if(attribute(&supported,vmm_supported_attribute,device)!=0||supported!=1)return false;
+  supported=0;
+  if(attribute(&supported,posix_fd_supported_attribute,device)!=0||supported!=1)return false;
+  VmmProp prop{};prop.location.id=device;
+  std::size_t g=0;
+  return granularity(&g,&prop,0)==0&&g!=0&&ipc_scratch_bytes%g==0;
+}
 struct VmmIpc {
   using Handle=unsigned long long;
-  int(RF_CUDA_CALL* granularity)(std::size_t*,const VmmProp*,int)=nullptr;
+  IpcGranularity granularity=nullptr;
   int(RF_CUDA_CALL* create)(Handle*,std::size_t,const VmmProp*,unsigned long long)=nullptr;
   int(RF_CUDA_CALL* reserve)(DeviceAddress*,std::size_t,std::size_t,DeviceAddress,unsigned long long)=nullptr;
   int(RF_CUDA_CALL* map)(DeviceAddress,std::size_t,std::size_t,Handle,unsigned long long)=nullptr;

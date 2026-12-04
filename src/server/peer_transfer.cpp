@@ -186,6 +186,8 @@ public:
           // Never release quota until importer confirms closed mapping.
           if(peer->write_exact(mode)!=IoStatus::ok||!ipc_detail::send_fd(local.value,fd.value,ticket.token,deadline)||
              !ack(*peer))return MemoryStatus::driver_error;
+          // Drop our last FD reference before returning its physical-memory charge.
+          fd=ipc_detail::Fd{};
           s.release_ipc_charge(charge);exported=true;
         }else if(status!=MemoryStatus::unavailable&&status!=MemoryStatus::limit)return MemoryStatus::driver_error;
       }

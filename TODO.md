@@ -400,3 +400,6 @@
 - [ ] Validate GPU VMM import/export across processes and devices, partial FD transfer, UID/token rejection, allocation/cleanup faults, quota and old-peer compatibility; add separate IPC route counters and GPU-free FD transport test. CI backlog remains pending. RDMA/GPUDirect and NCCL/PyTorch pending.
 
 - [x] Separate IPC byte counters (bit 20/opcode 99), avoid receiver host payload allocation on IPC path and add Linux fake-backend real FD transfer regression (not run).
+
+- [x] Probe actual Linux CUDA device VMM and POSIX-FD attributes plus compatible minimum allocation granularity before advertising IPC; unavailable/unknown capability selects existing non-IPC transport before export. Close exporter FD before releasing scratch quota after importer ACK. GPU-free capability regression registered (not yet run).
+- [ ] Verify CUDA IPC on hardware, mismatched versions/peer negotiation, FD/token/UID fault paths and quota quarantine; RDMA/GPUDirect and NCCL/PyTorch remain pending.

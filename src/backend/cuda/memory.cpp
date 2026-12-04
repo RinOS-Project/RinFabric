@@ -81,6 +81,7 @@ public:
   PeerCopy peer_copy=nullptr;
 #ifdef __linux__
   cuda_detail::VmmIpc ipc;
+  bool ipc_device_supported=false;
 #endif
   DtoDAsync dtd_async=nullptr;
   HtoDAsync htd_async=nullptr;
@@ -446,7 +447,7 @@ DONE:
   MemoryStatus copy(DeviceAddress d,DeviceAddress s,std::size_t n)override{return invoke([&]{return dtd(d,s,n);});}
   bool ipc_supported()const noexcept override{
 #ifdef __linux__
-    return !poisoned&&ipc.available()&&context_sync;
+    return !poisoned&&ipc_device_supported&&ipc.available()&&context_sync;
 #else
     return false;
 #endif
@@ -809,6 +810,13 @@ std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStat
   if(ordinal>static_cast<std::uint32_t>(std::numeric_limits<int>::max())){status=MemoryStatus::invalid;return {};}
   status=MemoryStatus::driver_error;int dev=0;
   if(init(0)!=0||get(&dev,static_cast<int>(ordinal))!=0||create(&b->ctx,0,dev)!=0)return {};
+#ifdef __linux__
+  // A driver exposing VMM symbols does not imply support on this GPU.
+  // Probe while the new context is current, before admitting any peer IPC.
+  if(b->ipc.available())
+    b->ipc_device_supported=cuda_detail::vmm_ipc_device_supported(
+      b->lib.symbol<cuda_detail::IpcAttribute>("cuDeviceGetAttribute"),b->ipc.granularity,dev);
+#endif
   Context popped=nullptr;if(b->pop(&popped)!=0||popped!=b->ctx)return {};
   b->device=dev;status=MemoryStatus::ok;return b;
 }
