@@ -553,6 +553,78 @@ bool direct_edges(RankTeam& team,std::span<const DirectEdge> edges,DirectTopolog
   }
   return true;
 }
+// A breadth-first distribution schedule with disjoint edges per wave.
+// If no reached rank links to the remaining component, seed exactly
+// one new rank via the original root's host relay. Never replay a wave.
+struct DistributionStep {
+  std::array<std::size_t,collective_rank_limit> source{},destination{};
+  std::size_t count=0;
+  bool relay=false;
+};
+struct DistributionPlan {
+  std::array<DistributionStep,collective_rank_limit-1> steps{};
+  std::size_t count=0;
+};
+DistributionPlan plan_distribution(const DirectTopology& topology,std::size_t ranks,std::size_t root)noexcept{
+  DistributionPlan plan{};
+  const auto all=ranks==64?~std::uint64_t{0}:(std::uint64_t{1}<<ranks)-1;
+  auto reached=rank_bit(root);
+  while(reached!=all){
+    auto& wave=plan.steps[plan.count++];
+    std::uint64_t occupied=0,new_ranks=0;
+    // Prefer local links, then other authenticated direct links.
+    for(bool local:{true,false})
+      for(std::size_t i=0;i<ranks;++i)if((reached&rank_bit(i))&&!(occupied&rank_bit(i)))
+        for(std::size_t j=0;j<ranks;++j)if(!((reached|occupied)&rank_bit(j))&&topology.linked(i,j)&&
+            (!local||topology.same_group(i,j))){
+          wave.source[wave.count]=i;wave.destination[wave.count++]=j;
+          occupied|=rank_bit(i)|rank_bit(j);new_ranks|=rank_bit(j);break;
+        }
+    if(!wave.count){
+      for(std::size_t j=0;j<ranks;++j)if(!(reached&rank_bit(j))){
+        wave.source[0]=root;wave.destination[0]=j;wave.count=1;wave.relay=true;new_ranks=rank_bit(j);break;
+      }
+    }
+    reached|=new_ranks;
+  }
+  return plan;
+}
+// Views contain the target chunk's logical shard on each rank. Root
+// bytes have already been acknowledged (or are the original broadcast
+// source). Advance prefix only for positively joined waves. Failed
+// direct waves conservatively mark every destination uncertain.
+bool distribute_tile(RankTeam& team,const DistributionPlan& plan,std::span<const TensorView> views,
+    std::size_t root,std::uint64_t at,std::size_t bytes,std::span<std::uint8_t> host,
+    DirectTopology& topology,Execution& exec){
+  bool host_ready=false;
+  for(std::size_t w=0;w<plan.count;++w){
+    const auto& wave=plan.steps[w];
+    if(wave.relay){
+      auto i=wave.destination[0];
+      auto part=host.first(bytes);
+      if(!host_ready){if(!exec.read(views[root],root,at,part))return false;host_ready=true;}
+      exec.result.phase=CollectivePhase::write;
+      std::array indices{i};
+      std::array attempts{attempt(exec.deadline,[&]{return views[i].session->upload_all(views[i].handle,views[i].offset+at,part,exec.deadline);})};
+      if(!exec.finish_wave(attempts,indices,bytes,true))return false;
+      continue;
+    }
+    std::array<DirectEdge,collective_rank_limit> edges{};
+    std::uint64_t destinations=0;
+    for(std::size_t j=0;j<wave.count;++j){
+      auto from=wave.source[j],to=wave.destination[j];
+      auto src=views[from],dst=views[to];src.offset+=at;dst.offset+=at;src.bytes=dst.bytes=bytes;
+      edges[j]={from,to,src,dst};destinations|=rank_bit(to);
+    }
+    exec.result.phase=CollectivePhase::write;
+    if(!direct_edges(team,std::span(edges).first(wave.count),topology,exec)){
+      exec.result.write_uncertain=true;exec.result.uncertain_ranks|=destinations;return false;
+    }
+    for(std::size_t j=0;j<wave.count;++j)exec.result.written[wave.destination[j]]+=bytes;
+    exec.prefix();
+  }
+  return true;
+}
 // Disjoint pair rounds: local reductions first, then group leaders.
 // Reverse the same rounds for distribution. All rank indices are original
 // view indices. Only mutually confirmed clique members may share a group.
@@ -1311,6 +1383,21 @@ CollectiveResult Collective::broadcast(std::span<const TensorView> ranks,std::si
   if(!chunk_||chunk_>collective_chunk_limit||!valid_parallel(parallel_)||!valid_views(ranks)||root>=ranks.size())return {};
   Execution exec{{},ranks.size(),d};exec.result.phase=CollectivePhase::prepare;
   try{
+    DirectTopology topology{};if(!discover_direct(ranks,topology,exec))return exec.result;
+    if(topology.any()){
+      RankTeam edge_team(std::max<std::size_t>(2,std::min(parallel_,ranks.size())));
+      auto plan=plan_distribution(topology,ranks.size(),root);
+      const auto tile=std::min<std::uint64_t>(std::min(chunk_,peer_transfer_limit),ranks[root].bytes);
+      std::vector<std::uint8_t> relay;
+      for(std::size_t w=0;w<plan.count;++w)if(plan.steps[w].relay){relay.resize(tile);break;}
+      for(std::uint64_t at=0;at<ranks[root].bytes;){
+        const auto n=static_cast<std::size_t>(std::min<std::uint64_t>(tile,ranks[root].bytes-at));
+        exec.result.written[root]+=n;exec.prefix();
+        if(!distribute_tile(edge_team,plan,ranks,root,at,n,relay,topology,exec))return exec.result;
+        at+=n;
+      }
+      return exec.complete();
+    }
     RankTeam team(std::min(parallel_,ranks.size()));
     std::vector<std::uint8_t> buffer(static_cast<std::size_t>(std::min<std::uint64_t>(chunk_,ranks[root].bytes)));
     for(std::uint64_t at=0;at<ranks[root].bytes;){
@@ -1331,8 +1418,30 @@ CollectiveResult Collective::allgather(std::span<const TensorView> in,std::span<
      out.front().bytes!=in.front().bytes*in.size())return {};
   Execution exec{{},in.size(),d};exec.result.phase=CollectivePhase::prepare;
   try{
-    RankTeam team(std::min(parallel_,in.size()));
     const auto shard=in.front().bytes;
+    DirectTopology topology{};if(!discover_direct(in,topology,exec))return exec.result;
+    if(topology.any()){
+      RankTeam edge_team(std::max<std::size_t>(2,std::min(parallel_,in.size())));
+      const auto tile=std::min<std::uint64_t>(std::min(chunk_,peer_transfer_limit),shard);
+      std::vector<std::uint8_t> relay;
+      for(std::size_t root=0;root<in.size();++root){
+        auto plan=plan_distribution(topology,in.size(),root);
+        for(std::size_t w=0;w<plan.count;++w)if(plan.steps[w].relay&&relay.empty()){relay.resize(tile);break;}
+        std::array<TensorView,collective_rank_limit> views{};
+        for(std::size_t i=0;i<in.size();++i){views[i]=out[i];views[i].offset+=root*shard;views[i].bytes=shard;}
+        for(std::uint64_t at=0;at<shard;){
+          const auto n=static_cast<std::size_t>(std::min<std::uint64_t>(tile,shard-at));
+          exec.result.phase=CollectivePhase::write;
+          auto copied=attempt(d,[&]{auto r=in[root].session->copy(views[root].handle,views[root].offset+at,in[root].handle,in[root].offset+at,n,d);return TransferResult{r.io,r.status,r.io==IoStatus::ok&&r.status==MemoryStatus::ok?n:0};});
+          std::array indices{root};std::array attempts{copied};
+          if(!exec.finish_wave(attempts,indices,n,true))return exec.result;
+          if(!distribute_tile(edge_team,plan,std::span(views).first(in.size()),root,at,n,relay,topology,exec))return exec.result;
+          at+=n;
+        }
+      }
+      return exec.complete();
+    }
+    RankTeam team(std::min(parallel_,in.size()));
     std::vector<std::uint8_t> buffer(static_cast<std::size_t>(std::min<std::uint64_t>(chunk_,shard)));
     for(std::size_t root=0;root<in.size();++root)
       for(std::uint64_t at=0;at<shard;){
