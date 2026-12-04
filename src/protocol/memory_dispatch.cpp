@@ -385,13 +385,13 @@ IoStatus MemoryDispatcher::stream_collection(const Frame& f,const ResponseSink& 
   if(!result->header.opcode)return IoStatus::ok;
   return sink(std::move(*result),ResponsePiece::frame)?IoStatus::ok:IoStatus::error;
 }
-std::optional<Frame> MemoryDispatcher::dispatch_ordered_peer(const Frame& f,std::uint64_t stream,std::uint64_t event){
+std::optional<Frame> MemoryDispatcher::dispatch_ordered_peer(const Frame& f,std::uint64_t stream,std::uint64_t event,const SidePump& pump){
   const auto op=static_cast<MemoryOp>(f.header.opcode);
   if(!peer_ordered_enabled(caps_)||!stream||!event||
      (op!=MemoryOp::peer_receive&&op!=MemoryOp::peer_send&&op!=MemoryOp::peer_send_to&&op!=MemoryOp::peer_send_reuse))return {};
-  return dispatch_impl(f,nullptr,stream,event);
+  return dispatch_impl(f,nullptr,stream,event,pump?&pump:nullptr);
 }
-std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const ResponseSink* sink,std::uint64_t peer_stream,std::uint64_t peer_event){
+std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const ResponseSink* sink,std::uint64_t peer_stream,std::uint64_t peer_event,const SidePump* pump){
   const auto& b=f.payload;const auto id=f.header.request_id;
   if((session_&&session_->peer_quarantined())||closed_||!enabled(caps_)||id<=last_id_||f.header.payload_size!=b.size()||b.size()>caps_.frame_limit)return {};
   if(peer_&&peer_->pending()&&f.header.opcode!=static_cast<std::uint32_t>(MemoryOp::peer_receive)&&
@@ -844,7 +844,35 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
       put(data,ticket.port,2);data.insert(data.end(),ticket.token.begin(),ticket.token.end());
       return reply(id,status,std::move(data));
     }
-    case MemoryOp::peer_receive:return reply(id,ordered_peer([&]{return peer_->receive(*session_);}));
+    case MemoryOp::peer_receive:return reply(id,ordered_peer([&]{
+      if(!pump||!peer_stream||!peer_side_work_enabled(caps_))return peer_->receive(*session_);
+      return peer_->receive_with_progress(*session_,[&](std::uint64_t protected_handle){
+        return (*pump)([&](const Frame& side){
+          const auto sid=side.header.request_id;const auto& data=side.payload;
+          if(side.header.opcode!=static_cast<std::uint32_t>(MemoryOp::peer_side_work)||sid<=last_id_||data.size()!=60||
+             side.header.payload_size!=60||get(data,0)!=id)return reply(sid,MemoryStatus::invalid);
+          last_id_=sid;
+          const auto operation=static_cast<MemoryOp>(get(data,8,4));
+          const auto dst=get(data,12),doff=get(data,20),src=get(data,28),soff=get(data,36),n=get(data,44),stream=get(data,52);
+          if(!session_->peer_independent_work_allowed())return reply(sid,MemoryStatus::unavailable);
+          if(!dst||!src||dst==src||dst==protected_handle||src==protected_handle||!n||n>peer_transfer_limit||
+             stream==peer_stream||!session_->valid_explicit_stream(stream)||
+             !session_->valid_transfer_range(dst,doff,n)||!session_->valid_transfer_range(src,soff,n))
+            return reply(sid,MemoryStatus::invalid);
+          if(operation!=MemoryOp::copy_async&&operation!=MemoryOp::reduce_f32_async)return reply(sid,MemoryStatus::invalid);
+          if(operation==MemoryOp::reduce_f32_async&&!reduce_f32_async_enabled(caps_))return reply(sid,MemoryStatus::unavailable);
+          // Allocate response before submission. Existing async lease
+          // ledger protects both allocations until a positive fence.
+          auto response=reply(sid,MemoryStatus::ok,words({0}));
+          std::uint64_t receipt=0;
+          auto rc=operation==MemoryOp::copy_async?session_->copy_async(dst,doff,src,soff,n,stream,&receipt):
+            session_->reduce_add_f32_async(dst,doff,src,soff,n,stream,&receipt);
+          if(rc!=MemoryStatus::ok||!receipt)return reply(sid,rc==MemoryStatus::ok?MemoryStatus::driver_error:rc);
+          for(unsigned j=0;j<8;++j)response.payload[4+j]=static_cast<std::uint8_t>(receipt>>(56-8*j));
+          return response;
+        });
+      });
+    }));
     case MemoryOp::peer_send_reuse:case MemoryOp::peer_send_to:case MemoryOp::peer_send:{
       PeerTicket ticket{};ticket.port=static_cast<std::uint16_t>(get(b,24,2));
       std::copy_n(b.begin()+26,ticket.token.size(),ticket.token.begin());

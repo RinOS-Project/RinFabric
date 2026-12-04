@@ -15,6 +15,8 @@ class SessionLane {
   std::condition_variable ready_;
   struct Piece {Frame frame;ResponsePiece kind=ResponsePiece::frame;};
   std::optional<Frame> job_;
+  std::optional<Frame> side_job_,side_reply_;
+  bool side_open_=false;
   std::uint64_t job_stream_=0,job_event_=0;
   std::optional<Piece> response_;
   bool maintenance_=false,busy_=false,done_=false,stop_=false;
@@ -25,6 +27,25 @@ class SessionLane {
     ready_.wait(lock,[&]{return stop_||!response_;});
     if(stop_)return false;
     response_.emplace(Piece{std::move(f),kind});ready_.notify_all();return true;
+  }
+  // Called only on the CUDA owner at a transport-declared safe point.
+  // Network thread sees a bounded one-slot mailbox, never the dispatcher.
+  bool pump_side(const MemoryDispatcher::SideExecutor& execute){
+    std::optional<Frame> job;
+    {
+      std::unique_lock lock(mutex_);
+      if(stop_)return false;
+      side_open_=true;ready_.notify_all();
+      ready_.wait_for(lock,std::chrono::milliseconds(2),[&]{return stop_||side_job_;});
+      side_open_=false;
+      if(stop_)return false;
+      job=std::move(side_job_);side_job_.reset();
+    }
+    if(!job)return true;
+    auto result=execute(*job);
+    const bool ok=result.payload.size()>=4&&memory_wire::get(result.payload,0,4)!=static_cast<unsigned>(MemoryStatus::driver_error);
+    {std::lock_guard lock(mutex_);side_reply_=std::move(result);ready_.notify_all();}
+    return ok;
   }
   void run(Capabilities caps,MemoryFactory factory,std::uint64_t bytes,std::size_t objects,DeviceBackend* devices,std::unique_ptr<PeerTransfer> peer)noexcept{
     try{
@@ -52,7 +73,8 @@ class SessionLane {
             auto group=dispatcher.dispatch_read_response_window(*job);
             if(group){status=IoStatus::ok;for(auto& f:*group)if(!emit(std::move(f))){status=IoStatus::error;break;}}
           }else{
-            auto f=ordered_stream?dispatcher.dispatch_ordered_peer(*job,ordered_stream,ordered_event):dispatcher.dispatch(*job);
+            auto f=ordered_stream?dispatcher.dispatch_ordered_peer(*job,ordered_stream,ordered_event,
+              peer_side_work_enabled(caps)?MemoryDispatcher::SidePump([&](const auto& execute){return pump_side(execute);}):MemoryDispatcher::SidePump{}):dispatcher.dispatch(*job);
             if(f)status=emit(std::move(*f))?IoStatus::ok:IoStatus::error;
           }
         }catch(...){status=IoStatus::error;}
@@ -76,6 +98,19 @@ public:
     job_=std::move(job);job_stream_=stream;job_event_=event;maintenance_=!job_;busy_=true;done_=false;status_=IoStatus::error;
     ready_.notify_all();return true;
   }
+  std::optional<Frame> side_request(Frame request,TcpDeadline deadline){
+    std::unique_lock lock(mutex_);
+    const auto id=request.header.request_id;
+    // Wait briefly for an admission safe point; refusal is definite.
+    ready_.wait_until(lock,std::min(deadline,std::chrono::steady_clock::now()+std::chrono::milliseconds(5)),[&]{return stop_||done_||side_open_;});
+    if(stop_)return {};
+    if(!side_open_||done_||side_job_||side_reply_)return memory_wire::reply(id,MemoryStatus::limit);
+    side_job_=std::move(request);ready_.notify_all();
+    // After admission no timeout can prove unsubmitted. Close the
+    // connection on lost completion; the lane destructor joins.
+    if(!ready_.wait_until(lock,deadline,[&]{return stop_||done_||side_reply_;})||!side_reply_)return {};
+    auto result=std::move(side_reply_);side_reply_.reset();return result;
+  }
   // Empty response with ok means the entire job has finished.
   IoStatus next(std::optional<Frame>& out,TcpDeadline deadline,ResponsePiece* kind=nullptr){
     std::unique_lock lock(mutex_);out.reset();
@@ -96,6 +131,8 @@ IoStatus serve_stream_worker(TlsStream& stream,Capabilities caps,MemoryFactory f
   // Network-owned receipt state. The CUDA owner runs the original
   // validated dispatcher operation; no CUDA call on this TLS thread.
   std::uint32_t peer_receipt=0,last_request=0;
+  unsigned side_count=0;
+  bool ordered_receive=false;
   std::optional<MemoryStatus> peer_outcome;
   stream.set_read_maintenance([&]{
     if(peer_receipt)return true;
@@ -135,9 +172,26 @@ IoStatus serve_stream_worker(TlsStream& stream,Capabilities caps,MemoryFactory f
       status=write_frame(stream,memory_wire::reply(id,outcome),caps.frame_limit);
       if(status!=IoStatus::ok)return status;
       if(consume){
-        peer_receipt=0;peer_outcome.reset();
+        peer_receipt=0;peer_outcome.reset();ordered_receive=false;
         if(outcome==MemoryStatus::driver_error)return IoStatus::error;
       }
+      continue;
+    }
+    if(op==MemoryOp::peer_side_work){
+      if(!peer_side_work_enabled(caps)||request.payload.size()!=60)return IoStatus::invalid_frame;
+      auto result=memory_wire::reply(id,MemoryStatus::invalid);
+      if(peer_receipt&&memory_wire::get(request.payload,0)==peer_receipt&&ordered_receive){
+        if(side_count>=16)result=memory_wire::reply(id,MemoryStatus::limit);
+        else{
+          auto response=lane.side_request(std::move(request),deadline);
+          if(!response)return IoStatus::error;
+          result=std::move(*response);
+          if(memory_wire::get(result.payload,0,4)==static_cast<unsigned>(MemoryStatus::ok))++side_count;
+        }
+      }
+      status=write_frame(stream,result,caps.frame_limit);
+      if(status!=IoStatus::ok)return status;
+      if(memory_wire::get(result.payload,0,4)==static_cast<unsigned>(MemoryStatus::driver_error))return IoStatus::error;
       continue;
     }
     // No interleaving lifecycle or GPU commands while owner work is
@@ -161,7 +215,7 @@ IoStatus serve_stream_worker(TlsStream& stream,Capabilities caps,MemoryFactory f
       request.payload.erase(request.payload.begin(),request.payload.begin()+prefix);
       request.header.payload_size=static_cast<std::uint32_t>(n);
       if(!lane.begin(std::move(request),ordered_stream,ordered_event))return IoStatus::error;
-      peer_receipt=id;
+      peer_receipt=id;side_count=0;ordered_receive=ordered&&inner==MemoryOp::peer_receive;
       status=write_frame(stream,admission,caps.frame_limit);
       if(status!=IoStatus::ok)return status;
       continue;

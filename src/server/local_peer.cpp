@@ -69,7 +69,8 @@ public:
     {std::lock_guard lock(group_->mutex);if(group_->tickets[id_])return MemoryStatus::limit;group_->tickets[id_]=p;}
     out={group_->ports[id_],p->token};pending_=std::move(p);return MemoryStatus::ok;
   }
-  MemoryStatus receive(MemorySession& session)override{
+  MemoryStatus receive(MemorySession& session)override{return receive_with_progress(session,{});}
+  MemoryStatus receive_with_progress(MemorySession& session,const ReceiveWaitHook& progress)override{
     if(!pending())return MemoryStatus::invalid;
     auto p=std::move(pending_);
     // Keep published until a sender claims it. Only the designated
@@ -78,7 +79,17 @@ public:
     auto finish=[&](MemoryStatus status){
       p->finish(status);lock.unlock();remove(p);return status;
     };
-    if(!p->cv.wait_until(lock,p->expiry,[&]{return p->phase!=Phase::prepared;}))return finish(MemoryStatus::driver_error);
+    if(progress){
+      while(p->phase==Phase::prepared){
+        if(Clock::now()>=p->expiry)return finish(MemoryStatus::driver_error);
+        // No borrowed source exists at entry. A sender may offer while
+        // unlocked, but only this owner can begin the native copy.
+        lock.unlock();
+        bool ok=false;try{ok=progress(p->handle);}catch(...){}
+        lock.lock();
+        if(!ok)return finish(MemoryStatus::driver_error);
+      }
+    }else if(!p->cv.wait_until(lock,p->expiry,[&]{return p->phase!=Phase::prepared;}))return finish(MemoryStatus::driver_error);
     if(p->phase!=Phase::offered||!p->source)return finish(MemoryStatus::driver_error);
     p->admitted=Clock::now();
     try{
@@ -205,9 +216,10 @@ public:
     if(result==MemoryStatus::ok)prepared_=p;
     return result;
   }
-  MemoryStatus receive(MemorySession& s)override{
+  MemoryStatus receive(MemorySession& s)override{return receive_with_progress(s,{});}
+  MemoryStatus receive_with_progress(MemorySession& s,const ReceiveWaitHook& hook)override{
     if(!pending())return MemoryStatus::invalid;
-    auto p=prepared_;prepared_=nullptr;return p->receive(s);
+    auto p=prepared_;prepared_=nullptr;return p->receive_with_progress(s,hook);
   }
   MemoryStatus send(MemorySession& s,std::uint64_t h,std::uint64_t o,std::uint64_t n,const PeerTicket& ticket,std::uint64_t to,bool reuse)override{
     if(pending())return MemoryStatus::invalid;

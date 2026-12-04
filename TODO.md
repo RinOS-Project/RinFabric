@@ -477,3 +477,6 @@
 
 - [x] Add explicit-stream ordered peer start (extension 32/opcode 105), owner-local stream fence and completion event after positive transfer, prevalidate handles and preserve independent tracked receipts where scoped native path permits. Test native/host loopback. No full same-session concurrent command submission yet.
 - [ ] Split blocking peer rendezvous into owner-safe progress phases permitting unrelated same-session commands while retaining leases; NCCL/PyTorch, hardware validation.
+
+- [x] Implement negotiated bounded owner-lane side work at local ordered receive rendezvous (extension 33/opcode 106), fixed tracked DtoD/FP32 reduction only, protected allocation/stream rejection, no arbitrary kernel or lifecycle interleaving. Local broker regression proves side DMA submission before sender starts. Hardware timing unverified.
+- [ ] Extend cooperative progress to external socket/RDMA wait phases and safe sender phases without borrowing live contexts; use in collective/NCCL scheduling, PyTorch integration and real GPU validation.

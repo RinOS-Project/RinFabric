@@ -1069,8 +1069,13 @@ bool local_peer_roundtrip(const TlsConfig& client,const TlsConfig& server,bool n
       ok=ok&&src.supports_peer_completion()&&dst.supports_peer_completion();
       std::array<std::uint64_t,2> streams{},events{};
       std::uint64_t independent_stream=0,independent_receipt=0,extra_src=0,extra_dst=0;
+      std::uint64_t side_stream=0,side_src=0,side_dst=0,side_receipt=0;
       if(ordered){
         for(std::size_t i=0;i<2;++i){auto s=remotes[i]->stream_create(deadline),e=remotes[i]->event_create(deadline);ok=ok&&good(s)&&good(e)&&remotes[i]->supports_peer_ordered();streams[i]=s.handle;events[i]=e.handle;}
+        auto ss=dst.stream_create(deadline),sa=dst.allocate(4,deadline),sb=dst.allocate(4,deadline);
+        side_stream=ss.handle;side_src=sa.handle;side_dst=sb.handle;
+        const std::array<std::uint8_t,4> one{0,0,0x80,0x3f};
+        ok=ok&&good(ss)&&good(sa)&&good(sb)&&good(dst.upload(side_src,0,one,deadline))&&dst.supports_peer_side_work();
         // An independent tracked copy is not retired by the ordered peer
         // stream fence or completion event on a scoped native backend.
         if(native){
@@ -1090,6 +1095,20 @@ bool local_peer_roundtrip(const TlsConfig& client,const TlsConfig& server,bool n
           dst.peer_completion(receive.handle,deadline).status==MemoryStatus::not_ready&&
           dst.peer_completion(receive.handle+1,deadline).status==MemoryStatus::invalid&&
           dst.allocate(4,deadline).status==MemoryStatus::limit;
+        if(ordered&&ok){
+          // No sender has been started: a successful side receipt proves
+          // actual owner submission during the receive rendezvous.
+          auto side=[&](std::uint64_t target,std::uint64_t stream){
+            for(unsigned i=0;i<20;++i){
+              auto r=dst.peer_side_work(receive.handle,MemoryOp::copy_async,target,0,side_src,0,4,stream,deadline);
+              if(r.io!=IoStatus::ok||r.status!=MemoryStatus::limit)return r;
+            }
+            return MemoryReply{IoStatus::ok,MemoryStatus::limit};
+          };
+          ok=ok&&side(views[1].handle,side_stream).status==MemoryStatus::invalid&&side(side_dst,streams[1]).status==MemoryStatus::invalid;
+          auto r=side(side_dst,side_stream);side_receipt=r.handle;
+          ok=ok&&good(r)&&side_receipt&&dst.peer_completion(receive.handle,deadline).status==MemoryStatus::not_ready;
+        }
         auto send=ordered?src.peer_send_ordered(views[0].handle,at,n,ticket,streams[0],events[0],deadline,6):src.peer_send_start(views[0].handle,at,n,ticket,deadline,6);
         ok=ok&&good(send)&&send.handle;
         auto poll=[&](RemoteMemory& remote,std::uint64_t receipt){
@@ -1105,11 +1124,17 @@ bool local_peer_roundtrip(const TlsConfig& client,const TlsConfig& server,bool n
         if(ordered){
           ok=ok&&good(src.event_sync(events[0],deadline))&&good(dst.event_sync(events[1],deadline));
           if(native)ok=ok&&src.query_transfer(independent_receipt,deadline).status==MemoryStatus::not_ready;
+          if(native)ok=ok&&dst.query_transfer(side_receipt,deadline).status==MemoryStatus::not_ready;
+          ok=ok&&good(dst.stream_sync(side_stream,deadline))&&good(dst.query_transfer(side_receipt,deadline));
         }
         at+=n;
       }
       if(ordered){
         if(native){ok=good(src.stream_sync(independent_stream,deadline))&&ok;ok=good(src.free(extra_src,deadline))&&good(src.free(extra_dst,deadline))&&good(src.stream_destroy(independent_stream,deadline))&&ok;}
+        std::array<std::uint8_t,4> side_out{};
+        auto side_read=dst.download_all(side_dst,0,side_out,deadline);
+        ok=ok&&side_read.io==IoStatus::ok&&side_read.status==MemoryStatus::ok&&side_out==std::array<std::uint8_t,4>{0,0,0x80,0x3f};
+        ok=good(dst.free(side_src,deadline))&&good(dst.free(side_dst,deadline))&&good(dst.stream_destroy(side_stream,deadline))&&ok;
         for(std::size_t i=0;i<2;++i)ok=good(remotes[i]->event_destroy(events[i],deadline))&&good(remotes[i]->stream_destroy(streams[i],deadline))&&ok;
       }
     }else{
@@ -1117,7 +1142,7 @@ bool local_peer_roundtrip(const TlsConfig& client,const TlsConfig& server,bool n
       auto r=collective.copy_between(views[0],views[1],deadline);
       ok=ok&&r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.common_prefix==data.size()&&r.direct_bytes==data.size();
     }
-    for(auto& remote:remotes){auto m=remote->metrics();ok=ok&&m.tx_bytes+m.rx_bytes<4096;}
+    for(auto& remote:remotes){auto m=remote->metrics();ok=ok&&m.tx_bytes+m.rx_bytes<(ordered?16384u:4096u);}
     auto read=remotes[1]->download_all(views[1].handle,0,out,deadline);
     ok=ok&&read.io==IoStatus::ok&&read.status==MemoryStatus::ok&&read.completed==out.size()&&out==data;
     for(auto v:views)ok=good(v.session->free(v.handle,deadline))&&ok;
