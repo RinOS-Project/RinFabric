@@ -41,6 +41,7 @@ private:
  std::array<std::optional<Job>,capacity> queued_{};
  std::size_t bytes_=0, outstanding_=0;
  const std::size_t byte_limit_;
+ const bool stop_on_failure_;
  std::uint64_t next_=1;
  bool closing_=false;
  std::thread worker_;
@@ -92,11 +93,14 @@ private:
          }catch(...){}
        }
      }
+     // Close admission before publishing the first failure; the single
+     // executor will cancel every unclaimed successor without dispatching it.
+     if(stop_on_failure_&&outcome!=Outcome::submitted)request_stop();
      finish(*job,outcome);
    }
  }
 public:
- explicit HostSubmissionQueue(std::size_t byte_limit):byte_limit_(byte_limit),worker_([this]{run();}){}
+ explicit HostSubmissionQueue(std::size_t byte_limit,bool stop_on_failure=false):byte_limit_(byte_limit),stop_on_failure_(stop_on_failure),worker_([this]{run();}){}
  HostSubmissionQueue(const HostSubmissionQueue&)=delete;
  HostSubmissionQueue& operator=(const HostSubmissionQueue&)=delete;
  ~HostSubmissionQueue(){stop();}

@@ -94,7 +94,11 @@ struct Context {
     std::shared_ptr<MemoryReply> reply;
     std::future<HostSubmissionQueue::Outcome> outcome;
   };
-  std::optional<PendingCopy> pending_copy;
+  static constexpr std::size_t copy_pipeline_capacity=16;
+  std::array<std::optional<PendingCopy>,copy_pipeline_capacity> pending_copies{};
+  std::size_t copy_head=0,copy_count=0;
+  bool pending_copy()const noexcept{return copy_count!=0;}
+  PendingCopy& first_copy()noexcept{return *pending_copies[copy_head];}
   CUresult pending_copy_error=CUDA_SUCCESS;
   // Last member: join before destroying the pending reply, connection or leases.
   std::unique_ptr<HostSubmissionQueue> submission_lane;
@@ -168,12 +172,12 @@ CUresult status(IoStatus io,MemoryStatus s){
     default:return CUDA_ERROR_UNKNOWN;
   }
 }
-// The pending future is the exclusive handoff of the connection to the lane.
- // All API/lifecycle entry points drain it before touching mutable context state.
- // The worker never acquires the process gate, operation lock or host ledger lock.
+// The pending FIFO is the exclusive handoff of the connection to the lane.
+// Finalize only the acknowledged prefix, in admission order. The worker never
+// acquires the process gate, operation lock or host ledger lock.
 void finish_queued_copy(State& s,Context& c,bool wait){
-  if(!c.pending_copy)return;
-  auto& p=*c.pending_copy;
+  while(c.pending_copy()){
+  auto& p=c.first_copy();
   if(!wait&&p.outcome.wait_for(0ms)!=std::future_status::ready)return;
   auto outcome=HostSubmissionQueue::Outcome::uncertain;
   try{outcome=p.outcome.get();}catch(...){}
@@ -200,8 +204,14 @@ void finish_queued_copy(State& s,Context& c,bool wait){
       rc=status(p.reply->io,p.reply->status);if(rc==CUDA_SUCCESS)rc=CUDA_ERROR_UNKNOWN;
     }
   }
-  c.pending_copy.reset();
-  if(rc!=CUDA_SUCCESS)c.pending_copy_error=rc;
+  c.pending_copies[c.copy_head].reset();
+  c.copy_head=(c.copy_head+1)%Context::copy_pipeline_capacity;--c.copy_count;
+  if(rc!=CUDA_SUCCESS&&c.pending_copy_error==CUDA_SUCCESS)c.pending_copy_error=rc;
+  }
+  // The queue stops on the first unsuccessful dispatch (including expiry).
+  // Disable this experimental lane after all futures are consumed; later
+  // calls may use the existing synchronous submission path, never replay.
+  if(c.pending_copy_error!=CUDA_SUCCESS)c.submission_lane.reset();
 }
 CUresult take_copy_error(Context& c)noexcept{return std::exchange(c.pending_copy_error,CUDA_SUCCESS);}
 template<class F> CUresult guarded(F&& f) noexcept{
@@ -221,7 +231,7 @@ template<class F> CUresult guarded(F&& f) noexcept{
 }
 // Shared process ownership pins the context map; each operation owns exactly
 // one context lock. Exclusive lifecycle operations cannot overlap.
-template<class F> CUresult guarded_context(F&& f) noexcept{
+template<class F> CUresult guarded_context(F&& f,bool copy_pipeline=false) noexcept{
   try{
     auto& s=state();
     auto gate=s.gate.shared();
@@ -231,9 +241,12 @@ template<class F> CUresult guarded_context(F&& f) noexcept{
       auto c=bound(s);
       if(c){
         std::lock_guard operation(c->operation_mutex);
-        finish_queued_copy(s,*c,true);
+        finish_queued_copy(s,*c,!copy_pipeline);
+        if(c->pending_copy_error!=CUDA_SUCCESS)finish_queued_copy(s,*c,true);
         if(auto rc=take_copy_error(*c);rc!=CUDA_SUCCESS)return rc;
-        if(live(c))return f(s);
+        // While the lane owns the connection, do not read RemotePointers::active.
+        // Only DtoD admission may access the local ledger/stream registry.
+        if(c->pending_copy()||live(c))return f(s);
       }
       context_stack.pop_back();
     }
@@ -500,7 +513,7 @@ CUresult open_context(State& s,CUdevice dev,std::uintptr_t& id,bool primary=fals
   constexpr auto async_features=feature_async_d2d|feature_sync_query|feature_transfer_receipts|feature_dependency_retire;
   const auto* queued=env("RINFABRIC_HOST_ASYNC_D2D");
   if(queued&&std::strcmp(queued,"1")==0&&(candidate->features&async_features)==async_features)
-    candidate->submission_lane=std::make_unique<HostSubmissionQueue>(0);
+    candidate->submission_lane=std::make_unique<HostSubmissionQueue>(0,true);
 #endif
   if((candidate->features&batch)==batch)start_idle_progress(s);
   s.contexts.emplace(next,std::move(candidate));id=next;return CUDA_SUCCESS;
@@ -1092,7 +1105,7 @@ CUresult reap_native_client_transfers(State& s,Context& c,std::size_t budget,std
 void poll_idle_contexts(State& s,std::uintptr_t& cursor){
   try_idle_context(s.gate,s.contexts,cursor,[&](Context& c){
     finish_queued_copy(s,c,false);
-    if(c.pending_copy||c.pending_copy_error!=CUDA_SUCCESS)return;
+    if(c.pending_copy()||c.pending_copy_error!=CUDA_SUCCESS)return;
     constexpr auto batch=feature_transfer_receipts|feature_transfer_query_batch;
     if(!live(&c)||(c.transfers.empty()&&(!c.native_private_events||c.native_events.empty())))return;
     if(!c.native&&(c.writeback_order_uncertain||(c.features&batch)!=batch))return;
@@ -1115,6 +1128,20 @@ void poll_idle_contexts(State& s,std::uintptr_t& cursor){
 enum class AsyncCopyKind {upload,download,device};
 CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdeviceptr src,void* host_dst,const void* host_src,std::size_t bytes,CUstream stream){
   auto c=bound(s);
+  if(c->pending_copy()){
+    // Same-stream DtoD is the only admission allowed during a handoff. It
+    // needs no connection access; cached PTDS handles already exist.
+    const auto value=reinterpret_cast<std::uintptr_t>(stream);
+    const auto stream_kind=stream_token_kind(value);
+    const auto identity=stream_kind==StreamTokenKind::explicit_object?CompletionStream::object(value):
+        stream_kind==StreamTokenKind::per_thread?CompletionStream::thread(client_thread):CompletionStream::legacy();
+    if(kind!=AsyncCopyKind::device||identity!=c->first_copy().stream||
+       c->copy_count==Context::copy_pipeline_capacity||!c->transfers.available()){
+      finish_queued_copy(s,*c,true);
+      if(auto delayed=take_copy_error(*c);delayed!=CUDA_SUCCESS)return delayed;
+      if(!live(c))return CUDA_ERROR_INVALID_CONTEXT;
+    }
+  }
   if(!c->native){
     if((c->features&(feature_async_d2d|feature_sync_query))!=(feature_async_d2d|feature_sync_query)||c->frame_limit<48)return CUDA_ERROR_NOT_SUPPORTED;
     constexpr auto flow=feature_transfer_credits|feature_staging_reserve;
@@ -1142,7 +1169,7 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
   const auto free_tickets=c->transfers.available();
   constexpr auto proactive_threshold=32u;
   constexpr auto batch_features=feature_transfer_receipts|feature_transfer_query_batch;
-  if(!c->native&&(!free_tickets||((c->features&batch_features)==batch_features&&
+  if(!c->native&&!c->pending_copy()&&(!free_tickets||((c->features&batch_features)==batch_features&&
       TransferCompletion::capacity-free_tickets>=proactive_threshold))){
     rc=reap_remote_client_transfers(s,*c,transfer_deadline);if(rc!=CUDA_SUCCESS)return rc;
   }
@@ -1289,7 +1316,7 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
     if(c->submission_lane){
       // The logical ticket already owns both device leases. The queued
       // closure contains only scalar arguments and a private reply object.
-      // The next operation drains the handoff before touching this session.
+      // Same-stream jobs may follow; other operations drain the FIFO first.
       try{
         auto reply=std::make_shared<MemoryReply>();
         auto* pointers=c->pointers.get();
@@ -1303,7 +1330,9 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
         });
         if(queued.admission==HostSubmissionQueue::Admission::accepted){
           // All fields are non-allocating moves/copies after acceptance.
-          c->pending_copy.emplace(Context::PendingCopy{*ticket,identity,*command,receipts,std::move(reply),std::move(queued.result)});
+          const auto tail=(c->copy_head+c->copy_count)%Context::copy_pipeline_capacity;
+          c->pending_copies[tail].emplace(Context::PendingCopy{*ticket,identity,*command,receipts,std::move(reply),std::move(queued.result)});
+          ++c->copy_count;
           return CUDA_SUCCESS;
         }
         std::lock_guard lock(s.host_lease_mutex);c->transfers.cancel_unsubmitted(*ticket);
@@ -1419,7 +1448,7 @@ RF_EXPORT CUresult CUDAAPI cuMemcpyDtoHAsync_v2(void* dst,CUdeviceptr src,std::s
   return guarded_context([&](State& s){return submit_native_copy(s,AsyncCopyKind::download,0,src,dst,nullptr,bytes,stream);});
 }
 RF_EXPORT CUresult CUDAAPI cuMemcpyDtoDAsync_v2(CUdeviceptr dst,CUdeviceptr src,std::size_t bytes,CUstream stream){
-  return guarded_context([&](State& s){return submit_native_copy(s,AsyncCopyKind::device,dst,src,nullptr,nullptr,bytes,stream);});
+  return guarded_context([&](State& s){return submit_native_copy(s,AsyncCopyKind::device,dst,src,nullptr,nullptr,bytes,stream);},true);
 }
 RF_EXPORT CUresult CUDAAPI cuStreamCreate(CUstream* out,unsigned int flags){
   return guarded_context([&](State& s){if(flags!=CU_STREAM_DEFAULT)return CUDA_ERROR_NOT_SUPPORTED;return create_object(s,out,SyncKind::stream);});

@@ -18,11 +18,16 @@ int main(){
    for(int i=0;i<16;++i){
      CUdeviceptr p=0,q=0;
      if(cuMemAlloc(&p,input.size())!=CUDA_SUCCESS||cuMemAlloc(&q,input.size())!=CUDA_SUCCESS||
-        cuMemcpyHtoD(p,input.data(),input.size())!=CUDA_SUCCESS||
-        (std::getenv("RINFABRIC_HOST_ASYNC_D2D")?
-          cuMemcpyDtoDAsync(q,p,input.size(),CU_STREAM_PER_THREAD)!=CUDA_SUCCESS||cuStreamSynchronize(CU_STREAM_PER_THREAD)!=CUDA_SUCCESS:
-          cuMemcpyDtoD(q,p,input.size())!=CUDA_SUCCESS)||
-        cuMemcpyDtoH(output.data(),q,output.size())!=CUDA_SUCCESS||output!=input||
+        cuMemcpyHtoD(p,input.data(),input.size())!=CUDA_SUCCESS){ok=false;break;}
+     if(std::getenv("RINFABRIC_HOST_ASYNC_D2D")){
+       // Consecutive commands depend on the preceding copy; a single fence
+       // must cover all admitted requests, including across the 16-job cap.
+       for(int j=0;j<17;++j){
+         if(cuMemcpyDtoDAsync(j%2?p:q,j%2?q:p,input.size(),CU_STREAM_PER_THREAD)!=CUDA_SUCCESS){ok=false;break;}
+       }
+       if(!ok||cuStreamSynchronize(CU_STREAM_PER_THREAD)!=CUDA_SUCCESS){ok=false;break;}
+     }else if(cuMemcpyDtoD(q,p,input.size())!=CUDA_SUCCESS){ok=false;break;}
+     if(cuMemcpyDtoH(output.data(),q,output.size())!=CUDA_SUCCESS||output!=input||
         cuMemFree(p)!=CUDA_SUCCESS||cuMemFree(q)!=CUDA_SUCCESS){ok=false;break;}
    }
    if(cuCtxSynchronize()!=CUDA_SUCCESS||cuCtxSetCurrent(nullptr)!=CUDA_SUCCESS)ok=false;

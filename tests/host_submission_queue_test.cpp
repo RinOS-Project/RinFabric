@@ -55,5 +55,29 @@ int main(){
  std::this_thread::sleep_until(cutoff+5ms);release3.set_value();
  if(late.admission!=Q::Admission::accepted||block.result.get()!=Q::Outcome::submitted||
     late.result.get()!=Q::Outcome::expired||ran)return 10;
+ // Fail-stop lanes must not dispatch a suffix after a definite rejection,
+ // an uncertain delivery or a queue deadline. First hold the executor so
+ // both successor jobs are certainly admitted before the failure.
+ for(auto failure:{Q::Outcome::rejected,Q::Outcome::uncertain,Q::Outcome::expired}){
+   Q lane(0,true);
+   std::promise<void> started,go;
+   auto started_future=started.get_future();auto go_future=go.get_future();
+   auto end=Q::Clock::now()+5s;
+   auto head=lane.enqueue(0,end,[&]{started.set_value();go_future.wait();return Q::Dispatch::submitted;});
+   if(head.admission!=Q::Admission::accepted||started_future.wait_for(2s)!=std::future_status::ready){go.set_value();return 11;}
+   std::atomic<unsigned> suffix_calls=0,fail_calls=0;
+   auto cutoff=Q::Clock::now()+100ms;
+   auto failed=lane.enqueue(0,failure==Q::Outcome::expired?cutoff:end,[&]{
+     ++fail_calls;return failure==Q::Outcome::rejected?Q::Dispatch::rejected:Q::Dispatch::uncertain;
+   });
+   auto suffix=lane.enqueue(0,end,[&]{++suffix_calls;return Q::Dispatch::submitted;});
+   if(failure==Q::Outcome::expired)std::this_thread::sleep_until(cutoff+5ms);
+   go.set_value();
+   if(head.result.get()!=Q::Outcome::submitted||failed.admission!=Q::Admission::accepted||
+      suffix.admission!=Q::Admission::accepted||failed.result.get()!=failure||
+      suffix.result.get()!=Q::Outcome::cancelled||suffix_calls||
+      fail_calls!=(failure==Q::Outcome::expired?0u:1u))return 12;
+   if(lane.enqueue(0,end,task).admission!=Q::Admission::closed)return 13;
+ }
  return 0;
 }
