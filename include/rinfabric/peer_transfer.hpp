@@ -7,6 +7,7 @@ inline constexpr std::size_t peer_transfer_limit=1024*1024;
 using PeerToken=std::array<std::uint8_t,32>;
 struct PeerTicket {std::uint16_t port=0;PeerToken token{};};
 struct PeerDirectory {std::uint64_t id=0,allowed=0;};
+struct PeerTransportStats {std::uint64_t handshakes=0,reuses=0,bytes=0;};
 inline constexpr std::uint64_t peer_bit(std::uint64_t id)noexcept{return id&&id<=64?std::uint64_t{1}<<(id-1):0;}
 struct PeerEndpoint {std::uint64_t id=0;std::string ip;std::uint16_t port=0;std::string dns;};
 // No TLS dependency in the dispatcher implementation; TLS-off builds
@@ -15,11 +16,12 @@ class PeerTransfer {
 public:
   virtual ~PeerTransfer()=default;
   virtual PeerDirectory directory()const noexcept{return {};}
+  virtual PeerTransportStats stats()const noexcept{return {};}
   virtual bool pending()noexcept=0;
   virtual void cancel()noexcept=0;
-  virtual MemoryStatus prepare(MemorySession&,std::uint64_t,std::uint64_t,std::uint64_t,PeerTicket&,std::uint64_t source=0)=0;
+  virtual MemoryStatus prepare(MemorySession&,std::uint64_t,std::uint64_t,std::uint64_t,PeerTicket&,std::uint64_t source=0,bool reuse=false)=0;
   virtual MemoryStatus receive(MemorySession&)=0;
-  virtual MemoryStatus send(MemorySession&,std::uint64_t,std::uint64_t,std::uint64_t,const PeerTicket&,std::uint64_t destination=0)=0;
+  virtual MemoryStatus send(MemorySession&,std::uint64_t,std::uint64_t,std::uint64_t,const PeerTicket&,std::uint64_t destination=0,bool reuse=false)=0;
 };
 struct PeerConfig {
   std::string bind_ip,peer_ip;

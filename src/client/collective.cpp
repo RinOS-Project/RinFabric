@@ -323,31 +323,82 @@ bool discover_direct(std::span<const TensorView> in,DirectTopology& topology,Exe
   }
   return true;
 }
-// Separate sessions only; start both control calls concurrently and join.
-// No retries after prepare, including definite errors.
-bool direct_edge(TensorView src,TensorView dst,PeerDirectory from,PeerDirectory to,Execution& exec,std::size_t rank){
-  auto fail=[&](IoStatus io,MemoryStatus status){
-    exec.result.io=io;exec.result.status=status;exec.result.failed_rank=rank;exec.result.failed_ranks|=rank_bit(rank);return false;
+bool reuse_edge(const TensorView& src,const TensorView& dst,PeerDirectory from,PeerDirectory to)noexcept{
+  return from.id&&to.id&&src.session->supports_peer_reuse()&&dst.session->supports_peer_reuse()&&
+    optimization_enabled("RINFABRIC_COLLECTIVE_PEER_REUSE");
+}
+struct DirectEdge {std::size_t source=0,destination=0;TensorView src{},dst{};};
+// Each wave is a matching over control sessions. Two lanes per edge,
+// all prepared before starting payload RPCs, all in-flight results join.
+// Multi-chunk edges retain their matching until completed.
+bool direct_edges(RankTeam& team,std::span<const DirectEdge> edges,const DirectTopology& topology,Execution& exec){
+  constexpr auto max_edges=collective_parallel_limit/2;
+  std::uint64_t done=0;
+  const auto all=edges.size()==64?~std::uint64_t{0}:(std::uint64_t{1}<<edges.size())-1;
+  auto fail=[&](std::size_t rank,IoStatus io,MemoryStatus status){
+    if(!exec.result.failed_ranks){exec.result.failed_rank=rank;exec.result.io=io;exec.result.status=status;}
+    exec.result.failed_ranks|=rank_bit(rank);
   };
-  RankTeam pair(2);
-  for(std::uint64_t at=0;at<src.bytes;){
-    auto n=std::min<std::uint64_t>(peer_transfer_limit,src.bytes-at);
-    PeerTicket ticket{};
-    auto prep=dst.session->peer_prepare(dst.handle,dst.offset+at,n,ticket,exec.deadline,from.id);
-    if(prep.io!=IoStatus::ok||prep.status!=MemoryStatus::ok)return fail(prep.io,prep.status);
-    std::array<Attempt,2> results{};
-    try{
-      pair.run(2,[&](std::size_t i)noexcept{
-        results[i]=attempt(exec.deadline,[&]{return rpc_result(i==0?dst.session->peer_receive(exec.deadline):
-          src.session->peer_send(src.handle,src.offset+at,n,ticket,exec.deadline,to.id));});
-      });
-    }catch(...){try{dst.session->peer_cancel(exec.deadline);}catch(...){}throw;}
-    for(const auto& r:results)if(r.transfer.io!=IoStatus::ok||r.transfer.status!=MemoryStatus::ok){
-      // Receive might not have started when the deadline expired.
-      if(!results[0].started)try{dst.session->peer_cancel(exec.deadline);}catch(...){}
-      return fail(r.transfer.io,r.transfer.status);
+  while(done!=all){
+    std::array<std::size_t,max_edges> selected{};
+    std::array<std::uint64_t,max_edges> offset{};
+    std::size_t count=0;std::uint64_t occupied=0;
+    for(std::size_t k=0;k<edges.size()&&count<team.width()/2;++k){
+      if(done&rank_bit(k))continue;
+      const auto& e=edges[k];auto endpoints=rank_bit(e.source)|rank_bit(e.destination);
+      if(occupied&endpoints)continue;
+      occupied|=endpoints;selected[count++]=k;
     }
-    exec.result.direct_bytes+=n;at+=n;
+    if(!count){fail(0,IoStatus::error,MemoryStatus::driver_error);return false;}
+    for(;;){
+      std::array<PeerTicket,max_edges> tickets{};
+      std::array<std::uint64_t,max_edges> sizes{};
+      std::array<bool,max_edges> reuse{},prepared{};
+      std::array<Attempt,max_edges*2> results{};
+      bool any=false;
+      for(std::size_t j=0;j<count;++j){
+        const auto& e=edges[selected[j]];
+        sizes[j]=std::min<std::uint64_t>(peer_transfer_limit,e.src.bytes-offset[j]);
+        if(sizes[j]){any=true;reuse[j]=reuse_edge(e.src,e.dst,topology.nodes[e.source],topology.nodes[e.destination]);}
+      }
+      if(!any)break;
+      auto cancel=[&]()noexcept{
+        for(std::size_t j=0;j<count;++j)if(prepared[j]){
+          try{edges[selected[j]].dst.session->peer_cancel(exec.deadline);}catch(...){}
+        }
+      };
+      try{
+        // Prepare sequentially, then issue all send and receive RPCs
+        // together. No peer receive is blocked during another prepare.
+        for(std::size_t j=0;j<count;++j)if(sizes[j]){
+          const auto& e=edges[selected[j]];
+          auto prep=e.dst.session->peer_prepare(e.dst.handle,e.dst.offset+offset[j],sizes[j],tickets[j],exec.deadline,topology.nodes[e.source].id,reuse[j]);
+          if(prep.io!=IoStatus::ok||prep.status!=MemoryStatus::ok){fail(e.destination,prep.io,prep.status);cancel();return false;}
+          prepared[j]=true;
+        }
+        team.run(count*2,[&](std::size_t lane)noexcept{
+          auto j=lane/2;if(!sizes[j])return;
+          const auto& e=edges[selected[j]];
+          results[lane]=attempt(exec.deadline,[&]{return rpc_result(lane%2?
+            e.src.session->peer_send(e.src.handle,e.src.offset+offset[j],sizes[j],tickets[j],exec.deadline,topology.nodes[e.destination].id,reuse[j]):
+            e.dst.session->peer_receive(exec.deadline));});
+        });
+      }catch(...){cancel();throw;}
+      bool ok=true;
+      for(std::size_t j=0;j<count;++j)if(sizes[j]){
+        const auto& e=edges[selected[j]];
+        if(results[2*j].started)prepared[j]=false;
+        bool edge_ok=true;
+        for(std::size_t lane=0;lane<2;++lane){
+          const auto& r=results[2*j+lane].transfer;
+          if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok){fail(lane?e.source:e.destination,r.io,r.status);edge_ok=false;ok=false;}
+        }
+        if(edge_ok){exec.result.direct_bytes+=sizes[j];offset[j]+=sizes[j];}
+      }
+      cancel();
+      if(!ok)return false;
+    }
+    for(std::size_t j=0;j<count;++j)done|=rank_bit(selected[j]);
   }
   return true;
 }
@@ -439,6 +490,8 @@ std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::
     }
     if(unsupported)return {};
     DirectTopology topology{};if(!discover_direct(in,topology,exec))return exec.result;
+    std::unique_ptr<RankTeam> edge_team;
+    if(topology.any())edge_team=std::make_unique<RankTeam>(std::max<std::size_t>(2,team.width()));
     // Only internal receivers need a second scratch allocation.
     std::array<bool,collective_rank_limit> internal{};
     for(std::size_t stride=1;stride<ranks;stride*=2)
@@ -462,14 +515,16 @@ std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::
         std::array<std::size_t,collective_rank_limit> from{};
         from.fill(collective_rank_limit);
         std::uint64_t senders=0;
+        std::array<DirectEdge,collective_rank_limit> edges{};std::size_t edge_count=0;
         for(std::size_t j=0;j+stride<ranks;j+=2*stride){
           auto parent=plan.tree_order[j],child=plan.tree_order[j+stride];
           auto sender=reducing?child:parent,receiver=reducing?parent:child;
           from[receiver]=sender;
           if(topology.linked(sender,receiver)){
-            if(!direct_edge({in[sender].session,acc[sender],0,n},{in[receiver].session,reducing?tmp[receiver]:acc[receiver],0,n},topology.nodes[sender],topology.nodes[receiver],exec,receiver))return false;
+            edges[edge_count++]={sender,receiver,{in[sender].session,acc[sender],0,n},{in[receiver].session,reducing?tmp[receiver]:acc[receiver],0,n}};
           }else senders|=rank_bit(sender);
         }
+        if(edge_count&&!direct_edges(*edge_team,std::span(edges).first(edge_count),topology,exec))return false;
         if(!rank_phase(team,exec,ranks,CollectivePhase::read,[&](std::size_t i){
           if(!(senders&rank_bit(i)))return TransferResult{IoStatus::ok,MemoryStatus::ok,0};
           return exact_transfer(in[i].session->download_all(acc[i],0,std::span(host).subspan(i*chunk,n),deadline),n);
@@ -559,6 +614,8 @@ std::optional<CollectiveResult> ring_reduce(std::span<const TensorView> in,std::
       return exec.result;
     }
     DirectTopology topology{};if(!discover_direct(in,topology,exec)){cleanup();return exec.result;}
+    std::unique_ptr<RankTeam> edge_team;
+    if(topology.any())edge_team=std::make_unique<RankTeam>(std::max<std::size_t>(2,team.width()));
     std::array<std::size_t,collective_rank_limit> length{};
     std::array<std::uint64_t,collective_rank_limit> source{},destination{},published{};
     std::array<std::size_t,collective_rank_limit> token{};
@@ -604,21 +661,24 @@ std::optional<CollectiveResult> ring_reduce(std::span<const TensorView> in,std::
       // visits every rank exactly once and finishes at its shard owner.
       auto exchange=[&](bool reduce){
         if(topology.any()){
-          // Preserve every outgoing accumulator until all edges finish.
-          // A session cannot receive and send on one control connection
-          // simultaneously, so direct edges are serialized in this baseline.
+          // Matching waves keep each session exclusive. All outgoing
+          // buffers remain intact until both direct and relay edges finish.
+          std::array<DirectEdge,collective_rank_limit> edges{};std::size_t count=0;
           for(std::size_t i=0;i<ranks;++i){
-            auto prev=(i+ranks-1)%ranks,n=length[token[prev]];if(!n)continue;
-            exec.result.phase=CollectivePhase::reduce;
-            if(topology.linked(prev,i)){
-              if(!direct_edge({in[prev].session,acc[prev],0,n},{in[i].session,tmp[i],0,n},topology.nodes[prev],topology.nodes[i],exec,i))return false;
-            }else{
-              auto part=std::span(host).subspan(prev*chunk,n);
-              auto read=exact_transfer(in[prev].session->download_all(acc[prev],0,part,deadline),n);
-              auto write=read.io==IoStatus::ok&&read.status==MemoryStatus::ok?exact_transfer(in[i].session->upload_all(tmp[i],0,part,deadline),n):read;
-              if(write.io!=IoStatus::ok||write.status!=MemoryStatus::ok){exec.result.io=write.io;exec.result.status=write.status;exec.result.failed_rank=i;exec.result.failed_ranks=rank_bit(i);return false;}
-            }
+            auto prev=(i+ranks-1)%ranks,n=length[token[prev]];
+            if(n&&topology.linked(prev,i))edges[count++]={prev,i,{in[prev].session,acc[prev],0,n},{in[i].session,tmp[i],0,n}};
           }
+          exec.result.phase=CollectivePhase::reduce;
+          if(count&&!direct_edges(*edge_team,std::span(edges).first(count),topology,exec))return false;
+          if(!rank_phase(team,exec,ranks,CollectivePhase::read,[&](std::size_t i){
+            auto n=length[token[i]];if(!n||topology.linked(i,(i+1)%ranks))return TransferResult{IoStatus::ok,MemoryStatus::ok,0};
+            return exact_transfer(in[i].session->download_all(acc[i],0,std::span(host).subspan(i*chunk,n),deadline),n);
+          }))return false;
+          if(!rank_phase(team,exec,ranks,CollectivePhase::reduce,[&](std::size_t i){
+            auto prev=(i+ranks-1)%ranks,n=length[token[prev]];
+            if(!n||topology.linked(prev,i))return TransferResult{IoStatus::ok,MemoryStatus::ok,0};
+            return exact_transfer(in[i].session->upload_all(tmp[i],0,std::span(host).subspan(prev*chunk,n),deadline),n);
+          }))return false;
           if(reduce&&!rank_phase(team,exec,ranks,CollectivePhase::reduce,[&](std::size_t i){
             auto prev=(i+ranks-1)%ranks,k=token[prev],n=length[k];if(!n)return TransferResult{IoStatus::ok,MemoryStatus::ok,0};
             auto& remote=*in[i].session;
@@ -711,6 +771,7 @@ CollectiveResult Collective::copy_between(TensorView src,TensorView dst,TcpDeadl
       direct=topology.linked(0,1);
     }
     const auto tile=static_cast<std::size_t>(std::min<std::uint64_t>(std::min(chunk_,peer_transfer_limit),src.bytes));
+    const bool reuse=direct&&reuse_edge(src,dst,from,to);
     RankTeam team(direct?2:1);
     std::vector<std::uint8_t> relay;
     if(!direct)relay.resize(tile);
@@ -726,7 +787,7 @@ CollectiveResult Collective::copy_between(TensorView src,TensorView dst,TcpDeadl
       }else{
         exec.result.phase=CollectivePhase::prepare;
         PeerTicket ticket{};
-        auto prep=dst.session->peer_prepare(dst.handle,dst.offset+at,n,ticket,d,from.id);
+        auto prep=dst.session->peer_prepare(dst.handle,dst.offset+at,n,ticket,d,from.id,reuse);
         if(prep.io!=IoStatus::ok||prep.status!=MemoryStatus::ok){
           exec.result.io=prep.io;exec.result.status=prep.status;exec.result.failed_rank=0;exec.result.failed_ranks=1;return exec.result;
         }
@@ -734,12 +795,13 @@ CollectiveResult Collective::copy_between(TensorView src,TensorView dst,TcpDeadl
         exec.result.phase=CollectivePhase::write;
         try{
           team.run(2,[&](std::size_t i)noexcept{
-            result[i]=attempt(d,[&]{return rpc_result(i==0?dst.session->peer_receive(d):src.session->peer_send(src.handle,src.offset+at,n,ticket,d,to.id));});
+            result[i]=attempt(d,[&]{return rpc_result(i==0?dst.session->peer_receive(d):src.session->peer_send(src.handle,src.offset+at,n,ticket,d,to.id,reuse));});
           });
         }catch(...){
           try{dst.session->peer_cancel(d);}catch(...){}
           throw;
         }
+        if(!result[0].started)try{dst.session->peer_cancel(d);}catch(...){}
         auto& receive=result[0].transfer;auto& send=result[1].transfer;
         if(receive.io==IoStatus::ok&&receive.status==MemoryStatus::ok){
           exec.result.written[0]+=n;exec.prefix();

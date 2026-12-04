@@ -16,6 +16,12 @@ class DirectPeer final:public PeerTransfer {
   std::uint64_t handle_=0,offset_=0,bytes_=0;
   bool active_=false;
   std::uint64_t source_=0;
+  bool reuse_=false;
+  // Each authenticated direction belongs to a single configured identity
+  // and the lifetime of this private control session. No independent LRU
+  // eviction: the remote endpoint must not silently expect a stale socket.
+  std::array<std::unique_ptr<TlsStream>,65> incoming_{},outgoing_{};
+  PeerTransportStats stats_{};
   const PeerEndpoint* endpoint(std::uint64_t id)const noexcept{
     for(const auto& p:cfg_.peers)if(p.id==id)return &p;return nullptr;
   }
@@ -37,16 +43,17 @@ public:
   PeerDirectory directory()const noexcept override{
     PeerDirectory d{cfg_.local_id,0};for(const auto& p:cfg_.peers)d.allowed|=peer_bit(p.id);return d;
   }
+  PeerTransportStats stats()const noexcept override{return stats_;}
   bool pending()noexcept override{
     if(active_&&Clock::now()>=expiry_)cancel();
     return active_;
   }
   void cancel()noexcept override{
     active_=false;OPENSSL_cleanse(token_.data(),token_.size());
-    handle_=offset_=bytes_=source_=0;expiry_={};
+    handle_=offset_=bytes_=source_=0;expiry_={};reuse_=false;
   }
-  MemoryStatus prepare(MemorySession& s,std::uint64_t h,std::uint64_t o,std::uint64_t n,PeerTicket& out,std::uint64_t source)override{
-    if(cfg_.local_id?!endpoint(source):source!=0)return MemoryStatus::invalid;
+  MemoryStatus prepare(MemorySession& s,std::uint64_t h,std::uint64_t o,std::uint64_t n,PeerTicket& out,std::uint64_t source,bool reuse)override{
+    if((reuse&&!source)||(cfg_.local_id?!endpoint(source):source!=0))return MemoryStatus::invalid;
     if(pending())return MemoryStatus::limit;
     if(!valid(s,h,o,n))return MemoryStatus::invalid;
     // Retain the listening socket for this dedicated control session:
@@ -54,7 +61,7 @@ public:
     if(!listener_)listener_=TcpListener::bind_ipv4(cfg_.bind_ip,cfg_.bind_port);
     if(!listener_)return MemoryStatus::limit;
     if(RAND_bytes(token_.data(),static_cast<int>(token_.size()))!=1){cancel();return MemoryStatus::driver_error;}
-    handle_=h;offset_=o;bytes_=n;source_=source;expiry_=Clock::now()+15s;
+    handle_=h;offset_=o;bytes_=n;source_=source;reuse_=reuse;expiry_=Clock::now()+15s;
     out={listener_->port(),token_};active_=true;
     return MemoryStatus::ok;
   }
@@ -63,41 +70,59 @@ public:
     // Consume the rendezvous before accepting any connection. No replay,
     // including failed authentication or a mismatched token.
     auto deadline=expiry_;auto expected=header(PeerTicket{listener_->port(),token_},bytes_);
-    auto h=handle_,o=offset_,n=bytes_;auto source=source_;cancel();
+    auto h=handle_,o=offset_,n=bytes_;auto source=source_;auto reuse=reuse_;cancel();
     if(!valid(s,h,o,n))return MemoryStatus::invalid;
     std::vector<std::uint8_t> data(static_cast<std::size_t>(n));
-    auto tcp=listener_->accept_until(deadline);
-    if(tcp.status!=IoStatus::ok)return MemoryStatus::driver_error;
-    auto cfg=cfg_.tls;cfg.role=TlsRole::server;
-    if(auto p=endpoint(source))cfg.peer_dns_name=p->dns;
-    IoStatus io;auto peer=TlsStream::authenticate(std::move(tcp.stream),cfg,deadline,io);
-    if(!peer)return MemoryStatus::driver_error;
+    std::unique_ptr<TlsStream> peer;
+    if(reuse)peer=std::move(incoming_[source]);
+    if(peer){++stats_.reuses;peer->set_deadline(deadline);}
+    else{
+      auto tcp=listener_->accept_until(deadline);
+      if(tcp.status!=IoStatus::ok)return MemoryStatus::driver_error;
+      auto cfg=cfg_.tls;cfg.role=TlsRole::server;
+      if(auto p=endpoint(source))cfg.peer_dns_name=p->dns;
+      IoStatus io;peer=TlsStream::authenticate(std::move(tcp.stream),cfg,deadline,io);
+      if(!peer)return MemoryStatus::driver_error;
+      ++stats_.handshakes;
+    }
     std::array<std::uint8_t,40> got{};
     constexpr std::array<std::uint8_t,1> yes{1};
-    if(peer->read_exact(got)!=IoStatus::ok||CRYPTO_memcmp(expected.data(),got.data(),got.size())!=0)return MemoryStatus::invalid;
+    if(peer->read_exact(got)!=IoStatus::ok||CRYPTO_memcmp(expected.data(),got.data(),got.size())!=0)return reuse?MemoryStatus::driver_error:MemoryStatus::invalid;
     if(peer->write_exact(yes)!=IoStatus::ok||peer->read_exact(data)!=IoStatus::ok)return MemoryStatus::driver_error;
     // No destination write until the entire authenticated payload arrives.
     auto status=s.upload(h,o,data);
-    if(status!=MemoryStatus::ok)return status;
-    return peer->write_exact(yes)==IoStatus::ok?MemoryStatus::ok:MemoryStatus::driver_error;
+    if(status!=MemoryStatus::ok)return reuse?MemoryStatus::driver_error:status;
+    if(peer->write_exact(yes)!=IoStatus::ok)return MemoryStatus::driver_error;
+    stats_.bytes+=n;
+    if(reuse)incoming_[source]=std::move(peer);
+    return MemoryStatus::ok;
   }
-  MemoryStatus send(MemorySession& s,std::uint64_t h,std::uint64_t o,std::uint64_t n,const PeerTicket& ticket,std::uint64_t destination)override{
+  MemoryStatus send(MemorySession& s,std::uint64_t h,std::uint64_t o,std::uint64_t n,const PeerTicket& ticket,std::uint64_t destination,bool reuse)override{
+    if(reuse&&!destination)return MemoryStatus::invalid;
     auto p=endpoint(destination);
     if(cfg_.local_id?!p:destination!=0)return MemoryStatus::invalid;
     auto port=p?p->port:cfg_.peer_port;
     if(pending()||ticket.port!=port||!valid(s,h,o,n))return MemoryStatus::invalid;
     auto deadline=Clock::now()+15s;
-    auto tcp=connect_tcp(p?p->ip:cfg_.peer_ip,port,deadline);
-    if(tcp.status!=IoStatus::ok)return MemoryStatus::driver_error;
-    auto cfg=cfg_.tls;cfg.role=TlsRole::client;if(p)cfg.peer_dns_name=p->dns;
-    IoStatus io;auto peer=TlsStream::authenticate(std::move(tcp.stream),cfg,deadline,io);
-    if(!peer)return MemoryStatus::driver_error;
+    std::unique_ptr<TlsStream> peer;
+    if(reuse)peer=std::move(outgoing_[destination]);
+    if(peer){++stats_.reuses;peer->set_deadline(deadline);}
+    else{
+      auto tcp=connect_tcp(p?p->ip:cfg_.peer_ip,port,deadline);
+      if(tcp.status!=IoStatus::ok)return MemoryStatus::driver_error;
+      auto cfg=cfg_.tls;cfg.role=TlsRole::client;if(p)cfg.peer_dns_name=p->dns;
+      IoStatus io;peer=TlsStream::authenticate(std::move(tcp.stream),cfg,deadline,io);
+      if(!peer)return MemoryStatus::driver_error;
+      ++stats_.handshakes;
+    }
     auto hello=header(ticket,n);
     if(peer->write_exact(hello)!=IoStatus::ok||!ack(*peer))return MemoryStatus::driver_error;
     std::vector<std::uint8_t> data(static_cast<std::size_t>(n));
     auto status=s.download(h,o,data);
-    if(status!=MemoryStatus::ok)return status;
+    if(status!=MemoryStatus::ok)return reuse?MemoryStatus::driver_error:status;
     if(peer->write_exact(data)!=IoStatus::ok||!ack(*peer))return MemoryStatus::driver_error;
+    stats_.bytes+=n;
+    if(reuse)outgoing_[destination]=std::move(peer);
     return MemoryStatus::ok;
   }
 };

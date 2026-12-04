@@ -372,3 +372,6 @@
 - [ ] Verify multi-peer CI, add distinct-cert three-node direct tree/ring and missing-edge/invalid-identity regression; parallelize disjoint direct edges and integrate CUDA proxy synchronous peer copy. CI backlog remains queued; no real multi-host validation.
 
 - [x] Integrate synchronous CUDA Proxy remote/remote cuMemcpyPeer with direct/relay automatic copy, existing context locks and fences; invalidate both remote namespaces on ambiguity. Extend two-session mTLS regression to multi-entry directory, unlisted source rejection and successful direct transfer. Three-node direct collective validation still pending.
+
+- [x] Add negotiated persistent direct peer channels (bit 13/opcodes 89–91), identity/direction-scoped lifetime cache, fresh single-use token each chunk, no reconnect/replay on failure, observable handshake/reuse counters. Add disjoint matching waves for ring/tree direct edges with bounded reusable workers and parallel mixed relay phases. Extend mTLS regression to verify reuse across chunks and calls (implementation only).
+- [ ] Verify CI backlog, four-node disjoint wave overlap and stale socket/mismatched token failures with distinct peer certificates. Add coordinated channel eviction/recovery and actual network cost measurement before further transport optimization. RDMA/GPUDirect and PyTorch/NCCL pending.

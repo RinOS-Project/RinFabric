@@ -132,7 +132,7 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
       r.handle=get(f.payload,4);
       if(op==MemoryOp::upload_async&&!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}
     }else if(op==MemoryOp::download_async||op==MemoryOp::allocate||op==MemoryOp::stream_create||op==MemoryOp::event_create||op==MemoryOp::module_load||op==MemoryOp::function_get||op==MemoryOp::module_image_load){r.handle=get(f.payload,4);if(!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}}
-    else if(op==MemoryOp::peer_directory||op==MemoryOp::peer_prepare_from||op==MemoryOp::peer_prepare||op==MemoryOp::submission_graph||op==MemoryOp::copy_graph||op==MemoryOp::collection_stream||op==MemoryOp::download_collect_batch||op==MemoryOp::download_collect||op==MemoryOp::download||op==MemoryOp::function_param_info||op==MemoryOp::memory_info||op==MemoryOp::transfer_credits||op==MemoryOp::transfer_query_batch||op==MemoryOp::submission_batch||op==MemoryOp::submission_batch_v2||op==MemoryOp::submission_stream)r.data.assign(f.payload.begin()+4,f.payload.end());
+    else if(op==MemoryOp::peer_stats||op==MemoryOp::peer_prepare_reuse||op==MemoryOp::peer_directory||op==MemoryOp::peer_prepare_from||op==MemoryOp::peer_prepare||op==MemoryOp::submission_graph||op==MemoryOp::copy_graph||op==MemoryOp::collection_stream||op==MemoryOp::download_collect_batch||op==MemoryOp::download_collect||op==MemoryOp::download||op==MemoryOp::function_param_info||op==MemoryOp::memory_info||op==MemoryOp::transfer_credits||op==MemoryOp::transfer_query_batch||op==MemoryOp::submission_batch||op==MemoryOp::submission_batch_v2||op==MemoryOp::submission_stream)r.data.assign(f.payload.begin()+4,f.payload.end());
   }
   return r;
 }
@@ -1289,6 +1289,12 @@ MemoryReply RemoteMemory::event_destroy(std::uint64_t a,TcpDeadline d){return ca
 MemoryReply RemoteMemory::event_record(std::uint64_t a,std::uint64_t b,TcpDeadline d){if(!b&&!(caps_.features&feature_legacy_stream))return {IoStatus::ok,MemoryStatus::unavailable};return call(MemoryOp::event_record,words({a,b}),0,d);}
 MemoryReply RemoteMemory::event_sync(std::uint64_t a,TcpDeadline d){return call(MemoryOp::event_sync,words({a}),0,d);}
 MemoryReply RemoteMemory::stream_wait_event(std::uint64_t a,std::uint64_t b,TcpDeadline d){if(!a&&!(caps_.features&feature_legacy_stream))return {IoStatus::ok,MemoryStatus::unavailable};return call(MemoryOp::stream_wait_event,words({a,b}),0,d);}
+MemoryReply RemoteMemory::peer_stats(PeerTransportStats& out,TcpDeadline d){
+  out={};if(!supports_peer_reuse())return {IoStatus::ok,MemoryStatus::unavailable};
+  auto r=call(MemoryOp::peer_stats,{},24,d);
+  if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok)out={get(r.data,0),get(r.data,8),get(r.data,16)};
+  return r;
+}
 MemoryReply RemoteMemory::peer_directory(PeerDirectory& out,TcpDeadline d){
   out={};if(!supports_peer_directory())return {IoStatus::ok,MemoryStatus::unavailable};
   auto r=call(MemoryOp::peer_directory,{},16,d);
@@ -1300,13 +1306,14 @@ MemoryReply RemoteMemory::peer_directory(PeerDirectory& out,TcpDeadline d){
   }
   return r;
 }
-MemoryReply RemoteMemory::peer_prepare(std::uint64_t h,std::uint64_t off,std::uint64_t n,PeerTicket& ticket,TcpDeadline d,std::uint64_t source){
+MemoryReply RemoteMemory::peer_prepare(std::uint64_t h,std::uint64_t off,std::uint64_t n,PeerTicket& ticket,TcpDeadline d,std::uint64_t source,bool reuse){
   ticket={};
   if(!supports_peer_transfer())return {IoStatus::ok,MemoryStatus::unavailable};
   if(!h||!n||n>peer_transfer_limit||n>std::numeric_limits<std::uint64_t>::max()-off)return {IoStatus::ok,MemoryStatus::invalid};
   if(source&&(!peer_bit(source)||!supports_peer_directory()))return {IoStatus::ok,MemoryStatus::invalid};
+  if(reuse&&(!source||!supports_peer_reuse()))return {IoStatus::ok,MemoryStatus::invalid};
   auto data=words({h,off,n});if(source)put(data,source);
-  auto r=call(source?MemoryOp::peer_prepare_from:MemoryOp::peer_prepare,std::move(data),34,d);
+  auto r=call(reuse?MemoryOp::peer_prepare_reuse:source?MemoryOp::peer_prepare_from:MemoryOp::peer_prepare,std::move(data),34,d);
   if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok){
     ticket.port=static_cast<std::uint16_t>(get(r.data,0,2));
     std::copy_n(r.data.begin()+2,ticket.token.size(),ticket.token.begin());
@@ -1320,13 +1327,14 @@ MemoryReply RemoteMemory::peer_receive(TcpDeadline d){
   if(r.io!=IoStatus::ok||r.status==MemoryStatus::driver_error)stream_.reset();
   return r;
 }
-MemoryReply RemoteMemory::peer_send(std::uint64_t h,std::uint64_t off,std::uint64_t n,const PeerTicket& ticket,TcpDeadline d,std::uint64_t destination){
+MemoryReply RemoteMemory::peer_send(std::uint64_t h,std::uint64_t off,std::uint64_t n,const PeerTicket& ticket,TcpDeadline d,std::uint64_t destination,bool reuse){
   if(!supports_peer_transfer())return {IoStatus::ok,MemoryStatus::unavailable};
   if(!h||!n||n>peer_transfer_limit||!ticket.port||n>std::numeric_limits<std::uint64_t>::max()-off)return {IoStatus::ok,MemoryStatus::invalid};
   auto data=words({h,off,n});put(data,ticket.port,2);data.insert(data.end(),ticket.token.begin(),ticket.token.end());
   if(destination&&(!peer_bit(destination)||!supports_peer_directory()))return {IoStatus::ok,MemoryStatus::invalid};
+  if(reuse&&(!destination||!supports_peer_reuse()))return {IoStatus::ok,MemoryStatus::invalid};
   if(destination)put(data,destination);
-  auto r=call(destination?MemoryOp::peer_send_to:MemoryOp::peer_send,std::move(data),0,d);
+  auto r=call(reuse?MemoryOp::peer_send_reuse:destination?MemoryOp::peer_send_to:MemoryOp::peer_send,std::move(data),0,d);
   if(r.io!=IoStatus::ok||r.status==MemoryStatus::driver_error)stream_.reset();
   return r;
 }

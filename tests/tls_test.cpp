@@ -806,6 +806,12 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
     auto r=group.copy_between(views[0],views[1],deadline);
     ok=ok&&r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.common_prefix==data.size()&&r.direct_bytes==data.size();
     for(auto& remote:remotes){auto m=remote->metrics();ok=ok&&m.tx_bytes+m.rx_bytes<4096;}
+    if(directory){
+      for(auto& remote:remotes){PeerTransportStats stats{};ok=ok&&ok_reply(remote->peer_stats(stats,deadline))&&stats.handshakes==1&&stats.reuses==2&&stats.bytes==data.size();}
+      auto second=group.copy_between(views[0],views[1],deadline);
+      ok=ok&&second.io==IoStatus::ok&&second.status==MemoryStatus::ok&&second.direct_bytes==data.size();
+      for(auto& remote:remotes){PeerTransportStats stats{};ok=ok&&ok_reply(remote->peer_stats(stats,deadline))&&stats.handshakes==1&&stats.reuses==5&&stats.bytes==2*data.size();}
+    }
     auto read=remotes[1]->download_all(views[1].handle,0,out,deadline);
     ok=ok&&read.io==IoStatus::ok&&read.status==MemoryStatus::ok&&read.completed==out.size()&&out==data;
     for(auto v:views)ok=ok_reply(v.session->free(v.handle,deadline))&&ok;
