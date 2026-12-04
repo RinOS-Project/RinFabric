@@ -307,7 +307,8 @@ template<class F> CUresult guarded_context(F&& f,bool copy_pipeline=false,bool n
         std::unique_lock operation(c->operation_mutex,std::defer_lock);
         if(nonblocking){if(!operation.try_lock())return CUDA_ERROR_NOT_READY;}
         else operation.lock();
-        finish_queued_copy(s,*c,!copy_pipeline);
+        finish_queued_copy(s,*c,!copy_pipeline&&!nonblocking);
+        if(nonblocking&&c->pending_copy())return CUDA_ERROR_NOT_READY;
         if(c->pending_copy_error!=CUDA_SUCCESS)finish_queued_copy(s,*c,true);
         if(auto rc=take_copy_error(*c);rc!=CUDA_SUCCESS)return rc;
         // While the lane owns the connection, do not read RemotePointers::active.
@@ -1002,6 +1003,24 @@ CUresult sync_context(Context& c,TcpDeadline d){
   else c.transfers.mark_uncertain();
   return rc;
 }
+// The caller owns this context's operation lock (or exclusively lends
+// the already-locked context to a rank worker). Collect/retire only the
+// dependency set captured for this fence; unrelated DtoH stays pending.
+CUresult sync_stream_context(State& s,Context& c,std::uint64_t h,CompletionStream identity,TcpDeadline d){
+  auto covered=c.transfers.snapshot_dependencies(identity);
+  if(!c.native&&c.writeback_order_uncertain&&(c.transfers.has_writebacks()||((c.features&feature_dependency_retire)&&!c.transfers.empty())))return CUDA_ERROR_NOT_SUPPORTED;
+  if(!c.native&&c.transfers.untracked_legacy_writeback(identity,covered))return CUDA_ERROR_NOT_SUPPORTED;
+  CUresult rc;
+  if(c.native)rc=c.native->invoke([&](NativeDriver& driver){return driver.stream_sync(reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(h)));});
+  else{auto r=c.pointers->stream_sync(h,d);rc=status(r.io,r.status);}
+  if(rc==CUDA_SUCCESS)rc=collect_dependencies(c,covered,d);
+  std::lock_guard lock(s.host_lease_mutex);
+  if(rc==CUDA_SUCCESS){
+    if(!c.native&&(c.features&feature_dependency_retire))c.transfers.confirm_dependencies(covered);
+    else c.transfers.confirm_stream(identity);
+  }else c.transfers.mark_uncertain();
+  return rc;
+}
 }
 RF_EXPORT CUresult CUDAAPI cuMemcpyPeer(CUdeviceptr dst,CUcontext dst_ctx,CUdeviceptr src,CUcontext src_ctx,std::size_t bytes){
   return guarded_pair(dst_ctx,src_ctx,[&](State& s,Context& destination,Context& source){
@@ -1071,6 +1090,9 @@ CUresult execute_collective(RinFabricCollectiveOpV1 op,const RinFabricCollective
     if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;
     std::array<Context*,collective_rank_limit> contexts{},order{};
     std::array<RemotePointers::CollectiveRank,collective_rank_limit> args{};
+    std::array<std::uint64_t,collective_rank_limit> stream_handles{};
+    std::array<bool,collective_rank_limit> scoped_fence{};
+    bool host_writebacks=false;
     for(std::size_t i=0;i<count;++i){
       auto* c=find_context(s,ranks[i].context);if(!c)return CUDA_ERROR_INVALID_CONTEXT;
       for(std::size_t j=0;j<i;++j)if(contexts[j]==c)return CUDA_ERROR_INVALID_VALUE;
@@ -1090,7 +1112,12 @@ CUresult execute_collective(RinFabricCollectiveOpV1 op,const RinFabricCollective
       if(admitted){
         auto stream=c.objects.find(reinterpret_cast<std::uintptr_t>(streams[i]));
         if(stream==c.objects.end()||stream->second.kind!=SyncKind::stream||!stream->second.remote)return CUDA_ERROR_INVALID_HANDLE;
+        stream_handles[i]=stream->second.remote;
+        const auto identity=CompletionStream::object(reinterpret_cast<std::uintptr_t>(streams[i]));
+        scoped_fence[i]=(c.features&feature_dependency_retire)&&!c.writeback_order_uncertain&&
+          !c.transfers.untracked_legacy_writeback(identity,c.transfers.snapshot_dependencies(identity));
       }
+      host_writebacks|=c.transfers.has_writebacks();
       const auto send_bytes=op==RINFABRIC_REDUCE_SCATTER_SUM_F32_V1?bytes*count:bytes;
       const auto recv_bytes=op==RINFABRIC_ALLGATHER_V1?bytes*count:bytes;
       if(!s.addresses.resolve(c.id,ranks[i].recv,recv_bytes))return CUDA_ERROR_INVALID_VALUE;
@@ -1117,7 +1144,29 @@ CUresult execute_collective(RinFabricCollectiveOpV1 op,const RinFabricCollective
       }
     } publish{std::span(contexts).first(count),terminal};
     if(admitted){publish.active=true;admitted();}
-    for(std::size_t i=0;i<count;++i)if(auto rc=sync_context(*contexts[i],d);rc!=CUDA_SUCCESS){terminal=rc;return rc;}
+    // A rank's fence is independent of other remote connections. Keep
+    // host writeback publication serial (different contexts may refer
+    // to overlapping host memory). Otherwise join bounded rank waves.
+    auto fence=[&](std::size_t i)noexcept -> CUresult{
+      try{
+        if(std::chrono::steady_clock::now()>=d)return CUDA_ERROR_NOT_READY;
+        if(!scoped_fence[i])return sync_context(*contexts[i],d);
+        return sync_stream_context(s,*contexts[i],stream_handles[i],
+          CompletionStream::object(reinterpret_cast<std::uintptr_t>(streams[i])),d);
+      }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
+      catch(...){return CUDA_ERROR_UNKNOWN;}
+    };
+    const std::size_t width=host_writebacks?1:collective_parallel_limit;
+    for(std::size_t at=0;at<count;at+=width){
+      const auto n=std::min(width,count-at);
+      std::array<std::future<CUresult>,collective_parallel_limit> futures{};
+      // If launching a worker throws, already-launched std::async
+      // futures join during unwind before any context lock is released.
+      for(std::size_t j=1;j<n;++j)futures[j]=std::async(std::launch::async,fence,at+j);
+      auto first=fence(at);
+      for(std::size_t j=1;j<n;++j){auto rc=futures[j].get();if(first==CUDA_SUCCESS)first=rc;}
+      if(first!=CUDA_SUCCESS){terminal=first;return first;}
+    }
     auto result=RemotePointers::collective(operation,std::span(args).first(count),bytes,root,d);
     auto rc=status(result.io,result.status);terminal=rc;
     if(rc!=CUDA_SUCCESS){
@@ -2021,15 +2070,7 @@ RF_EXPORT CUresult CUDAAPI cuStreamSynchronize(CUstream stream){
     if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
     auto c=bound(s);std::uint64_t h=0;CompletionStream identity;
     auto rc=resolve_stream(s,stream,h,&identity);if(rc!=CUDA_SUCCESS)return rc;
-    if(!c->native&&c->writeback_order_uncertain&&(c->transfers.has_writebacks()||((c->features&feature_dependency_retire)&&!c->transfers.empty())))return CUDA_ERROR_NOT_SUPPORTED;
-    if(!c->native&&c->transfers.untracked_legacy_writeback(identity,c->transfers.snapshot_dependencies(identity)))return CUDA_ERROR_NOT_SUPPORTED;
-    if(c->native)rc=c->native->invoke([&](NativeDriver& d){return d.stream_sync(reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(h)));});
-    else{auto r=c->pointers->stream_sync(h,deadline());rc=status(r.io,r.status);}
-    if(rc==CUDA_SUCCESS)rc=collect_dependencies(*c,c->transfers.snapshot_dependencies(identity),deadline());
-    std::lock_guard lock(s.host_lease_mutex);
-    if(rc==CUDA_SUCCESS){if(!c->native&&(c->features&feature_dependency_retire))c->transfers.confirm_dependencies(c->transfers.snapshot_dependencies(identity));else c->transfers.confirm_stream(identity);}
-    else c->transfers.mark_uncertain();
-    return rc;
+    return sync_stream_context(s,*c,h,identity,deadline());
   });
 }
 RF_EXPORT CUresult CUDAAPI cuStreamQuery(CUstream stream){

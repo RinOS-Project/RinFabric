@@ -49,8 +49,9 @@ CUresult CUDAAPI rinfabricCommSubmitGroupV1(uint64_t comm,RinFabricCollectiveOpV
   const RinFabricCommBuffersV1* buffers,size_t rank_count,uint64_t shard_bytes,size_t root,uint32_t timeout_ms);
 // Asynchronous full-rank admission with one explicit proxy stream per rank.
 // On success the worker already owns all participating contexts. It
-// conservatively fences their entire contexts before execution; later
-// proxy calls on those contexts serialize until the job completes.
+// fences the selected streams when dependency retirement is negotiated
+// and ordering is known; otherwise it fences the entire contexts.
+// Later proxy calls on those contexts serialize until job completion.
 // No default/PTDS stream or independent same-context overlap in V1.
 // Query/Wait return CUDA_SUCCESS only when a terminal result is available;
 // that result (including backend errors) is stored in completion.
