@@ -24,7 +24,7 @@ struct PeerLinkSample {std::uint64_t samples=0,bytes=0,admission_ns=0,payload_ns
 using PeerLinkTable=std::array<PeerLinkSample,64>;
 inline constexpr std::size_t peer_link_table_bytes=64*32;
 inline constexpr std::uint64_t peer_bit(std::uint64_t id)noexcept{return id&&id<=64?std::uint64_t{1}<<(id-1):0;}
-struct PeerEndpoint {std::uint64_t id=0;std::string ip;std::uint16_t port=0;std::string dns;bool ipc=false;};
+struct PeerEndpoint {std::uint64_t id=0;std::string ip;std::uint16_t port=0;std::string dns;bool ipc=false;bool trusted_gdr=false;};
 // No TLS dependency in the dispatcher implementation; TLS-off builds
 // simply have no configured peer transport.
 class PeerTransfer {
@@ -42,7 +42,7 @@ public:
   virtual MemoryStatus reset_channel(std::uint64_t,bool){return MemoryStatus::unavailable;}
   virtual bool pending()noexcept=0;
   virtual void cancel()noexcept=0;
-  virtual MemoryStatus prepare(MemorySession&,std::uint64_t,std::uint64_t,std::uint64_t,PeerTicket&,std::uint64_t source=0,bool reuse=false,bool source_ipc=false,bool source_rdma=false,bool source_rdma_reuse=false)=0;
+  virtual MemoryStatus prepare(MemorySession&,std::uint64_t,std::uint64_t,std::uint64_t,PeerTicket&,std::uint64_t source=0,bool reuse=false,bool source_ipc=false,bool source_rdma=false,bool source_rdma_reuse=false,bool source_gdr=false)=0;
   virtual MemoryStatus receive(MemorySession&)=0;
   virtual MemoryStatus send(MemorySession&,std::uint64_t,std::uint64_t,std::uint64_t,const PeerTicket&,std::uint64_t destination=0,bool reuse=false)=0;
 };

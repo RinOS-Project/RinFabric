@@ -81,7 +81,11 @@ public:
   PeerCopy peer_copy=nullptr;
 #ifdef __linux__
   cuda_detail::VmmIpc ipc;
-  bool ipc_device_supported=false;
+  bool ipc_device_supported=false,gdr_device_supported=false;
+  using RangeHandle=int(RF_CUDA_CALL*)(void*,DeviceAddress,std::size_t,int,unsigned long long);
+  using PointerSet=int(RF_CUDA_CALL*)(const void*,int,DeviceAddress);
+  using FlushGdr=int(RF_CUDA_CALL*)(int,int);
+  RangeHandle range_handle=nullptr;PointerSet pointer_set=nullptr;FlushGdr flush_gdr=nullptr;
 #endif
   DtoDAsync dtd_async=nullptr;
   HtoDAsync htd_async=nullptr;
@@ -445,6 +449,57 @@ DONE:
     return MemoryStatus::ok;
   }
   MemoryStatus copy(DeviceAddress d,DeviceAddress s,std::size_t n)override{return invoke([&]{return dtd(d,s,n);});}
+  bool gdr_supported()const noexcept override{
+#ifdef __linux__
+    return !poisoned&&gdr_device_supported&&range_handle&&pointer_set&&flush_gdr&&context_sync;
+#else
+    return false;
+#endif
+  }
+  MemoryStatus gdr_allocate(GdrRegion& r)override{
+#ifdef __linux__
+    if(!gdr_supported())return MemoryStatus::unavailable;
+    int result=999;
+    auto status=invoke([&]{
+      result=alloc(&r.address,gdr_scratch_bytes);if(result)return 0;
+      r.capacity=gdr_scratch_bytes;unsigned sync=1;
+      result=pointer_set(&sync,6,r.address); // CU_POINTER_ATTRIBUTE_SYNC_MEMOPS
+      if(!result)result=range_handle(&r.fd,r.address,r.capacity,1,0); // DMA_BUF_FD
+      if(!result&&(r.fd<0||fcntl(r.fd,F_SETFD,FD_CLOEXEC)!=0))result=999;
+      if(result){
+        if(r.fd>=0){::close(r.fd);r.fd=-1;}
+        if(release(r.address)==0){r.address=0;r.capacity=0;}else r.uncertain=true;
+      }
+      return 0;
+    });
+    if(status!=MemoryStatus::ok||r.uncertain||(result&&r.address)){r.uncertain=true;poisoned=true;return MemoryStatus::driver_error;}
+    if(result)return result==2?MemoryStatus::limit:MemoryStatus::unavailable;
+    return r.address&&r.fd>=0?MemoryStatus::ok:MemoryStatus::driver_error;
+#else
+    return MemoryStatus::unavailable;
+#endif
+  }
+  MemoryStatus gdr_flush()override{
+#ifdef __linux__
+    if(!gdr_supported())return MemoryStatus::unavailable;
+    return invoke([&]{return flush_gdr(0,100);}); // current context, to owner
+#else
+    return MemoryStatus::unavailable;
+#endif
+  }
+  MemoryStatus gdr_release(GdrRegion& r)override{
+#ifdef __linux__
+    if(r.uncertain||!r.address)return MemoryStatus::driver_error;
+    // Called only after successful MR deregistration / no MR registration.
+    if(r.fd>=0){::close(r.fd);r.fd=-1;}
+    auto rc=invoke([&]{return release(r.address);});
+    if(rc==MemoryStatus::ok){r.address=0;r.capacity=0;}
+    else{r.uncertain=true;poisoned=true;}
+    return rc;
+#else
+    return MemoryStatus::unavailable;
+#endif
+  }
   bool ipc_supported()const noexcept override{
 #ifdef __linux__
     return !poisoned&&ipc_device_supported&&ipc.available()&&context_sync;
@@ -781,6 +836,9 @@ std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStat
   b->peer_copy=b->lib.symbol<PeerCopy>("cuMemcpyPeer");
 #ifdef __linux__
   b->ipc.load(b->lib);
+  b->range_handle=b->lib.symbol<CudaMemory::RangeHandle>("cuMemGetHandleForAddressRange");
+  b->pointer_set=b->lib.symbol<CudaMemory::PointerSet>("cuPointerSetAttribute");
+  b->flush_gdr=b->lib.symbol<CudaMemory::FlushGdr>("cuFlushGPUDirectRDMAWrites");
 #endif
   b->p2p_attribute=b->lib.symbol<P2PAttribute>("cuDeviceGetP2PAttribute");
   b->mem_info=b->lib.symbol<MemInfo>("cuMemGetInfo_v2");
@@ -816,6 +874,10 @@ std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStat
   if(b->ipc.available())
     b->ipc_device_supported=cuda_detail::vmm_ipc_device_supported(
       b->lib.symbol<cuda_detail::IpcAttribute>("cuDeviceGetAttribute"),b->ipc.granularity,dev);
+  auto attribute=b->lib.symbol<cuda_detail::IpcAttribute>("cuDeviceGetAttribute");
+  int gdr=0,dma=0,flush=0;
+  b->gdr_device_supported=attribute&&attribute(&gdr,116,dev)==0&&gdr==1&&
+    attribute(&dma,124,dev)==0&&dma==1&&attribute(&flush,117,dev)==0&&(flush&1);
 #endif
   Context popped=nullptr;if(b->pop(&popped)!=0||popped!=b->ctx)return {};
   b->device=dev;status=MemoryStatus::ok;return b;

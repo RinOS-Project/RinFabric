@@ -8,6 +8,7 @@
 #include <array>
 #include <string_view>
 #include <rinfabric/transfer_completion.hpp>
+#include <rinfabric/gdr_region.hpp>
 namespace rinfabric {
 enum class MemoryStatus { ok, unavailable, driver_error, invalid, limit, not_ready, staging_busy };
 using DeviceAddress=std::uint64_t;
@@ -64,6 +65,10 @@ public:
   // Source owner must be fenced and blocked for this entire call. Only
   // unavailable before submission permits fallback. Do not invoke source.
   virtual MemoryStatus copy_peer_from(const MemoryBackend&,DeviceAddress,DeviceAddress,std::size_t){return MemoryStatus::unavailable;}
+  virtual bool gdr_supported()const noexcept{return false;}
+  virtual MemoryStatus gdr_allocate(GdrRegion&){return MemoryStatus::unavailable;}
+  virtual MemoryStatus gdr_flush(){return MemoryStatus::unavailable;}
+  virtual MemoryStatus gdr_release(GdrRegion&){return MemoryStatus::unavailable;}
   virtual bool ipc_supported()const noexcept{return false;}
   virtual MemoryStatus ipc_export(DeviceAddress,std::size_t,int&){return MemoryStatus::unavailable;}
   virtual MemoryStatus ipc_import(DeviceAddress,std::size_t,int){return MemoryStatus::unavailable;}
@@ -128,6 +133,10 @@ public:
   MemoryStatus copy(std::uint64_t dst,std::uint64_t dst_offset,std::uint64_t src,std::uint64_t src_offset,std::uint64_t bytes);
   MemoryStatus copy_peer_from(const MemorySession& source,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes);
   void mark_peer_uncertain()noexcept{ordering_uncertain_=true;}
+  bool gdr_supported()const noexcept{return backend_&&backend_->gdr_supported();}
+  MemoryStatus gdr_prepare(std::uint64_t,std::uint64_t,std::uint64_t,bool receive,GdrRegion&);
+  MemoryStatus gdr_commit(std::uint64_t,std::uint64_t,std::uint64_t,GdrRegion&);
+  MemoryStatus gdr_release(GdrRegion&);
   bool ipc_supported()const noexcept{return backend_&&backend_->ipc_supported();}
   bool ipc_scratch_available()const noexcept;
   // Reserve admission before announcing an IPC offer. Unused reservations
@@ -198,7 +207,7 @@ private:
   std::optional<NativeObject> operation_stream(std::uint64_t) const;
   std::unique_ptr<MemoryBackend> backend_;
   ResourceLedger ledger_;
-  std::uint64_t ipc_export_charge_=0,ipc_import_charge_=0;
+  std::uint64_t ipc_export_charge_=0,ipc_import_charge_=0,gdr_charge_=0;
   bool ipc_import_started_=false;
   std::unordered_map<std::uint64_t,Allocation> allocations_;
   std::unordered_map<std::uint64_t,SyncObject> sync_;

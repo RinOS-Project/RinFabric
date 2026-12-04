@@ -9,6 +9,12 @@ namespace {
 // Low 32 bits: admitted slots (including quarantine); high 32 bits:
 // quarantined subset. One atomic snapshot makes the counters coherent.
 std::atomic<std::uint64_t> ipc_slots{0};
+// Separate bounded direct-NIC scratch pool (32 MiB). An uncertain slot
+// remains charged for the process lifetime.
+std::atomic<unsigned> gdr_slots{0};
+bool acquire_gdr_slot()noexcept{
+  auto n=gdr_slots.load();while(n<16){if(gdr_slots.compare_exchange_weak(n,n+1))return true;}return false;
+}
 constexpr std::uint64_t ipc_slot_limit=ipc_process_limit_bytes/ipc_scratch_bytes;
 bool acquire_ipc_slot() noexcept{
   auto state=ipc_slots.load(std::memory_order_relaxed);
@@ -34,16 +40,18 @@ MemorySession::~MemorySession(){
   }
   if(backend_){
     if(ordering_uncertain_||!async_transfers_.empty()||!async_leases_.empty()||!sync_.empty()||!modules_.empty()){
-      if(synchronize_context()!=MemoryStatus::ok)return; // leave cleanup to private context destruction
+      if(synchronize_context()!=MemoryStatus::ok){if(gdr_charge_)(void)backend_.release();return;} // retain context on uncertain NIC registration
     }
     for(auto& [id,m]:modules_)backend_->unload_module(m);
     for(auto& [id,o]:sync_)backend_->destroy_sync(o.kind,o.native);
     for(auto& [id,a]:allocations_)backend_->free(a.address);
+    // A live/uncertain NIC mapping must never outlive its CUDA context.
+    if(gdr_charge_)(void)backend_.release();
   }
 }
 MemoryStatus MemorySession::reset_context(){
   if(!backend_)return MemoryStatus::unavailable;
-  if(ipc_export_charge_||ipc_import_charge_)return MemoryStatus::not_ready;
+  if(ipc_export_charge_||ipc_import_charge_||gdr_charge_)return MemoryStatus::not_ready;
   if(!async_leases_.empty()&&synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
   backend_->cancel_staging_wait();
   auto status=backend_->reset_context();
@@ -120,6 +128,46 @@ MemoryStatus MemorySession::reduce_add_f32(std::uint64_t dst,std::uint64_t d,std
   rc=backend_->reduce_add_f32(*a,*b,static_cast<std::size_t>(n));
   if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return rc;}
   return synchronize_context();
+}
+MemoryStatus MemorySession::gdr_prepare(std::uint64_t h,std::uint64_t o,std::uint64_t n,bool receive,GdrRegion& r){
+  auto user=resolve(h,o,n);
+  if(!user||!n||n>gdr_scratch_bytes/2||r.address||r.fd>=0||r.uncertain)return MemoryStatus::invalid;
+  if(!gdr_supported())return MemoryStatus::unavailable;
+  if(gdr_charge_)return MemoryStatus::limit;
+  auto charge=ledger_.reserve(gdr_scratch_bytes);if(!charge)return MemoryStatus::limit;
+  if(!acquire_gdr_slot()){ledger_.release(*charge);return MemoryStatus::limit;}
+  gdr_charge_=*charge;
+  auto rc=synchronize_context();
+  if(rc!=MemoryStatus::ok){ledger_.release(std::exchange(gdr_charge_,0));gdr_slots.fetch_sub(1);return rc;}
+  rc=backend_->gdr_allocate(r);
+  if(rc!=MemoryStatus::ok){
+    if(!r.uncertain&&!r.address&&r.fd<0){ledger_.release(std::exchange(gdr_charge_,0));gdr_slots.fetch_sub(1);}
+    else{r.uncertain=true;ordering_uncertain_=true;}
+    return rc;
+  }
+  if(!receive){
+    rc=backend_->copy(r.address,*user,static_cast<std::size_t>(n));
+    if(rc==MemoryStatus::ok)rc=synchronize_context();
+    if(rc!=MemoryStatus::ok){r.uncertain=true;ordering_uncertain_=true;}
+  }
+  return rc;
+}
+MemoryStatus MemorySession::gdr_commit(std::uint64_t h,std::uint64_t o,std::uint64_t n,GdrRegion& r){
+  auto dst=resolve(h,o,n);
+  if(!gdr_charge_||!dst||!n||n>r.capacity||r.uncertain||!r.address)return MemoryStatus::invalid;
+  auto rc=backend_->gdr_flush();
+  if(rc==MemoryStatus::ok)rc=backend_->copy(*dst,r.address,static_cast<std::size_t>(n));
+  if(rc==MemoryStatus::ok)rc=synchronize_context();
+  if(rc!=MemoryStatus::ok){r.uncertain=true;ordering_uncertain_=true;}
+  return rc;
+}
+MemoryStatus MemorySession::gdr_release(GdrRegion& r){
+  if(!gdr_charge_)return r.uncertain?MemoryStatus::driver_error:MemoryStatus::ok;
+  if(r.uncertain||!r.address){ordering_uncertain_=true;return MemoryStatus::driver_error;}
+  auto rc=backend_->gdr_release(r);
+  if(rc==MemoryStatus::ok){ledger_.release(std::exchange(gdr_charge_,0));gdr_slots.fetch_sub(1);}
+  else{r.uncertain=true;ordering_uncertain_=true;}
+  return rc;
 }
 bool MemorySession::ipc_scratch_available()const noexcept{
   return ipc_supported()&&ledger_.object_available()&&

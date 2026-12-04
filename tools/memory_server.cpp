@@ -49,6 +49,8 @@ IoStatus serve(std::unique_ptr<TcpStream> tcp,const Config& cfg,std::unique_ptr<
  auto extensions=memory_extensions(optimization_enabled("RINFABRIC_RPC_READ_STREAM_WORKER"),bool(peer),local_group||(cfg.peer&&cfg.peer->local_id),reuse);
  if(!optimization_enabled("RINFABRIC_PEER_RDMA")||!rdma_runtime_available())
    extensions.words[0]&=~((std::uint32_t{1}<<extension_peer_rdma)|(std::uint32_t{1}<<extension_peer_rdma_reuse));
+ if(!cfg.peer||!std::any_of(cfg.peer->peers.begin(),cfg.peer->peers.end(),[](const auto& p){return p.trusted_gdr;})||!gdr_runtime_available()||!extensions.has(extension_peer_rdma))
+   extensions.words[0]&=~(std::uint32_t{1}<<extension_peer_gdr);
  auto n=negotiate_server(*tls,{1,features,1024*1024,extensions},feature_memory,deadline);
  if(n.status!=IoStatus::ok)return n.status;
  if(n.agreed.frame_limit<memory_min_frame)return IoStatus::invalid_frame;
@@ -114,6 +116,23 @@ int main(int argc,char** argv){
      PeerEndpoint p;if(!parse_number(argv[++i],p.id)||!peer_bit(p.id))return 2;
      p.ip=argv[++i];if(!parse_number(argv[++i],p.port)||!p.port)return 2;
      p.dns=argv[++i];peer->peers.push_back(std::move(p));
+   }else if(flag=="--peer-trusted-gdr-link"&&peer&&peer->local_id&&i+1<argc){
+#ifdef __linux__
+     std::uint64_t id=0;if(!parse_number(argv[++i],id))return 2;
+     auto it=std::find_if(peer->peers.begin(),peer->peers.end(),[&](const auto& p){return p.id==id;});
+     if(it==peer->peers.end()||it->trusted_gdr)return 2;it->trusted_gdr=true;
+#else
+     return 2;
+#endif
+   }else if(flag=="--group-peer-trusted-gdr-link"&&i+2<argc){
+#ifdef __linux__
+     std::uint64_t id=0,remote=0;
+     if(!parse_number(argv[++i],id)||!peer_bit(id)||!group_peers[id]||!parse_number(argv[++i],remote))return 2;
+     auto& peers=group_peers[id]->peers;auto it=std::find_if(peers.begin(),peers.end(),[&](const auto& p){return p.id==remote;});
+     if(it==peers.end()||it->trusted_gdr)return 2;it->trusted_gdr=true;
+#else
+     return 2;
+#endif
    }else if(flag=="--peer-ipc-link"&&peer&&peer->local_id&&i+1<argc){
 #ifdef __linux__
      std::uint64_t id=0;if(!parse_number(argv[++i],id))return 2;

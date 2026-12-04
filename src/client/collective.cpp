@@ -436,7 +436,7 @@ bool direct_edges(RankTeam& team,std::span<const DirectEdge> edges,DirectTopolog
         // together. No peer receive is blocked during another prepare.
         for(std::size_t j=0;j<count;++j)if(sizes[j]){
           const auto& e=edges[selected[j]];
-          auto prep=e.dst.session->peer_prepare(e.dst.handle,e.dst.offset+offset[j],sizes[j],tickets[j],exec.deadline,topology.nodes[e.source].id,reuse[j],e.src.session->supports_peer_ipc_consent(),e.src.session->supports_peer_rdma(),e.src.session->supports_peer_rdma_reuse());
+          auto prep=e.dst.session->peer_prepare(e.dst.handle,e.dst.offset+offset[j],sizes[j],tickets[j],exec.deadline,topology.nodes[e.source].id,reuse[j],e.src.session->supports_peer_ipc_consent(),e.src.session->supports_peer_rdma(),e.src.session->supports_peer_rdma_reuse(),e.src.session->supports_peer_gdr());
           if(prep.io!=IoStatus::ok||prep.status!=MemoryStatus::ok){fail(e.destination,prep.io,prep.status);cancel();return false;}
           prepared[j]=true;
         }
@@ -999,7 +999,7 @@ CollectiveResult Collective::copy_between(TensorView src,TensorView dst,TcpDeadl
       }else{
         exec.result.phase=CollectivePhase::prepare;
         PeerTicket ticket{};
-        auto prep=dst.session->peer_prepare(dst.handle,dst.offset+at,n,ticket,d,from.id,reuse,src.session->supports_peer_ipc_consent(),src.session->supports_peer_rdma(),src.session->supports_peer_rdma_reuse());
+        auto prep=dst.session->peer_prepare(dst.handle,dst.offset+at,n,ticket,d,from.id,reuse,src.session->supports_peer_ipc_consent(),src.session->supports_peer_rdma(),src.session->supports_peer_rdma_reuse(),src.session->supports_peer_gdr());
         if(prep.io!=IoStatus::ok||prep.status!=MemoryStatus::ok){
           exec.result.io=prep.io;exec.result.status=prep.status;exec.result.failed_rank=0;exec.result.failed_ranks=1;return exec.result;
         }
