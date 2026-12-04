@@ -2,6 +2,7 @@
 #include <rinfabric/tls.hpp>
 #include <rinfabric/session.hpp>
 #include <rinfabric/memory_rpc.hpp>
+#include <rinfabric/optimization_policy.hpp>
 #include <future>
 #include <thread>
 #include <utility>
@@ -389,7 +390,7 @@ struct ReadBackend final:MemoryBackend{
     return MemoryStatus::ok;
   }
 };
-bool read_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,bool enabled,bool scheduler=false,bool grouped=false,bool streaming=false){
+bool read_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,bool enabled,bool scheduler=false,bool grouped=false,bool streaming=false,bool automatic=false){
   auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
   const auto marker=scheduler?feature_capability_extensions:0u;
   const auto requested=feature_memory|feature_read_pipeline|marker;
@@ -413,7 +414,7 @@ bool read_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
       auto agreed=negotiate_client(*stream,{1,requested,1024,extensions},feature_memory,deadline);
       if(agreed.status==IoStatus::ok){
         RemoteMemory remote(std::move(stream),agreed.agreed);
-        remote.enable_read_scheduler(scheduler);
+        if(!automatic)remote.enable_read_scheduler(scheduler);
         auto is=[](auto r){return r.io==IoStatus::ok&&r.status==MemoryStatus::ok;};
         if(is(remote.open(0,deadline))){
           auto a=remote.allocate(16384,deadline);
@@ -427,7 +428,7 @@ bool read_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
               std::copy(r.data.begin(),r.data.end(),serial.begin()+i);i+=n;
             }
             remote.reset_metrics();
-            auto result=remote.download_pipelined(a.handle,7,output,deadline);
+            auto result=automatic?remote.download_all(a.handle,7,output,deadline):remote.download_pipelined(a.handle,7,output,deadline);
             if(enabled){
               auto m=remote.metrics();
               ok=baseline&&is(result)&&result.completed==output.size()&&serial==output&&
@@ -922,7 +923,7 @@ bool bulk_window_roundtrip(const TlsConfig& client,const TlsConfig& server,unsig
 // Real v2 dispatcher: the same mixed batch shape emitted by the proxy
 // queue, with owned upload bytes, separate receipt/download namespaces,
 // and an invalid suffix that must never be executed.
-bool staged_scatter_roundtrip(const TlsConfig& client,const TlsConfig& server,bool scatter){
+bool staged_scatter_roundtrip(const TlsConfig& client,const TlsConfig& server,bool scatter,bool automatic=false){
   auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
   constexpr auto features=feature_memory|feature_legacy_stream|submission_staging_features|feature_async_h2d|feature_async_d2h;
   constexpr std::uint32_t frame=2*read_pipeline_chunk;
@@ -943,7 +944,7 @@ bool staged_scatter_roundtrip(const TlsConfig& client,const TlsConfig& server,bo
     if(stream){
       auto n=negotiate_client(*stream,{1,features,frame},features,deadline);
       if(n.status==IoStatus::ok){
-        RemoteMemory remote(std::move(stream),n.agreed);remote.enable_tls_exchange(scatter);
+        RemoteMemory remote(std::move(stream),n.agreed);if(!automatic)remote.enable_tls_exchange(scatter);
         auto is=[](const MemoryReply& r){return r.io==IoStatus::ok&&r.status==MemoryStatus::ok;};
         if(is(remote.open(0,deadline))){
           auto a=remote.allocate(read_pipeline_chunk,deadline),b=remote.allocate(read_pipeline_chunk,deadline);
@@ -1080,6 +1081,13 @@ int main(int argc,char** argv){
     if(mode=="--bulk-window"){
       for(unsigned i=0;i<3;++i)if(!bulk_window_roundtrip(client,server,i))return 41+i;
       return 0;
+    }
+    if(mode=="--default-optimization"){
+      if(!optimization_setting(nullptr,true)||optimization_setting(nullptr,false)||
+         optimization_setting("0",true)||!optimization_setting("1",false)||
+         !optimization_setting("",true)||optimization_setting("invalid",false))return 57;
+      return read_pipeline_roundtrip(client,server,true,true,true,true,true)&&
+        staged_scatter_roundtrip(client,server,true,true)?0:58;
     }
     if(mode=="--stream-worker"){
       return read_pipeline_roundtrip(client,server,true,true,true,true)&&stream_worker_overlap(client,server)?0:56;

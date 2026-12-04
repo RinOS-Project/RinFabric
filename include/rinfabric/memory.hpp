@@ -63,6 +63,8 @@ public:
   virtual MemoryStatus synchronize_context() {return MemoryStatus::unavailable;}
 };
 // Dedicated CUDA context; create, use and destroy on the same worker thread.
+// Driver symbol probe only; no CUDA context or pinned allocation is created.
+bool cuda_pinned_staging_supported();
 std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStatus&,bool pinned_staging=false);
 struct AllocationResult { MemoryStatus status; std::uint64_t handle=0; };
 class MemorySession {

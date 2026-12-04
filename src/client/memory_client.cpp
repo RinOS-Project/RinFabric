@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/memory_rpc.hpp>
+#include <rinfabric/optimization_policy.hpp>
 #include <rinfabric/async_upload_chunks.hpp>
 #include "../protocol/memory_wire.hpp"
 #include <utility>
@@ -45,14 +46,18 @@ std::string RpcMetrics::json()const{
 }
 RemoteMemory::RemoteMemory(std::unique_ptr<TlsStream> s,Capabilities c,std::uint32_t first_request):stream_(std::move(s)),caps_(c),next_(first_request>=2?first_request:0){
   const auto* value=std::getenv("RINFABRIC_RPC_METRICS");report_metrics_=value&&std::strcmp(value,"1")==0;
-  value=std::getenv("RINFABRIC_RPC_QUERY_PIPELINE");prefer_query_pipeline_=value&&std::strcmp(value,"1")==0;
-  value=std::getenv("RINFABRIC_RPC_READ_PIPELINE");prefer_read_pipeline_=value&&std::strcmp(value,"1")==0;
-  value=std::getenv("RINFABRIC_RPC_WRITE_PIPELINE");prefer_write_pipeline_=value&&std::strcmp(value,"1")==0;
-  value=std::getenv("RINFABRIC_RPC_COPY_WINDOW");prefer_copy_window_=value&&std::strcmp(value,"1")==0;
-  value=std::getenv("RINFABRIC_RPC_COMMAND_WINDOW");prefer_command_window_=value&&std::strcmp(value,"1")==0;
-  value=std::getenv("RINFABRIC_RPC_READ_SCHEDULER");prefer_read_scheduler_=value&&std::strcmp(value,"1")==0;
-  value=std::getenv("RINFABRIC_RPC_TLS_EXCHANGE");prefer_tls_exchange_=value&&std::strcmp(value,"1")==0;
-  value=std::getenv("RINFABRIC_RPC_BULK_WINDOW");prefer_bulk_window_=value&&std::strcmp(value,"1")==0;
+  // Compact batch RPCs beat one frame per command/query in the ordinary
+  // case. Those experimental alternatives are force-only; the default
+  // chooses the smaller wire representation.
+  prefer_query_pipeline_=optimization_enabled("RINFABRIC_RPC_QUERY_PIPELINE",false);
+  prefer_read_pipeline_=optimization_enabled("RINFABRIC_RPC_READ_PIPELINE");
+  prefer_write_pipeline_=optimization_enabled("RINFABRIC_RPC_WRITE_PIPELINE");
+  prefer_copy_window_=optimization_enabled("RINFABRIC_RPC_COPY_WINDOW",false);
+  prefer_command_window_=optimization_enabled("RINFABRIC_RPC_COMMAND_WINDOW",false);
+  prefer_read_scheduler_=optimization_enabled("RINFABRIC_RPC_READ_SCHEDULER");
+  prefer_tls_exchange_=optimization_enabled("RINFABRIC_RPC_TLS_EXCHANGE");
+  prefer_bulk_window_=optimization_enabled("RINFABRIC_RPC_BULK_WINDOW");
+  force_bulk_window_=optimization_enabled("RINFABRIC_RPC_BULK_WINDOW",false);
 }
 RemoteMemory::~RemoteMemory(){
   if(report_metrics_)try{
@@ -342,7 +347,7 @@ MemoryReply RemoteMemory::query_transfers_pipelined(std::span<const std::uint64_
 }
 MemoryReply RemoteMemory::query_transfers(std::span<const std::uint64_t> ids,std::span<MemoryStatus> out,TcpDeadline d){
   if((caps_.features&query_pipeline_features)==query_pipeline_features&&
-     (prefer_query_pipeline_||(prefer_read_scheduler_&&read_scheduler_enabled(caps_))||!(caps_.features&feature_transfer_query_batch)))
+     (prefer_query_pipeline_||!(caps_.features&feature_transfer_query_batch)))
     return query_transfers_pipelined(ids,out,d);
   std::fill(out.begin(),out.end(),MemoryStatus::invalid);
   if(ids.empty()||ids.size()>MemorySession::transfer_query_batch_limit||ids.size()!=out.size()||
@@ -967,7 +972,7 @@ TransferResult RemoteMemory::upload_pipelined(std::uint64_t h,std::uint64_t offs
   return result;
 }
 TransferResult RemoteMemory::upload_all(std::uint64_t h,std::uint64_t offset,std::span<const std::uint8_t> data,TcpDeadline d){
-  if((prefer_write_pipeline_||prefer_tls_exchange_)&&(caps_.features&feature_write_pipeline)&&enabled(caps_)&&
+  if(prefer_write_pipeline_&&(caps_.features&feature_write_pipeline)&&enabled(caps_)&&
      upload_window_chunk(caps_.frame_limit)&&data.size()>upload_window_chunk(caps_.frame_limit))
     return upload_pipelined(h,offset,data,d);
   if(!enabled(caps_)||data.size()>std::numeric_limits<std::uint64_t>::max()-offset)return {IoStatus::invalid_frame,MemoryStatus::invalid,0};
@@ -1098,7 +1103,12 @@ MemoryReply RemoteMemory::transfer_bulk_window(std::span<const BulkTransfer> tra
   }catch(...){return fail(IoStatus::error);}
 }
 TransferResult RemoteMemory::download_all(std::uint64_t h,std::uint64_t offset,std::span<std::uint8_t> data,TcpDeadline d){
+  // Read-only groups have less wire overhead and support streaming
+  // responses. Mixed bulk envelopes remain useful when that path is
+  // unavailable, or when explicitly selected for comparison.
+  const bool read_path=prefer_read_pipeline_&&(caps_.features&feature_read_pipeline);
   if(prefer_bulk_window_&&bulk_window_enabled(caps_)&&enabled(caps_)&&caps_.frame_limit>=bulk_window_header&&
+     (force_bulk_window_||(!read_path&&data.size()>caps_.frame_limit-4))&&
      !data.empty()&&h&&data.size()<=std::numeric_limits<std::uint64_t>::max()-offset){
     const auto chunk=std::min<std::size_t>(read_pipeline_chunk,caps_.frame_limit-bulk_window_reply_header);
     const auto chunks=data.size()/chunk+bool(data.size()%chunk);
@@ -1123,7 +1133,7 @@ TransferResult RemoteMemory::download_all(std::uint64_t h,std::uint64_t offset,s
     }
     return result;
   }
-  if((prefer_read_pipeline_||(prefer_read_scheduler_&&read_scheduler_enabled(caps_)))&&(caps_.features&feature_read_pipeline)&&enabled(caps_)&&
+  if(read_path&&enabled(caps_)&&
      data.size()>std::min<std::size_t>(read_pipeline_chunk,caps_.frame_limit-4))
     return download_pipelined(h,offset,data,d);
   if(!enabled(caps_)||data.size()>std::numeric_limits<std::uint64_t>::max()-offset)return {IoStatus::invalid_frame,MemoryStatus::invalid,0};

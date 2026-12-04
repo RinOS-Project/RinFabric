@@ -2,6 +2,7 @@
 #include <cstring>
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/memory_rpc.hpp>
+#include <rinfabric/optimization_policy.hpp>
 #include "cli_parse.hpp"
 #include <iostream>
 #include <rinfabric/admission.hpp>
@@ -40,8 +41,7 @@ IoStatus serve(std::unique_ptr<TcpStream> tcp,const Config& cfg){
  auto tls=TlsStream::authenticate(std::move(tcp),cfg.tls,deadline,status);
  if(!tls)return status;
  const auto features=feature_device_list|feature_device_uuid|feature_uuid_open|feature_memory|feature_memory_info|feature_context_reset|feature_sync|feature_legacy_stream|feature_thread_streams|feature_sync_query|feature_async_d2d|feature_dependency_retire|feature_transfer_receipts|feature_transfer_query_batch|feature_query_pipeline|feature_read_pipeline|feature_write_pipeline|feature_capability_extensions|feature_submission_batch|feature_submission_batch_v2|(cfg.pinned_staging?(feature_async_h2d|feature_async_d2h|feature_transfer_credits|feature_staging_reserve|feature_staging_control|feature_submission_batch_staging|feature_download_collect_batch|feature_staging_wave):0u)|(cfg.kernels?(feature_kernel|feature_binary_module|feature_small_scalar|feature_param_info):0u);
- const auto* worker=std::getenv("RINFABRIC_RPC_READ_STREAM_WORKER");
- auto n=negotiate_server(*tls,{1,features,1024*1024,memory_extensions(worker&&std::strcmp(worker,"1")==0)},feature_memory,deadline);
+ auto n=negotiate_server(*tls,{1,features,1024*1024,memory_extensions(optimization_enabled("RINFABRIC_RPC_READ_STREAM_WORKER"))},feature_memory,deadline);
  if(n.status!=IoStatus::ok)return n.status;
  if(n.agreed.frame_limit<memory_min_frame)return IoStatus::invalid_frame;
  auto factory=[ordinal=cfg.ordinal,pinned=cfg.pinned_staging](std::uint32_t requested,MemoryStatus& s)->std::unique_ptr<MemoryBackend>{
@@ -57,15 +57,20 @@ struct Worker {
 };
 }
 int main(int argc,char** argv){
- bool kernels=false,multi=false,pinned=false;
+ bool kernels=false,multi=false;
+ // Automatic staging requires driver symbols. Explicit CLI enable keeps
+ // the old fail-closed behavior if the driver lacks the requested support.
+ bool pinned=optimization_enabled("RINFABRIC_PINNED_STAGING")&&cuda_pinned_staging_supported();
+ bool pinned_option=false;
  std::uint32_t max_clients=1;std::uint64_t global=0;
- if(argc<9){std::cerr<<"Usage: rinfabric-memory-server BIND_IP PORT CA CERT KEY CLIENT_DNS GPU_ORDINAL MAX_BYTES [--trusted-kernel] [--pinned-staging] [--multi MAX_CLIENTS GLOBAL_BYTES]\n";return 2;}
+ if(argc<9){std::cerr<<"Usage: rinfabric-memory-server BIND_IP PORT CA CERT KEY CLIENT_DNS GPU_ORDINAL MAX_BYTES [--trusted-kernel] [--pinned-staging|--no-pinned-staging] [--multi MAX_CLIENTS GLOBAL_BYTES]\n";return 2;}
  std::uint16_t port=0;std::uint32_t ordinal=0;std::uint64_t budget=0;
  if(!parse_number(argv[2],port)||!port||!parse_number(argv[7],ordinal)||!parse_number(argv[8],budget)||!budget)return 2;
  for(int i=9;i<argc;++i){
    std::string_view flag=argv[i];
    if(flag=="--trusted-kernel"&&!kernels)kernels=true;
-   else if(flag=="--pinned-staging"&&!pinned)pinned=true;
+   else if(flag=="--pinned-staging"&&!pinned_option){pinned=true;pinned_option=true;}
+   else if(flag=="--no-pinned-staging"&&!pinned_option){pinned=false;pinned_option=true;}
    else if(flag=="--multi"&&!multi&&i+2<argc){
      multi=true;
      if(!parse_number(argv[++i],max_clients)||!max_clients||max_clients>64||!parse_number(argv[++i],global)||global<budget)return 2;

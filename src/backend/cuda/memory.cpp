@@ -564,6 +564,13 @@ public:
   }
 };
 }
+bool cuda_pinned_staging_supported(){
+  Library lib;
+  return lib&&lib.symbol<HostAlloc>("cuMemHostAlloc")&&lib.symbol<HostFree>("cuMemFreeHost")&&
+    lib.symbol<HtoDAsync>("cuMemcpyHtoDAsync_v2")&&lib.symbol<DtoHAsync>("cuMemcpyDtoHAsync_v2")&&
+    lib.symbol<DtoDAsync>("cuMemcpyDtoDAsync_v2")&&lib.symbol<ObjectCall>("cuEventQuery")&&
+    lib.symbol<ObjectCall>("cuStreamQuery");
+}
 std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStatus& status,bool pinned_staging){
   status=MemoryStatus::unavailable;
   static_assert(sizeof(void*)==8,"64-bit CUDA ABI required");

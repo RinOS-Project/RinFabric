@@ -254,7 +254,7 @@ public:
   // Owner thread only. Selection still requires the negotiated extension.
   void enable_read_scheduler(bool enabled=true)noexcept{prefer_read_scheduler_=enabled;}
   void enable_tls_exchange(bool enabled=true)noexcept{prefer_tls_exchange_=enabled;}
-  void enable_bulk_window(bool enabled=true)noexcept{prefer_bulk_window_=enabled;}
+  void enable_bulk_window(bool enabled=true)noexcept{prefer_bulk_window_=enabled;force_bulk_window_=enabled;}
   // Synchronous mixed HtoD/DtoH, in request order. Outer success means
   // validated result vector; execution may have failed partway through.
   // Caller keeps input immutable, outputs writable, and avoids aliasing
@@ -315,17 +315,17 @@ public:
 private:
   MemoryReply submit_staged_scatter(std::span<const SubmissionCommand>,std::size_t,TcpDeadline);
   MemoryReply submit_ordered_window(std::span<const SubmissionCommand>,std::span<SubmissionResult>,TcpDeadline,bool mixed);
-  bool prefer_copy_window_=false,prefer_command_window_=false,prefer_tls_exchange_=false,prefer_bulk_window_=false;
+  bool prefer_copy_window_=false,prefer_command_window_=false,prefer_tls_exchange_=true,prefer_bulk_window_=true,force_bulk_window_=false;
   struct ReadRequest {std::array<std::uint64_t,3> words{};std::size_t expected=0;};
   using ReadSink=std::function<void(std::size_t,MemoryStatus,std::span<const std::uint8_t>)>;
   MemoryReply read_pipeline_window(MemoryOp,std::span<const ReadRequest>,TcpDeadline,const ReadSink&);
   MemoryReply read_credit_window(MemoryOp,std::span<const ReadRequest>,TcpDeadline,const ReadSink&);
-  bool prefer_read_scheduler_=false;
+  bool prefer_read_scheduler_=true;
   MemoryReply call(MemoryOp,std::vector<std::uint8_t>,std::size_t expected,TcpDeadline,std::size_t records=0);
   std::unique_ptr<TlsStream> stream_;
   Capabilities caps_;
   std::uint32_t next_=2;
   RpcMetrics metrics_{};
-  bool report_metrics_=false,prefer_query_pipeline_=false,prefer_read_pipeline_=false,prefer_write_pipeline_=false;
+  bool report_metrics_=false,prefer_query_pipeline_=false,prefer_read_pipeline_=true,prefer_write_pipeline_=true;
 };
 }

@@ -13,6 +13,7 @@
 #include <rinfabric/context_gate.hpp>
 #include <rinfabric/idle_progress.hpp>
 #include <rinfabric/host_submission_queue.hpp>
+#include <rinfabric/optimization_policy.hpp>
 #include <rinfabric/queued_upload.hpp>
 #include <rinfabric/queued_download.hpp>
 #include <rinfabric/queued_kernel.hpp>
@@ -366,8 +367,7 @@ CUresult connect_discover(State& s,RemoteDevice& slot,TcpDeadline d){
   if(tcp.status!=IoStatus::ok)return CUDA_ERROR_UNKNOWN;
   IoStatus io;auto tls=TlsStream::authenticate(std::move(tcp.stream),slot.tls_config,d,io);
   if(!tls)return CUDA_ERROR_UNKNOWN;
-  const auto* worker=env("RINFABRIC_RPC_READ_STREAM_WORKER");
-  const bool stream_worker=worker&&std::strcmp(worker,"1")==0;
+  const bool stream_worker=optimization_enabled("RINFABRIC_RPC_READ_STREAM_WORKER");
   auto n=negotiate_client(*tls,{1,s.requested_features,1024*1024,memory_extensions(stream_worker)},required,d);
   if(n.status!=IoStatus::ok||n.agreed.frame_limit<memory_min_frame)return CUDA_ERROR_UNKNOWN;
   auto info=query_devices(*tls,n.agreed,2,d);
@@ -532,7 +532,7 @@ void start_idle_progress(State& s){
 #if defined(__linux__)
   // Opt-in until latency, disconnect and process lifecycle are validated.
   const auto* enabled=env("RINFABRIC_IDLE_PROGRESS");
-  if(enabled&&std::strcmp(enabled,"1")==0){
+  if(enabled){
     s.idle_progress.start(20ms,[&s,cursor=std::uintptr_t{0}]()mutable{poll_idle_contexts(s,cursor);});
   }
 #else
@@ -571,20 +571,20 @@ CUresult open_context(State& s,CUdevice dev,std::uintptr_t& id,bool primary=fals
   constexpr auto batch=feature_transfer_receipts|feature_transfer_query_batch;
 #if defined(__linux__)
   constexpr auto async_features=feature_async_d2d|feature_sync_query|feature_transfer_receipts|feature_dependency_retire;
-  const auto* queued=env("RINFABRIC_HOST_ASYNC_D2D");
-  if(queued&&std::strcmp(queued,"1")==0&&(candidate->features&async_features)==async_features){
-    const auto* upload=env("RINFABRIC_HOST_ASYNC_H2D");
-    candidate->queued_upload_enabled=upload&&std::strcmp(upload,"1")==0&&(candidate->features&feature_async_h2d);
-    const auto* download=env("RINFABRIC_HOST_ASYNC_D2H");
-    candidate->queued_download_enabled=download&&std::strcmp(download,"1")==0&&(candidate->features&feature_async_d2h);
-    const auto* kernel=env("RINFABRIC_HOST_ASYNC_KERNEL");
-    candidate->queued_kernel_enabled=kernel&&std::strcmp(kernel,"1")==0&&
+  const bool queued=optimization_enabled("RINFABRIC_HOST_ASYNC_D2D");
+  if(queued&&(candidate->features&async_features)==async_features){
+    const bool upload=optimization_enabled("RINFABRIC_HOST_ASYNC_H2D");
+    candidate->queued_upload_enabled=upload&&(candidate->features&feature_async_h2d);
+    const bool download=optimization_enabled("RINFABRIC_HOST_ASYNC_D2H");
+    candidate->queued_download_enabled=download&&(candidate->features&feature_async_d2h);
+    const bool kernel=optimization_enabled("RINFABRIC_HOST_ASYNC_KERNEL");
+    candidate->queued_kernel_enabled=kernel&&
       (candidate->features&(feature_kernel|feature_sync))==(feature_kernel|feature_sync);
-    const auto* events=env("RINFABRIC_HOST_ASYNC_EVENTS");
-    candidate->queued_event_enabled=events&&std::strcmp(events,"1")==0&&(candidate->features&feature_sync);
-    const auto* batch_env=env("RINFABRIC_HOST_ASYNC_BATCH");
+    const bool events=optimization_enabled("RINFABRIC_HOST_ASYNC_EVENTS");
+    candidate->queued_event_enabled=events&&(candidate->features&feature_sync);
+    const bool batch_env=optimization_enabled("RINFABRIC_HOST_ASYNC_BATCH");
     const bool batch_v2=(candidate->features&feature_submission_batch_v2)!=0;
-    const auto batch_count=batch_env&&std::strcmp(batch_env,"1")==0&&
+    const auto batch_count=batch_env&&
       (candidate->features&submission_batch_features)==submission_batch_features?
       std::min<std::size_t>({submission_batch_limit,candidate->frame_limit/(batch_v2?56:submission_command_bytes),
                             (candidate->frame_limit-4)/submission_result_bytes}):0;
@@ -935,8 +935,8 @@ template<class Parts>
 std::optional<TransferCompletion::WritebackBatchResult> collect_fence_batch(Context& c,Parts parts,
     unsigned char* destination,TcpDeadline d,CUresult& rc){
   using Result=TransferCompletion::WritebackBatchResult;
-  const auto* enabled=env("RINFABRIC_HOST_ASYNC_BATCH_COLLECT");
-  if(!enabled||std::strcmp(enabled,"1")!=0||
+  const bool enabled=optimization_enabled("RINFABRIC_HOST_ASYNC_BATCH_COLLECT");
+  if(!enabled||
      (c.features&download_collect_batch_features)!=download_collect_batch_features)return {};
   std::array<DownloadRequest,download_collect_batch_limit> requests{};
   std::size_t count=0,bytes=0;
@@ -1239,11 +1239,11 @@ enum class AsyncCopyKind {upload,download,device};
 CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdeviceptr src,void* host_dst,const void* host_src,std::size_t bytes,CUstream stream){
   auto c=bound(s);
   constexpr auto reservation_features=feature_transfer_credits|feature_staging_reserve;
-  const auto* stream_env=env("RINFABRIC_HOST_ASYNC_STREAM_DOWNLOAD");
+  const bool stream_env=optimization_enabled("RINFABRIC_HOST_ASYNC_STREAM_DOWNLOAD");
   const bool streamed_download=!c->native&&kind==AsyncCopyKind::download&&
     (c->features&reservation_features)==reservation_features&&
     async_chunk_count(bytes,async_download_chunk_limit(c->frame_limit))>async_upload_max_chunks;
-  const bool queue_streamed=streamed_download&&stream_env&&std::strcmp(stream_env,"1")==0;
+  const bool queue_streamed=streamed_download&&stream_env;
   auto can_queue=[&]{
     return !c->native&&c->submission_lane&&
       (kind==AsyncCopyKind::device||
@@ -1384,8 +1384,8 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
         }
         auto* pointers=c->pointers.get();
         auto download_chunk=async_download_chunk_limit(c->frame_limit);
-        const auto* collect_env=env("RINFABRIC_HOST_ASYNC_BATCH_COLLECT");
-        const bool batch_collect=streamed_download&&collect_env&&std::strcmp(collect_env,"1")==0&&
+        const bool collect_env=optimization_enabled("RINFABRIC_HOST_ASYNC_BATCH_COLLECT");
+        const bool batch_collect=streamed_download&&collect_env&&
           (c->features&download_collect_batch_features)==download_collect_batch_features;
         if(batch_collect&&c->frame_limit>20){
           // A full-sized chunk otherwise fills the response by itself.
@@ -1408,8 +1408,8 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
         }
         // Only a single chunk maps one logical transfer to one batch result.
         // Alias the immutable upload snapshot, without a second byte allocation.
-        const auto* staged_batch=env("RINFABRIC_HOST_ASYNC_BATCH_STAGING");
-        if(c->submission_lane->batching_kernels()&&staged_batch&&std::strcmp(staged_batch,"1")==0&&
+        const bool staged_batch=optimization_enabled("RINFABRIC_HOST_ASYNC_BATCH_STAGING",(c->features&feature_staging_wave)!=0);
+        if(c->submission_lane->batching_kernels()&&staged_batch&&
            (c->features&submission_staging_features)==submission_staging_features){
           if(upload&&receipts.size()==1){
             auto a=s.addresses.resolve(c->id,dst,bytes);
@@ -1433,11 +1433,11 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
         // Multi-chunk jobs remain FIFO barriers: their internal waves
         // have separate results and must finish before the next logical job.
         std::optional<RemoteRange> wave_range;
-        const auto* wave_env=env("RINFABRIC_HOST_ASYNC_BATCH_WAVES");
+        const bool wave_env=optimization_enabled("RINFABRIC_HOST_ASYNC_BATCH_WAVES");
         const auto frame=c->frame_limit;
         const auto upload_chunk=async_upload_chunk_limit(frame);
-        if(c->submission_lane->batching_kernels()&&staged_batch&&std::strcmp(staged_batch,"1")==0&&
-           wave_env&&std::strcmp(wave_env,"1")==0&&
+        if(c->submission_lane->batching_kernels()&&staged_batch&&
+           wave_env&&
            (c->features&submission_staging_features)==submission_staging_features){
           if(upload&&staged_wave_fits(bytes,upload_chunk,frame,false))
             wave_range=s.addresses.resolve(c->id,dst,bytes);
