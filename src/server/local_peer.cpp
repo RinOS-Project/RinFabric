@@ -91,8 +91,7 @@ public:
       p->phase=Phase::stage;p->cv.notify_all();
       if(!p->cv.wait_until(lock,p->expiry,[&]{return p->phase!=Phase::stage;}))return finish(MemoryStatus::driver_error);
       if(p->phase!=Phase::staged||p->data.size()!=p->bytes)return finish(MemoryStatus::driver_error);
-      status=session.upload(p->handle,p->offset,p->data);
-      if(status==MemoryStatus::ok)status=session.synchronize_context();
+      status=session.peer_upload(p->handle,p->offset,p->data);
       return finish(status==MemoryStatus::ok?status:MemoryStatus::driver_error);
     }catch(...){session.mark_peer_uncertain();return finish(MemoryStatus::driver_error);}
   }
@@ -115,9 +114,11 @@ public:
       if(!p->cv.wait_until(lock,p->expiry,[&]{return p->phase!=Phase::offered;}))p->finish(MemoryStatus::driver_error);
       if(p->phase==Phase::stage){
         p->data.resize(static_cast<std::size_t>(n));
-        auto status=session.download(h,o,p->data);
+        auto status=session.peer_download(h,o,p->data);
         if(status!=MemoryStatus::ok)p->finish(MemoryStatus::driver_error);
         else{
+          // Source DMA is positively complete, even on the legacy path.
+          p->scoped_completed=true;
           p->phase=Phase::staged;p->cv.notify_all();
           if(!p->cv.wait_until(lock,p->expiry,[&]{return p->phase==Phase::done;}))p->finish(MemoryStatus::driver_error);
         }

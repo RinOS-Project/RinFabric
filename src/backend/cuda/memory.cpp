@@ -464,6 +464,43 @@ DONE:
   }
   MemoryStatus allocate(std::size_t n,DeviceAddress& out) override{return invoke([&]{return alloc(&out,n);});}
   MemoryStatus free(DeviceAddress p) override{return invoke([&]{return release(p);});}
+  MemoryStatus peer_upload_completed(DeviceAddress p,std::span<const std::uint8_t> b)override{
+    if(b.empty())return MemoryStatus::ok;
+    if(poisoned)return MemoryStatus::driver_error;
+    if(!use_staging||!htd_async||!scoped_peer_supported())return MemoryStatus::unavailable;
+    auto rc=prepare_peer_stream();if(rc!=MemoryStatus::ok)return rc;
+    if(!ensure_staging())return poisoned?MemoryStatus::driver_error:MemoryStatus::unavailable;
+    for(std::size_t offset=0;offset<b.size();){
+      auto chunk=staging.bytes().first(std::min(staging.bytes().size(),b.size()-offset));
+      if(chunk.empty()){poisoned=true;return MemoryStatus::driver_error;}
+      std::memcpy(chunk.data(),b.data()+offset,chunk.size());
+      rc=invoke([&]{
+        auto result=htd_async(p+offset,chunk.data(),chunk.size(),peer_stream);
+        return result?result:stream_sync(peer_stream);
+      });
+      if(rc!=MemoryStatus::ok){staging.mark_uncertain();poisoned=true;return MemoryStatus::driver_error;}
+      offset+=chunk.size();
+    }
+    sync_idle_since=StagingClock::now();return MemoryStatus::ok;
+  }
+  MemoryStatus peer_download_completed(DeviceAddress p,std::span<std::uint8_t> b)override{
+    if(b.empty())return MemoryStatus::ok;
+    if(poisoned)return MemoryStatus::driver_error;
+    if(!use_staging||!dth_async||!scoped_peer_supported())return MemoryStatus::unavailable;
+    auto rc=prepare_peer_stream();if(rc!=MemoryStatus::ok)return rc;
+    if(!ensure_staging())return poisoned?MemoryStatus::driver_error:MemoryStatus::unavailable;
+    for(std::size_t offset=0;offset<b.size();){
+      auto chunk=staging.bytes().first(std::min(staging.bytes().size(),b.size()-offset));
+      if(chunk.empty()){poisoned=true;return MemoryStatus::driver_error;}
+      rc=invoke([&]{
+        auto result=dth_async(chunk.data(),p+offset,chunk.size(),peer_stream);
+        return result?result:stream_sync(peer_stream);
+      });
+      if(rc!=MemoryStatus::ok){staging.mark_uncertain();poisoned=true;return MemoryStatus::driver_error;}
+      std::memcpy(b.data()+offset,chunk.data(),chunk.size());offset+=chunk.size();
+    }
+    sync_idle_since=StagingClock::now();return MemoryStatus::ok;
+  }
   MemoryStatus upload(DeviceAddress p,std::span<const std::uint8_t> b)override{
     if(!use_staging)return invoke([&]{return htd(p,b.data(),b.size());});
     if(b.empty())return MemoryStatus::ok;

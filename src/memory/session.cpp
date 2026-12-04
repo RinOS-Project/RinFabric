@@ -183,6 +183,35 @@ MemoryStatus MemorySession::peer_preflight(std::uint64_t handle){
   rc=reap_copies();if(rc!=MemoryStatus::ok)return rc;
   return async_leases_.busy(handle)?synchronize_context():MemoryStatus::ok;
 }
+MemoryStatus MemorySession::peer_upload(std::uint64_t h,std::uint64_t o,std::span<const std::uint8_t> b){
+  if(peer_quarantined_||!backend_)return MemoryStatus::driver_error;
+  auto dst=resolve(h,o,b.size());if(!dst)return MemoryStatus::invalid;
+  if(b.empty())return MemoryStatus::ok;
+  auto rc=peer_preflight(h);if(rc!=MemoryStatus::ok)return rc;
+  rc=backend_->peer_upload_completed(*dst,b);
+  if(rc==MemoryStatus::unavailable){
+    // A legacy/default-stream copy needs its original ordering fences.
+    rc=synchronize_context();
+    if(rc==MemoryStatus::ok)rc=backend_->upload(*dst,b);
+    if(rc==MemoryStatus::ok)rc=synchronize_context();
+  }
+  if(rc!=MemoryStatus::ok&&rc!=MemoryStatus::unavailable&&rc!=MemoryStatus::limit)ordering_uncertain_=true;
+  return rc;
+}
+MemoryStatus MemorySession::peer_download(std::uint64_t h,std::uint64_t o,std::span<std::uint8_t> b){
+  if(peer_quarantined_||!backend_)return MemoryStatus::driver_error;
+  auto src=resolve(h,o,b.size());if(!src)return MemoryStatus::invalid;
+  if(b.empty())return MemoryStatus::ok;
+  auto rc=peer_preflight(h);if(rc!=MemoryStatus::ok)return rc;
+  rc=backend_->peer_download_completed(*src,b);
+  if(rc==MemoryStatus::unavailable){
+    rc=synchronize_context();
+    if(rc==MemoryStatus::ok)rc=backend_->download(*src,b);
+    if(rc==MemoryStatus::ok)rc=synchronize_context();
+  }
+  if(rc!=MemoryStatus::ok&&rc!=MemoryStatus::unavailable&&rc!=MemoryStatus::limit)ordering_uncertain_=true;
+  return rc;
+}
 MemoryStatus MemorySession::copy_peer_scratch(DeviceAddress dst,DeviceAddress src,std::size_t n){
   auto rc=backend_->peer_copy_completed(dst,src,n);
   if(rc!=MemoryStatus::unavailable)return rc;

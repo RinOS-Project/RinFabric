@@ -453,3 +453,6 @@
 
 - [x] Use `cuMemcpyPeerAsync` on destination nonblocking stream with source owner blocked until positive completion; retain conservative busy/unknown dependency fences and old native/host fallback. Quarantine both contexts and stop new native admission on uncertain cross-context DMA; test unrelated receipts, retention and broker path. Hardware validation pending.
 - [ ] Recover quarantined cross-context DMA only with independent positive device completion proof; scoped host staging, asynchronous peer rendezvous/collective completion APIs and hardware overlap tests.
+
+- [x] Scope host-staged TCP/TLS, encrypted RDMA and local broker fallback DMA to the existing pinned buffer and private nonblocking CUDA stream; preserve authentication/ACK, allocation dependency checks and positive completion, no retry on uncertain DMA. Add host-helper receipt and broker selection regressions. No extra pinned quota, protocol or enable flag. Hardware timing unverified.
+- [ ] Pipeline GPU DMA with network transfer across bounded records (double buffering), scoped AEAD status readback and asynchronous peer/collective completion APIs; actual hardware overlap measurements.

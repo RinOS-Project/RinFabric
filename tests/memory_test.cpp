@@ -10,6 +10,9 @@ struct Fake final:MemoryBackend{
   bool ipc_enabled=false,fence_fail=false;unsigned ipc_calls=0;
   bool gdr_enabled=false,scoped=false;unsigned gdr_flushes=0,gdr_releases=0,gdr_allocations=0,scoped_copies=0,context_fences=0;
   bool scoped_peer_supported()const noexcept override{return scoped;}
+  bool host_fail=false;unsigned host_up=0,host_down=0,legacy_up=0,legacy_down=0;
+  MemoryStatus peer_upload_completed(DeviceAddress d,std::span<const std::uint8_t> b)override{if(!scoped)return MemoryStatus::unavailable;++host_up;if(host_fail)return MemoryStatus::driver_error;std::copy(b.begin(),b.end(),data.begin()+d);return MemoryStatus::ok;}
+  MemoryStatus peer_download_completed(DeviceAddress s,std::span<std::uint8_t> b)override{if(!scoped)return MemoryStatus::unavailable;++host_down;if(host_fail)return MemoryStatus::driver_error;std::copy_n(data.begin()+s,b.size(),b.begin());return MemoryStatus::ok;}
   bool native_peer_stream_supported()const noexcept override{return scoped;}
   bool peer_fail=false;unsigned native_copies=0;
   MemoryStatus copy_peer_completed(const MemoryBackend& source,DeviceAddress d,DeviceAddress s,std::size_t n)override{
@@ -37,8 +40,8 @@ struct Fake final:MemoryBackend{
   MemoryStatus ipc_import(DeviceAddress,std::size_t,int)override{++ipc_calls;return import_result;}
   MemoryStatus allocate(std::size_t n,DeviceAddress& p)override{if(fail)return MemoryStatus::driver_error;p=next;next+=n;return MemoryStatus::ok;}
   MemoryStatus free(DeviceAddress)override{++frees;return MemoryStatus::ok;}
-  MemoryStatus upload(DeviceAddress p,std::span<const std::uint8_t> b)override{std::copy(b.begin(),b.end(),data.begin()+p);return MemoryStatus::ok;}
-  MemoryStatus download(DeviceAddress p,std::span<std::uint8_t> b)override{std::copy_n(data.begin()+p,b.size(),b.begin());return MemoryStatus::ok;}
+  MemoryStatus upload(DeviceAddress p,std::span<const std::uint8_t> b)override{++legacy_up;std::copy(b.begin(),b.end(),data.begin()+p);return MemoryStatus::ok;}
+  MemoryStatus download(DeviceAddress p,std::span<std::uint8_t> b)override{++legacy_down;std::copy_n(data.begin()+p,b.size(),b.begin());return MemoryStatus::ok;}
   MemoryStatus copy(DeviceAddress d,DeviceAddress s,std::size_t n)override{std::copy_n(data.begin()+s,n,data.begin()+d);return MemoryStatus::ok;}
 };
 int main(){
@@ -188,6 +191,25 @@ int main(){
     auto d2=std::make_unique<MemorySession>(std::move(b2),16,2,false,true);
     auto h1=s2->allocate(8),h2=d2->allocate(8);
     if(d2->copy_peer_from(*s2,h2.handle,0,h1.handle,0,4)!=MemoryStatus::unavailable||raw->native_copies)return 48;
+  }
+  {
+    auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->scoped=true;
+    auto m=std::make_unique<MemorySession>(std::move(f),64,8,false,true);
+    auto a=m->allocate(8),b=m->allocate(8),c=m->allocate(8),st=m->create_sync(SyncKind::stream);
+    std::array<std::uint8_t,4> in{1,2,3,4},out{};
+    std::uint64_t receipt=0;
+    if(m->copy_async(b.handle,0,c.handle,0,4,st.handle,&receipt)!=MemoryStatus::ok||!receipt)return 49;
+    auto baseline=raw->context_fences;
+    if(m->peer_upload(a.handle,0,in)!=MemoryStatus::ok||m->peer_download(a.handle,0,out)!=MemoryStatus::ok||out!=in||
+       raw->context_fences!=baseline||raw->host_up!=1||raw->host_down!=1||
+       raw->legacy_up||raw->legacy_down||m->query_transfer(receipt)!=MemoryStatus::not_ready)return 50;
+    if(m->peer_upload(b.handle,0,in)!=MemoryStatus::ok||raw->context_fences!=baseline+1||
+       m->query_transfer(receipt)!=MemoryStatus::ok)return 51;
+    raw->scoped=false;
+    if(m->peer_download(a.handle,0,out)!=MemoryStatus::ok||out!=in||raw->legacy_down!=1)return 52;
+    raw->scoped=true;raw->host_fail=true;
+    if(m->peer_upload(a.handle,0,in)!=MemoryStatus::driver_error||raw->legacy_up||
+       m->peer_download(a.handle,0,out)!=MemoryStatus::driver_error||raw->legacy_down!=1)return 53;
   }
   auto usage=ipc_scratch_usage();
   if(usage.charged_bytes!=2*ipc_scratch_bytes||usage.quarantined_bytes!=usage.charged_bytes)return 25;

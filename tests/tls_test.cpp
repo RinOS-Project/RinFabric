@@ -677,7 +677,7 @@ struct TreeOverlapGate {
   bool enter_copy(){return copies.fetch_add(1)!=1||reduced.wait_for(3s)==std::future_status::ready;}
   bool enter_reduce(){if(reductions.fetch_add(1)==0){promise.set_value();return !fail;}return true;}
 };
-struct ReduceTrace{TreeOverlapGate* overlap=nullptr;unsigned prepares=0,adds=0,peer_copies=0,context_fences=0,stream_fences=0,async_adds=0;std::size_t live=0;bool supported=true,native_peer=false,ipc=false,scoped_native=false;unsigned scoped_peer_copies=0;};
+struct ReduceTrace{TreeOverlapGate* overlap=nullptr;unsigned prepares=0,adds=0,peer_copies=0,context_fences=0,stream_fences=0,async_adds=0;std::size_t live=0;bool supported=true,native_peer=false,ipc=false,scoped_native=false,scoped_host=false;unsigned scoped_peer_copies=0,host_uploads=0,host_downloads=0;};
 struct ReduceBackend final:MemoryBackend{
   ReduceTrace& trace;DeviceAddress next=4096;NativeObject next_sync=1;
   std::map<DeviceAddress,std::vector<std::uint8_t>> buffers;
@@ -709,7 +709,9 @@ struct ReduceBackend final:MemoryBackend{
     auto out=range(dst,n);if(out.size()!=n)return MemoryStatus::invalid;
     std::copy_n(i->second.begin()+offset,n,out.begin());++trace.peer_copies;return MemoryStatus::ok;
   }
-  bool scoped_peer_supported()const noexcept override{return trace.scoped_native;}
+  bool scoped_peer_supported()const noexcept override{return trace.scoped_native||trace.scoped_host;}
+  MemoryStatus peer_upload_completed(DeviceAddress p,std::span<const std::uint8_t> bytes)override{if(!trace.scoped_host)return MemoryStatus::unavailable;++trace.host_uploads;return upload(p,bytes);}
+  MemoryStatus peer_download_completed(DeviceAddress p,std::span<std::uint8_t> bytes)override{if(!trace.scoped_host)return MemoryStatus::unavailable;++trace.host_downloads;return download(p,bytes);}
   bool native_peer_stream_supported()const noexcept override{return trace.scoped_native;}
   MemoryStatus copy_peer_completed(const MemoryBackend& source,DeviceAddress dst,DeviceAddress src,std::size_t n)override{
     auto rc=copy_peer_from(source,dst,src,n);if(rc==MemoryStatus::ok)++trace.scoped_peer_copies;return rc;
@@ -974,6 +976,7 @@ bool local_peer_roundtrip(const TlsConfig& client,const TlsConfig& server,bool n
   auto deadline=std::chrono::steady_clock::now()+15s;
   std::array<ReduceTrace,2> traces{};traces[1].native_peer=native;
   traces[0].scoped_native=traces[1].scoped_native=native&&!hybrid;
+  traces[0].scoped_host=traces[1].scoped_host=!native;
   std::array<std::future<bool>,2> workers{};std::array<std::unique_ptr<RemoteMemory>,2> remotes{};
   std::array<TensorView,2> views{};
   auto good=[](const MemoryReply& r){return r.io==IoStatus::ok&&r.status==MemoryStatus::ok;};
@@ -1024,7 +1027,8 @@ bool local_peer_roundtrip(const TlsConfig& client,const TlsConfig& server,bool n
   for(auto& remote:remotes)if(remote){ok=good(remote->close(deadline))&&ok;remote.reset();}
   for(auto& worker:workers)if(worker.valid())ok=worker.get()&&ok;
   return ok&&!traces[0].live&&!traces[1].live&&traces[1].peer_copies==(native?2u:0u)&&
-    traces[1].scoped_peer_copies==(native&&!hybrid?2u:0u);
+    traces[1].scoped_peer_copies==(native&&!hybrid?2u:0u)&&
+    traces[0].host_downloads==(native?0u:2u)&&traces[1].host_uploads==(native?0u:2u);
 }
 // Deterministic dependency gate: the second first-round peer copy
 // cannot complete until the first receiver starts reduction. A global

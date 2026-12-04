@@ -78,6 +78,10 @@ public:
   // Owner-local peer scratch work: completed before return, without
   // retiring unrelated user-stream work. unavailable means no submission.
   virtual bool scoped_peer_supported()const noexcept{return false;}
+  // Host staging is owned by the backend until a positive stream fence.
+  // unavailable is a definite pre-submission refusal; never retry an uncertain DMA.
+  virtual MemoryStatus peer_upload_completed(DeviceAddress,std::span<const std::uint8_t>){return MemoryStatus::unavailable;}
+  virtual MemoryStatus peer_download_completed(DeviceAddress,std::span<std::uint8_t>){return MemoryStatus::unavailable;}
   virtual MemoryStatus peer_copy_completed(DeviceAddress,DeviceAddress,std::size_t){return MemoryStatus::unavailable;}
   virtual bool gdr_supported()const noexcept{return false;}
   virtual MemoryStatus gdr_allocate(GdrRegion&){return MemoryStatus::unavailable;}
@@ -149,6 +153,8 @@ public:
   bool valid_graph_function(std::uint64_t fn)const{return functions_.contains(fn);}
   MemoryStatus download(std::uint64_t handle,std::uint64_t offset,std::span<std::uint8_t>);
   MemoryStatus copy(std::uint64_t dst,std::uint64_t dst_offset,std::uint64_t src,std::uint64_t src_offset,std::uint64_t bytes);
+  MemoryStatus peer_upload(std::uint64_t handle,std::uint64_t offset,std::span<const std::uint8_t>);
+  MemoryStatus peer_download(std::uint64_t handle,std::uint64_t offset,std::span<std::uint8_t>);
   MemoryStatus prepare_peer_source(std::uint64_t handle);
   MemoryStatus copy_peer_from(MemorySession& source,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes,bool* scoped=nullptr);
   bool peer_quarantined()const noexcept{return peer_quarantined_;}

@@ -259,7 +259,7 @@ public:
         if(both){
           std::vector<std::uint8_t> data(static_cast<std::size_t>(n));
           if(!rdma->receive(deadline)||!rdma_crypt(*peer,expected,data,rdma->buffer(),false))return MemoryStatus::driver_error;
-          status=s.upload(h,o,data);rdma_received=true;rdma_reused=use_cache;
+          status=s.peer_upload(h,o,data);rdma_received=true;rdma_reused=use_cache;
           if(persistent&&status==MemoryStatus::ok)cached_rdma=std::move(rdma);
         }else{setup_failed=true;rdma_in_failed_[source]=true;peer_route_increment(route.rdma_fallbacks);}
       }else{
@@ -272,7 +272,7 @@ public:
       std::vector<std::uint8_t> data(static_cast<std::size_t>(n));
       if(peer->read_exact(data)!=IoStatus::ok)return MemoryStatus::driver_error;
       // No destination write until the entire authenticated payload arrives.
-      status=s.upload(h,o,data);
+      status=s.peer_upload(h,o,data);
     }
     if(status!=MemoryStatus::ok)return reuse?MemoryStatus::driver_error:status;
     if(peer->write_exact(yes)!=IoStatus::ok)return MemoryStatus::driver_error;
@@ -374,7 +374,7 @@ public:
       bool both=false;if(!rdma_ready(*peer,local_ready,both))return MemoryStatus::driver_error;
       if(both){
         std::vector<std::uint8_t> data(static_cast<std::size_t>(n));
-        if(s.download(h,o,data)!=MemoryStatus::ok||!rdma_crypt(*peer,hello,data,rdma->buffer(),true)||
+        if(s.peer_download(h,o,data)!=MemoryStatus::ok||!rdma_crypt(*peer,hello,data,rdma->buffer(),true)||
            !rdma->send(deadline)||!ack(*peer))return MemoryStatus::driver_error;
         rdma_sent=true;
         if(persistent)cached_rdma=std::move(rdma);
@@ -407,7 +407,7 @@ public:
     }
     if(!exported&&!rdma_sent&&!gdr_sent){
       std::vector<std::uint8_t> data(static_cast<std::size_t>(n));
-      auto status=s.download(h,o,data);
+      auto status=s.peer_download(h,o,data);
       if(status!=MemoryStatus::ok)return reuse?MemoryStatus::driver_error:status;
       if(peer->write_exact(data)!=IoStatus::ok||!ack(*peer))return MemoryStatus::driver_error;
     }
