@@ -39,6 +39,7 @@ std::string RpcMetrics::json()const{
   field("staged_scatter_batches",staged_scatter_batches);field("staged_scatter_upload_bytes",staged_scatter_upload_bytes);
   field("submission_stream_batches",submission_stream_batches);
   field("copy_graph_batches",copy_graph_batches);field("copy_graph_nodes",copy_graph_nodes);field("copy_graph_waves",copy_graph_waves);
+  field("submission_graph_batches",submission_graph_batches);field("submission_graph_nodes",submission_graph_nodes);field("submission_graph_waves",submission_graph_waves);
   field("collection_direct_batches",collection_direct_batches);field("collection_direct_bytes",collection_direct_bytes);
   field("collection_stream_batches",collection_stream_batches);
   field("bulk_windows",bulk_windows);field("bulk_upload_bytes",bulk_upload_bytes);field("bulk_download_bytes",bulk_download_bytes);
@@ -83,6 +84,7 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
   if(op==MemoryOp::collection_stream&&!collection_stream_enabled(caps_)){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if(op==MemoryOp::download_collect_batch&&(caps_.features&download_collect_batch_features)!=download_collect_batch_features){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if(op==MemoryOp::transfer_query_batch&&!(caps_.features&feature_transfer_query_batch)){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
+  if(op==MemoryOp::submission_graph&&!submission_graph_enabled(caps_)){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if(op==MemoryOp::copy_graph&&!copy_graph_enabled(caps_)){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if(op==MemoryOp::submission_stream&&!submission_stream_enabled(caps_)){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if((op==MemoryOp::submission_batch||op==MemoryOp::submission_batch_v2)&&(caps_.features&submission_batch_features)!=submission_batch_features){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
@@ -130,7 +132,7 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
       r.handle=get(f.payload,4);
       if(op==MemoryOp::upload_async&&!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}
     }else if(op==MemoryOp::download_async||op==MemoryOp::allocate||op==MemoryOp::stream_create||op==MemoryOp::event_create||op==MemoryOp::module_load||op==MemoryOp::function_get||op==MemoryOp::module_image_load){r.handle=get(f.payload,4);if(!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}}
-    else if(op==MemoryOp::copy_graph||op==MemoryOp::collection_stream||op==MemoryOp::download_collect_batch||op==MemoryOp::download_collect||op==MemoryOp::download||op==MemoryOp::function_param_info||op==MemoryOp::memory_info||op==MemoryOp::transfer_credits||op==MemoryOp::transfer_query_batch||op==MemoryOp::submission_batch||op==MemoryOp::submission_batch_v2||op==MemoryOp::submission_stream)r.data.assign(f.payload.begin()+4,f.payload.end());
+    else if(op==MemoryOp::submission_graph||op==MemoryOp::copy_graph||op==MemoryOp::collection_stream||op==MemoryOp::download_collect_batch||op==MemoryOp::download_collect||op==MemoryOp::download||op==MemoryOp::function_param_info||op==MemoryOp::memory_info||op==MemoryOp::transfer_credits||op==MemoryOp::transfer_query_batch||op==MemoryOp::submission_batch||op==MemoryOp::submission_batch_v2||op==MemoryOp::submission_stream)r.data.assign(f.payload.begin()+4,f.payload.end());
   }
   return r;
 }
@@ -376,6 +378,56 @@ MemoryReply RemoteMemory::query_transfers(std::span<const std::uint64_t> ids,std
   }
   for(std::size_t i=0;i<ids.size();++i)out[i]=static_cast<MemoryStatus>(get(r.data,i*4,4));
   return r;
+}
+MemoryReply RemoteMemory::submit_graph(std::span<const SubmissionCommand> commands,std::span<const std::uint32_t> after,std::span<SubmissionResult> out,TcpDeadline d){
+  std::fill(out.begin(),out.end(),SubmissionResult{});
+  if(!submission_graph_enabled(caps_))return {IoStatus::ok,MemoryStatus::unavailable};
+  auto planned=plan_submission_graph(commands,after,caps_.features);
+  if(!planned||out.size()!=commands.size()||4+commands.size()*submission_result_bytes>caps_.frame_limit)return {IoStatus::ok,MemoryStatus::invalid};
+  std::size_t size=0;
+  for(const auto& cmd:commands){
+    if((cmd.download_id()&&cmd.words[2]>caps_.frame_limit-4)||4+cmd.wire_bytes(true)>caps_.frame_limit-size)
+      return {IoStatus::ok,MemoryStatus::invalid};
+    size+=4+cmd.wire_bytes(true);
+  }
+  if(!stream_||!next_)return {IoStatus::invalid_frame,MemoryStatus::driver_error};
+  std::vector<std::uint8_t> payload;payload.reserve(size);
+  for(std::size_t i=0;i<commands.size();++i){
+    const auto& cmd=commands[i];put(payload,after[i],4);
+    put(payload,static_cast<std::uint32_t>(cmd.op),4);put(payload,cmd.wire_bytes(true)-8,4);
+    if(cmd.op==MemoryOp::upload_async){
+      for(std::size_t j=0;j<3;++j)put(payload,cmd.words[j]);
+      auto data=cmd.upload_payload();payload.insert(payload.end(),data.begin(),data.end());
+    }else if(cmd.op==MemoryOp::download_async){
+      for(std::size_t j=0;j<4;++j)put(payload,cmd.words[j]);
+    }else if(cmd.op==MemoryOp::kernel_launch){
+      put(payload,cmd.words[0]);put(payload,cmd.words[1]);
+      for(auto x:cmd.shape.grid)put(payload,x,4);
+      for(auto x:cmd.shape.block)put(payload,x,4);
+      put(payload,cmd.shape.shared_bytes,4);put(payload,cmd.arg_count,4);
+      for(auto arg:std::span(cmd.args).first(cmd.arg_count)){put(payload,static_cast<std::uint32_t>(arg.kind),4);put(payload,arg.value);put(payload,arg.offset);}
+    }else for(auto w:cmd.words)put(payload,w);
+  }
+  ++metrics_.submission_graph_batches;metrics_.submission_graph_nodes+=commands.size();metrics_.submission_graph_waves+=planned->schedule.waves;
+  auto r=call(MemoryOp::submission_graph,std::move(payload),commands.size()*submission_result_bytes,d);
+  if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok){
+    if(r.io!=IoStatus::ok||r.status==MemoryStatus::driver_error)stream_.reset();
+    return r;
+  }
+  std::array<SubmissionResult,copy_graph_limit> parsed{};
+  bool stopped=false;std::uint64_t last_receipt=0,last_download=0;
+  for(std::size_t k=0;k<commands.size();++k){
+    const auto i=planned->schedule.order[k];const auto p=i*submission_result_bytes;const auto& cmd=commands[i];
+    const auto status=get(r.data,p,4),receipt=get(r.data,p+4);
+    auto& last=cmd.download_id()?last_download:last_receipt;
+    if(stopped?status!=submission_skipped||receipt:
+       status>static_cast<unsigned>(MemoryStatus::limit)||status==static_cast<unsigned>(MemoryStatus::driver_error)||
+       (status==0?(bool(receipt)!=cmd.needs_receipt()||(receipt&&receipt<=last)):receipt!=0)){
+      ++metrics_.invalid_batch_replies;r.io=IoStatus::invalid_frame;stream_.reset();return r;
+    }
+    if(!stopped){parsed[i]={true,static_cast<MemoryStatus>(status),receipt};stopped=status!=0;if(receipt)last=receipt;}
+  }
+  std::copy_n(parsed.begin(),commands.size(),out.begin());return r;
 }
 MemoryReply RemoteMemory::submit_copy_graph(std::span<const CopyGraphNode> nodes,std::span<SubmissionResult> out,TcpDeadline d){
   std::fill(out.begin(),out.end(),SubmissionResult{});

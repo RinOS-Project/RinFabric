@@ -374,7 +374,7 @@ MemoryStatus MemorySession::launch(std::uint64_t fn,std::uint64_t stream,LaunchS
   if(f==functions_.end()||!s||args.size()>max_kernel_args||shape.shared_bytes>98304)return MemoryStatus::invalid;
   std::uint64_t threads=1;
   for(unsigned i=0;i<3;++i){if(!shape.grid[i]||!shape.block[i]||shape.block[i]>1024||threads>1024/shape.block[i])return MemoryStatus::invalid;threads*=shape.block[i];}
-  std::vector<KernelArg> native;native.reserve(args.size());
+  std::array<KernelArg,max_kernel_args> native{};std::size_t count=0;
   for(auto a:args){
     if(a.kind==ArgKind::buffer){auto address=resolve(a.value,a.offset,1);if(!address)return MemoryStatus::invalid;a.value=*address;a.offset=0;}
     else if(a.kind==ArgKind::u8){if(a.offset||a.value>0xffu)return MemoryStatus::invalid;}
@@ -382,10 +382,10 @@ MemoryStatus MemorySession::launch(std::uint64_t fn,std::uint64_t stream,LaunchS
     else if(a.kind==ArgKind::u32){if(a.offset||a.value>0xffffffffu)return MemoryStatus::invalid;}
     else if(a.kind==ArgKind::u64){if(a.offset)return MemoryStatus::invalid;}
     else return MemoryStatus::invalid;
-    native.push_back(a);
+    native[count++]=a;
   }
   auto identity=stream_identity(stream);auto plan=async_transfers_.prepare_command(identity);if(!plan)return MemoryStatus::limit;
-  auto result=backend_->launch(f->second.native,*s,shape,native);
+  auto result=backend_->launch(f->second.native,*s,shape,std::span(native).first(count));
   if(result==MemoryStatus::ok)async_transfers_.publish_command(identity,*plan);else ordering_uncertain_=true;
   return result;
 }

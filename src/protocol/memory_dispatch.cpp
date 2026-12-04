@@ -263,6 +263,109 @@ std::optional<Frame> MemoryDispatcher::dispatch_copy_graph(const Frame& f){
   }
   return result;
 }
+std::optional<Frame> MemoryDispatcher::execute_submission_graph(std::uint32_t id,std::span<const SubmissionCommand> commands,std::span<const std::uint32_t> after){
+  const auto planned=plan_submission_graph(commands,after,caps_.features);
+  if(!planned)return {};
+  const auto& plan=planned->schedule;
+  const auto count=commands.size();
+  // All resource identities and ranges checked before any submission.
+  for(const auto& c:commands){
+    const auto& w=c.words;
+    if(!session_->valid_explicit_stream(graph_stream(c)))return reply(id,MemoryStatus::invalid);
+    switch(c.op){
+      case MemoryOp::copy_async:
+        if(!session_->valid_transfer_range(w[0],w[1],w[4])||!session_->valid_transfer_range(w[2],w[3],w[4]))return reply(id,MemoryStatus::invalid);break;
+      case MemoryOp::upload_async:
+        if(!session_->valid_transfer_range(w[0],w[1],c.upload_payload().size()))return reply(id,MemoryStatus::invalid);break;
+      case MemoryOp::download_async:
+        if(!session_->valid_transfer_range(w[0],w[1],w[2]))return reply(id,MemoryStatus::invalid);break;
+      case MemoryOp::kernel_launch:
+        if(!session_->valid_graph_function(w[0]))return reply(id,MemoryStatus::invalid);
+        for(auto arg:std::span(c.args).first(c.arg_count))
+          if(arg.kind==ArgKind::buffer&&!session_->valid_transfer_range(arg.value,arg.offset,1))return reply(id,MemoryStatus::invalid);
+        break;
+      default:return {};
+    }
+  }
+  if(planned->uploads||planned->downloads){
+    TransferCredits credits{};auto rc=session_->transfer_credits(credits);
+    if(rc!=MemoryStatus::ok)return reply(id,rc<=MemoryStatus::limit?rc:MemoryStatus::driver_error);
+    if(planned->uploads>credits.upload||planned->downloads>credits.download)return reply(id,MemoryStatus::limit);
+  }
+  // Preallocate all response and bridge events. Credit observation is
+  // advisory; per-node wave grants below are the actual pinned admission.
+  Frame result{{memory_reply_opcode,id,static_cast<std::uint32_t>(4+count*submission_result_bytes)},
+    std::vector<std::uint8_t>(4+count*submission_result_bytes)};
+  std::array<std::uint64_t,copy_graph_limit> events{};
+  auto cleanup=[&]{
+    bool ok=true;
+    for(auto event:events)if(event&&session_->destroy_sync(SyncKind::event,event)!=MemoryStatus::ok)ok=false;
+    return ok;
+  };
+  for(std::size_t i=0;i<count;++i)if(plan.event_mask&(std::uint32_t{1}<<i)){
+    auto event=session_->create_sync(SyncKind::event);
+    if(event.status!=MemoryStatus::ok||!event.handle){
+      auto status=event.status;
+      if(!cleanup()||status==MemoryStatus::ok||status>MemoryStatus::limit)status=MemoryStatus::driver_error;
+      return reply(id,status);
+    }
+    events[i]=event.handle;
+  }
+  std::array<SubmissionResult,copy_graph_limit> outcomes{};
+  std::uint64_t last_receipt=0,last_download=0;
+  for(std::size_t k=0;k<count;++k){
+    const auto i=plan.order[k];const auto& c=commands[i];const auto& w=c.words;
+    const auto stream=graph_stream(c);
+    struct Grant {
+      MemorySession& session;bool active=false;
+      void close()noexcept{if(active){session.end_staging_wave();active=false;}}
+      ~Grant(){close();}
+    } grant{*session_};
+    auto status=MemoryStatus::ok;std::uint64_t receipt=0;
+    if(c.staged()){
+      status=session_->begin_staging_wave(c.download_id(),1);
+      if(status==MemoryStatus::ok)grant.active=true;
+      else{
+        session_->cancel_staging_wait();
+        if(status==MemoryStatus::staging_busy)status=MemoryStatus::limit;
+      }
+    }
+    if(status==MemoryStatus::ok){
+      for(std::size_t j=0;j<i;++j)if((plan.predecessors[i]&(std::uint32_t{1}<<j))&&graph_stream(commands[j])!=stream){
+        if(session_->wait_event(stream,events[j])!=MemoryStatus::ok){
+          grant.close();cleanup();return reply(id,MemoryStatus::driver_error);
+        }
+      }
+      switch(c.op){
+        case MemoryOp::copy_async:status=session_->copy_async(w[0],w[1],w[2],w[3],w[4],stream,&receipt);break;
+        case MemoryOp::upload_async:status=session_->upload_async(w[0],w[1],c.upload_payload(),stream,&receipt);break;
+        case MemoryOp::download_async:{auto r=session_->download_async(w[0],w[1],w[2],stream);status=r.status;receipt=r.handle;break;}
+        case MemoryOp::kernel_launch:status=session_->launch(w[0],stream,c.shape,std::span(c.args).first(c.arg_count));break;
+        default:status=MemoryStatus::driver_error;break;
+      }
+    }
+    grant.close();
+    auto& last=c.download_id()?last_download:last_receipt;
+    if(status>MemoryStatus::limit||status==MemoryStatus::driver_error||
+       (status==MemoryStatus::ok?(bool(receipt)!=c.needs_receipt()||(receipt&&receipt<=last)):receipt!=0)){
+      cleanup();return reply(id,MemoryStatus::driver_error);
+    }
+    outcomes[i]={true,status,receipt};
+    if(status!=MemoryStatus::ok)break;
+    if(receipt)last=receipt;
+    if(events[i]&&session_->record(events[i],stream)!=MemoryStatus::ok){
+      cleanup();return reply(id,MemoryStatus::driver_error);
+    }
+  }
+  if(!cleanup())return reply(id,MemoryStatus::driver_error);
+  for(std::size_t i=0;i<count;++i){
+    const auto p=4+i*submission_result_bytes;const auto& r=outcomes[i];
+    const auto status=r.attempted?static_cast<std::uint32_t>(r.status):submission_skipped;
+    for(unsigned j=0;j<4;++j)result.payload[p+j]=static_cast<std::uint8_t>(status>>(24-8*j));
+    for(unsigned j=0;j<8;++j)result.payload[p+4+j]=static_cast<std::uint8_t>(r.receipt>>(56-8*j));
+  }
+  return result;
+}
 std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
   return dispatch_impl(f,nullptr);
 }
@@ -299,7 +402,11 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     return dispatch_device_request(f,caps_,*devices_);
   }
   auto op=static_cast<MemoryOp>(f.header.opcode);
-  if(op==MemoryOp::submission_stream){
+  const bool graph=op==MemoryOp::submission_graph;
+  if(graph){
+    if(sink||!submission_graph_enabled(caps_))return {};
+    op=MemoryOp::submission_batch_v2;
+  }else if(op==MemoryOp::submission_stream){
     if(!sink||!submission_stream_enabled(caps_))return {};
     op=MemoryOp::submission_batch_v2;
   }else if(op==MemoryOp::collection_stream){
@@ -326,6 +433,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
   if(op==MemoryOp::module_image_load && !(caps_.features&feature_binary_module))return {};
   std::array<SubmissionCommand,submission_batch_limit> commands{};
   std::size_t command_count=0;
+  std::array<std::uint32_t,submission_batch_limit> graph_after{};
   std::array<DownloadRequest,download_collect_batch_limit> downloads{};
   std::size_t download_count=0,download_reply_size=0;
   switch(op){
@@ -352,7 +460,8 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     case MemoryOp::submission_batch_v2:{
       std::size_t pos=0;
       while(pos<b.size()){
-        if(command_count==submission_batch_limit||b.size()-pos<8)return {};
+        if(command_count==submission_batch_limit||b.size()-pos<(graph?12u:8u))return {};
+        if(graph){graph_after[command_count]=static_cast<std::uint32_t>(get(b,pos,4));pos+=4;}
         auto& cmd=commands[command_count++];
         cmd.op=static_cast<MemoryOp>(get(b,pos,4));auto size=get(b,pos+4,4);pos+=8;
         if(size>b.size()-pos)return {};
@@ -432,6 +541,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     return reply(id,MemoryStatus::ok);
   }
   if(!session_)return reply(id,MemoryStatus::invalid);
+  if(graph)return execute_submission_graph(id,std::span(commands).first(command_count),std::span(graph_after).first(command_count));
   switch(op){
     case MemoryOp::submission_batch:case MemoryOp::submission_batch_v2:{
       // Reserve the entire response before executing any command.

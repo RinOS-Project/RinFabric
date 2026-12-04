@@ -986,9 +986,11 @@ struct GraphTrace {
   std::vector<std::size_t> copies;
   std::vector<std::pair<NativeObject,NativeObject>> records,waits;
   unsigned created_events=0,destroyed_events=0,fail_at=0;
+  std::vector<char> work;unsigned grants=0,released=0;bool fail_download=false;
 };
 struct GraphBackend final:MemoryBackend{
   GraphTrace& trace;DeviceAddress next=4096;NativeObject object=1;
+  std::uint64_t ticket=0;bool grant=false;
   explicit GraphBackend(GraphTrace& t):trace(t){}
   MemoryStatus allocate(std::size_t n,DeviceAddress& out)override{out=next;next+=n+4096;return MemoryStatus::ok;}
   MemoryStatus free(DeviceAddress)override{return MemoryStatus::ok;}
@@ -996,7 +998,7 @@ struct GraphBackend final:MemoryBackend{
   MemoryStatus download(DeviceAddress,std::span<std::uint8_t>)override{return MemoryStatus::unavailable;}
   MemoryStatus copy(DeviceAddress,DeviceAddress,std::size_t)override{return MemoryStatus::unavailable;}
   MemoryStatus copy_async(DeviceAddress,DeviceAddress,std::size_t n,NativeObject)override{
-    trace.copies.push_back(n);return trace.copies.size()==trace.fail_at?MemoryStatus::limit:MemoryStatus::ok;
+    trace.work.push_back('C');trace.copies.push_back(n);return trace.copies.size()==trace.fail_at?MemoryStatus::limit:MemoryStatus::ok;
   }
   MemoryStatus create_sync(SyncKind kind,NativeObject& out)override{
     out=object++;if(kind==SyncKind::event)++trace.created_events;return MemoryStatus::ok;
@@ -1005,6 +1007,31 @@ struct GraphBackend final:MemoryBackend{
   MemoryStatus record(NativeObject event,NativeObject stream)override{trace.records.emplace_back(event,stream);return MemoryStatus::ok;}
   MemoryStatus wait_event(NativeObject stream,NativeObject event)override{trace.waits.emplace_back(event,stream);return MemoryStatus::ok;}
   MemoryStatus synchronize_context()override{return MemoryStatus::ok;}
+  MemoryStatus transfer_credits(TransferCredits& out)override{out={8,8};return MemoryStatus::ok;}
+  MemoryStatus begin_staging_wave(bool,std::uint64_t n)override{
+    if(grant||n!=1)return MemoryStatus::limit;grant=true;++trace.grants;return MemoryStatus::ok;
+  }
+  void end_staging_wave()noexcept override{if(grant){grant=false;++trace.released;}}
+  MemoryStatus upload_async(DeviceAddress,std::span<const std::uint8_t> b,NativeObject)override{
+    if(!grant||b.size()!=8||!std::all_of(b.begin(),b.end(),[](auto x){return x==0x45;}))return MemoryStatus::invalid;
+    trace.work.push_back('U');return MemoryStatus::ok;
+  }
+  MemoryStatus download_async(DeviceAddress,std::size_t n,NativeObject,std::uint64_t id)override{
+    if(!grant||n!=8)return MemoryStatus::invalid;
+    trace.work.push_back('D');if(trace.fail_download)return MemoryStatus::limit;
+    ticket=id;return MemoryStatus::ok;
+  }
+  MemoryStatus collect_download(std::uint64_t id,std::span<std::uint8_t> b)override{
+    if(!ticket||ticket!=id||b.size()!=8)return MemoryStatus::invalid;
+    ticket=0;std::fill(b.begin(),b.end(),0x23);return MemoryStatus::ok;
+  }
+  MemoryStatus load_ptx(std::string_view,NativeObject& out)override{out=object++;return MemoryStatus::ok;}
+  MemoryStatus unload_module(NativeObject)override{return MemoryStatus::ok;}
+  MemoryStatus get_function(NativeObject,std::string_view,NativeObject& out)override{out=object++;return MemoryStatus::ok;}
+  MemoryStatus launch(NativeObject,NativeObject,LaunchShape,std::span<const KernelArg> args)override{
+    if(args.size()!=1||args[0].kind!=ArgKind::buffer)return MemoryStatus::invalid;
+    trace.work.push_back('K');return MemoryStatus::ok;
+  }
 };
 bool copy_graph_roundtrip(const TlsConfig& client,const TlsConfig& server,bool fail){
   auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
@@ -1064,6 +1091,73 @@ bool copy_graph_roundtrip(const TlsConfig& client,const TlsConfig& server,bool f
       trace.records.size()==2&&trace.waits.size()==2&&trace.records[0].first==trace.waits[0].first&&
       trace.records[1].first==trace.waits[1].first&&trace.records[0].second!=trace.waits[0].second&&
       trace.records[1].second!=trace.waits[1].second);
+}
+bool submission_graph_roundtrip(const TlsConfig& client,const TlsConfig& server,bool fail){
+  auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
+  constexpr auto features=feature_memory|submission_staging_features|feature_staging_wave|feature_async_h2d|feature_async_d2h|feature_kernel|feature_capability_extensions;
+  auto deadline=std::chrono::steady_clock::now()+8s;
+  GraphTrace trace;trace.fail_download=fail;
+  auto worker=std::async(std::launch::async,[&]{
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.server),server,deadline,io);
+    if(!stream)return false;
+    auto n=negotiate_server(*stream,{1,features,4096,memory_extensions(true)},features,deadline);
+    if(n.status!=IoStatus::ok||!submission_graph_enabled(n.agreed))return false;
+    return serve_memory_session(std::move(stream),n.agreed,[&](std::uint32_t,MemoryStatus& status){
+      status=MemoryStatus::ok;return std::make_unique<GraphBackend>(trace);
+    },8192,32,8s)==IoStatus::ok;
+  });
+  bool ok=false;
+  {
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);
+    if(stream){
+      auto n=negotiate_client(*stream,{1,features,4096,memory_extensions(true)},features,deadline);
+      if(n.status==IoStatus::ok){
+        RemoteMemory remote(std::move(stream),n.agreed);
+        auto is=[](const MemoryReply& r,MemoryStatus status=MemoryStatus::ok){return r.io==IoStatus::ok&&r.status==status;};
+        if(is(remote.open(0,deadline))){
+          auto a=remote.allocate(128,deadline),b=remote.allocate(128,deadline),c=remote.allocate(128,deadline);
+          auto s1=remote.stream_create(deadline),s2=remote.stream_create(deadline);
+          auto module=remote.load_ptx(".version 7.0\n.target sm_70\n.address_size 64\n.visible .entry f(.param .u64 p){ret;}\n",deadline);
+          auto fn=remote.get_function(module.handle,"f",deadline);
+          if(is(a)&&is(b)&&is(c)&&is(s1)&&is(s2)&&is(module)&&is(fn)){
+            auto payload=std::make_shared<const std::vector<std::uint8_t>>(8,0x45);
+            std::array args{KernelArg{ArgKind::buffer,b.handle,0}};
+            auto kernel=SubmissionCommand::kernel(fn.handle,s2.handle,{{1,1,1},{1,1,1},0},args);
+            if(kernel){
+              std::array commands{SubmissionCommand::upload(a.handle,0,s1.handle,payload),
+                SubmissionCommand::copy(c.handle,32,b.handle,32,32,s2.handle),
+                SubmissionCommand::copy(b.handle,0,a.handle,0,8,s2.handle),*kernel,
+                SubmissionCommand::download(b.handle,0,8,s1.handle),
+                SubmissionCommand::copy(c.handle,0,b.handle,0,8,s1.handle)};
+              std::array<std::uint32_t,6> after{};
+              auto plan=plan_submission_graph(commands,after,features);
+              std::array<SubmissionResult,6> out{};
+              auto bad=commands;bad[5].words[0]=99999;
+              remote.reset_metrics();
+              ok=plan&&plan->schedule.order[0]==1&&plan->schedule.order[1]==0&&plan->schedule.order[2]==2&&
+                plan->schedule.order[3]==3&&plan->schedule.predecessors[3]==7&&
+                is(remote.submit_graph(bad,after,out,deadline),MemoryStatus::invalid)&&
+                is(remote.submit_graph(commands,after,out,deadline))&&out[1].receipt&&out[0].receipt>out[1].receipt&&
+                out[2].receipt>out[0].receipt&&out[3].attempted&&out[3].status==MemoryStatus::ok&&!out[3].receipt&&
+                remote.metrics().submission_graph_batches==2;
+              if(fail)ok=ok&&out[4].attempted&&out[4].status==MemoryStatus::limit&&!out[5].attempted;
+              else ok=ok&&out[4].receipt&&out[5].receipt>out[2].receipt;
+              ok=is(remote.context_sync(deadline))&&ok;
+              if(!fail){
+                auto collected=remote.collect_download(out[4].receipt,8,deadline);
+                ok=is(collected)&&collected.data==std::vector<std::uint8_t>(8,0x23)&&ok;
+              }
+            }
+          }
+          ok=is(remote.close(deadline))&&ok;
+        }
+      }
+    }
+  }
+  const auto served=worker.get();
+  const std::vector<char> expected=fail?std::vector<char>{'C','U','C','K','D'}:std::vector<char>{'C','U','C','K','D','C'};
+  return served&&ok&&trace.work==expected&&trace.grants==2&&trace.released==2&&trace.created_events==trace.destroyed_events&&
+    trace.created_events>0&&!trace.waits.empty();
 }
 bool collection_stream_roundtrip(const TlsConfig& client,const TlsConfig& server,bool direct){
   auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
@@ -1236,6 +1330,9 @@ int main(int argc,char** argv){
     if(mode=="--bulk-window"){
       for(unsigned i=0;i<3;++i)if(!bulk_window_roundtrip(client,server,i))return 41+i;
       return 0;
+    }
+    if(mode=="--submission-graph"){
+      return submission_graph_roundtrip(client,server,false)&&submission_graph_roundtrip(client,server,true)?0:67;
     }
     if(mode=="--copy-graph"){
       return copy_graph_roundtrip(client,server,false)&&copy_graph_roundtrip(client,server,true)?0:65;

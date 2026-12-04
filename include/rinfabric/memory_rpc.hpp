@@ -8,7 +8,7 @@
 #include <rinfabric/device_rpc.hpp>
 namespace rinfabric {
 inline constexpr std::uint32_t feature_memory=2u, feature_sync=4u, feature_kernel=8u, feature_binary_module=16u, feature_small_scalar=32u, feature_param_info=64u, feature_memory_info=128u, feature_context_reset=256u, feature_uuid_open=1024u, feature_legacy_stream=2048u, feature_thread_streams=4096u, feature_sync_query=8192u, feature_async_d2d=16384u, feature_async_h2d=32768u, feature_async_d2h=65536u, feature_dependency_retire=131072u, feature_transfer_credits=262144u, feature_staging_reserve=524288u, feature_staging_control=1048576u, feature_transfer_receipts=2097152u, feature_transfer_query_batch=4194304u, feature_submission_batch=8388608u, feature_submission_batch_v2=16777216u, feature_submission_batch_staging=33554432u, feature_download_collect_batch=67108864u, feature_staging_wave=134217728u, feature_query_pipeline=268435456u, feature_read_pipeline=536870912u, feature_write_pipeline=1073741824u;
-enum class MemoryOp:std::uint32_t { context_reset=30, memory_info=31, open=32, allocate=33, free=34, upload=35, download=36, copy=37, close=38, stream_create=40, stream_destroy=41, stream_sync=42, event_create=43, event_destroy=44, event_record=45, event_sync=46, stream_wait_event=47, context_sync=48, module_load=49, module_unload=50, function_get=51, function_release=52, kernel_launch=53, module_image_load=54, function_param_info=55, stream_query=56, event_query=57, copy_async=58, upload_async=59, download_async=60, download_collect=61, transfer_credits=62, staging_reserve=63, staging_cancel=64, transfer_query=65, transfer_query_batch=66, submission_batch=67, submission_batch_v2=68, download_collect_batch=69, upload_window=70, copy_window=71, command_window=72, bulk_window=73, read_response_window=74, read_stream_window=75, submission_stream=76, collection_stream=77, copy_graph=78 };
+enum class MemoryOp:std::uint32_t { context_reset=30, memory_info=31, open=32, allocate=33, free=34, upload=35, download=36, copy=37, close=38, stream_create=40, stream_destroy=41, stream_sync=42, event_create=43, event_destroy=44, event_record=45, event_sync=46, stream_wait_event=47, context_sync=48, module_load=49, module_unload=50, function_get=51, function_release=52, kernel_launch=53, module_image_load=54, function_param_info=55, stream_query=56, event_query=57, copy_async=58, upload_async=59, download_async=60, download_collect=61, transfer_credits=62, staging_reserve=63, staging_cancel=64, transfer_query=65, transfer_query_batch=66, submission_batch=67, submission_batch_v2=68, download_collect_batch=69, upload_window=70, copy_window=71, command_window=72, bulk_window=73, read_response_window=74, read_stream_window=75, submission_stream=76, collection_stream=77, copy_graph=78, submission_graph=79 };
 // Fixed-width v1 submission batch: opcode + six u64 words, big endian.
 inline constexpr std::size_t submission_batch_limit=16,submission_command_bytes=52,submission_result_bytes=12;
 inline constexpr std::uint32_t submission_skipped=0xffffffffu;
@@ -35,9 +35,9 @@ inline constexpr std::size_t upload_window_chunk(std::size_t frame)noexcept{retu
 inline constexpr auto submission_batch_features=feature_submission_batch|feature_sync|feature_sync_query|feature_async_d2d|feature_transfer_receipts|feature_dependency_retire;
 // Extension word zero, bit zero. The legacy marker alone grants no operation.
 inline constexpr std::size_t extension_copy_window=0,copy_window_limit=8,copy_window_request_bytes=56,copy_window_reply_bytes=16;
-inline constexpr std::size_t extension_command_window=1,command_window_header=12,extension_read_scheduler=2,extension_bulk_window=3,extension_read_response_window=4,extension_read_stream_window=5,extension_submission_stream=6,extension_collection_stream=7,extension_copy_graph=8;
+inline constexpr std::size_t extension_command_window=1,command_window_header=12,extension_read_scheduler=2,extension_bulk_window=3,extension_read_response_window=4,extension_read_stream_window=5,extension_submission_stream=6,extension_collection_stream=7,extension_copy_graph=8,extension_submission_graph=9;
 inline constexpr CapabilityExtensions memory_extensions(bool stream_worker=false) noexcept{
-  CapabilityExtensions e{};e.set(extension_copy_window);e.set(extension_command_window);e.set(extension_read_scheduler);e.set(extension_bulk_window);e.set(extension_read_response_window);e.set(extension_copy_graph);if(stream_worker){e.set(extension_read_stream_window);e.set(extension_submission_stream);e.set(extension_collection_stream);}return e;
+  CapabilityExtensions e{};e.set(extension_copy_window);e.set(extension_command_window);e.set(extension_read_scheduler);e.set(extension_bulk_window);e.set(extension_read_response_window);e.set(extension_copy_graph);e.set(extension_submission_graph);if(stream_worker){e.set(extension_read_stream_window);e.set(extension_submission_stream);e.set(extension_collection_stream);}return e;
 }
 inline constexpr bool copy_window_enabled(const Capabilities& c) noexcept{
   return (c.features&(feature_capability_extensions|feature_memory|submission_batch_features))==
@@ -74,6 +74,10 @@ inline constexpr bool collection_stream_enabled(const Capabilities& c) noexcept{
 inline constexpr bool copy_graph_enabled(const Capabilities& c) noexcept{
   return (c.features&(feature_capability_extensions|feature_memory|submission_batch_features))==
     (feature_capability_extensions|feature_memory|submission_batch_features)&&c.extensions.has(extension_copy_graph);
+}
+inline constexpr bool submission_graph_enabled(const Capabilities& c) noexcept{
+  return copy_graph_enabled(c)&&c.extensions.has(extension_submission_graph)&&
+    (c.features&feature_submission_batch_v2);
 }
 // Internal response piece (not a wire opcode). A streamed frame starts
 // with a header and outer status, then fixed-width body-only records.
@@ -179,6 +183,80 @@ struct SubmissionCommand {
     return staged()||(op==MemoryOp::copy_async&&words[4]&&(words[0]!=words[2]||words[1]!=words[3]));
   }
 };
+// Explicit mixed DAG. Kernels have unknown effects (including globals),
+// so they are full in-graph barriers until an audited effects ABI exists.
+inline std::uint64_t graph_stream(const SubmissionCommand& c)noexcept{
+  switch(c.op){
+    case MemoryOp::copy_async:return c.words[5];
+    case MemoryOp::upload_async:return c.words[2];
+    case MemoryOp::download_async:return c.words[3];
+    case MemoryOp::kernel_launch:return c.words[1];
+    default:return 0;
+  }
+}
+struct GraphRange {std::uint64_t handle=0,offset=0,bytes=0;bool write=false;};
+struct SubmissionGraphPlan {
+  CopyGraphPlan schedule{};
+  std::size_t uploads=0,downloads=0;
+};
+inline std::optional<SubmissionGraphPlan> plan_submission_graph(std::span<const SubmissionCommand> commands,
+    std::span<const std::uint32_t> after,std::uint32_t features)noexcept{
+  if(commands.empty()||commands.size()>copy_graph_limit||commands.size()!=after.size())return {};
+  SubmissionGraphPlan result{};
+  auto& plan=result.schedule;
+  std::array<std::array<GraphRange,2>,copy_graph_limit> ranges{};
+  std::array<std::size_t,copy_graph_limit> counts{},weight{};
+  for(std::size_t i=0;i<commands.size();++i){
+    const auto& c=commands[i];const auto& w=c.words;const auto stream=graph_stream(c);
+    if(!stream||!c.valid(features)||(after[i]&~((std::uint32_t{1}<<i)-1)))return {};
+    switch(c.op){
+      case MemoryOp::copy_async:
+        if(copy_graph_overlap(w[0],w[1],w[4],w[2],w[3],w[4]))return {};
+        ranges[i]={GraphRange{w[0],w[1],w[4],true},GraphRange{w[2],w[3],w[4],false}};counts[i]=2;break;
+      case MemoryOp::upload_async:
+        if(++result.uploads>8||!(features&feature_staging_wave))return {};
+        ranges[i][0]={w[0],w[1],c.upload_payload().size(),true};counts[i]=1;break;
+      case MemoryOp::download_async:
+        if(++result.downloads>8||!(features&feature_staging_wave))return {};
+        ranges[i][0]={w[0],w[1],w[2],false};counts[i]=1;break;
+      case MemoryOp::kernel_launch:break;
+      default:return {};
+    }
+    for(std::size_t j=0;j<counts[i];++j){
+      const auto& r=ranges[i][j];
+      if(!r.handle||!r.bytes||r.bytes>std::numeric_limits<std::size_t>::max()||
+         r.bytes>std::numeric_limits<std::uint64_t>::max()-r.offset)return {};
+      weight[i]=std::max(weight[i],static_cast<std::size_t>(r.bytes));
+    }
+    auto deps=after[i];
+    for(std::size_t j=0;j<i;++j){
+      bool conflict=graph_stream(commands[j])==stream||c.op==MemoryOp::kernel_launch||commands[j].op==MemoryOp::kernel_launch;
+      for(std::size_t p=0;p<counts[j];++p)for(std::size_t q=0;q<counts[i];++q){
+        const auto& x=ranges[j][p];const auto& y=ranges[i][q];
+        conflict=conflict||((x.write||y.write)&&copy_graph_overlap(x.handle,x.offset,x.bytes,y.handle,y.offset,y.bytes));
+      }
+      if(conflict)deps|=std::uint32_t{1}<<j;
+      if((deps&(std::uint32_t{1}<<j))&&graph_stream(commands[j])!=stream)plan.event_mask|=std::uint32_t{1}<<j;
+    }
+    plan.predecessors[i]=deps;
+  }
+  std::uint32_t done=0;std::size_t out=0;
+  while(out<commands.size()){
+    std::uint32_t ready=0;
+    for(std::size_t i=0;i<commands.size();++i)
+      if(!(done&(std::uint32_t{1}<<i))&&!(plan.predecessors[i]&~done))ready|=std::uint32_t{1}<<i;
+    if(!ready)return {};
+    ++plan.waves;
+    while(ready){
+      std::size_t best=commands.size();
+      for(std::size_t i=0;i<commands.size();++i)
+        if((ready&(std::uint32_t{1}<<i))&&(best==commands.size()||weight[i]>weight[best]))best=i;
+      const auto bit=std::uint32_t{1}<<best;
+      plan.order[out++]=best;done|=bit;ready&=~bit;
+    }
+  }
+  return result;
+}
 // Small ordered commands only; staged data requires a separate credit policy.
 inline bool command_window_valid(const SubmissionCommand& cmd,std::uint32_t features) noexcept{
   return !cmd.staged()&&cmd.valid(features);
@@ -231,6 +309,7 @@ private:
   BulkWindow bulk_window_{};
   std::optional<Frame> dispatch_bulk_window(const Frame&);
   std::optional<Frame> dispatch_copy_graph(const Frame&);
+  std::optional<Frame> execute_submission_graph(std::uint32_t,std::span<const SubmissionCommand>,std::span<const std::uint32_t>);
 };
 // Owns the authenticated stream for the duration of the session, including cleanup.
 // Caller must perform authentication and admission control first. A negotiated
@@ -258,6 +337,7 @@ struct RpcMetrics {
   std::uint64_t tls_exchange_windows=0,tls_exchange_failures=0;
   std::uint64_t staged_scatter_batches=0,staged_scatter_upload_bytes=0,submission_stream_batches=0;
   std::uint64_t copy_graph_batches=0,copy_graph_nodes=0,copy_graph_waves=0;
+  std::uint64_t submission_graph_batches=0,submission_graph_nodes=0,submission_graph_waves=0;
   std::uint64_t collection_direct_batches=0,collection_direct_bytes=0,collection_stream_batches=0;
   std::uint64_t bulk_windows=0,bulk_upload_bytes=0,bulk_download_bytes=0,bulk_skipped=0;
   std::uint64_t bulk_tx_peak=0,bulk_rx_peak=0;
@@ -299,6 +379,9 @@ public:
   // Results indexed by input node; execution prefix is in planned order.
   // Success means enqueued, not completed. Caller orders external work.
   MemoryReply submit_copy_graph(std::span<const CopyGraphNode>,std::span<SubmissionResult>,TcpDeadline);
+  // Explicit mixed graph, after masks refer to earlier input indices.
+  // Kernel effects are conservatively global; DtoH receipts are tickets.
+  MemoryReply submit_graph(std::span<const SubmissionCommand>,std::span<const std::uint32_t> after,std::span<SubmissionResult>,TcpDeadline);
   MemoryReply open(std::uint32_t ordinal,TcpDeadline);
   MemoryReply open(std::uint32_t ordinal,const DeviceUuid&,TcpDeadline);
   MemoryReply allocate(std::uint64_t,TcpDeadline);
