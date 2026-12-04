@@ -45,9 +45,10 @@ constexpr bool distributed_reduction_supported(DistributedType type,std::uint32_
     ((op>=2&&type!=DistributedType::legacy)||red==DistributedReduction::sum);
 }
 // Distributed-only operation codes. P2P root is the remote peer rank.
-inline constexpr std::uint32_t distributed_send_op=5,distributed_recv_op=6;
+inline constexpr std::uint32_t distributed_send_op=5,distributed_recv_op=6,distributed_exchange_op=7;
+inline constexpr std::size_t distributed_pair_parallelism=4;
 constexpr bool distributed_peer_op(std::uint32_t op)noexcept{
-  return op==distributed_send_op||op==distributed_recv_op;
+  return op==distributed_send_op||op==distributed_recv_op||op==distributed_exchange_op;
 }
 constexpr bool distributed_request_supported(DistributedType type,std::uint32_t op,DistributedReduction red)noexcept{
   if(distributed_peer_op(op))
@@ -69,7 +70,8 @@ struct DistributedProgress {
   IoStatus io=IoStatus::error;
   // Confirmed bytes per shard (AllGather: each output shard prefix).
   // All participating ranks completed their writes/fences; for P2P
-  // only the receiver writes and the sender waits for its confirmation.
+  // only the receiver writes for unidirectional P2P. A duplex exchange
+  // confirms both peers' writes before either advances.
   std::uint64_t completed=0;
   // The next tile may be locally modified but not globally confirmed,
   // including when the final acknowledgement is lost.
@@ -100,7 +102,9 @@ public:
     std::span<std::uint8_t> output,TcpDeadline);
   // Bounded streaming path for remote GPU staging. Callbacks use
   // logical rank-local tensor offsets and must preserve future input
-  // bytes. P2P send has only input; receive has only output. The two
+  // bytes. P2P send has only input; receive has only output. Exchange
+  // has equal-sized input/output and accepts only disjoint or exact aliases.
+  // The two
   // peers must submit matching type/extent and reciprocal rank IDs;
   // other ranks need not submit. Writes must be synchronous unless a finish callback positively
   // completes all deferred writes before it returns. A false/throwing

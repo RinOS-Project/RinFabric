@@ -1697,7 +1697,7 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
     if((out_bytes&&(!s.addresses.resolve(c->id,recv,out_bytes)||recv%element))||
        (in_bytes&&(!s.addresses.resolve(c->id,send,in_bytes)||send%element)))return CUDA_ERROR_INVALID_VALUE;
     const bool overlap=in_bytes&&out_bytes&&(send<=recv?recv-send<in_bytes:send-recv<out_bytes);
-    if(overlap&&((code==0||code==2)?send!=recv:
+    if(overlap&&((code==0||code==2||code==distributed_exchange_op)?send!=recv:
        code==1?(send<recv||send-recv!=i*bytes):(recv<send||recv-send!=i*bytes)))
       return CUDA_ERROR_INVALID_VALUE;
     std::uint64_t remote_stream=0;

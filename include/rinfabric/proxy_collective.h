@@ -15,7 +15,7 @@ typedef enum RinFabricCollectiveOpV1 {
   RINFABRIC_ALLREDUCE_SUM_F32_V1=2,
   RINFABRIC_REDUCE_SCATTER_SUM_F32_V1=3,
   // Distributed SubmitV3/EnqueueV3 only; root is peer rank.
-  RINFABRIC_SEND_V3=5,RINFABRIC_RECV_V3=6
+  RINFABRIC_SEND_V3=5,RINFABRIC_RECV_V3=6,RINFABRIC_EXCHANGE_V3=7
 } RinFabricCollectiveOpV1;
 typedef struct RinFabricCollectiveRankV1 {
   CUcontext context;
@@ -177,7 +177,8 @@ CUresult CUDAAPI rinfabricDistributedEnqueueV2(uint64_t comm,RinFabricCollective
   RinFabricDistributedTypeV2 type,CUdeviceptr send,CUdeviceptr recv,uint64_t shard_bytes,
   size_t root,CUstream stream,uint32_t timeout_ms,uint64_t* job);
 // V3 adds reduction selection for explicit numeric types and P2P.
-// Send takes only send, Recv takes only recv, root is peer rank.
+// Send takes only send, Recv takes only recv, Exchange takes both
+// equal-sized buffers (disjoint or exact alias); root is peer rank.
 // Pair completion requires the receiver's positive device fence.
 // Non-reduction
 // operations and legacy datatype require SUM (the neutral metadata value).

@@ -13,13 +13,14 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <future>
 namespace rinfabric {
 namespace {
 using Bytes=std::span<std::uint8_t>;
 using ConstBytes=std::span<const std::uint8_t>;
-// V8 adds independently sequenced rank requests and paired P2P.
+// V9 adds paired duplex exchanges and bounded disjoint pair waves.
 // Receipt -> permission to write -> applied -> global confirmation.
-constexpr std::string_view join_tag="RFJOIN08",joined_tag="RFJACK08",round_tag="RFROUND8",receipt_tag="RFRECV08",commit_tag="RFCOMM08",ready_tag="RFREADY8",applied_tag="RFAPPL08",confirmed_tag="RFCONF08";
+constexpr std::string_view join_tag="RFJOIN09",joined_tag="RFJACK09",round_tag="RFROUND9",receipt_tag="RFRECV09",commit_tag="RFCOMM09",ready_tag="RFREADY9",applied_tag="RFAPPL09",confirmed_tag="RFCONF09";
 constexpr std::uint32_t close_op=4;
 constexpr std::string_view bootstrap_tag="RFBOOT01";
 void put(Bytes b,std::size_t off,std::uint64_t v,unsigned n){
@@ -78,7 +79,8 @@ std::optional<Shape> shape(DistributedRequest req,std::size_t ranks,std::size_t 
   const auto element=distributed_width(req.type,req.op);
   if(req.bytes%element)return {};
   if((req.op==1||req.op==3)&&req.bytes>std::numeric_limits<std::uint64_t>::max()/ranks)return {};
-  const auto factor=peer||req.op==0?std::size_t{1}:req.op==3?ranks*ranks:ranks;
+  const auto factor=req.op==distributed_exchange_op?std::size_t{2}:
+    peer||req.op==0?std::size_t{1}:req.op==3?ranks*ranks:ranks;
   auto tile=distributed_round_budget/factor;
   tile-=tile%element;
   return Shape{req.op==distributed_recv_op?0:req.op==0?(rank==req.root?req.bytes:0):req.op==3?req.bytes*ranks:req.bytes,
@@ -290,7 +292,8 @@ DistributedProgress DistributedRank::submit_progress(DistributedRequest req,Cons
   const auto a=reinterpret_cast<std::uintptr_t>(input.data()),b=reinterpret_cast<std::uintptr_t>(output.data());
   const bool overlap=!input.empty()&&!output.empty()&&(a<=b?b-a<input.size():a-b<output.size());
   const auto shard=rank_*req.bytes; // used only for validated gather/scatter
-  if(overlap&&((req.op<=2&&req.op!=1&&a!=b)||
+  if(overlap&&(((req.op<=2&&req.op!=1)||req.op==distributed_exchange_op)&&a!=b||
+
       (req.op==1&&(a<b||a-b!=shard))||
       (req.op==3&&(b<a||b-a!=shard)))){
     stream_.reset();return {IoStatus::invalid_frame};
@@ -548,59 +551,113 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
     auto transfer_pair=[&](std::size_t sender,std::size_t receiver,DistributedRequest req)->IoStatus{
       auto& src=*peers[sender];auto& dst=*peers[receiver];
       const auto ss=sequences[sender],rs=sequences[receiver];
-      const auto tile=static_cast<std::size_t>(std::min<std::uint64_t>(req.bytes,distributed_round_budget));
-      std::vector<std::uint8_t> data(tile);
+      const bool duplex=req.op==distributed_exchange_op;
+      const auto sh=shape(req,n,sender);
+      if(!sh)return IoStatus::invalid_frame;
+      const auto tile=static_cast<std::size_t>(std::min<std::uint64_t>(req.bytes,sh->tile));
+      std::vector<std::uint8_t> data(tile*(duplex?2:1));
       auto io=src.write_exact(marker(ready_tag,ss));if(io!=IoStatus::ok)return io;
       io=dst.write_exact(marker(ready_tag,rs));if(io!=IoStatus::ok)return io;
       for(std::uint64_t off=0;off<req.bytes;){
         auto count=static_cast<std::size_t>(std::min<std::uint64_t>(tile,req.bytes-off));
         auto bytes=std::span(data).first(count);
         io=src.read_exact(bytes);if(io!=IoStatus::ok)return io;
+        // Both clients submit input before reading output. Drain both
+        // inputs into distinct bounded regions before sending either
+        // output, otherwise a full socket window can deadlock.
+        if(duplex){
+          auto reverse=std::span(data).subspan(tile,count);
+          io=dst.read_exact(reverse);if(io!=IoStatus::ok)return io;
+          io=src.write_exact(reverse);if(io!=IoStatus::ok)return io;
+        }
         io=dst.write_exact(bytes);if(io!=IoStatus::ok)return io;
+        if(duplex){io=expect_tile(src,receipt_tag,ss,off);if(io!=IoStatus::ok)return io;}
         io=expect_tile(dst,receipt_tag,rs,off);if(io!=IoStatus::ok)return io;
         io=src.write_exact(tile_marker(commit_tag,ss,off));if(io!=IoStatus::ok)return io;
         io=dst.write_exact(tile_marker(commit_tag,rs,off));if(io!=IoStatus::ok)return io;
         io=expect_tile(src,applied_tag,ss,off);if(io!=IoStatus::ok)return io;
         io=expect_tile(dst,applied_tag,rs,off);if(io!=IoStatus::ok)return io;
-        // Sender success is impossible before receiver's write/fence.
+        // Neither peer advances before all participating output fences.
         io=dst.write_exact(tile_marker(confirmed_tag,rs,off));if(io!=IoStatus::ok)return io;
         io=src.write_exact(tile_marker(confirmed_tag,ss,off));if(io!=IoStatus::ok)return io;
         off+=count;
       }
       return IoStatus::ok;
     };
+    struct Pair {std::size_t a=0,b=0;DistributedRequest req{};TcpDeadline deadline{};};
+    struct ActivePair {
+      Pair pair{};
+      std::future<IoStatus> job;
+      bool done=false;
+    };
+    std::array<ActivePair,distributed_pair_parallelism> active{};
+    // Active futures are destroyed before StopReaders (and all captured
+    // state), and the main lock is destroyed before any future joins.
+    // On early return, request stop before joining active workers.
+    struct JoinPairs {
+      std::array<ActivePair,distributed_pair_parallelism>& active;
+      ~JoinPairs(){for(auto& slot:active)if(slot.job.valid())slot.job.wait();}
+    } join_pairs{active};
+    StopReaders stop_pairs{mutex,changed,*stopped};
     std::unique_lock lock(mutex);
     for(;;){
       if(stopped->load())return failure;
-      std::size_t sender=n,receiver=n,ready=0;
-      bool all_collective=true;
+      std::array<bool,collective_rank_limit> reserved{};
+      std::size_t running=0;
+      for(auto& slot:active){
+        if(!slot.job.valid())continue;
+        if(slot.done){
+          // done is published under this mutex after all TLS access.
+          // The worker has no remaining mutex acquisition.
+          auto io=slot.job.get();
+          if(io!=IoStatus::ok)return io;
+          pending[slot.pair.a].ready=pending[slot.pair.b].ready=false;
+          slot.done=false;changed.notify_all();
+        }else{
+          reserved[slot.pair.a]=reserved[slot.pair.b]=true;++running;
+        }
+      }
+      std::size_t ready=0;
+      bool all_collective=true,launched=false;
       auto earliest=TcpDeadline::max();
       for(std::size_t i=0;i<n;++i){
-        if(!pending[i].ready){all_collective=false;continue;}
+        if(!pending[i].ready||reserved[i]){all_collective=false;continue;}
         ++ready;earliest=std::min(earliest,pending[i].deadline);
         auto req=pending[i].req;
         if(distributed_peer_op(req.op))all_collective=false;
-        if(req.op!=distributed_send_op||!pending[req.root].ready)continue;
+        const bool duplex=req.op==distributed_exchange_op;
+        if((req.op!=distributed_send_op&&!duplex)||!pending[req.root].ready||reserved[req.root])continue;
         auto other=pending[req.root].req;
-        if(other.op!=distributed_recv_op||other.root!=i)continue;
-        // Reciprocal endpoints agree before either payload is admitted.
+        if(other.op!=(duplex?distributed_exchange_op:distributed_recv_op)||other.root!=i)continue;
         if(req.bytes!=other.bytes||req.type!=other.type||req.reduction!=other.reduction)
           return IoStatus::invalid_frame;
-        sender=i;receiver=req.root;break;
+        if(running==active.size())continue;
+        auto at=std::find_if(active.begin(),active.end(),[](auto& slot){return !slot.job.valid();});
+        if(at==active.end())return IoStatus::error;
+        at->pair={i,req.root,req,std::min(pending[i].deadline,pending[req.root].deadline)};
+        auto* slot=&*at;
+        sequences[i]=pending[i].seq;sequences[req.root]=pending[req.root].seq;
+        reserved[i]=reserved[req.root]=true;++running;
+        // Each worker owns a disjoint pair of posted connections, with
+        // a per-pair 8 MiB budget (32 MiB maximum aggregate scratch).
+        slot->job=std::async(std::launch::async,[&,slot]{
+          IoStatus io=IoStatus::error;
+          try{
+            const auto pair=slot->pair;
+            peers[pair.a]->set_deadline(pair.deadline);peers[pair.b]->set_deadline(pair.deadline);
+            io=transfer_pair(pair.a,pair.b,pair.req);
+          }catch(...){}
+          {
+            std::lock_guard guard(mutex);
+            slot->done=true;
+            if(io!=IoStatus::ok)fail_locked(io);
+            changed.notify_all();
+          }
+          return io;
+        });
+        launched=true;
       }
-      if(sender<n){
-        const auto end=std::min(pending[sender].deadline,pending[receiver].deadline);
-        auto req=pending[sender].req;
-        sequences[sender]=pending[sender].seq;sequences[receiver]=pending[receiver].seq;
-        lock.unlock();
-        peers[sender]->set_deadline(end);peers[receiver]->set_deadline(end);
-        auto io=transfer_pair(sender,receiver,req);
-        lock.lock();
-        if(stopped->load())return failure;
-        if(io!=IoStatus::ok)return io;
-        pending[sender].ready=pending[receiver].ready=false;changed.notify_all();
-        continue;
-      }
+      if(launched)continue; // recompute ready count and reserved endpoints
       if(ready==n){
         // All ranks are parked and no pair is runnable. A collective
         // or close must match across the whole group, independent of

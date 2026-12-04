@@ -2794,6 +2794,62 @@ bool distributed_peer_roundtrip(const TlsConfig& client,const TlsConfig& server,
   const auto r0=rank(0),r1=a.get(),r2=b.get();const auto result=service.get();
   return r0&&r1&&r2&&(write_fault?result!=IoStatus::ok:mismatch?result==IoStatus::invalid_frame:result==IoStatus::ok);
 }
+bool distributed_duplex_roundtrip(const TlsConfig& client,const TlsConfig& server,bool fault){
+  auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
+  std::array<DistributedTicket,4> tickets{};for(std::size_t i=0;i<4;++i)tickets[i].fill(static_cast<std::uint8_t>(81+i));
+  const auto deadline=std::chrono::steady_clock::now()+15s;
+  auto service=std::async(std::launch::async,[&]{return serve_distributed_group(*listener,server,tickets,deadline,10s);});
+  std::promise<void> first_pair_entered,other_pair_entered;
+  auto first=first_pair_entered.get_future().share(),other=other_pair_entered.get_future().share();
+  std::atomic<unsigned> finished{0};
+  auto rank=[&](std::size_t i){
+    IoStatus io;auto r=DistributedRank::connect("127.0.0.1",listener->port(),client,i,4,tickets[i],deadline,io);
+    if(!r)return false;
+    using T=DistributedType;
+    const auto peer=i^1u;
+    if(fault){
+      std::array<std::uint8_t,1> in{static_cast<std::uint8_t>(i+10)},out{};
+      if(i>=2){
+        first.wait_until(deadline);
+        return true;
+      }
+      auto result=r->submit_tiles({distributed_exchange_op,1,peer,T::u8},
+        [&](std::uint64_t,std::span<std::uint8_t> b){b[0]=in[0];return true;},
+        [&](std::uint64_t,std::span<const std::uint8_t> b){out[0]=b[0];return true;},
+        deadline,[&]{return i==0;});
+      if(i==0)first_pair_entered.set_value();
+      return result.io!=IoStatus::ok&&!result.completed&&result.write_uncertain&&out[0]==peer+10;
+    }
+    // Pair 1 is deliberately delayed until pair 0 is already executing.
+    // Pair 0 cannot finish until pair 1 enters its completion callback:
+    // this detects a serial dispatcher or fixed wave barrier.
+    if(i>=2&&first.wait_until(deadline)!=std::future_status::ready)return false;
+    const std::size_t bytes=distributed_round_budget/2+13;
+    std::vector<std::uint8_t> buffer(bytes,static_cast<std::uint8_t>(i+1));
+    auto result=r->submit_tiles({distributed_exchange_op,bytes,peer,T::u8},
+      [&](std::uint64_t off,std::span<std::uint8_t> b){
+        std::copy_n(buffer.begin()+static_cast<std::size_t>(off),b.size(),b.begin());return true;
+      },[&](std::uint64_t off,std::span<const std::uint8_t> b){
+        std::copy(b.begin(),b.end(),buffer.begin()+static_cast<std::size_t>(off));return true;
+      },deadline,[&]{
+        if(finished.fetch_or(1u<<i)&(1u<<i))return true;
+        if(i==0){first_pair_entered.set_value();return other.wait_until(deadline)==std::future_status::ready;}
+        if(i==2)other_pair_entered.set_value();
+        return true;
+      });
+    if(result.io!=IoStatus::ok||result.completed!=bytes||result.write_uncertain||
+       !std::all_of(buffer.begin(),buffer.end(),[&](auto b){return b==peer+1;}))return false;
+    // Ordinary span in-place exchange uses the same transport path.
+    std::array<std::uint8_t,1> one{static_cast<std::uint8_t>(i+20)};
+    if(r->submit({distributed_exchange_op,1,peer,T::u8},one,one,deadline)!=IoStatus::ok||one[0]!=peer+20)return false;
+    std::array<std::uint8_t,4> all{};one[0]=static_cast<std::uint8_t>(i);
+    return r->submit({1,1,0,T::u8},one,all,deadline)==IoStatus::ok&&
+      all==std::array<std::uint8_t,4>{0,1,2,3}&&r->close(deadline)==IoStatus::ok;
+  };
+  auto a=std::async(std::launch::async,rank,1),b=std::async(std::launch::async,rank,2),c=std::async(std::launch::async,rank,3);
+  auto r0=rank(0),r1=a.get(),r2=b.get(),r3=c.get();auto status=service.get();
+  return r0&&r1&&r2&&r3&&(fault?status!=IoStatus::ok:status==IoStatus::ok);
+}
 int main(int argc,char** argv){
   if(argc!=7&&argc!=8)return 1;
   TlsConfig client{TlsRole::client,argv[1],argv[2],argv[3],"server.rinfabric.test"};
@@ -2814,6 +2870,8 @@ int main(int argc,char** argv){
       distributed_bootstrap_roundtrip(client,server,true)?0:100;
     if(mode=="--distributed-peer")return distributed_peer_roundtrip(client,server,false)&&
       distributed_peer_roundtrip(client,server,true)&&distributed_peer_roundtrip(client,server,false,true)?0:101;
+    if(mode=="--distributed-duplex")return distributed_duplex_roundtrip(client,server,false)&&
+      distributed_duplex_roundtrip(client,server,true)?0:102;
     if(mode=="--distributed-fp8")return distributed_fp8_roundtrip(client,server,false)&&
       distributed_fp8_roundtrip(client,server,true)?0:99;
     if(mode=="--rpc-benchmark")return rpc_batch_benchmark(client,server)?0:11;

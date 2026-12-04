@@ -225,9 +225,8 @@ ncclResult_t dispatch(RinFabricCollectiveOpV1 op,const void* send,void* recv,siz
     auto c=find(handle);if(!c)return reject(ncclInvalidArgument);
     const auto w=width(type);
     const bool sending=op==RINFABRIC_SEND_V3,receiving=op==RINFABRIC_RECV_V3,peer=sending||receiving;
-    // Cyclic grouped P2P requires batched bidirectional admission, not
-    // a serial replay of sends. Refuse this subset rather than deadlock.
-    if(peer&&group.depth)return reject(ncclInvalidUsage);
+    // GroupEnd validates a complete supported P2P batch before any
+    // submission; it must never replay a cyclic pair as serial sends.
     if(!w||!count||count>std::numeric_limits<uint64_t>::max()/w||root<0||root>=c->ranks||
        (peer?root==c->rank:(op!=RINFABRIC_BROADCAST_V1&&root))||
        (!sending&&!recv)||(!receiving&&(op!=RINFABRIC_BROADCAST_V1||c->rank==root)&&!send))
@@ -393,6 +392,24 @@ ncclResult_t ncclGroupEnd(){
   return protect([&]{
     auto c=find(batch.owner);if(!c)return ncclInvalidArgument;
     std::lock_guard lock(c->mutex);
+    auto is_peer=[](RinFabricCollectiveOpV1 op){return op==RINFABRIC_SEND_V3||op==RINFABRIC_RECV_V3;};
+    const bool p2p=std::any_of(batch.ops.begin(),batch.ops.begin()+batch.size,
+      [&](const auto& op){return is_peer(op.op);});
+    if(p2p){
+      // One unidirectional op, or exactly one reciprocal same-peer
+      // Send+Recv of identical count/type/stream. Both directions are
+      // admitted as one transport operation, irrespective of call order.
+      if(batch.size==1)return submit_locked(*c,batch.ops[0]);
+      if(batch.size!=2)return ncclInvalidUsage;
+      const auto& a=batch.ops[0];const auto& b=batch.ops[1];
+      if(!is_peer(a.op)||!is_peer(b.op)||a.op==b.op||a.root!=b.root||
+         a.type!=b.type||a.bytes!=b.bytes||a.stream!=b.stream)return ncclInvalidUsage;
+      auto exchange=a;
+      exchange.op=RINFABRIC_EXCHANGE_V3;
+      exchange.send=a.op==RINFABRIC_SEND_V3?a.send:b.send;
+      exchange.recv=a.op==RINFABRIC_RECV_V3?a.recv:b.recv;
+      return submit_locked(*c,exchange);
+    }
     for(std::size_t i=0;i<batch.size;++i){
       auto rc=submit_locked(*c,batch.ops[i]);if(rc!=ncclSuccess)return rc;
     }

@@ -564,3 +564,5 @@
 
 - [x] Implement distributed V8 rank-pair ncclSend/ncclRecv with independent per-rank sequence, bounded header-reader/dispatcher ownership, reciprocal typed admission, tiled payload and receiver GPU completion before pair confirmation; retain full-rank collective semantics and add three-rank TLS regressions. CI and GPU validation pending.
 - [ ] Add batched bidirectional/grouped P2P admission (cannot safely replay cyclic sends serially), concurrent disjoint pair execution and GPU-direct transport.
+
+- [x] Add distributed V9 bounded paired duplex and up to four concurrently active disjoint P2P pairs; fuse same-peer same-shape Send+Recv inside NCCL GroupEnd, preserve device fences and no replay. TLS overlap/fault regression added; CI/hardware pending. General multi-peer/unequal-size/grouped P2P and multi-communicator admission remain pending.
