@@ -2,6 +2,7 @@
 #include <rinfabric/nccl_compat.h>
 #include <rinfabric/proxy_collective.h>
 #include <rinfabric/distributed_collective.hpp>
+#include <rinfabric/group_partition.hpp>
 #include <openssl/crypto.h>
 #include <openssl/ssl.h>
 #include <future>
@@ -18,10 +19,11 @@
 #include <algorithm>
 #include <chrono>
 namespace {
-constexpr unsigned default_timeout=60000,rank_limit=64,group_limit=16,depth_limit=8;
+constexpr unsigned default_timeout=60000,rank_limit=64,group_limit=16,depth_limit=8,group_comm_limit=4;
 struct Comm {
   std::mutex mutex;
   uint64_t bridge=0,job=0;
+  CUcontext context=nullptr;
   int rank=0,ranks=0,device=0;
   bool finalized=false,closed=false;
   ncclResult_t error=ncclSuccess;
@@ -157,9 +159,9 @@ struct Operation {
 struct Group {
   unsigned depth=0;
   bool invalid=false;
-  ncclComm_t owner=nullptr;
   std::size_t size=0;
   std::array<Operation,group_limit> ops{};
+  GroupPartition<ncclComm_t,group_comm_limit,group_limit> partition{};
 };
 thread_local Group group;
 ncclResult_t reject(ncclResult_t r){if(group.depth)group.invalid=true;return r;}
@@ -174,7 +176,9 @@ ncclResult_t reap(Comm& c,bool wait){
   if(r!=CUDA_SUCCESS){c.error=convert(r);return c.error;}
   auto released=rinfabricCollectiveJobReleaseV1(c.job);
   if(released!=CUDA_SUCCESS){c.error=convert(released);return c.error;}
-  c.job=0;c.error=completion==CUDA_ERROR_NOT_READY?ncclTimeout:convert(completion);return c.error;
+  c.job=0;
+  if(c.error==ncclSuccess)c.error=completion==CUDA_ERROR_NOT_READY?ncclTimeout:convert(completion);
+  return c.error;
 }
 unsigned width(ncclDataType_t t){
   switch(t){
@@ -248,10 +252,11 @@ ncclResult_t dispatch(RinFabricCollectiveOpV1 op,const void* send,void* recv,siz
     Operation value{handle,op,wire_type(type),reduction,static_cast<CUdeviceptr>(reinterpret_cast<std::uintptr_t>(send)),
       static_cast<CUdeviceptr>(reinterpret_cast<std::uintptr_t>(recv)),count*uint64_t(w),static_cast<size_t>(root),stream};
     if(group.depth){
-      if(group.size==group.ops.size()||(group.owner&&group.owner!=handle))return reject(ncclInvalidUsage);
+      if(group.size==group.ops.size())return reject(ncclInvalidUsage);
       std::lock_guard lock(c->mutex);
       if(c->closed||c->finalized||c->error!=ncclSuccess)return reject(ncclInvalidUsage);
-      group.owner=handle;group.ops[group.size++]=value;return ncclSuccess;
+      if(!group.partition.add(handle,group.size))return reject(ncclInvalidUsage);
+      group.ops[group.size++]=value;return ncclSuccess;
     }
     std::lock_guard lock(c->mutex);return submit_locked(*c,value);
   });
@@ -297,7 +302,7 @@ ncclResult_t ncclCommInitRank(ncclComm_t* out,int ranks,ncclUniqueId id,int rank
     auto rc=cuCtxGetCurrent(&ctx);if(rc!=CUDA_SUCCESS)return convert(rc);
     if(!ctx)return ncclInvalidUsage;
     rc=cuCtxGetDevice(&device);if(rc!=CUDA_SUCCESS)return convert(rc);
-    auto c=std::make_shared<Comm>();c->rank=rank;c->ranks=ranks;c->device=device;c->timeout=boot.timeout;
+    auto c=std::make_shared<Comm>();c->rank=rank;c->ranks=ranks;c->device=device;c->context=ctx;c->timeout=boot.timeout;
     auto& r=registry();ncclComm_t handle=nullptr;
     {
       std::lock_guard lock(r.mutex);
@@ -346,7 +351,7 @@ ncclResult_t ncclCommDestroy(ncclComm_t h){
   return protect([&]{auto c=find(h);if(!c)return ncclInvalidArgument;std::lock_guard l(c->mutex);
     if(c->closed)return ncclInvalidArgument;
     auto result=reap(*c,true);if(c->job)return result;
-    auto rc=result==ncclSuccess?rinfabricDistributedCloseV1(c->bridge,c->timeout):rinfabricDistributedAbortV1(c->bridge);
+    auto rc=!c->bridge?CUDA_SUCCESS:result==ncclSuccess?rinfabricDistributedCloseV1(c->bridge,c->timeout):rinfabricDistributedAbortV1(c->bridge);
     if(rc==CUDA_ERROR_NOT_READY)return ncclInProgress;
     c->closed=true;erase(h);return result==ncclSuccess?convert(rc):result;});
 }
@@ -356,7 +361,7 @@ ncclResult_t ncclCommAbort(ncclComm_t h){
     if(c->closed)return ncclInvalidArgument;
     // Existing distributed jobs cannot be interrupted safely.
     reap(*c,false);if(c->job)return ncclInProgress;
-    auto rc=rinfabricDistributedAbortV1(c->bridge);if(rc==CUDA_ERROR_NOT_READY)return ncclInProgress;
+    auto rc=c->bridge?rinfabricDistributedAbortV1(c->bridge):CUDA_SUCCESS;if(rc==CUDA_ERROR_NOT_READY)return ncclInProgress;
     c->closed=true;erase(h);return convert(rc);});
 }
 ncclResult_t ncclBroadcast(const void* s,void* r,size_t n,ncclDataType_t t,int root,ncclComm_t c,cudaStream_t st){
@@ -391,42 +396,103 @@ ncclResult_t ncclGroupEnd(){
   if(batch.invalid)return ncclInvalidUsage;
   if(!batch.size)return ncclSuccess;
   return protect([&]{
-    auto c=find(batch.owner);if(!c)return ncclInvalidArgument;
-    std::lock_guard lock(c->mutex);
+    const auto count=batch.partition.count;
+    if(!count||count>group_comm_limit)return ncclInternalError;
     auto is_peer=[](RinFabricCollectiveOpV1 op){return op==RINFABRIC_SEND_V3||op==RINFABRIC_RECV_V3;};
-    const bool p2p=std::any_of(batch.ops.begin(),batch.ops.begin()+batch.size,
-      [&](const auto& op){return is_peer(op.op);});
-    if(p2p){
-      // Every grouped P2P rank uses the same batch protocol, even
-      // when it has only one message. Local shape cannot determine
-      // whether remote ranks have larger batches.
-      if(c->closed||c->finalized)return ncclInvalidUsage;
+    struct Prepared {
+      std::shared_ptr<Comm> comm;
+      bool p2p=false,explicit_stream=false;
       std::array<RinFabricDistributedPeerMessageV1,group_limit> messages{};
       std::array<CUstream,group_limit> streams{};
-      bool explicit_stream=false;
-      for(std::size_t i=0;i<batch.size;++i){
-        const auto& op=batch.ops[i];
-        if(!is_peer(op.op))return ncclInvalidUsage;
-        messages[i]={op.op,op.type,op.op==RINFABRIC_SEND_V3?op.send:op.recv,op.bytes,op.root};
-        streams[i]=reinterpret_cast<CUstream>(op.stream);
-        explicit_stream|=reinterpret_cast<std::uintptr_t>(streams[i])>2;
+    };
+    std::array<Prepared,group_comm_limit> prepared{};
+    std::array<CUcontext,group_comm_limit> contexts{};
+    std::array<std::size_t,group_comm_limit> order{};
+    // Validate partition shape and acquire all live communicator
+    // references before taking locks or issuing network work.
+    for(std::size_t i=0;i<count;++i){
+      const auto& part=batch.partition.parts[i];
+      auto& out=prepared[i];
+      out.comm=find(part.key);if(!out.comm)return ncclInvalidArgument;
+      contexts[i]=out.comm->context;order[i]=i;
+      out.p2p=is_peer(batch.ops[part.indices[0]].op);
+      for(std::size_t j=0;j<part.count;++j){
+        const auto& op=batch.ops[part.indices[j]];
+        if(is_peer(op.op)!=out.p2p)return ncclInvalidUsage;
+        if(out.p2p)out.messages[j]={op.op,op.type,op.op==RINFABRIC_SEND_V3?op.send:op.recv,op.bytes,op.root};
+        out.streams[j]=reinterpret_cast<CUstream>(op.stream);
+        out.explicit_stream|=reinterpret_cast<std::uintptr_t>(out.streams[j])>2;
       }
-      auto prior=reap(*c,true);if(prior!=ncclSuccess)return prior;
-      CUresult rc;
-      if(explicit_stream){
-        rc=rinfabricDistributedPeerBatchEnqueueV2(c->bridge,messages.data(),batch.size,
-          streams.data(),c->timeout,&c->job);
+    }
+    // Each proxy worker owns its context mutex for the entire remote
+    // round. Sharing a context across communicator workers could
+    // deadlock against a peer that entered the other communicator.
+    if(!distinct_group_contexts<CUcontext>(std::span(contexts).first(count)))return ncclInvalidUsage;
+    std::sort(order.begin(),order.begin()+count,[&](auto x,auto y){
+      return std::less<std::mutex*>{}(&prepared[x].comm->mutex,&prepared[y].comm->mutex);
+    });
+    std::array<std::unique_lock<std::mutex>,group_comm_limit> locks{};
+    for(std::size_t i=0;i<count;++i)locks[i]=std::unique_lock(prepared[order[i]].comm->mutex);
+    for(std::size_t i=0;i<count;++i){
+      auto& c=*prepared[i].comm;
+      if(c.closed||c.finalized||!c.bridge)return ncclInvalidUsage;
+      if(c.error!=ncclSuccess)return c.error;
+    }
+    // No new operation before all prior jobs have terminal success.
+    // Each existing job already has its own absolute proxy deadline.
+    for(std::size_t i=0;i<count;++i){
+      auto prior=reap(*prepared[i].comm,true);
+      if(prior!=ncclSuccess)return prior;
+    }
+    auto execute=[&](std::size_t i)->ncclResult_t{
+      const auto& part=batch.partition.parts[i];
+      auto& item=prepared[i];auto& c=*item.comm;
+      if(item.p2p){
+        CUresult rc;
+        if(item.explicit_stream){
+          rc=rinfabricDistributedPeerBatchEnqueueV2(c.bridge,item.messages.data(),part.count,
+            item.streams.data(),c.timeout,&c.job);
+        }else{
+          RinFabricDistributedProgressV1 progress{};
+          rc=rinfabricDistributedPeerBatchV2(c.bridge,item.messages.data(),part.count,item.streams.data(),c.timeout,&progress);
+        }
+        if(rc!=CUDA_SUCCESS)c.error=rc==CUDA_ERROR_NOT_READY?ncclTimeout:convert(rc);
       }else{
-        RinFabricDistributedProgressV1 progress{};
-        rc=rinfabricDistributedPeerBatchV2(c->bridge,messages.data(),batch.size,streams.data(),c->timeout,&progress);
+        for(std::size_t j=0;j<part.count;++j){
+          auto rc=submit_locked(c,batch.ops[part.indices[j]]);
+          if(rc!=ncclSuccess)return rc;
+        }
       }
-      if(rc!=CUDA_SUCCESS)c->error=rc==CUDA_ERROR_NOT_READY?ncclTimeout:convert(rc);
-      return c->error;
+      return c.error;
+    };
+    if(count==1)return execute(0); // preserve legacy host-asynchronous single-group return
+    // All workers are constructed before opening the start gate. Each
+    // worker uses an independent context and runs its own ordered
+    // communicator sub-batch. Outer GroupEnd joins terminal results.
+    // The calling thread owns the NCCL mutexes until every worker exits.
+    std::array<ncclResult_t,group_comm_limit> results{};
+    if(!run_group_workers(count,[&](std::size_t i)noexcept{
+      return protect([&]{
+        auto rc=execute(i);
+        if(rc==ncclSuccess)rc=reap(*prepared[i].comm,true);
+        return rc;
+      });
+    },results))return ncclSystemError;
+    ncclResult_t first=ncclSuccess;
+    for(std::size_t i=0;i<count;++i)
+      if(results[i]!=ncclSuccess&&first==ncclSuccess)first=results[i]==ncclInProgress?ncclTimeout:results[i];
+    if(first!=ncclSuccess){
+      // No transactional rollback: some peers may already have written.
+      // Poison all involved local communicators and retire idle bridges.
+      // A pending job retains its registry ownership until explicitly
+      // reaped; its later success must not clear this group error.
+      for(std::size_t i=0;i<count;++i){
+        auto& c=*prepared[i].comm;
+        if(c.error==ncclSuccess)c.error=first;
+        if(!c.job&&c.bridge&&rinfabricDistributedAbortV1(c.bridge)==CUDA_SUCCESS)c.bridge=0;
+      }
     }
-    for(std::size_t i=0;i<batch.size;++i){
-      auto rc=submit_locked(*c,batch.ops[i]);if(rc!=ncclSuccess)return rc;
-    }
-    return ncclSuccess;
+    return first;
   });
 }
 }
