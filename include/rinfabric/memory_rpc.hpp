@@ -7,7 +7,7 @@
 #include <rinfabric/device_rpc.hpp>
 namespace rinfabric {
 inline constexpr std::uint32_t feature_memory=2u, feature_sync=4u, feature_kernel=8u, feature_binary_module=16u, feature_small_scalar=32u, feature_param_info=64u, feature_memory_info=128u, feature_context_reset=256u, feature_uuid_open=1024u, feature_legacy_stream=2048u, feature_thread_streams=4096u, feature_sync_query=8192u, feature_async_d2d=16384u, feature_async_h2d=32768u, feature_async_d2h=65536u, feature_dependency_retire=131072u, feature_transfer_credits=262144u, feature_staging_reserve=524288u, feature_staging_control=1048576u, feature_transfer_receipts=2097152u, feature_transfer_query_batch=4194304u, feature_submission_batch=8388608u, feature_submission_batch_v2=16777216u, feature_submission_batch_staging=33554432u, feature_download_collect_batch=67108864u, feature_staging_wave=134217728u, feature_query_pipeline=268435456u, feature_read_pipeline=536870912u, feature_write_pipeline=1073741824u;
-enum class MemoryOp:std::uint32_t { context_reset=30, memory_info=31, open=32, allocate=33, free=34, upload=35, download=36, copy=37, close=38, stream_create=40, stream_destroy=41, stream_sync=42, event_create=43, event_destroy=44, event_record=45, event_sync=46, stream_wait_event=47, context_sync=48, module_load=49, module_unload=50, function_get=51, function_release=52, kernel_launch=53, module_image_load=54, function_param_info=55, stream_query=56, event_query=57, copy_async=58, upload_async=59, download_async=60, download_collect=61, transfer_credits=62, staging_reserve=63, staging_cancel=64, transfer_query=65, transfer_query_batch=66, submission_batch=67, submission_batch_v2=68, download_collect_batch=69, upload_window=70, copy_window=71, command_window=72 };
+enum class MemoryOp:std::uint32_t { context_reset=30, memory_info=31, open=32, allocate=33, free=34, upload=35, download=36, copy=37, close=38, stream_create=40, stream_destroy=41, stream_sync=42, event_create=43, event_destroy=44, event_record=45, event_sync=46, stream_wait_event=47, context_sync=48, module_load=49, module_unload=50, function_get=51, function_release=52, kernel_launch=53, module_image_load=54, function_param_info=55, stream_query=56, event_query=57, copy_async=58, upload_async=59, download_async=60, download_collect=61, transfer_credits=62, staging_reserve=63, staging_cancel=64, transfer_query=65, transfer_query_batch=66, submission_batch=67, submission_batch_v2=68, download_collect_batch=69, upload_window=70, copy_window=71, command_window=72, bulk_window=73 };
 // Fixed-width v1 submission batch: opcode + six u64 words, big endian.
 inline constexpr std::size_t submission_batch_limit=16,submission_command_bytes=52,submission_result_bytes=12;
 inline constexpr std::uint32_t submission_skipped=0xffffffffu;
@@ -34,9 +34,9 @@ inline constexpr std::size_t upload_window_chunk(std::size_t frame)noexcept{retu
 inline constexpr auto submission_batch_features=feature_submission_batch|feature_sync|feature_sync_query|feature_async_d2d|feature_transfer_receipts|feature_dependency_retire;
 // Extension word zero, bit zero. The legacy marker alone grants no operation.
 inline constexpr std::size_t extension_copy_window=0,copy_window_limit=8,copy_window_request_bytes=56,copy_window_reply_bytes=16;
-inline constexpr std::size_t extension_command_window=1,command_window_header=12,extension_read_scheduler=2;
+inline constexpr std::size_t extension_command_window=1,command_window_header=12,extension_read_scheduler=2,extension_bulk_window=3;
 inline constexpr CapabilityExtensions memory_extensions() noexcept{
-  CapabilityExtensions e{};e.set(extension_copy_window);e.set(extension_command_window);e.set(extension_read_scheduler);return e;
+  CapabilityExtensions e{};e.set(extension_copy_window);e.set(extension_command_window);e.set(extension_read_scheduler);e.set(extension_bulk_window);return e;
 }
 inline constexpr bool copy_window_enabled(const Capabilities& c) noexcept{
   return (c.features&(feature_capability_extensions|feature_memory|submission_batch_features))==
@@ -52,6 +52,24 @@ inline constexpr bool read_scheduler_enabled(const Capabilities& c) noexcept{
   return (c.features&(feature_memory|feature_capability_extensions))==(feature_memory|feature_capability_extensions)&&
     c.extensions.has(extension_read_scheduler);
 }
+// Bulk windows reserve complete application-frame bytes in each direction.
+inline constexpr std::size_t bulk_window_limit=8,bulk_window_header=36,bulk_window_reply_header=8;
+inline constexpr std::size_t bulk_window_budget=2*1024*1024+4096;
+inline constexpr bool bulk_window_enabled(const Capabilities& c) noexcept{
+  return (c.features&(feature_memory|feature_capability_extensions))==(feature_memory|feature_capability_extensions)&&
+    c.extensions.has(extension_bulk_window);
+}
+struct BulkTransfer {
+  std::uint64_t handle=0,offset=0;
+  std::span<const std::uint8_t> upload{};
+  std::span<std::uint8_t> download{};
+  // Exactly one span must be nonempty. Output is not published until the
+  // complete response window validates. The caller owns both spans.
+};
+struct BulkResult {
+  bool attempted=false;
+  MemoryStatus status=MemoryStatus::driver_error;
+};
 inline constexpr auto submission_staging_features=submission_batch_features|feature_submission_batch_v2|feature_submission_batch_staging|feature_transfer_credits|feature_staging_reserve|feature_staging_control;
 struct SubmissionCommand {
   MemoryOp op{};
@@ -172,6 +190,9 @@ private:
   struct CopyWindow {std::uint32_t count=0,index=0;std::uint64_t last_receipt=0;bool stopped=false;bool mixed=false;};
   CopyWindow copy_window_{};
   std::optional<Frame> dispatch_copy_window(const Frame&);
+  struct BulkWindow {std::uint32_t count=0,index=0;std::size_t tx=0,rx=0;bool stopped=false;};
+  BulkWindow bulk_window_{};
+  std::optional<Frame> dispatch_bulk_window(const Frame&);
 };
 // Owns the authenticated stream for the duration of the session, including cleanup.
 // Caller must perform authentication and admission control first. One worker thread.
@@ -195,6 +216,8 @@ struct RpcMetrics {
   std::uint64_t read_scheduler_windows=0,read_scheduler_reordered=0;
   std::uint64_t read_scheduler_request_peak=0,read_scheduler_reply_peak=0;
   std::uint64_t tls_exchange_windows=0,tls_exchange_failures=0;
+  std::uint64_t bulk_windows=0,bulk_upload_bytes=0,bulk_download_bytes=0,bulk_skipped=0;
+  std::uint64_t bulk_tx_peak=0,bulk_rx_peak=0;
   // Cumulative exchange counts in <=100us, <=1ms, <=10ms, <=100ms, >100ms bins.
   std::array<std::uint64_t,5> latency_bins{};
   std::string json()const;
@@ -209,6 +232,12 @@ public:
   // Owner thread only. Selection still requires the negotiated extension.
   void enable_read_scheduler(bool enabled=true)noexcept{prefer_read_scheduler_=enabled;}
   void enable_tls_exchange(bool enabled=true)noexcept{prefer_tls_exchange_=enabled;}
+  void enable_bulk_window(bool enabled=true)noexcept{prefer_bulk_window_=enabled;}
+  // Synchronous mixed HtoD/DtoH, in request order. Outer success means
+  // validated result vector; execution may have failed partway through.
+  // Caller keeps input immutable, outputs writable, and avoids aliasing
+  // the result array with transfer buffers for the duration of this call.
+  MemoryReply transfer_bulk_window(std::span<const BulkTransfer>,std::span<BulkResult>,TcpDeadline);
   MemoryReply reset_context(TcpDeadline);
   MemoryReply memory_info(TcpDeadline);
   MemoryReply transfer_credits(TransferCredits&,TcpDeadline);
@@ -263,7 +292,7 @@ public:
   TransferResult download_pipelined(std::uint64_t,std::uint64_t,std::span<std::uint8_t>,TcpDeadline);
 private:
   MemoryReply submit_ordered_window(std::span<const SubmissionCommand>,std::span<SubmissionResult>,TcpDeadline,bool mixed);
-  bool prefer_copy_window_=false,prefer_command_window_=false,prefer_tls_exchange_=false;
+  bool prefer_copy_window_=false,prefer_command_window_=false,prefer_tls_exchange_=false,prefer_bulk_window_=false;
   struct ReadRequest {std::array<std::uint64_t,3> words{};std::size_t expected=0;};
   using ReadSink=std::function<void(std::size_t,MemoryStatus,std::span<const std::uint8_t>)>;
   MemoryReply read_pipeline_window(MemoryOp,std::span<const ReadRequest>,TcpDeadline,const ReadSink&);

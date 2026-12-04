@@ -777,6 +777,65 @@ bool tls_duplex_roundtrip(const TlsConfig& client,const TlsConfig& server){
   bool ok=exchange(std::move(pair.client),client,a,b,19,71);
   return worker.get()&&ok;
 }
+bool bulk_window_roundtrip(const TlsConfig& client,const TlsConfig& server,unsigned mode){
+  auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
+  constexpr auto features=feature_memory|feature_capability_extensions;
+  constexpr std::uint32_t frame=static_cast<std::uint32_t>(read_pipeline_chunk+bulk_window_header);
+  auto offered=memory_extensions();if(mode==2)offered.words[0]&=~(std::uint32_t{1}<<extension_bulk_window);
+  auto deadline=std::chrono::steady_clock::now()+15s;
+  WriteTrace trace;trace.fail_at=mode==1?2:0;
+  auto worker=std::async(std::launch::async,[&]{
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.server),server,deadline,io);
+    if(!stream)return false;
+    auto n=negotiate_server(*stream,{1,features,frame,offered},feature_memory,deadline);
+    if(n.status!=IoStatus::ok)return false;
+    return serve_memory_session(std::move(stream),n.agreed,[&](std::uint32_t,MemoryStatus& s){
+      s=MemoryStatus::ok;return std::make_unique<WriteBackend>(trace);
+    },2*read_pipeline_chunk,8,15s)==IoStatus::ok;
+  });
+  bool ok=false;
+  {
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);
+    if(stream){
+      auto n=negotiate_client(*stream,{1,features,frame,memory_extensions()},feature_memory,deadline);
+      if(n.status==IoStatus::ok){
+        RemoteMemory remote(std::move(stream),n.agreed);
+        auto is=[](const auto& r){return r.io==IoStatus::ok&&r.status==MemoryStatus::ok;};
+        if(is(remote.open(0,deadline))){
+          auto a=remote.allocate(2*read_pipeline_chunk,deadline);
+          if(is(a)){
+            std::vector<std::uint8_t> x(read_pipeline_chunk,19),y(read_pipeline_chunk,71),out(x.size(),0xff),out2(y.size(),0xff);
+            std::array<BulkTransfer,4> jobs{{{a.handle,0,x,{}},{a.handle,0,{},out},
+              {a.handle,x.size(),y,{}},{a.handle,x.size(),{},out2}}};
+            std::array<BulkResult,4> results{};
+            remote.reset_metrics();
+            auto r=remote.transfer_bulk_window(jobs,results,deadline);auto m=remote.metrics();
+            if(mode==2)ok=r.io==IoStatus::ok&&r.status==MemoryStatus::unavailable&&!m.requests;
+            else{
+              ok=is(r)&&results[0].attempted&&results[0].status==MemoryStatus::ok&&results[1].attempted&&
+                results[1].status==MemoryStatus::ok&&out==x&&results[2].attempted&&m.bulk_windows==1&&
+                m.bulk_tx_peak<=bulk_window_budget&&m.bulk_rx_peak<=bulk_window_budget&&m.tls_exchange_windows==1;
+              if(mode==1)ok=ok&&results[2].status==MemoryStatus::limit&&!results[3].attempted&&
+                m.bulk_skipped==1&&m.bulk_upload_bytes==x.size()&&m.bulk_download_bytes==x.size()&&
+                std::all_of(out2.begin(),out2.end(),[](auto b){return b==0xff;});
+              else{
+                ok=ok&&results[2].status==MemoryStatus::ok&&results[3].attempted&&results[3].status==MemoryStatus::ok&&out2==y;
+                remote.enable_bulk_window();remote.reset_metrics();
+                std::vector<std::uint8_t> check(2*x.size(),0);
+                auto downloaded=remote.download_all(a.handle,0,check,deadline);
+                ok=ok&&is(downloaded)&&downloaded.completed==check.size()&&remote.metrics().bulk_windows==1&&
+                  std::equal(x.begin(),x.end(),check.begin())&&std::equal(y.begin(),y.end(),check.begin()+x.size());
+              }
+            }
+            ok=is(remote.free(a.handle,deadline))&&ok;
+          }
+          ok=is(remote.close(deadline))&&ok;
+        }
+      }
+    }
+  }
+  return worker.get()&&ok&&trace.calls==(mode==2?0u:2u);
+}
 bool tls_duplex_timeout(const TlsConfig& client,const TlsConfig& server){
   auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
   auto deadline=std::chrono::steady_clock::now()+5s;
@@ -899,5 +958,6 @@ int main(int argc,char** argv){
   if(!tls_duplex_roundtrip(client,server))return 38;
   if(!tls_duplex_timeout(client,server))return 39;
   if(!command_window_roundtrip(client,server,true,true))return 40;
+  for(unsigned mode=0;mode<3;++mode)if(!bulk_window_roundtrip(client,server,mode))return 41+mode;
   return 0;
 }

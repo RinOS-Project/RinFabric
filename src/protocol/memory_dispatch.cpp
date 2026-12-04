@@ -95,15 +95,53 @@ std::optional<Frame> MemoryDispatcher::dispatch_copy_window(const Frame& f){
   last_id_=id;if(++w.index==w.count)w={};
   return response;
 }
+std::optional<Frame> MemoryDispatcher::dispatch_bulk_window(const Frame& f){
+  const auto& b=f.payload;const auto id=f.header.request_id;
+  if(!bulk_window_enabled(caps_)||!session_||b.size()<bulk_window_header)return {};
+  const auto count=get(b,0,4),index=get(b,4,4);
+  const auto op=static_cast<MemoryOp>(get(b,8,4));
+  const bool download=op==MemoryOp::download;
+  const auto h=get(b,12),offset=get(b,20),n=get(b,28);
+  if((!download&&op!=MemoryOp::upload)||!count||count>bulk_window_limit||index>=count||
+     !h||!n||n>read_pipeline_chunk||n>std::numeric_limits<std::uint64_t>::max()-offset||
+     b.size()!=bulk_window_header+(download?0:n))return {};
+  const auto reply_size=bulk_window_reply_header+(download?static_cast<std::size_t>(n):0);
+  if(reply_size>caps_.frame_limit)return {};
+  auto& w=bulk_window_;
+  if(!w.count){
+    if(index||count-1>std::numeric_limits<std::uint32_t>::max()-id)return {};
+  }else if(count!=w.count||index!=w.index||id!=last_id_+1)return {};
+  const auto tx=header_size+b.size(),rx=header_size+reply_size;
+  if(tx>bulk_window_budget-w.tx||rx>bulk_window_budget-w.rx)return {};
+  // Allocate the exact response before executing the operation. Failed
+  // downloads are scrubbed, including a backend's partially written data.
+  Frame response{{memory_reply_opcode,id,static_cast<std::uint32_t>(reply_size)},std::vector<std::uint8_t>(reply_size)};
+  if(!w.count)w.count=static_cast<std::uint32_t>(count);
+  w.tx+=tx;w.rx+=rx;
+  std::uint32_t status=submission_skipped;
+  auto output=std::span(response.payload).subspan(bulk_window_reply_header);
+  if(!w.stopped){
+    auto rc=download?session_->download(h,offset,output):
+      session_->upload(h,offset,std::span<const std::uint8_t>(b).subspan(bulk_window_header));
+    if(rc>MemoryStatus::limit)rc=MemoryStatus::driver_error;
+    if(rc!=MemoryStatus::ok){w.stopped=true;std::fill(output.begin(),output.end(),0);}
+    status=static_cast<std::uint32_t>(rc);
+  }
+  for(unsigned j=0;j<4;++j)response.payload[4+j]=static_cast<std::uint8_t>(status>>(24-8*j));
+  last_id_=id;if(++w.index==w.count)w={};
+  return response;
+}
 std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
   const auto& b=f.payload;const auto id=f.header.request_id;
   if(closed_||!enabled(caps_)||id<=last_id_||f.header.payload_size!=b.size()||b.size()>caps_.frame_limit)return {};
   // No ordinary command or discovery can interleave a write window.
   if(upload_window_.count&&f.header.opcode!=static_cast<std::uint32_t>(MemoryOp::upload_window))return {};
+  if(bulk_window_.count&&f.header.opcode!=static_cast<std::uint32_t>(MemoryOp::bulk_window))return {};
   if(copy_window_.count&&f.header.opcode!=static_cast<std::uint32_t>(copy_window_.mixed?MemoryOp::command_window:MemoryOp::copy_window))return {};
   if(f.header.opcode==static_cast<std::uint32_t>(MemoryOp::copy_window)||
      f.header.opcode==static_cast<std::uint32_t>(MemoryOp::command_window))return dispatch_copy_window(f);
   if(f.header.opcode==static_cast<std::uint32_t>(MemoryOp::upload_window))return dispatch_upload_window(f);
+  if(f.header.opcode==static_cast<std::uint32_t>(MemoryOp::bulk_window))return dispatch_bulk_window(f);
   if(f.header.opcode==list_devices_opcode){
     if(!devices_||session_||!(caps_.features&feature_device_list)||!b.empty())return {};
     last_id_=id;

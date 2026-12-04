@@ -33,6 +33,8 @@ std::string RpcMetrics::json()const{
   field("read_scheduler_windows",read_scheduler_windows);field("read_scheduler_reordered",read_scheduler_reordered);
   field("read_scheduler_request_peak",read_scheduler_request_peak);field("read_scheduler_reply_peak",read_scheduler_reply_peak);
   field("tls_exchange_windows",tls_exchange_windows);field("tls_exchange_failures",tls_exchange_failures);
+  field("bulk_windows",bulk_windows);field("bulk_upload_bytes",bulk_upload_bytes);field("bulk_download_bytes",bulk_download_bytes);
+  field("bulk_skipped",bulk_skipped);field("bulk_tx_peak",bulk_tx_peak);field("bulk_rx_peak",bulk_rx_peak);
   out<<",\"latency_bins\":[";
   for(std::size_t i=0;i<latency_bins.size();++i){if(i)out<<',';out<<latency_bins[i];}
   out<<"]}";return out.str();
@@ -46,6 +48,7 @@ RemoteMemory::RemoteMemory(std::unique_ptr<TlsStream> s,Capabilities c,std::uint
   value=std::getenv("RINFABRIC_RPC_COMMAND_WINDOW");prefer_command_window_=value&&std::strcmp(value,"1")==0;
   value=std::getenv("RINFABRIC_RPC_READ_SCHEDULER");prefer_read_scheduler_=value&&std::strcmp(value,"1")==0;
   value=std::getenv("RINFABRIC_RPC_TLS_EXCHANGE");prefer_tls_exchange_=value&&std::strcmp(value,"1")==0;
+  value=std::getenv("RINFABRIC_RPC_BULK_WINDOW");prefer_bulk_window_=value&&std::strcmp(value,"1")==0;
 }
 RemoteMemory::~RemoteMemory(){
   if(report_metrics_)try{
@@ -783,7 +786,119 @@ TransferResult RemoteMemory::download_pipelined(std::uint64_t h,std::uint64_t of
   }
   return result;
 }
+MemoryReply RemoteMemory::transfer_bulk_window(std::span<const BulkTransfer> transfers,std::span<BulkResult> results,TcpDeadline d){
+  std::fill(results.begin(),results.end(),BulkResult{});
+  if(!bulk_window_enabled(caps_))return {IoStatus::ok,MemoryStatus::unavailable};
+  if(!stream_||!enabled(caps_)||!next_||transfers.empty()||transfers.size()>bulk_window_limit||
+     transfers.size()!=results.size()||transfers.size()-1>std::numeric_limits<std::uint32_t>::max()-next_)
+    return {IoStatus::invalid_frame,MemoryStatus::invalid};
+  std::size_t tx=0,rx=0;
+  for(const auto& t:transfers){
+    const auto n=std::max(t.upload.size(),t.download.size());
+    if(!t.handle||t.upload.empty()==t.download.empty()||n>read_pipeline_chunk||
+       n>std::numeric_limits<std::uint64_t>::max()-t.offset||
+       bulk_window_header+t.upload.size()>caps_.frame_limit||
+       bulk_window_reply_header+t.download.size()>caps_.frame_limit)
+      return {IoStatus::ok,MemoryStatus::invalid};
+    auto send=header_size+bulk_window_header+t.upload.size(),recv=header_size+bulk_window_reply_header+t.download.size();
+    if(send>bulk_window_budget-tx||recv>bulk_window_budget-rx)return {IoStatus::ok,MemoryStatus::limit};
+    tx+=send;rx+=recv;
+  }
+  auto fail=[&](IoStatus status)->MemoryReply{
+    ++metrics_.pipeline_failures;stream_.reset();return {status,MemoryStatus::driver_error};
+  };
+  try{
+    std::array<WireHeader,bulk_window_limit> headers{};
+    std::array<std::vector<std::uint8_t>,bulk_window_limit> bodies{};
+    std::array<std::span<const std::uint8_t>,3*bulk_window_limit> parts{};
+    std::array<BulkResult,bulk_window_limit> parsed{};
+    std::array<std::size_t,bulk_window_limit> payload_offsets{};
+    std::vector<std::uint8_t> incoming(rx);
+    const auto first=next_;
+    for(std::size_t i=0;i<transfers.size();++i){
+      const auto& t=transfers[i];auto& b=bodies[i];
+      put(b,transfers.size(),4);put(b,i,4);put(b,static_cast<std::uint32_t>(t.download.empty()?MemoryOp::upload:MemoryOp::download),4);
+      put(b,t.handle);put(b,t.offset);put(b,std::max(t.upload.size(),t.download.size()));
+      auto hdr=encode({static_cast<std::uint32_t>(MemoryOp::bulk_window),first+static_cast<std::uint32_t>(i),static_cast<std::uint32_t>(b.size()+t.upload.size())});
+      if(!hdr)return fail(IoStatus::invalid_frame);
+      headers[i]=*hdr;parts[3*i]=headers[i];parts[3*i+1]=b;parts[3*i+2]=t.upload;
+    }
+    stream_->set_deadline(d);++metrics_.pipeline_windows;++metrics_.bulk_windows;++metrics_.tls_exchange_windows;
+    metrics_.bulk_tx_peak=std::max(metrics_.bulk_tx_peak,static_cast<std::uint64_t>(tx));
+    metrics_.bulk_rx_peak=std::max(metrics_.bulk_rx_peak,static_cast<std::uint64_t>(rx));
+    next_+=static_cast<std::uint32_t>(transfers.size());metrics_.requests+=transfers.size();metrics_.pipeline_requests+=transfers.size();
+    const auto start=std::chrono::steady_clock::now();
+    auto x=stream_->exchange_exact(std::span(parts).first(3*transfers.size()),incoming);
+    const auto ns=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count());
+    auto sample=[&](IoStatus io,MemoryStatus status){
+      metrics_.total_ns+=ns;metrics_.max_ns=std::max(metrics_.max_ns,ns);
+      ++metrics_.latency_bins[ns<=100000?0:ns<=1000000?1:ns<=10000000?2:ns<=100000000?3:4];
+      if(io!=IoStatus::ok)++metrics_.io_errors;else if(status!=MemoryStatus::ok)++metrics_.status_errors;
+    };
+    if(x.status!=IoStatus::ok){++metrics_.tls_exchange_failures;for(std::size_t i=0;i<transfers.size();++i)sample(x.status,MemoryStatus::driver_error);return fail(x.status);}
+    metrics_.tx_frames+=transfers.size();metrics_.tx_bytes+=tx;
+    metrics_.pipeline_peak_inflight=std::max(metrics_.pipeline_peak_inflight,static_cast<std::uint64_t>(transfers.size()));
+    std::size_t at=0;bool stopped=false,driver_error=false;
+    for(std::size_t i=0;i<transfers.size();++i){
+      const auto n=transfers[i].download.size();
+      auto hdr=decode(std::span(incoming).subspan(at,header_size));at+=header_size;
+      if(!hdr||hdr->opcode!=memory_reply_opcode||hdr->request_id!=first+i||hdr->payload_size!=bulk_window_reply_header+n){
+        ++metrics_.invalid_batch_replies;return fail(IoStatus::invalid_frame);
+      }
+      auto outer=get(incoming,at,4),raw=get(incoming,at+4,4);at+=bulk_window_reply_header;
+      if(outer||(stopped?raw!=submission_skipped:raw>static_cast<unsigned>(MemoryStatus::limit))||
+         (raw!=0&&std::any_of(incoming.begin()+at,incoming.begin()+at+n,[](auto b){return b!=0;}))){
+        ++metrics_.invalid_batch_replies;return fail(IoStatus::invalid_frame);
+      }
+      if(!stopped){
+        auto status=static_cast<MemoryStatus>(raw);parsed[i]={true,status};
+        stopped=status!=MemoryStatus::ok;driver_error=status==MemoryStatus::driver_error;
+      }
+      payload_offsets[i]=at;at+=n;
+      ++metrics_.rx_frames;metrics_.rx_bytes+=header_size+bulk_window_reply_header+n;
+    }
+    // No destination writes until the entire response is verified.
+    for(std::size_t i=0;i<transfers.size();++i){
+      const auto& t=transfers[i];const auto r=parsed[i];
+      sample(IoStatus::ok,r.attempted?r.status:MemoryStatus::ok);
+      if(!r.attempted){++metrics_.bulk_skipped;continue;}
+      if(r.status!=MemoryStatus::ok)continue;
+      std::copy_n(incoming.begin()+payload_offsets[i],t.download.size(),t.download.begin());
+      metrics_.bulk_upload_bytes+=t.upload.size();metrics_.bulk_download_bytes+=t.download.size();
+    }
+    std::copy_n(parsed.begin(),transfers.size(),results.begin());
+    // Explicit driver error may have side effects. Disallow reuse even
+    // though the result vector is valid and its prefix can be published.
+    if(driver_error)stream_.reset();
+    return {IoStatus::ok,MemoryStatus::ok};
+  }catch(...){return fail(IoStatus::error);}
+}
 TransferResult RemoteMemory::download_all(std::uint64_t h,std::uint64_t offset,std::span<std::uint8_t> data,TcpDeadline d){
+  if(prefer_bulk_window_&&bulk_window_enabled(caps_)&&enabled(caps_)&&caps_.frame_limit>=bulk_window_header&&
+     !data.empty()&&h&&data.size()<=std::numeric_limits<std::uint64_t>::max()-offset){
+    const auto chunk=std::min<std::size_t>(read_pipeline_chunk,caps_.frame_limit-bulk_window_reply_header);
+    const auto chunks=data.size()/chunk+bool(data.size()%chunk);
+    if(!next_||chunks-1>std::numeric_limits<std::uint32_t>::max()-next_)return {IoStatus::invalid_frame,MemoryStatus::invalid,0};
+    TransferResult result{IoStatus::ok,MemoryStatus::ok,0};
+    while(result.completed<data.size()){
+      std::array<BulkTransfer,bulk_window_limit> jobs{};
+      std::array<BulkResult,bulk_window_limit> replies{};
+      std::size_t used=0,at=static_cast<std::size_t>(result.completed),tx=0,rx=0;
+      while(at<data.size()&&used<jobs.size()){
+        auto n=std::min(chunk,data.size()-at);
+        if(header_size+bulk_window_header>bulk_window_budget-tx||header_size+bulk_window_reply_header+n>bulk_window_budget-rx)break;
+        jobs[used++]={h,offset+at,{},data.subspan(at,n)};
+        at+=n;tx+=header_size+bulk_window_header;rx+=header_size+bulk_window_reply_header+n;
+      }
+      auto r=transfer_bulk_window(std::span(jobs).first(used),std::span(replies).first(used),d);
+      if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok){result.io=r.io;result.status=r.status;return result;}
+      for(std::size_t i=0;i<used;++i){
+        if(!replies[i].attempted||replies[i].status!=MemoryStatus::ok){result.status=replies[i].status;return result;}
+        result.completed+=jobs[i].download.size();
+      }
+    }
+    return result;
+  }
   if((prefer_read_pipeline_||(prefer_read_scheduler_&&read_scheduler_enabled(caps_)))&&(caps_.features&feature_read_pipeline)&&enabled(caps_)&&
      data.size()>std::min<std::size_t>(read_pipeline_chunk,caps_.frame_limit-4))
     return download_pipelined(h,offset,data,d);
