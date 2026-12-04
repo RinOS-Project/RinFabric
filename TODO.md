@@ -559,3 +559,5 @@
 - [x] Extend distributed V6 and NCCL integer SUM/PROD/MAX/MIN/AVG for I8/U8/I32/U32/I64/U64, with defined modular arithmetic and exact portable two-limb AVG, preserving typed V3 ABI and global completion. Three-rank TLS regression added; CI/hardware pending. FP8 remains pending.
 
 - [x] Implement distributed V7 E4M3FN/E5M2 and NCCL FP8 typed copies plus five FP32-accumulated reductions, portable nearest-even non-saturating codec, special values and exhaustive codec/TLS regression. CI, vendor numerical parity, GPU-native arithmetic and scaling pending.
+
+- [x] Implement default automatic NCCL bootstrap via ephemeral listener, 128-byte CSPRNG group ID, HMAC rank/world-size tickets, dynamically authenticated world-size admission and bounded owned coordinator workers; retain explicit manual per-rank ticket path. TLS regression added; positive NCCL/actual GPU integration and CI pending. Group ID is bearer secret for trusted peers; certificates remain externally provisioned.

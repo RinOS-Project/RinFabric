@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/nccl_compat.h>
 #include <rinfabric/proxy_collective.h>
+#include <rinfabric/distributed_collective.hpp>
+#include <openssl/crypto.h>
+#include <future>
+#include <vector>
 #include <array>
 #include <charconv>
 #include <cstdlib>
@@ -61,19 +65,37 @@ template<class T> bool env_number(const char* name,T& value){
   auto end=p+std::strlen(p);auto [at,ec]=std::from_chars(p,end,value);
   return ec==std::errc{}&&at==end;
 }
+bool load_timeout(unsigned& timeout){
+  return !std::getenv("RINFABRIC_NCCL_TIMEOUT_MS")||
+    (env_number("RINFABRIC_NCCL_TIMEOUT_MS",timeout)&&timeout&&timeout<=600000);
+}
+bool present(const char* p){return p&&*p;}
+using namespace rinfabric;
 struct Bootstrap {
-  std::array<unsigned char,NCCL_UNIQUE_ID_BYTES> id{};
-  std::array<unsigned char,32> ticket{};
+  DistributedBootstrapId id{};
+  DistributedTicket ticket{};
+  DistributedBootstrapEndpoint endpoint{};
   RinFabricDistributedConfigV1 config{};
   unsigned timeout=default_timeout;
-  bool load(){
+  ~Bootstrap(){OPENSSL_cleanse(id.data(),id.size());OPENSSL_cleanse(ticket.data(),ticket.size());}
+  bool load(ncclUniqueId supplied,int rank,int ranks){
     unsigned port=0;
-    if(!read_exact_file(std::getenv("RINFABRIC_NCCL_ID_FILE"),id)||
-       !read_exact_file(std::getenv("RINFABRIC_NCCL_TICKET_FILE"),ticket)||
-       !env_number("RINFABRIC_NCCL_PORT",port)||!port||port>65535)return false;
-    if(std::getenv("RINFABRIC_NCCL_TIMEOUT_MS")&&
-       (!env_number("RINFABRIC_NCCL_TIMEOUT_MS",timeout)||!timeout||timeout>600000))return false;
-    config={std::getenv("RINFABRIC_NCCL_ADDRESS"),static_cast<uint16_t>(port),
+    std::memcpy(id.data(),supplied.internal,id.size());
+    const char* address=nullptr;
+    if(std::getenv("RINFABRIC_NCCL_ID_FILE")){
+      DistributedBootstrapId expected{};
+      const bool valid=read_exact_file(std::getenv("RINFABRIC_NCCL_ID_FILE"),expected)&&
+        CRYPTO_memcmp(expected.data(),id.data(),id.size())==0;
+      OPENSSL_cleanse(expected.data(),expected.size());
+      if(!valid||!read_exact_file(std::getenv("RINFABRIC_NCCL_TICKET_FILE"),ticket)||
+         !env_number("RINFABRIC_NCCL_PORT",port)||!port||port>65535)return false;
+      address=std::getenv("RINFABRIC_NCCL_ADDRESS");
+    }else{
+      if(!decode_distributed_bootstrap(id,rank,ranks,endpoint,ticket))return false;
+      port=endpoint.port;address=endpoint.address.c_str();
+    }
+    if(!load_timeout(timeout))return false;
+    config={address,static_cast<uint16_t>(port),
       std::getenv("RINFABRIC_NCCL_CA"),std::getenv("RINFABRIC_NCCL_CERT"),
       std::getenv("RINFABRIC_NCCL_KEY"),std::getenv("RINFABRIC_NCCL_SERVER_DNS"),ticket.data()};
     return config.address&&*config.address&&config.ca_file&&*config.ca_file&&
@@ -81,6 +103,42 @@ struct Bootstrap {
       config.server_dns_name&&*config.server_dns_name;
   }
 };
+// Each generated ID owns an already bound listener and one coordinator.
+// Bounded futures are reaped on the next ID creation; no detached worker
+// can outlive the library. Shutdown may wait for the configured deadline.
+struct BootstrapWorkers {
+  std::mutex mutex;
+  std::vector<std::future<IoStatus>> workers;
+};
+BootstrapWorkers& bootstrap_workers(){static BootstrapWorkers workers;return workers;}
+struct BootstrapSecret {
+  DistributedBootstrapId id{};
+  ~BootstrapSecret(){OPENSSL_cleanse(id.data(),id.size());}
+};
+ncclResult_t create_bootstrap(ncclUniqueId* out){
+  auto ca=std::getenv("RINFABRIC_NCCL_CA"),cert=std::getenv("RINFABRIC_NCCL_SERVER_CERT"),
+    key=std::getenv("RINFABRIC_NCCL_SERVER_KEY"),peer=std::getenv("RINFABRIC_NCCL_CLIENT_DNS");
+  if(!present(ca)||!present(cert)||!present(key)||!present(peer))return ncclInvalidUsage;
+  unsigned timeout=default_timeout;if(!load_timeout(timeout))return ncclInvalidUsage;
+  auto address=std::getenv("RINFABRIC_NCCL_ADDRESS");if(!address)address="127.0.0.1";
+  TlsConfig tls{TlsRole::server,ca,cert,key,peer};
+  auto& registry=bootstrap_workers();std::lock_guard lock(registry.mutex);
+  std::erase_if(registry.workers,[](auto& f){return f.wait_for(std::chrono::milliseconds(0))==std::future_status::ready;});
+  if(registry.workers.size()>=8)return ncclSystemError;
+  // Reserve vector capacity before starting a worker, so allocation
+  // failure cannot leave an unpublished live group.
+  registry.workers.reserve(8);
+  auto secret=std::make_shared<BootstrapSecret>();
+  auto listener=prepare_distributed_bootstrap(address,secret->id);
+  if(!listener)return ncclSystemError;
+  const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout);
+  registry.workers.push_back(std::async(std::launch::async,
+    [listener=std::move(listener),tls=std::move(tls),secret,deadline,timeout]{
+      return serve_distributed_bootstrap(*listener,tls,secret->id,deadline,std::chrono::milliseconds(timeout));
+    }));
+  std::memcpy(out->internal,secret->id.data(),secret->id.size());
+  return ncclSuccess;
+}
 struct Operation {
   ncclComm_t comm=nullptr;
   RinFabricCollectiveOpV1 op{};
@@ -213,9 +271,10 @@ const char* ncclGetErrorString(ncclResult_t r){
 ncclResult_t ncclGetUniqueId(ncclUniqueId* out){
   if(!out)return ncclInvalidArgument;
   return protect([&]{
-    std::array<unsigned char,NCCL_UNIQUE_ID_BYTES> id{};
-    if(!read_exact_file(std::getenv("RINFABRIC_NCCL_ID_FILE"),id))return ncclInvalidUsage;
-    std::memcpy(out->internal,id.data(),id.size());return ncclSuccess;
+    if(!std::getenv("RINFABRIC_NCCL_ID_FILE"))return create_bootstrap(out);
+    BootstrapSecret secret;
+    if(!read_exact_file(std::getenv("RINFABRIC_NCCL_ID_FILE"),secret.id))return ncclInvalidUsage;
+    std::memcpy(out->internal,secret.id.data(),secret.id.size());return ncclSuccess;
   });
 }
 ncclResult_t ncclCommInitRank(ncclComm_t* out,int ranks,ncclUniqueId id,int rank){
@@ -225,7 +284,7 @@ ncclResult_t ncclCommInitRank(ncclComm_t* out,int ranks,ncclUniqueId id,int rank
   if(ranks<1||ranks>static_cast<int>(rank_limit)||rank<0||rank>=ranks)return ncclInvalidArgument;
   return protect([&]{
     Bootstrap boot;
-    if(!boot.load()||std::memcmp(boot.id.data(),id.internal,boot.id.size())!=0)return ncclInvalidUsage;
+    if(!boot.load(id,rank,ranks))return ncclInvalidUsage;
     CUcontext ctx=nullptr;CUdevice device=0;
     auto rc=cuCtxGetCurrent(&ctx);if(rc!=CUDA_SUCCESS)return convert(rc);
     if(!ctx)return ncclInvalidUsage;

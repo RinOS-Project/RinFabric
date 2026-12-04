@@ -2,6 +2,9 @@
 #include <rinfabric/distributed_collective.hpp>
 #include <rinfabric/fp8.hpp>
 #include <openssl/crypto.h>
+#include <openssl/hmac.h>
+#include <openssl/rand.h>
+#include <charconv>
 #include <bit>
 #include <cmath>
 #include <limits>
@@ -14,6 +17,7 @@ using ConstBytes=std::span<const std::uint8_t>;
 // Receipt -> permission to write -> applied -> global confirmation.
 constexpr std::string_view join_tag="RFJOIN07",joined_tag="RFJACK07",round_tag="RFROUND7",receipt_tag="RFRECV07",commit_tag="RFCOMM07",ready_tag="RFREADY7",applied_tag="RFAPPL07",confirmed_tag="RFCONF07";
 constexpr std::uint32_t close_op=4;
+constexpr std::string_view bootstrap_tag="RFBOOT01";
 void put(Bytes b,std::size_t off,std::uint64_t v,unsigned n){
   for(unsigned i=0;i<n;++i)b[off+i]=static_cast<std::uint8_t>(v>>(8*(n-1-i)));
 }
@@ -23,6 +27,37 @@ std::uint64_t get(ConstBytes b,std::size_t off,unsigned n){
 void tag(Bytes b,std::string_view t){std::copy(t.begin(),t.end(),b.begin());}
 bool tagged(ConstBytes b,std::string_view t){return b.size()>=t.size()&&std::equal(t.begin(),t.end(),b.begin());}
 bool nonzero(const DistributedTicket& t){return std::any_of(t.begin(),t.end(),[](auto b){return b!=0;});}
+bool parse_ipv4(std::string_view address,std::array<std::uint8_t,4>& bytes){
+  for(std::size_t i=0;i<4;++i){
+    const auto split=address.find('.');
+    if((i==3)!=(split==std::string_view::npos))return false;
+    const auto part=address.substr(0,split);
+    if(part.empty()||part.size()>3||(part.size()>1&&part.front()=='0'))return false;
+    unsigned v=0;auto [end,ec]=std::from_chars(part.data(),part.data()+part.size(),v);
+    if(ec!=std::errc{}||end!=part.data()+part.size()||v>255)return false;
+    bytes[i]=static_cast<std::uint8_t>(v);
+    if(i<3)address.remove_prefix(split+1);
+  }
+  return bytes[0]!=0&&bytes[0]<224;
+}
+bool valid_bootstrap(const DistributedBootstrapId& id)noexcept{
+  return tagged(id,bootstrap_tag)&&get(id,8,2)&&id[10]!=0&&id[10]<224&&
+    !id[14]&&!id[15]&&
+    std::any_of(id.begin()+16,id.begin()+48,[](auto b){return b!=0;})&&
+    std::all_of(id.begin()+48,id.end(),[](auto b){return b==0;});
+}
+bool derive_ticket(const DistributedBootstrapId& id,std::size_t rank,std::size_t ranks,DistributedTicket& out){
+  if(!valid_bootstrap(id)||!ranks||ranks>collective_rank_limit||rank>=ranks)return false;
+  // Domain-separated HMAC binds the endpoint, group secret, rank and
+  // world size. ID holders are trusted peers, not mutually isolated.
+  std::array<std::uint8_t,32> message{};
+  tag(message,"RFRANK01");
+  std::copy_n(id.begin()+8,8,message.begin()+8);
+  put(message,16,rank,8);put(message,24,ranks,8);
+  unsigned count=0;
+  return HMAC(EVP_sha256(),id.data()+16,32,message.data(),message.size(),out.data(),&count)&&
+    count==out.size()&&nonzero(out);
+}
 std::array<std::uint8_t,16> marker(std::string_view t,std::uint64_t seq){
   std::array<std::uint8_t,16> b{};tag(b,t);put(b,8,seq,8);return b;
 }
@@ -315,10 +350,36 @@ IoStatus DistributedRank::close(TcpDeadline d){
   if(io==IoStatus::ok)io=expect(*stream_,commit_tag,sequence_);
   stream_.reset();return io;
 }
-IoStatus serve_distributed_group(TcpListener& listener,const TlsConfig& tls,
-    std::span<const DistributedTicket> tickets,TcpDeadline join_deadline,std::chrono::milliseconds round_timeout){
-  const auto n=tickets.size();
-  if(tls.role!=TlsRole::server||!n||n>collective_rank_limit||round_timeout.count()<=0||
+bool is_distributed_bootstrap(const DistributedBootstrapId& id)noexcept{return tagged(id,bootstrap_tag);}
+std::unique_ptr<TcpListener> prepare_distributed_bootstrap(std::string_view address,DistributedBootstrapId& out){
+  std::array<std::uint8_t,4> ip{};
+  if(!parse_ipv4(address,ip))return {};
+  auto listener=TcpListener::bind_ipv4(address,0);if(!listener||!listener->port())return {};
+  DistributedBootstrapId id{};
+  tag(id,bootstrap_tag);put(id,8,listener->port(),2);
+  std::copy(ip.begin(),ip.end(),id.begin()+10);
+  if(RAND_bytes(id.data()+16,32)!=1||!valid_bootstrap(id)){
+    OPENSSL_cleanse(id.data()+16,32);return {};
+  }
+  out=id;OPENSSL_cleanse(id.data()+16,32);return listener;
+}
+bool decode_distributed_bootstrap(const DistributedBootstrapId& id,std::size_t rank,std::size_t ranks,
+    DistributedBootstrapEndpoint& endpoint,DistributedTicket& ticket){
+  if(!valid_bootstrap(id))return false;
+  DistributedBootstrapEndpoint e{};
+  for(std::size_t i=10;i<14;++i){if(i!=10)e.address+='.';e.address+=std::to_string(id[i]);}
+  e.port=static_cast<std::uint16_t>(get(id,8,2));
+  DistributedTicket derived{};
+  if(!derive_ticket(id,rank,ranks,derived)){OPENSSL_cleanse(derived.data(),derived.size());return false;}
+  endpoint=std::move(e);ticket=derived;OPENSSL_cleanse(derived.data(),derived.size());return true;
+}
+namespace {
+IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
+    std::span<const DistributedTicket> tickets,const DistributedBootstrapId* bootstrap,
+    TcpDeadline join_deadline,std::chrono::milliseconds round_timeout){
+  auto n=tickets.size();
+  if(tls.role!=TlsRole::server||(!bootstrap&&!n)||n>collective_rank_limit||
+     (bootstrap&&(!valid_bootstrap(*bootstrap)||n||get(*bootstrap,8,2)!=listener.port()))||round_timeout.count()<=0||
      round_timeout>std::chrono::minutes(10))return IoStatus::invalid_frame;
   for(std::size_t i=0;i<n;++i){
     if(!nonzero(tickets[i]))return IoStatus::invalid_frame;
@@ -326,16 +387,28 @@ IoStatus serve_distributed_group(TcpListener& listener,const TlsConfig& tls,
   }
   try{
     std::array<std::unique_ptr<TlsStream>,collective_rank_limit> peers{};
-    for(std::size_t i=0;i<n;++i){
+    for(std::size_t i=0;i<(n?n:1);++i){
       auto tcp=listener.accept_until(join_deadline);if(tcp.status!=IoStatus::ok)return tcp.status;
       IoStatus io;auto stream=TlsStream::authenticate(std::move(tcp.stream),tls,join_deadline,io);if(!stream)return io;
       std::array<std::uint8_t,48> b{};io=stream->read_exact(b);
-      auto rank=get(b,8,4);
-      const bool valid=io==IoStatus::ok&&tagged(b,join_tag)&&get(b,12,4)==n&&rank<n&&!peers[rank]&&
-        CRYPTO_memcmp(b.data()+16,tickets[rank].data(),tickets[rank].size())==0;
+      const auto rank=get(b,8,4),claimed=get(b,12,4);
+      // In automatic mode the first authenticated, ticket-valid join
+      // commits the world size. No untrusted count drives allocation.
+      const auto expected=n?n:claimed;
+      bool valid=io==IoStatus::ok&&tagged(b,join_tag)&&expected&&expected<=collective_rank_limit&&
+        claimed==expected&&rank<expected&&!peers[rank];
+      if(valid){
+        if(bootstrap){
+          DistributedTicket derived{};
+          valid=derive_ticket(*bootstrap,static_cast<std::size_t>(rank),static_cast<std::size_t>(expected),derived)&&
+            CRYPTO_memcmp(b.data()+16,derived.data(),derived.size())==0;
+          OPENSSL_cleanse(derived.data(),derived.size());
+        }else valid=CRYPTO_memcmp(b.data()+16,tickets[rank].data(),tickets[rank].size())==0;
+      }
       OPENSSL_cleanse(b.data()+16,32);
       if(io!=IoStatus::ok)return io;
       if(!valid)return IoStatus::invalid_frame;
+      n=static_cast<std::size_t>(expected);
       peers[rank]=std::move(stream);
     }
     for(std::size_t i=0;i<n;++i){
@@ -413,5 +486,14 @@ IoStatus serve_distributed_group(TcpListener& listener,const TlsConfig& tls,
       }
     }
   }catch(...){return IoStatus::error;}
+}
+}
+IoStatus serve_distributed_group(TcpListener& listener,const TlsConfig& tls,
+    std::span<const DistributedTicket> tickets,TcpDeadline join_deadline,std::chrono::milliseconds round_timeout){
+  return serve_distributed_impl(listener,tls,tickets,nullptr,join_deadline,round_timeout);
+}
+IoStatus serve_distributed_bootstrap(TcpListener& listener,const TlsConfig& tls,const DistributedBootstrapId& id,
+    TcpDeadline join_deadline,std::chrono::milliseconds round_timeout){
+  return serve_distributed_impl(listener,tls,{},&id,join_deadline,round_timeout);
 }
 }

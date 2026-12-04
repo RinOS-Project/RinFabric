@@ -2695,6 +2695,40 @@ bool distributed_fp8_roundtrip(const TlsConfig& client,const TlsConfig& server,b
   const bool r0=rank(0),other=r1.get();auto status=service.get();
   return r0&&other&&status==(mismatch?IoStatus::invalid_frame:IoStatus::ok);
 }
+bool distributed_bootstrap_roundtrip(const TlsConfig& client,const TlsConfig& server,bool mismatch){
+  DistributedBootstrapId id{},second{};
+  auto listener=prepare_distributed_bootstrap("127.0.0.1",id);
+  auto other=prepare_distributed_bootstrap("127.0.0.1",second);
+  if(!listener||!other||id==second||!is_distributed_bootstrap(id))return false;
+  DistributedBootstrapEndpoint e{};DistributedTicket a{},b{},c{};
+  if(!decode_distributed_bootstrap(id,0,2,e,a)||e.address!="127.0.0.1"||e.port!=listener->port()||
+     !decode_distributed_bootstrap(id,1,2,e,b)||!decode_distributed_bootstrap(id,0,3,e,c)||a==b||a==c||
+     decode_distributed_bootstrap(id,2,2,e,c))return false;
+  auto corrupt=id;corrupt[127]=1;
+  if(decode_distributed_bootstrap(corrupt,0,2,e,c)||prepare_distributed_bootstrap("0.0.0.0",corrupt))return false;
+  const auto deadline=std::chrono::steady_clock::now()+5s;
+  auto service=std::async(std::launch::async,[&]{return serve_distributed_bootstrap(*listener,server,id,deadline,5s);});
+  if(mismatch){
+    // Valid TLS but wrong group secret must not admit any rank.
+    DistributedTicket bad{};if(!decode_distributed_bootstrap(second,0,2,e,bad))return false;
+    IoStatus io;auto r=DistributedRank::connect("127.0.0.1",listener->port(),client,0,2,bad,deadline,io);
+    return !r&&service.get()==IoStatus::invalid_frame;
+  }
+  auto rank=[&](std::size_t i){
+    DistributedBootstrapEndpoint endpoint{};DistributedTicket ticket{};
+    if(!decode_distributed_bootstrap(id,i,2,endpoint,ticket))return false;
+    IoStatus io;auto r=DistributedRank::connect(endpoint.address,endpoint.port,client,i,2,ticket,deadline,io);
+    if(!r)return false;
+    std::array<std::uint8_t,1> in{static_cast<std::uint8_t>(i+1)};
+    std::array<std::uint8_t,2> out{};
+    return r->submit({1,1,0,DistributedType::u8},in,out,deadline)==IoStatus::ok&&
+      out==std::array<std::uint8_t,2>{1,2}&&r->close(deadline)==IoStatus::ok;
+  };
+  // First arriving rank need not be rank zero.
+  auto r1=std::async(std::launch::async,rank,1);
+  const bool r0=rank(0),r1_ok=r1.get();const auto status=service.get();
+  return r0&&r1_ok&&status==IoStatus::ok;
+}
 int main(int argc,char** argv){
   if(argc!=7&&argc!=8)return 1;
   TlsConfig client{TlsRole::client,argv[1],argv[2],argv[3],"server.rinfabric.test"};
@@ -2711,6 +2745,8 @@ int main(int argc,char** argv){
     if(mode=="--distributed-reductions")return distributed_reduction_roundtrip(client,server,false)&&
       distributed_reduction_roundtrip(client,server,true)?0:97;
     if(mode=="--distributed-integers")return distributed_integer_roundtrip(client,server)?0:98;
+    if(mode=="--distributed-bootstrap")return distributed_bootstrap_roundtrip(client,server,false)&&
+      distributed_bootstrap_roundtrip(client,server,true)?0:100;
     if(mode=="--distributed-fp8")return distributed_fp8_roundtrip(client,server,false)&&
       distributed_fp8_roundtrip(client,server,true)?0:99;
     if(mode=="--rpc-benchmark")return rpc_batch_benchmark(client,server)?0:11;

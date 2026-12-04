@@ -105,4 +105,21 @@ public:
 IoStatus serve_distributed_group(TcpListener&,const TlsConfig&,
     std::span<const DistributedTicket>,TcpDeadline join_deadline,
     std::chrono::milliseconds round_timeout);
+// Automatic bootstrap uses a bearer group ID: every trusted holder can
+// derive any rank ticket. Use individually provisioned tickets instead
+// when rank-to-rank identity isolation is required. Never log this ID.
+using DistributedBootstrapId=std::array<std::uint8_t,128>;
+struct DistributedBootstrapEndpoint {
+  std::string address;
+  std::uint16_t port=0;
+};
+bool is_distributed_bootstrap(const DistributedBootstrapId&)noexcept;
+// Bind an explicit numeric IPv4 address on an ephemeral port and create
+// a fresh CSPRNG secret. The listener is returned only on success.
+std::unique_ptr<TcpListener> prepare_distributed_bootstrap(std::string_view address,
+    DistributedBootstrapId&);
+bool decode_distributed_bootstrap(const DistributedBootstrapId&,std::size_t rank,std::size_t ranks,
+    DistributedBootstrapEndpoint&,DistributedTicket&);
+IoStatus serve_distributed_bootstrap(TcpListener&,const TlsConfig&,const DistributedBootstrapId&,
+    TcpDeadline join_deadline,std::chrono::milliseconds round_timeout);
 }
