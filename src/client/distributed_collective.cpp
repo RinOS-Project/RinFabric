@@ -8,9 +8,9 @@ namespace rinfabric {
 namespace {
 using Bytes=std::span<std::uint8_t>;
 using ConstBytes=std::span<const std::uint8_t>;
-// V3 deliberately rejects V1/V2 peers before any payload exchange.
+// V4 rejects older peers before any payload exchange; request includes type.
 // Receipt -> permission to write -> applied -> global confirmation.
-constexpr std::string_view join_tag="RFJOIN03",joined_tag="RFJACK03",round_tag="RFROUND3",receipt_tag="RFRECV03",commit_tag="RFCOMM03",ready_tag="RFREADY3",applied_tag="RFAPPL03",confirmed_tag="RFCONF03";
+constexpr std::string_view join_tag="RFJOIN04",joined_tag="RFJACK04",round_tag="RFROUND4",receipt_tag="RFRECV04",commit_tag="RFCOMM04",ready_tag="RFREADY4",applied_tag="RFAPPL04",confirmed_tag="RFCONF04";
 constexpr std::uint32_t close_op=4;
 void put(Bytes b,std::size_t off,std::uint64_t v,unsigned n){
   for(unsigned i=0;i<n;++i)b[off+i]=static_cast<std::uint8_t>(v>>(8*(n-1-i)));
@@ -29,13 +29,15 @@ IoStatus expect(TlsStream& s,std::string_view t,std::uint64_t seq){
   return io!=IoStatus::ok?io:b==marker(t,seq)?IoStatus::ok:IoStatus::invalid_frame;
 }
 struct Shape {std::uint64_t input=0,output=0;std::size_t tile=0;};
-std::optional<Shape> shape(RendezvousRequest req,std::size_t ranks,std::size_t rank){
+std::optional<Shape> shape(DistributedRequest req,std::size_t ranks,std::size_t rank){
   if(!ranks||ranks>collective_rank_limit||rank>=ranks||req.op>3||!req.bytes||
-     req.root>=ranks||(req.op&&req.root)||(req.op>=2&&req.bytes%4))return {};
+     req.root>=ranks||(req.op&&req.root)||!distributed_type_supported(req.type,req.op))return {};
+  const auto element=distributed_width(req.type,req.op);
+  if(req.bytes%element)return {};
   if((req.op==1||req.op==3)&&req.bytes>std::numeric_limits<std::uint64_t>::max()/ranks)return {};
   const auto factor=req.op==0?std::size_t{1}:req.op==3?ranks*ranks:ranks;
   auto tile=distributed_round_budget/factor;
-  if(req.op>=2)tile-=tile%4;
+  tile-=tile%element;
   return Shape{req.op==0?(rank==req.root?req.bytes:0):req.op==3?req.bytes*ranks:req.bytes,
     req.op==1?req.bytes*ranks:req.bytes,tile};
 }
@@ -46,9 +48,10 @@ IoStatus expect_tile(TlsStream& s,std::string_view t,std::uint64_t seq,std::uint
   std::array<std::uint8_t,24> b{};auto io=s.read_exact(b);
   return io!=IoStatus::ok?io:b==tile_marker(t,seq,offset)?IoStatus::ok:IoStatus::invalid_frame;
 }
-std::array<std::uint8_t,32> request_wire(RendezvousRequest req,std::uint64_t seq){
-  std::array<std::uint8_t,32> b{};tag(b,round_tag);put(b,8,seq,8);
-  put(b,16,req.op,4);put(b,20,req.root,4);put(b,24,req.bytes,8);return b;
+std::array<std::uint8_t,40> request_wire(DistributedRequest req,std::uint64_t seq){
+  std::array<std::uint8_t,40> b{};tag(b,round_tag);put(b,8,seq,8);
+  put(b,16,req.op,4);put(b,20,req.root,4);put(b,24,req.bytes,8);
+  put(b,32,static_cast<std::uint32_t>(req.type),4);return b;
 }
 float load_f32(ConstBytes b,std::size_t at){
   std::uint32_t bits=0;for(unsigned i=0;i<4;++i)bits|=std::uint32_t(b[at+i])<<(8*i);
@@ -59,6 +62,57 @@ void store_f32(Bytes b,std::size_t at,float v){
   for(unsigned i=0;i<4;++i)b[at+i]=static_cast<std::uint8_t>(bits>>(8*i));
 }
 static_assert(sizeof(float)==4&&std::numeric_limits<float>::is_iec559);
+std::uint16_t load16(ConstBytes b,std::size_t at){
+  return static_cast<std::uint16_t>(b[at]|(std::uint16_t(b[at+1])<<8));
+}
+void store16(Bytes b,std::size_t at,std::uint16_t v){
+  b[at]=static_cast<std::uint8_t>(v);b[at+1]=static_cast<std::uint8_t>(v>>8);
+}
+float decode_half(std::uint16_t h){
+  auto sign=std::uint32_t(h&0x8000)<<16;
+  auto exp=std::uint32_t(h>>10)&31,frac=std::uint32_t(h&1023);
+  if(exp==31)return std::bit_cast<float>(sign|0x7f800000u|(frac?0x400000u:0u));
+  if(!exp){
+    if(!frac)return std::bit_cast<float>(sign);
+    int e=-14;
+    while(!(frac&1024)){frac<<=1;--e;}
+    return std::bit_cast<float>(sign|(std::uint32_t(e+127)<<23)|((frac&1023)<<13));
+  }
+  return std::bit_cast<float>(sign|((exp+112)<<23)|(frac<<13));
+}
+// Integer round-to-nearest ties-to-even independent of host conversion
+// instructions. Handle subnormal, overflow, signed zero and quiet NaN.
+std::uint32_t round_shift(std::uint32_t v,unsigned shift){
+  auto q=v>>shift,mask=(std::uint32_t{1}<<shift)-1,half=std::uint32_t{1}<<(shift-1);
+  auto rem=v&mask;return q+(rem>half||(rem==half&&(q&1)));
+}
+std::uint16_t encode_half(float f){
+  auto bits=std::bit_cast<std::uint32_t>(f);
+  auto sign=static_cast<std::uint16_t>((bits>>16)&0x8000);
+  auto exp=(bits>>23)&255,frac=bits&0x7fffff;
+  if(exp==255)return static_cast<std::uint16_t>(sign|(frac?0x7e00:0x7c00));
+  if(!exp)return sign;
+  int e=int(exp)-127;
+  if(e>15)return static_cast<std::uint16_t>(sign|0x7c00);
+  if(e<-25)return sign;
+  if(e<-14)return static_cast<std::uint16_t>(sign|round_shift(frac|0x800000u,unsigned(-e-1)));
+  return static_cast<std::uint16_t>(sign|((std::uint32_t(e+15)<<10)+round_shift(frac,13)));
+}
+float load_sum(ConstBytes b,std::size_t at,DistributedType type){
+  if(type==DistributedType::f16)return decode_half(load16(b,at));
+  if(type==DistributedType::bf16)return std::bit_cast<float>(std::uint32_t(load16(b,at))<<16);
+  return load_f32(b,at);
+}
+void store_sum(Bytes b,std::size_t at,float value,DistributedType type){
+  if(type==DistributedType::f16){store16(b,at,encode_half(value));return;}
+  if(type==DistributedType::bf16){
+    const auto bits=std::bit_cast<std::uint32_t>(value);
+    const bool nan=(bits&0x7f800000u)==0x7f800000u&&(bits&0x7fffffu);
+    store16(b,at,static_cast<std::uint16_t>(nan?((bits>>16)|0x40u):((bits+0x7fffu+((bits>>16)&1u))>>16)));
+    return;
+  }
+  store_f32(b,at,value);
+}
 }
 std::unique_ptr<DistributedRank> DistributedRank::connect(std::string_view address,std::uint16_t port,
     const TlsConfig& tls,std::size_t rank,std::size_t ranks,const DistributedTicket& ticket,TcpDeadline d,IoStatus& io){
@@ -75,10 +129,10 @@ std::unique_ptr<DistributedRank> DistributedRank::connect(std::string_view addre
     return std::unique_ptr<DistributedRank>(new DistributedRank(std::move(stream),rank,ranks));
   }catch(...){io=IoStatus::error;return {};}
 }
-IoStatus DistributedRank::submit(RendezvousRequest req,ConstBytes input,Bytes output,TcpDeadline d){
+IoStatus DistributedRank::submit(DistributedRequest req,ConstBytes input,Bytes output,TcpDeadline d){
   return submit_progress(req,input,output,d).io;
 }
-DistributedProgress DistributedRank::submit_progress(RendezvousRequest req,ConstBytes input,Bytes output,TcpDeadline d){
+DistributedProgress DistributedRank::submit_progress(DistributedRequest req,ConstBytes input,Bytes output,TcpDeadline d){
   auto sh=shape(req,ranks_,rank_);
   if(!stream_)return {IoStatus::closed};
   if(!sh||input.size()!=sh->input||output.size()!=sh->output){
@@ -103,7 +157,7 @@ DistributedProgress DistributedRank::submit_progress(RendezvousRequest req,Const
     },d);
   }catch(...){stream_.reset();return {IoStatus::error};}
 }
-DistributedProgress DistributedRank::submit_tiles(RendezvousRequest req,const DistributedRead& read,
+DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const DistributedRead& read,
     const DistributedWrite& write,TcpDeadline d,const DistributedFinish& finish){
   DistributedProgress result{};
   auto fail=[&](IoStatus io){stream_.reset();result.io=io;return result;};
@@ -183,15 +237,17 @@ IoStatus serve_distributed_group(TcpListener& listener,const TlsConfig& tls,
     for(std::uint64_t seq=1;;++seq){
       const auto end=std::chrono::steady_clock::now()+round_timeout;
       for(std::size_t i=0;i<n;++i)peers[i]->set_deadline(end);
-      std::array<std::uint8_t,32> common{},b{};
+      std::array<std::uint8_t,40> common{},b{};
       for(std::size_t i=0;i<n;++i){
         auto io=peers[i]->read_exact(b);if(io!=IoStatus::ok)return io;
         if(!tagged(b,round_tag)||get(b,8,8)!=seq||(i&&b!=common))return IoStatus::invalid_frame;
         if(!i)common=b;
       }
-      RendezvousRequest req{static_cast<std::uint32_t>(get(common,16,4)),get(common,24,8),static_cast<std::size_t>(get(common,20,4))};
+      if(get(common,36,4))return IoStatus::invalid_frame;
+      DistributedRequest req{static_cast<std::uint32_t>(get(common,16,4)),get(common,24,8),static_cast<std::size_t>(get(common,20,4)),
+        static_cast<DistributedType>(get(common,32,4))};
       if(req.op==close_op){
-        if(req.bytes||req.root)return IoStatus::invalid_frame;
+        if(req.bytes||req.root||req.type!=DistributedType::legacy)return IoStatus::invalid_frame;
         for(std::size_t i=0;i<n;++i){auto io=peers[i]->write_exact(marker(commit_tag,seq));if(io!=IoStatus::ok)return io;}
         return IoStatus::ok;
       }
@@ -216,9 +272,16 @@ IoStatus serve_distributed_group(TcpListener& listener,const TlsConfig& tls,
           }
         }
         const auto width=req.op==3?bytes*n:bytes;
-        if(req.op>=2)for(std::size_t i=1;i<n;++i)
-          for(std::size_t j=0;j<width;j+=4)
-            store_f32(data,j,load_f32(data,j)+load_f32(data,i*width+j));
+        if(req.op>=2&&n>1){
+          const auto element=distributed_width(req.type,req.op);
+          // Accumulate each element in FP32 across all ranks, then
+          // encode once; no half rounding between rank additions.
+          for(std::size_t j=0;j<width;j+=element){
+            float sum=load_sum(data,j,req.type);
+            for(std::size_t i=1;i<n;++i)sum+=load_sum(data,i*width+j,req.type);
+            store_sum(data,j,sum,req.type);
+          }
+        }
         for(std::size_t i=0;i<n;++i){
           const auto start=req.op==3?i*bytes:0;
           auto io=peers[i]->write_exact(std::span<const std::uint8_t>(data).subspan(start,req.op==1?bytes*n:bytes));

@@ -13,7 +13,36 @@ inline constexpr std::size_t distributed_round_budget=8*1024*1024;
 // tensor for broadcast/allreduce, a per-rank shard for gather/scatter.
 // The aggregate input per TILE fits distributed_round_budget; a
 // logical operation may span multiple tiles under one absolute deadline.
-// All payloads use little-endian IEEE754 FP32 for sum, opaque bytes otherwise.
+// Typed SUM supports little-endian FP32, FP16 and BF16. Half formats
+// accumulate rank-ordered in FP32 and round once to nearest-even.
+// Stable distributed wire type IDs (not NCCL enum values).
+// Legacy preserves byte-copy and FP32 SUM for untyped V1 callers.
+enum class DistributedType:std::uint32_t {
+  legacy=0,i8=1,u8=2,i32=3,u32=4,i64=5,u64=6,f16=7,f32=8,f64=9,bf16=10
+};
+constexpr unsigned distributed_width(DistributedType type,std::uint32_t op)noexcept{
+  switch(type){
+    case DistributedType::legacy:return op>=2?4:1;
+    case DistributedType::i8:case DistributedType::u8:return 1;
+    case DistributedType::f16:case DistributedType::bf16:return 2;
+    case DistributedType::i32:case DistributedType::u32:case DistributedType::f32:return 4;
+    case DistributedType::i64:case DistributedType::u64:case DistributedType::f64:return 8;
+    default:return 0;
+  }
+}
+constexpr bool distributed_type_supported(DistributedType type,std::uint32_t op)noexcept{
+  return distributed_width(type,op)&&(op<2||type==DistributedType::legacy||
+    type==DistributedType::f32||type==DistributedType::f16||type==DistributedType::bf16);
+}
+struct DistributedRequest {
+  std::uint32_t op=0;
+  std::uint64_t bytes=0;
+  std::size_t root=0;
+  DistributedType type=DistributedType::legacy;
+  constexpr DistributedRequest(std::uint32_t o=0,std::uint64_t b=0,std::size_t r=0,
+      DistributedType t=DistributedType::legacy):op(o),bytes(b),root(r),type(t){}
+  constexpr DistributedRequest(RendezvousRequest r):DistributedRequest(r.op,r.bytes,r.root){}
+};
 struct DistributedProgress {
   IoStatus io=IoStatus::error;
   // Globally acknowledged bytes per shard, not contiguous total output
@@ -43,9 +72,9 @@ public:
   // succeed. Failed operations may have modified output; no replay.
   // Span input/output must be disjoint or an exact supported in-place
   // alias (broadcast/allreduce, own gather/scatter shard).
-  IoStatus submit(RendezvousRequest,std::span<const std::uint8_t> input,
+  IoStatus submit(DistributedRequest,std::span<const std::uint8_t> input,
     std::span<std::uint8_t> output,TcpDeadline);
-  DistributedProgress submit_progress(RendezvousRequest,std::span<const std::uint8_t> input,
+  DistributedProgress submit_progress(DistributedRequest,std::span<const std::uint8_t> input,
     std::span<std::uint8_t> output,TcpDeadline);
   // Bounded streaming path for remote GPU staging. Callbacks use
   // logical rank-local tensor offsets and must preserve future input
@@ -53,7 +82,7 @@ public:
   // completes all deferred writes before it returns. A false/throwing
   // callback closes the connection. No callback may reenter this object;
   // scratch is borrowed only during the call.
-  DistributedProgress submit_tiles(RendezvousRequest,const DistributedRead&,
+  DistributedProgress submit_tiles(DistributedRequest,const DistributedRead&,
     const DistributedWrite&,TcpDeadline,const DistributedFinish& finish={});
   // Collective close: every rank must call in matching sequence.
   IoStatus close(TcpDeadline);

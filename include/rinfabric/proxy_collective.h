@@ -158,6 +158,21 @@ CUresult CUDAAPI rinfabricDistributedEnqueueV1(uint64_t comm,RinFabricCollective
 // and uncertainty even on a failed job; non-distributed jobs reject.
 CUresult CUDAAPI rinfabricDistributedJobResultV1(uint64_t job,CUresult* completion,
   RinFabricDistributedProgressV1* progress);
+// Typed distributed operations preserve the V1 operation numbers;
+// reduction op 2/3 selects SUM of the explicit datatype instead of
+// implicitly FP32. Type identifiers are independent of NCCL enums.
+typedef enum RinFabricDistributedTypeV2 {
+  RINFABRIC_DIST_LEGACY_V2=0,RINFABRIC_DIST_I8_V2=1,RINFABRIC_DIST_U8_V2=2,
+  RINFABRIC_DIST_I32_V2=3,RINFABRIC_DIST_U32_V2=4,RINFABRIC_DIST_I64_V2=5,
+  RINFABRIC_DIST_U64_V2=6,RINFABRIC_DIST_F16_V2=7,RINFABRIC_DIST_F32_V2=8,
+  RINFABRIC_DIST_F64_V2=9,RINFABRIC_DIST_BF16_V2=10
+} RinFabricDistributedTypeV2;
+CUresult CUDAAPI rinfabricDistributedSubmitV2(uint64_t comm,RinFabricCollectiveOpV1 op,
+  RinFabricDistributedTypeV2 type,CUdeviceptr send,CUdeviceptr recv,uint64_t shard_bytes,
+  size_t root,uint32_t timeout_ms,RinFabricDistributedProgressV1* progress);
+CUresult CUDAAPI rinfabricDistributedEnqueueV2(uint64_t comm,RinFabricCollectiveOpV1 op,
+  RinFabricDistributedTypeV2 type,CUdeviceptr send,CUdeviceptr recv,uint64_t shard_bytes,
+  size_t root,CUstream stream,uint32_t timeout_ms,uint64_t* job);
 CUresult CUDAAPI rinfabricDistributedCloseV1(uint64_t comm,uint32_t timeout_ms);
 CUresult CUDAAPI rinfabricDistributedAbortV1(uint64_t comm);
 #ifdef __cplusplus

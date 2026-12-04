@@ -551,3 +551,5 @@
 
 - [x] Add explicitly linked partial NCCL C ABI library with provisioned bootstrap, remote communicator lifecycle, Broadcast/Bcast/AllGather and FP32 SUM AllReduce/ReduceScatter, explicit-stream asynchronous admission, terminal error status and bounded nested single-communicator staging. No vendor soname/version claim; GPU-free ABI regression added, CI and positive integration pending.
 - [ ] Extend NCCL bootstrap to automatic group identity/launch and wire datatype validation; add config ABI, additional reduction types/ops, multi-communicator grouping and P2P send/recv before PyTorch drop-in validation.
+
+- [x] Add typed distributed V4 metadata and SubmitV2/EnqueueV2, integrate NCCL FP16/BF16 SUM AllReduce/ReduceScatter with FP32 accumulation, nearest-even output and typed tile alignment; preserve legacy V1 wrappers and global write confirmation. Three-rank TLS numeric/mismatch regression added; CI/hardware pending.

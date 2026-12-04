@@ -84,6 +84,7 @@ struct Bootstrap {
 struct Operation {
   ncclComm_t comm=nullptr;
   RinFabricCollectiveOpV1 op{};
+  RinFabricDistributedTypeV2 type=RINFABRIC_DIST_LEGACY_V2;
   CUdeviceptr send=0,recv=0;
   uint64_t bytes=0;
   size_t root=0;
@@ -120,6 +121,21 @@ unsigned width(ncclDataType_t t){
     default:return 0;
   }
 }
+RinFabricDistributedTypeV2 wire_type(ncclDataType_t t){
+  switch(t){
+    case ncclInt8:return RINFABRIC_DIST_I8_V2;
+    case ncclUint8:return RINFABRIC_DIST_U8_V2;
+    case ncclInt32:return RINFABRIC_DIST_I32_V2;
+    case ncclUint32:return RINFABRIC_DIST_U32_V2;
+    case ncclInt64:return RINFABRIC_DIST_I64_V2;
+    case ncclUint64:return RINFABRIC_DIST_U64_V2;
+    case ncclFloat16:return RINFABRIC_DIST_F16_V2;
+    case ncclFloat32:return RINFABRIC_DIST_F32_V2;
+    case ncclFloat64:return RINFABRIC_DIST_F64_V2;
+    case ncclBfloat16:return RINFABRIC_DIST_BF16_V2;
+    default:return RINFABRIC_DIST_LEGACY_V2;
+  }
+}
 ncclResult_t submit_locked(Comm& c,const Operation& op){
   if(c.closed||c.finalized)return ncclInvalidUsage;
   auto prior=reap(c,true);if(prior!=ncclSuccess)return prior;
@@ -128,11 +144,11 @@ ncclResult_t submit_locked(Comm& c,const Operation& op){
   const auto token=reinterpret_cast<std::uintptr_t>(op.stream);
   CUresult rc;
   if(token>2){
-    rc=rinfabricDistributedEnqueueV1(c.bridge,op.op,op.send,op.recv,op.bytes,op.root,
+    rc=rinfabricDistributedEnqueueV2(c.bridge,op.op,op.type,op.send,op.recv,op.bytes,op.root,
       reinterpret_cast<CUstream>(op.stream),c.timeout,&c.job);
   }else{
     RinFabricDistributedProgressV1 progress{};
-    rc=rinfabricDistributedSubmitV1(c.bridge,op.op,op.send,op.recv,op.bytes,op.root,c.timeout,&progress);
+    rc=rinfabricDistributedSubmitV2(c.bridge,op.op,op.type,op.send,op.recv,op.bytes,op.root,c.timeout,&progress);
   }
   if(rc!=CUDA_SUCCESS)c.error=rc==CUDA_ERROR_NOT_READY?ncclTimeout:convert(rc);
   return c.error;
@@ -147,9 +163,9 @@ ncclResult_t dispatch(RinFabricCollectiveOpV1 op,const void* send,void* recv,siz
        (op!=RINFABRIC_BROADCAST_V1&&root)||!recv||
        ((op!=RINFABRIC_BROADCAST_V1||c->rank==root)&&!send))
       return reject(ncclInvalidArgument);
-    if(op>=RINFABRIC_ALLREDUCE_SUM_F32_V1&&(type!=ncclFloat32||red!=ncclSum))
+    if(op>=RINFABRIC_ALLREDUCE_SUM_F32_V1&&((type!=ncclFloat32&&type!=ncclFloat16&&type!=ncclBfloat16)||red!=ncclSum))
       return reject(ncclInvalidUsage);
-    Operation value{handle,op,static_cast<CUdeviceptr>(reinterpret_cast<std::uintptr_t>(send)),
+    Operation value{handle,op,wire_type(type),static_cast<CUdeviceptr>(reinterpret_cast<std::uintptr_t>(send)),
       static_cast<CUdeviceptr>(reinterpret_cast<std::uintptr_t>(recv)),count*uint64_t(w),static_cast<size_t>(root),stream};
     if(group.depth){
       if(group.size==group.ops.size()||(group.owner&&group.owner!=handle))return reject(ncclInvalidUsage);

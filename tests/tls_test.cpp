@@ -2479,6 +2479,52 @@ bool distributed_roundtrip(const TlsConfig& client,const TlsConfig& server,bool 
   const auto status=service.get();
   return r0&&other&&((fault||(write_fault&&write_fault<=2))?status!=IoStatus::ok:mismatch?status==IoStatus::invalid_frame:status==IoStatus::ok);
 }
+bool distributed_half_roundtrip(const TlsConfig& client,const TlsConfig& server,bool mismatch){
+  auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
+  std::array<DistributedTicket,3> tickets{};for(std::size_t i=0;i<3;++i)tickets[i].fill(static_cast<std::uint8_t>(30+i));
+  auto deadline=std::chrono::steady_clock::now()+10s;
+  auto service=std::async(std::launch::async,[&]{return serve_distributed_group(*listener,server,tickets,deadline,5s);});
+  auto rank=[&](std::size_t i){
+    IoStatus io;auto r=DistributedRank::connect("127.0.0.1",listener->port(),client,i,3,tickets[i],deadline,io);
+    if(!r)return false;
+    auto set=[](std::span<std::uint8_t> b,std::size_t at,std::uint16_t v){b[at]=static_cast<std::uint8_t>(v);b[at+1]=static_cast<std::uint8_t>(v>>8);};
+    auto get=[](std::span<const std::uint8_t> b,std::size_t at){return unsigned(b[at])|(unsigned(b[at+1])<<8);};
+    std::array<std::uint8_t,12> input{},output{};
+    if(mismatch){
+      output.fill(91);
+      auto res=r->submit_progress({2,2,0,i==1?DistributedType::bf16:DistributedType::f16},
+        std::span(input).first(2),std::span(output).first(2),deadline);
+      return res.io!=IoStatus::ok&&!res.completed&&!res.write_uncertain&&output[0]==91&&output[1]==91;
+    }
+    for(auto type:{DistributedType::f16,DistributedType::bf16}){
+      const bool half=type==DistributedType::f16;
+      const std::uint16_t one=half?0x3c00:0x3f80,half_ulp=half?0x1000:0x3b80;
+      // Two half-ULPs must accumulate before narrowing. Also exercise
+      // subnormals, exact ties, signed zero, overflow, and NaN.
+      set(input,0,i?half_ulp:one);
+      set(input,2,1);
+      set(input,4,i==1?half_ulp:i==2?0:one);
+      set(input,6,0x8000);
+      set(input,8,half?0x7bff:0x7f7f);
+      set(input,10,i==1?(half?0x7e01:0x7fc1):one);
+      auto res=r->submit_progress({2,input.size(),0,type},input,output,deadline);
+      const auto inf=half?0x7c00u:0x7f80u;
+      if(res.io!=IoStatus::ok||res.completed!=input.size()||res.write_uncertain||
+         get(output,0)!=unsigned(one+1)||get(output,2)!=3||get(output,4)!=one||
+         get(output,6)!=0x8000||get(output,8)!=inf||(get(output,10)&(inf|(half?0x200u:0x40u)))!=(inf|(half?0x200u:0x40u)))return false;
+      // Shards at different offsets, exact in-place output.
+      std::array<std::uint8_t,6> shards{};
+      for(std::size_t j=0;j<3;++j)set(shards,j*2,i==j?one:half_ulp);
+      auto own=std::span(shards).subspan(i*2,2);
+      res=r->submit_progress({3,2,0,type},shards,own,deadline);
+      if(res.io!=IoStatus::ok||get(own,0)!=unsigned(one+1))return false;
+    }
+    return r->close(deadline)==IoStatus::ok;
+  };
+  auto r1=std::async(std::launch::async,rank,1),r2=std::async(std::launch::async,rank,2);
+  auto r0=rank(0);auto b=r1.get(),c=r2.get();auto status=service.get();
+  return r0&&b&&c&&status==(mismatch?IoStatus::invalid_frame:IoStatus::ok);
+}
 int main(int argc,char** argv){
   if(argc!=7&&argc!=8)return 1;
   TlsConfig client{TlsRole::client,argv[1],argv[2],argv[3],"server.rinfabric.test"};
@@ -2490,7 +2536,8 @@ int main(int argc,char** argv){
       distributed_roundtrip(client,server,false,false,true)&&distributed_roundtrip(client,server,false,false,true,true)&&
       distributed_roundtrip(client,server,false,false,false,false,1)&&
       distributed_roundtrip(client,server,false,false,false,false,2)&&
-      distributed_roundtrip(client,server,false,false,false,false,3)?0:96;
+      distributed_roundtrip(client,server,false,false,false,false,3)&&
+      distributed_half_roundtrip(client,server,false)&&distributed_half_roundtrip(client,server,true)?0:96;
     if(mode=="--rpc-benchmark")return rpc_batch_benchmark(client,server)?0:11;
     if(mode=="--tls-duplex"){
       if(!handshake_progress_roundtrip(client,server))return 78;
