@@ -29,6 +29,7 @@
 #include "native_context.hpp"
 #include <cuda.h>
 #include <rinfabric/proxy_collective.h>
+#include <rinfabric/collective_rendezvous.hpp>
 #include <rinfabric/proxy_launch.hpp>
 #include <fstream>
 #include <cstdio>
@@ -1045,7 +1046,8 @@ RF_EXPORT CUresult CUDAAPI cuMemcpyPeer(CUdeviceptr dst,CUcontext dst_ctx,CUdevi
     return sync_context(*a,d);
   });
 }
-RF_EXPORT CUresult CUDAAPI rinfabricCollectiveV1(RinFabricCollectiveOpV1 op,const RinFabricCollectiveRankV1* ranks,std::size_t count,std::uint64_t bytes,std::size_t root){
+namespace {
+CUresult execute_collective(RinFabricCollectiveOpV1 op,const RinFabricCollectiveRankV1* ranks,std::size_t count,std::uint64_t bytes,std::size_t root,TcpDeadline d){
   try{
     if(!ranks||!count||count>collective_rank_limit||!bytes||root>=count||bytes>std::numeric_limits<std::uint64_t>::max()/count)return CUDA_ERROR_INVALID_VALUE;
     RemotePointers::CollectiveOp operation;
@@ -1068,8 +1070,8 @@ RF_EXPORT CUresult CUDAAPI rinfabricCollectiveV1(RinFabricCollectiveOpV1 op,cons
       for(std::size_t j=0;j<i;++j)if(contexts[j]==c)return CUDA_ERROR_INVALID_VALUE;
       contexts[i]=order[i]=c;
     }
-    // All multi-context operations lock the same mutex-address order
-    // (see ContextPairLock); process gate pins context lifetime.
+    // Stable order among group operations; two-context calls use std::lock
+    // with rollback on contention. Process gate pins context lifetime.
     std::sort(order.begin(),order.begin()+count,[](Context* a,Context* b){return std::less<std::mutex*>{}(&a->operation_mutex,&b->operation_mutex);});
     std::array<std::unique_lock<std::mutex>,collective_rank_limit> locks{};
     for(std::size_t i=0;i<count;++i)locks[i]=std::unique_lock(order[i]->operation_mutex);
@@ -1090,7 +1092,7 @@ RF_EXPORT CUresult CUDAAPI rinfabricCollectiveV1(RinFabricCollectiveOpV1 op,cons
       }
       args[i]={c.pointers.get(),ranks[i].send,ranks[i].recv};
     }
-    auto d=deadline();
+    if(std::chrono::steady_clock::now()>=d)return CUDA_ERROR_NOT_READY;
     for(std::size_t i=0;i<count;++i)if(auto rc=sync_context(*contexts[i],d);rc!=CUDA_SUCCESS)return rc;
     auto result=RemotePointers::collective(operation,std::span(args).first(count),bytes,root,d);
     auto rc=status(result.io,result.status);
@@ -1100,6 +1102,82 @@ RF_EXPORT CUresult CUDAAPI rinfabricCollectiveV1(RinFabricCollectiveOpV1 op,cons
     return rc;
   }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
   catch(...){return CUDA_ERROR_UNKNOWN;}
+}
+struct ProxyCommunicator {
+  std::array<CUcontext,collective_rank_limit> contexts{};
+  const std::size_t ranks;
+  CollectiveRendezvous rendezvous;
+  ProxyCommunicator(const CUcontext* c,std::size_t n):ranks(n),rendezvous(n){std::copy_n(c,n,contexts.begin());}
+};
+struct Communicators {
+  std::mutex mutex;
+  std::uint64_t next=1;
+  std::unordered_map<std::uint64_t,std::shared_ptr<ProxyCommunicator>> groups;
+};
+Communicators& communicators(){static Communicators c;return c;}
+}
+RF_EXPORT CUresult CUDAAPI rinfabricCollectiveV1(RinFabricCollectiveOpV1 op,const RinFabricCollectiveRankV1* ranks,std::size_t count,std::uint64_t bytes,std::size_t root){
+  return execute_collective(op,ranks,count,bytes,root,deadline());
+}
+RF_EXPORT CUresult CUDAAPI rinfabricCommCreateV1(const CUcontext* contexts,std::size_t count,std::uint64_t* comm){
+  if(!comm)return CUDA_ERROR_INVALID_VALUE;
+  *comm=0;
+  try{
+    if(!contexts||!count||count>collective_rank_limit)return CUDA_ERROR_INVALID_VALUE;
+    auto& s=state();auto gate=s.gate.shared();
+    if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;
+    for(std::size_t i=0;i<count;++i){
+      auto* c=find_context(s,contexts[i]);if(!c)return CUDA_ERROR_INVALID_CONTEXT;
+      for(std::size_t j=0;j<i;++j)if(contexts[j]==contexts[i])return CUDA_ERROR_INVALID_VALUE;
+      std::lock_guard lock(c->operation_mutex);
+      // Drain outstanding lane ownership before inspecting remote state.
+      finish_queued_copy(s,*c,true);
+      if(auto rc=take_copy_error(*c);rc!=CUDA_SUCCESS)return rc;
+      if(!live(c))return CUDA_ERROR_INVALID_CONTEXT;
+      if(c->native)return CUDA_ERROR_NOT_SUPPORTED;
+    }
+    auto group=std::make_shared<ProxyCommunicator>(contexts,count);
+    auto& registry=communicators();std::lock_guard lock(registry.mutex);
+    if(registry.groups.size()>=64||registry.next==std::numeric_limits<std::uint64_t>::max())return CUDA_ERROR_OUT_OF_MEMORY;
+    const auto id=registry.next++;
+    registry.groups.emplace(id,std::move(group));*comm=id;return CUDA_SUCCESS;
+  }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
+  catch(...){return CUDA_ERROR_UNKNOWN;}
+}
+RF_EXPORT CUresult CUDAAPI rinfabricCommSubmitV1(std::uint64_t comm,std::size_t rank,RinFabricCollectiveOpV1 op,CUdeviceptr send,CUdeviceptr recv,std::uint64_t bytes,std::size_t root,std::uint32_t timeout_ms){
+  try{
+    if(!timeout_ms||timeout_ms>600000)return CUDA_ERROR_INVALID_VALUE;
+    std::shared_ptr<ProxyCommunicator> group;
+    {
+      auto& registry=communicators();std::lock_guard lock(registry.mutex);
+      auto i=registry.groups.find(comm);if(i==registry.groups.end())return CUDA_ERROR_INVALID_HANDLE;
+      group=i->second;
+    }
+    auto d=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms);
+    // No process/context/registry lock is held while ranks rendezvous.
+    auto result=group->rendezvous.submit(rank,{static_cast<std::uint32_t>(op),bytes,root},{send,recv},d,
+      [&](const RendezvousRequest& req,std::span<const RendezvousBuffers> buffers,TcpDeadline end){
+        std::array<RinFabricCollectiveRankV1,collective_rank_limit> args{};
+        for(std::size_t i=0;i<buffers.size();++i)args[i]={group->contexts[i],buffers[i].send,buffers[i].recv};
+        return static_cast<int>(execute_collective(static_cast<RinFabricCollectiveOpV1>(req.op),args.data(),buffers.size(),req.bytes,req.root,end));
+      });
+    switch(result.code){
+      case RendezvousCode::executed:return static_cast<CUresult>(result.backend_status);
+      case RendezvousCode::invalid:case RendezvousCode::mismatch:return CUDA_ERROR_INVALID_VALUE;
+      case RendezvousCode::timeout:case RendezvousCode::busy:return CUDA_ERROR_NOT_READY;
+      case RendezvousCode::closed:return CUDA_ERROR_INVALID_HANDLE;
+      default:return CUDA_ERROR_UNKNOWN;
+    }
+  }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
+  catch(...){return CUDA_ERROR_UNKNOWN;}
+}
+RF_EXPORT CUresult CUDAAPI rinfabricCommDestroyV1(std::uint64_t comm){
+  try{
+    auto& registry=communicators();std::lock_guard lock(registry.mutex);
+    auto i=registry.groups.find(comm);if(i==registry.groups.end())return CUDA_ERROR_INVALID_HANDLE;
+    if(!i->second->rendezvous.close())return CUDA_ERROR_NOT_READY;
+    registry.groups.erase(i);return CUDA_SUCCESS;
+  }catch(...){return CUDA_ERROR_UNKNOWN;}
 }
 RF_EXPORT CUresult CUDAAPI cuMemcpyDtoD_v2(CUdeviceptr dst,CUdeviceptr src,std::size_t bytes){
   return guarded_context([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;

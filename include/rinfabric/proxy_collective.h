@@ -27,6 +27,17 @@ typedef struct RinFabricCollectiveRankV1 {
 // Failed execution can invalidate participating remote allocations.
 CUresult CUDAAPI rinfabricCollectiveV1(RinFabricCollectiveOpV1 op,
   const RinFabricCollectiveRankV1* ranks,size_t rank_count,uint64_t shard_bytes,size_t root);
+// Process-local communicator: one remote context per rank. Submit from
+// independent host threads, in matching operation order. Borrowed
+// contexts/allocations must remain valid and exclusively available.
+// Timeout 1..600000 ms; execution uses earliest rank deadline but all
+// callers wait until backend return. Mismatch, timeout or backend
+// failure poisons the group. Destroy cancels collection, refuses live
+// execution. No cross-process rendezvous or stream enqueue yet.
+CUresult CUDAAPI rinfabricCommCreateV1(const CUcontext* contexts,size_t rank_count,uint64_t* comm);
+CUresult CUDAAPI rinfabricCommSubmitV1(uint64_t comm,size_t rank,RinFabricCollectiveOpV1 op,
+  CUdeviceptr send,CUdeviceptr recv,uint64_t shard_bytes,size_t root,uint32_t timeout_ms);
+CUresult CUDAAPI rinfabricCommDestroyV1(uint64_t comm);
 #ifdef __cplusplus
 }
 #endif

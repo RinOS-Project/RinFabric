@@ -34,6 +34,9 @@ EXPORTS
     cuMemcpyDtoH_v2
     cuMemcpyPeer
     rinfabricCollectiveV1
+    rinfabricCommCreateV1
+    rinfabricCommSubmitV1
+    rinfabricCommDestroyV1
     cuMemcpyDtoD_v2
     cuMemcpyHtoDAsync_v2
     cuMemcpyDtoHAsync_v2
