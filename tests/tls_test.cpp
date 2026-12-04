@@ -12,7 +12,8 @@ using namespace std::chrono_literals;
 namespace {
 struct StagingTrace {
   unsigned transient=0,limited=0,busy=0,cancelled=0;
-  bool waiting=false,allow_upload_reservations=false;
+  bool waiting=false,allow_upload_reservations=false,allow_download_reservations=false;
+  std::size_t checked_uploads=0;
 };
 struct StagingBackend final:MemoryBackend {
   StagingTrace& trace;
@@ -32,7 +33,13 @@ struct StagingBackend final:MemoryBackend {
   }
   MemoryStatus allocate(std::size_t n,DeviceAddress& address)override{address=next;next+=n+4096;return MemoryStatus::ok;}
   MemoryStatus free(DeviceAddress)override{return MemoryStatus::ok;}
-  MemoryStatus upload_async(DeviceAddress,std::span<const std::uint8_t>,NativeObject)override{return MemoryStatus::ok;}
+  MemoryStatus upload_async(DeviceAddress,std::span<const std::uint8_t> data,NativeObject)override{
+    if(trace.allow_download_reservations){
+      for(std::size_t i=0;i<data.size();++i)if(data[i]!=static_cast<std::uint8_t>(i%251))return MemoryStatus::invalid;
+      ++trace.checked_uploads;
+    }
+    return MemoryStatus::ok;
+  }
   MemoryStatus copy_async(DeviceAddress,DeviceAddress,std::size_t,NativeObject)override{return MemoryStatus::ok;}
   MemoryStatus synchronize_context()override{return MemoryStatus::ok;}
   MemoryStatus upload(DeviceAddress,std::span<const std::uint8_t>)override{return MemoryStatus::unavailable;}
@@ -40,7 +47,7 @@ struct StagingBackend final:MemoryBackend {
   MemoryStatus copy(DeviceAddress,DeviceAddress,std::size_t)override{return MemoryStatus::unavailable;}
   MemoryStatus transfer_credits(TransferCredits& out)override{out={8,0};return MemoryStatus::ok;}
   MemoryStatus reserve_staging(bool download,std::uint64_t count)override{
-    if(download)return MemoryStatus::unavailable;
+    if(download)return trace.allow_download_reservations&&count&&count<=8?MemoryStatus::ok:MemoryStatus::unavailable;
     if(trace.allow_upload_reservations)return count&&count<=8?MemoryStatus::ok:MemoryStatus::invalid;
     switch(count){
       case 1:
@@ -840,6 +847,66 @@ bool bulk_window_roundtrip(const TlsConfig& client,const TlsConfig& server,unsig
   }
   return worker.get()&&ok&&trace.calls==(mode==2?0u:2u);
 }
+// Real v2 dispatcher: the same mixed batch shape emitted by the proxy
+// queue, with owned upload bytes, separate receipt/download namespaces,
+// and an invalid suffix that must never be executed.
+bool staged_scatter_roundtrip(const TlsConfig& client,const TlsConfig& server,bool scatter){
+  auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
+  constexpr auto features=feature_memory|feature_legacy_stream|submission_staging_features|feature_async_h2d|feature_async_d2h;
+  constexpr std::uint32_t frame=2*read_pipeline_chunk;
+  auto deadline=std::chrono::steady_clock::now()+10s;
+  StagingTrace trace;trace.allow_upload_reservations=true;trace.allow_download_reservations=true;
+  auto worker=std::async(std::launch::async,[&]{
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.server),server,deadline,io);
+    if(!stream)return false;
+    auto n=negotiate_server(*stream,{1,features,frame},features,deadline);
+    if(n.status!=IoStatus::ok)return false;
+    return serve_memory_session(std::move(stream),n.agreed,[&](std::uint32_t,MemoryStatus& s){
+      s=MemoryStatus::ok;return std::make_unique<StagingBackend>(trace);
+    },4*read_pipeline_chunk,8,10s)==IoStatus::ok;
+  });
+  bool ok=false;
+  {
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);
+    if(stream){
+      auto n=negotiate_client(*stream,{1,features,frame},features,deadline);
+      if(n.status==IoStatus::ok){
+        RemoteMemory remote(std::move(stream),n.agreed);remote.enable_tls_exchange(scatter);
+        auto is=[](const MemoryReply& r){return r.io==IoStatus::ok&&r.status==MemoryStatus::ok;};
+        if(is(remote.open(0,deadline))){
+          auto a=remote.allocate(read_pipeline_chunk,deadline),b=remote.allocate(read_pipeline_chunk,deadline);
+          if(is(a)&&is(b)){
+            auto payload=std::make_shared<std::vector<std::uint8_t>>(read_pipeline_chunk);
+            for(std::size_t i=0;i<payload->size();++i)(*payload)[i]=static_cast<std::uint8_t>(i%251);
+            std::array commands{SubmissionCommand::upload(a.handle,0,0,payload),
+              SubmissionCommand::copy(b.handle,0,a.handle,0,8,0),
+              SubmissionCommand::download(b.handle,0,8,0),
+              SubmissionCommand::copy(b.handle,read_pipeline_chunk,a.handle,0,8,0),
+              SubmissionCommand::upload(b.handle,0,0,payload)};
+            // Keep the skipped upload small enough for the v2 frame limit.
+            commands[4]=SubmissionCommand::upload_slice(b.handle,0,0,payload,0,8);
+            std::array<SubmissionResult,5> results{};
+            remote.reset_metrics();
+            auto r=remote.submit_batch(commands,results,deadline);auto m=remote.metrics();
+            ok=is(r)&&results[0].attempted&&results[0].status==MemoryStatus::ok&&results[0].receipt&&
+               results[1].attempted&&results[1].status==MemoryStatus::ok&&results[1].receipt>results[0].receipt&&
+               results[2].attempted&&results[2].status==MemoryStatus::ok&&results[2].receipt&&
+               results[3].attempted&&results[3].status==MemoryStatus::invalid&&!results[4].attempted&&
+               m.requests==1&&m.tx_frames==1&&m.rx_frames==1&&m.submission_ok==3&&m.submission_skipped==1&&
+               m.staged_scatter_batches==(scatter?1u:0u)&&m.tls_exchange_windows==(scatter?1u:0u)&&
+               m.staged_scatter_upload_bytes==(scatter?payload->size()+8:0u);
+            ok=is(remote.context_sync(deadline))&&ok;
+            auto collected=remote.collect_download(results[2].receipt,8,deadline);
+            ok=is(collected)&&collected.data==std::vector<std::uint8_t>(8,1)&&ok;
+            ok=is(remote.free(a.handle,deadline))&&is(remote.free(b.handle,deadline))&&ok;
+          }
+          ok=is(remote.close(deadline))&&ok;
+        }
+      }
+    }
+  }
+  return worker.get()&&ok&&trace.checked_uploads==1;
+}
 bool tls_duplex_timeout(const TlsConfig& client,const TlsConfig& server){
   auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
   auto deadline=std::chrono::steady_clock::now()+5s;
@@ -901,6 +968,9 @@ int main(int argc,char** argv){
     if(mode=="--bulk-window"){
       for(unsigned i=0;i<3;++i)if(!bulk_window_roundtrip(client,server,i))return 41+i;
       return 0;
+    }
+    if(mode=="--staged-scatter"){
+      return staged_scatter_roundtrip(client,server,false)&&staged_scatter_roundtrip(client,server,true)?0:49;
     }
     if(mode=="--upload-pump"){
       for(unsigned i=0;i<4;++i)if(!write_pipeline_roundtrip(client,server,i,true))return 44+i;

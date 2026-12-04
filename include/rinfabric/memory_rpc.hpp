@@ -216,6 +216,7 @@ struct RpcMetrics {
   std::uint64_t read_scheduler_windows=0,read_scheduler_reordered=0;
   std::uint64_t read_scheduler_request_peak=0,read_scheduler_reply_peak=0;
   std::uint64_t tls_exchange_windows=0,tls_exchange_failures=0;
+  std::uint64_t staged_scatter_batches=0,staged_scatter_upload_bytes=0;
   std::uint64_t bulk_windows=0,bulk_upload_bytes=0,bulk_download_bytes=0,bulk_skipped=0;
   std::uint64_t bulk_tx_peak=0,bulk_rx_peak=0;
   // Cumulative exchange counts in <=100us, <=1ms, <=10ms, <=100ms, >100ms bins.
@@ -291,6 +292,7 @@ public:
   TransferResult download_all(std::uint64_t,std::uint64_t,std::span<std::uint8_t>,TcpDeadline);
   TransferResult download_pipelined(std::uint64_t,std::uint64_t,std::span<std::uint8_t>,TcpDeadline);
 private:
+  MemoryReply submit_staged_scatter(std::span<const SubmissionCommand>,std::size_t,TcpDeadline);
   MemoryReply submit_ordered_window(std::span<const SubmissionCommand>,std::span<SubmissionResult>,TcpDeadline,bool mixed);
   bool prefer_copy_window_=false,prefer_command_window_=false,prefer_tls_exchange_=false,prefer_bulk_window_=false;
   struct ReadRequest {std::array<std::uint64_t,3> words{};std::size_t expected=0;};

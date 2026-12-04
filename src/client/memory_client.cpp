@@ -33,6 +33,7 @@ std::string RpcMetrics::json()const{
   field("read_scheduler_windows",read_scheduler_windows);field("read_scheduler_reordered",read_scheduler_reordered);
   field("read_scheduler_request_peak",read_scheduler_request_peak);field("read_scheduler_reply_peak",read_scheduler_reply_peak);
   field("tls_exchange_windows",tls_exchange_windows);field("tls_exchange_failures",tls_exchange_failures);
+  field("staged_scatter_batches",staged_scatter_batches);field("staged_scatter_upload_bytes",staged_scatter_upload_bytes);
   field("bulk_windows",bulk_windows);field("bulk_upload_bytes",bulk_upload_bytes);field("bulk_download_bytes",bulk_download_bytes);
   field("bulk_skipped",bulk_skipped);field("bulk_tx_peak",bulk_tx_peak);field("bulk_rx_peak",bulk_rx_peak);
   out<<",\"latency_bins\":[";
@@ -434,6 +435,83 @@ MemoryReply RemoteMemory::submit_ordered_window(std::span<const SubmissionComman
     return {IoStatus::ok,MemoryStatus::ok};
   }catch(...){return fail(IoStatus::error);}
 }
+// Preserve the v2 wire image and its server-side prevalidation/staging
+// waves. Only upload bodies are borrowed from immutable owned snapshots;
+// small metadata is serialized separately. The same owner uses the pump.
+MemoryReply RemoteMemory::submit_staged_scatter(std::span<const SubmissionCommand> commands,std::size_t size,TcpDeadline d){
+  MemoryReply r;
+  if(!stream_||!enabled(caps_)||!next_||size>caps_.frame_limit||
+     size>tls_exchange_byte_limit-header_size)return {IoStatus::invalid_frame,MemoryStatus::invalid};
+  auto fail=[&](IoStatus io)->MemoryReply{r.io=io;stream_.reset();return r;};
+  struct Sample {
+    RpcMetrics& m;MemoryReply& r;
+    std::chrono::steady_clock::time_point start=std::chrono::steady_clock::now();
+    ~Sample(){
+      const auto ns=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count());
+      m.total_ns+=ns;m.max_ns=std::max(m.max_ns,ns);
+      ++m.latency_bins[ns<=100000?0:ns<=1000000?1:ns<=10000000?2:ns<=100000000?3:4];
+      if(r.io!=IoStatus::ok)++m.io_errors;else if(r.status!=MemoryStatus::ok)++m.status_errors;
+    }
+  };
+  try{
+    std::array<std::vector<std::uint8_t>,submission_batch_limit> metadata{};
+    std::array<std::span<const std::uint8_t>,tls_exchange_span_limit> parts{};
+    const auto id=next_;
+    auto header=encode({static_cast<std::uint32_t>(MemoryOp::submission_batch_v2),id,static_cast<std::uint32_t>(size)});
+    if(!header)return fail(IoStatus::invalid_frame);
+    std::size_t count=1,bytes=0,upload_bytes=0;
+    parts[0]=*header;
+    for(std::size_t i=0;i<commands.size();++i){
+      const auto& cmd=commands[i];auto& b=metadata[i];
+      put(b,static_cast<std::uint32_t>(cmd.op),4);put(b,cmd.wire_bytes(true)-8,4);
+      if(cmd.op==MemoryOp::upload_async){
+        for(std::size_t j=0;j<3;++j)put(b,cmd.words[j]);
+      }else if(cmd.op==MemoryOp::download_async){
+        for(std::size_t j=0;j<4;++j)put(b,cmd.words[j]);
+      }else if(cmd.op==MemoryOp::kernel_launch){
+        put(b,cmd.words[0]);put(b,cmd.words[1]);
+        for(auto v:cmd.shape.grid)put(b,v,4);
+        for(auto v:cmd.shape.block)put(b,v,4);
+        put(b,cmd.shape.shared_bytes,4);put(b,cmd.arg_count,4);
+        for(auto arg:std::span(cmd.args).first(cmd.arg_count)){put(b,static_cast<std::uint32_t>(arg.kind),4);put(b,arg.value);put(b,arg.offset);}
+      }else for(auto w:cmd.words)put(b,w);
+      if(count==parts.size())return fail(IoStatus::invalid_frame);
+      parts[count++]=b;bytes+=b.size();
+      if(cmd.op==MemoryOp::upload_async){
+        const auto payload=cmd.upload_payload();
+        if(count==parts.size())return fail(IoStatus::invalid_frame);
+        parts[count++]=payload;bytes+=payload.size();upload_bytes+=payload.size();
+      }
+    }
+    if(bytes!=size)return fail(IoStatus::invalid_frame);
+    // Read the reply header first: an outer error may have a short body.
+    // No fixed success-length assumption, no replay on failure.
+    WireHeader incoming{};
+    ++next_;++metrics_.requests;++metrics_.submission_batches;metrics_.submission_records+=commands.size();
+    ++metrics_.tls_exchange_windows;++metrics_.staged_scatter_batches;
+    Sample sample{metrics_,r};
+    stream_->set_deadline(d);
+    auto x=stream_->exchange_exact(std::span(parts).first(count),incoming);
+    if(x.status!=IoStatus::ok){++metrics_.tls_exchange_failures;return fail(x.status);}
+    ++metrics_.tx_frames;metrics_.tx_bytes+=header_size+size;
+    metrics_.staged_scatter_upload_bytes+=upload_bytes;
+    auto hdr=decode(incoming);
+    const auto expected=4+commands.size()*submission_result_bytes;
+    if(!hdr||hdr->opcode!=memory_reply_opcode||hdr->request_id!=id||
+       (hdr->payload_size!=4&&hdr->payload_size!=expected))return fail(IoStatus::invalid_frame);
+    std::vector<std::uint8_t> body(hdr->payload_size);
+    auto io=stream_->read_exact(body);
+    if(io!=IoStatus::ok)return fail(io);
+    ++metrics_.rx_frames;metrics_.rx_bytes+=header_size+body.size();
+    auto raw=get(body,0,4);
+    if(raw>static_cast<unsigned>(MemoryStatus::limit))return fail(IoStatus::invalid_frame);
+    r.status=static_cast<MemoryStatus>(raw);
+    if(body.size()!=(r.status==MemoryStatus::ok?expected:4))return fail(IoStatus::invalid_frame);
+    r.io=IoStatus::ok;
+    if(r.status==MemoryStatus::ok)r.data.assign(body.begin()+4,body.end());
+    return r;
+  }catch(...){return fail(IoStatus::error);}
+}
 MemoryReply RemoteMemory::submit_batch(std::span<const SubmissionCommand> commands,std::span<SubmissionResult> out,TcpDeadline d){
   // On a transport or protocol failure no result is trustworthy. An
   // all-default vector is NOT proof that commands were skipped.
@@ -457,6 +535,14 @@ MemoryReply RemoteMemory::submit_batch(std::span<const SubmissionCommand> comman
      caps_.frame_limit>=copy_window_request_bytes&&
      std::all_of(commands.begin(),commands.end(),[](const auto& cmd){return cmd.op==MemoryOp::copy_async;}))
     return submit_ordered_window(commands,out,d,false);
+  // Preserve legacy batching when the scatter transport cannot represent
+  // the group within its span/byte budget. This is pre-send selection only.
+  const auto uploads=static_cast<std::size_t>(std::count_if(commands.begin(),commands.end(),[](const auto& cmd){return cmd.op==MemoryOp::upload_async;}));
+  const bool scatter=prefer_tls_exchange_&&v2&&uploads&&
+    1+commands.size()+uploads<=tls_exchange_span_limit&&size<=tls_exchange_byte_limit-header_size;
+  MemoryReply r;
+  if(scatter)r=submit_staged_scatter(commands,size,d);
+  else{
   std::vector<std::uint8_t> payload;payload.reserve(size);
   for(const auto& cmd:commands){
     put(payload,static_cast<std::uint32_t>(cmd.op),4);
@@ -474,7 +560,8 @@ MemoryReply RemoteMemory::submit_batch(std::span<const SubmissionCommand> comman
       for(auto a:std::span(cmd.args).first(cmd.arg_count)){put(payload,static_cast<std::uint32_t>(a.kind),4);put(payload,a.value);put(payload,a.offset);}
     }else for(auto w:cmd.words)put(payload,w);
   }
-  auto r=call(v2?MemoryOp::submission_batch_v2:MemoryOp::submission_batch,std::move(payload),commands.size()*submission_result_bytes,d,commands.size());
+  r=call(v2?MemoryOp::submission_batch_v2:MemoryOp::submission_batch,std::move(payload),commands.size()*submission_result_bytes,d,commands.size());
+  }
   if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok)return r;
   bool stopped=false;
   std::uint64_t last_receipt=0,last_download=0;
