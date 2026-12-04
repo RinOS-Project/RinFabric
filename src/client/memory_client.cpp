@@ -699,10 +699,40 @@ TransferResult RemoteMemory::upload_pipelined(std::uint64_t h,std::uint64_t offs
       const auto count=total/chunk+bool(total%chunk);
       stream_->set_deadline(d);++metrics_.pipeline_windows;
       std::size_t at=0;
-      // Each reply is only 28 application bytes; the server can finish
-      // its response before reading the next bulk request without a large
-      // bidirectional write cycle. Keep one outgoing payload in memory.
-      for(std::size_t i=0;i<count;++i){
+      // The original opcode 70 checks the complete destination window
+      // before its first write. Keep that protocol even in pump mode.
+      constexpr std::size_t reply_bytes=header_size+8;
+      std::array<std::uint8_t,upload_window_limit*reply_bytes> reply_buffer{};
+      std::size_t reply_available=0;
+      IoStatus exchange_status=IoStatus::ok;
+      if(prefer_tls_exchange_){
+        std::array<WireHeader,upload_window_limit> headers{};
+        std::array<std::vector<std::uint8_t>,upload_window_limit> bodies{};
+        std::array<std::span<const std::uint8_t>,3*upload_window_limit> parts{};
+        for(std::size_t i=0;i<count;++i){
+          const auto n=std::min(chunk,total-at);
+          auto& payload=bodies[i];payload=words({h,offset+base+at});
+          put(payload,count,4);put(payload,i,4);put(payload,total);
+          ids[i]=next_+static_cast<std::uint32_t>(i);sizes[i]=n;
+          auto header=encode({static_cast<std::uint32_t>(MemoryOp::upload_window),ids[i],static_cast<std::uint32_t>(payload.size()+n)});
+          if(!header)return fail(IoStatus::invalid_frame);
+          headers[i]=*header;parts[3*i]=headers[i];parts[3*i+1]=payload;
+          parts[3*i+2]=data.subspan(base+at,n);at+=n;
+        }
+        // The window has at most eight 1 MiB chunks plus 416 framing
+        // bytes, within the pump's independent plaintext budget.
+        for(std::size_t i=0;i<count;++i){
+          starts[i]=Clock::now();++attempted;++next_;++metrics_.requests;++metrics_.pipeline_requests;
+        }
+        ++metrics_.tls_exchange_windows;
+        auto x=stream_->exchange_exact(std::span(parts).first(3*count),std::span(reply_buffer).first(count*reply_bytes));
+        exchange_status=x.status;reply_available=x.received;
+        if(x.status!=IoStatus::ok)++metrics_.tls_exchange_failures;
+        else{
+          metrics_.tx_frames+=count;metrics_.tx_bytes+=total+count*(header_size+upload_window_header);
+          metrics_.pipeline_peak_inflight=std::max(metrics_.pipeline_peak_inflight,static_cast<std::uint64_t>(count));
+        }
+      }else for(std::size_t i=0;i<count;++i){
         const auto n=std::min(chunk,total-at);
         auto payload=words({h,offset+base+at});put(payload,count,4);put(payload,i,4);put(payload,total);
         payload.insert(payload.end(),data.begin()+base+at,data.begin()+base+at+n);
@@ -716,8 +746,19 @@ TransferResult RemoteMemory::upload_pipelined(std::uint64_t h,std::uint64_t offs
       }
       auto first_failure=MemoryStatus::ok;
       for(std::size_t i=0;i<count;++i){
-        Frame reply{};auto io=read_frame(*stream_,reply,8);
-        if(io!=IoStatus::ok)return fail(io);
+        Frame reply{};
+        if(prefer_tls_exchange_){
+          // Unlike a submission vector, upload_all reports a positively
+          // acknowledged byte prefix even if a later reply is lost.
+          if(reply_available<(i+1)*reply_bytes)return fail(exchange_status==IoStatus::ok?IoStatus::invalid_frame:exchange_status);
+          auto bytes=std::span(reply_buffer).subspan(i*reply_bytes,reply_bytes);
+          auto header=decode(bytes.first(header_size));
+          if(!header||header->payload_size!=8)return fail(IoStatus::invalid_frame);
+          reply.header=*header;reply.payload.assign(bytes.begin()+header_size,bytes.end());
+        }else{
+          auto io=read_frame(*stream_,reply,8);
+          if(io!=IoStatus::ok)return fail(io);
+        }
         ++metrics_.rx_frames;metrics_.rx_bytes+=header_size+reply.payload.size();
         if(reply.header.opcode!=memory_reply_opcode||reply.header.request_id!=ids[i]||
            reply.payload.size()!=8||get(reply.payload,0,4)!=0)return fail(IoStatus::invalid_frame);
@@ -732,6 +773,7 @@ TransferResult RemoteMemory::upload_pipelined(std::uint64_t h,std::uint64_t offs
         if(status==MemoryStatus::ok){result.completed+=sizes[i];metrics_.upload_window_ok_bytes+=sizes[i];}
         else first_failure=status;
       }
+      if(exchange_status!=IoStatus::ok)return fail(exchange_status);
       if(first_failure!=MemoryStatus::ok){
         // Drain and validate all skipped records before allowing reuse.
         // A backend error may have changed the failing chunk; disconnect.
@@ -743,7 +785,7 @@ TransferResult RemoteMemory::upload_pipelined(std::uint64_t h,std::uint64_t offs
   return result;
 }
 TransferResult RemoteMemory::upload_all(std::uint64_t h,std::uint64_t offset,std::span<const std::uint8_t> data,TcpDeadline d){
-  if(prefer_write_pipeline_&&(caps_.features&feature_write_pipeline)&&enabled(caps_)&&
+  if((prefer_write_pipeline_||prefer_tls_exchange_)&&(caps_.features&feature_write_pipeline)&&enabled(caps_)&&
      upload_window_chunk(caps_.frame_limit)&&data.size()>upload_window_chunk(caps_.frame_limit))
     return upload_pipelined(h,offset,data,d);
   if(!enabled(caps_)||data.size()>std::numeric_limits<std::uint64_t>::max()-offset)return {IoStatus::invalid_frame,MemoryStatus::invalid,0};

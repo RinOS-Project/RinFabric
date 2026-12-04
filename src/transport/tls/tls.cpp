@@ -164,8 +164,10 @@ TlsExchangeResult TlsStream::exchange_exact(std::span<const std::span<const std:
         need_input=false;progress=true;
       }
     }
-    // Leave room for one maximum-sized record/control response.
-    if(result.received<incoming.size()&&!need_input&&pending_out()<=encrypted_limit-2*record){
+    // Receive progress must not depend on the outgoing socket draining:
+    // both peers can be backpressured simultaneously. Application writes
+    // below leave room for control output; unexpected overflow fails closed.
+    if(result.received<incoming.size()&&!need_input){
       std::size_t n=0;ERR_clear_error();
       auto dest=incoming.subspan(result.received,std::min(record,incoming.size()-result.received));
       const int ret=SSL_read_ex(p.ssl.get(),dest.data(),dest.size(),&n);
@@ -178,7 +180,7 @@ TlsExchangeResult TlsStream::exchange_exact(std::span<const std::span<const std:
     }
     while(part<outgoing.size()&&offset==outgoing[part].size()){++part;offset=0;}
     // Bound encrypted backlog independently of the caller's plaintext size.
-    if(part<outgoing.size()&&pending_out()<=encrypted_limit-2*record){
+    if(part<outgoing.size()&&pending_out()<=record-512){
       const auto src=outgoing[part].subspan(offset,std::min(record,outgoing[part].size()-offset));
       std::size_t n=0;ERR_clear_error();
       const int ret=SSL_write_ex(p.ssl.get(),src.data(),src.size(),&n);

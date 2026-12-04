@@ -564,7 +564,7 @@ struct WriteBackend final:MemoryBackend{
   }
   MemoryStatus copy(DeviceAddress,DeviceAddress,std::size_t)override{return MemoryStatus::unavailable;}
 };
-bool write_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,unsigned mode){
+bool write_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,unsigned mode,bool pump=false){
   auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
   constexpr auto features=feature_memory|feature_write_pipeline;
   const auto offered=mode==3?feature_memory:features;
@@ -591,8 +591,9 @@ bool write_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,un
         if(is(remote.open(0,deadline))){
           auto a=remote.allocate(16384,deadline);
           if(is(a)){
+            remote.enable_tls_exchange(pump);
             remote.reset_metrics();
-            auto r=remote.upload_pipelined(a.handle,7,input,deadline);
+            auto r=pump&&mode!=3?remote.upload_all(a.handle,7,input,deadline):remote.upload_pipelined(a.handle,7,input,deadline);
             auto m=remote.metrics();
             auto prefix=mode==1?992u:mode==2?9u*992u:input.size();
             if(mode==3){
@@ -604,7 +605,8 @@ bool write_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,un
                  m.pipeline_windows==(mode==1?1u:2u)&&m.pipeline_requests==(mode==1?8u:11u)&&
                  m.pipeline_peak_inflight==8&&m.tx_frames==m.requests&&m.rx_frames==m.requests&&
                  m.upload_window_ok_bytes==prefix&&m.upload_window_skipped==(mode==1?6u:mode==2?1u:0u)&&
-                 m.pipeline_failures==(mode?1u:0u);
+                 m.pipeline_failures==(mode?1u:0u)&&
+                 m.tls_exchange_windows==(pump?(mode==1?1u:2u):0u)&&!m.tls_exchange_failures;
             }
             std::vector<std::uint8_t> output(input.size(),0);
             auto read=remote.download_all(a.handle,7,output,deadline);
@@ -622,7 +624,7 @@ bool write_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,un
 }
 // A peer accepts all three requests before replying, then loses a reply
 // or lies about executing a skipped suffix. The client must disconnect.
-bool write_pipeline_fault(const TlsConfig& client,const TlsConfig& server,bool lost){
+bool write_pipeline_fault(const TlsConfig& client,const TlsConfig& server,bool lost,bool pump=false){
   auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
   constexpr auto features=feature_memory|feature_write_pipeline;
   auto deadline=std::chrono::steady_clock::now()+5s;
@@ -647,11 +649,13 @@ bool write_pipeline_fault(const TlsConfig& client,const TlsConfig& server,bool l
       auto agreed=negotiate_client(*stream,{1,features,1024},features,deadline);
       if(agreed.status==IoStatus::ok){
         RemoteMemory remote(std::move(stream),agreed.agreed);
+        remote.enable_tls_exchange(pump);
         std::vector<std::uint8_t> data(1985,1);
         auto r=remote.upload_pipelined(1,0,data,deadline);
         auto m=remote.metrics();
         ok=r.io!=IoStatus::ok&&r.completed==992&&m.pipeline_requests==3&&m.pipeline_failures==1&&
-           m.upload_window_ok_bytes==992&&remote.upload(1,0,std::span<const std::uint8_t>(data).first(1),deadline).io==IoStatus::invalid_frame;
+           m.upload_window_ok_bytes==992&&m.tls_exchange_windows==(pump?1u:0u)&&
+           m.tls_exchange_failures==(pump&&lost?1u:0u)&&remote.upload(1,0,std::span<const std::uint8_t>(data).first(1),deadline).io==IoStatus::invalid_frame;
       }
     }
   }
@@ -883,10 +887,28 @@ bool extension_fault(const TlsConfig& client,const TlsConfig& server,bool unknow
 }
 }
 int main(int argc,char** argv){
-  if(argc!=7&&(argc!=8||std::string_view(argv[7])!="--rpc-benchmark")) return 1;
+  if(argc!=7&&argc!=8)return 1;
   TlsConfig client{TlsRole::client,argv[1],argv[2],argv[3],"server.rinfabric.test"};
   TlsConfig server{TlsRole::server,argv[1],argv[4],argv[5],"client.rinfabric.test"};
-  if(argc==8)return rpc_batch_benchmark(client,server)?0:11;
+  if(argc==8){
+    const std::string_view mode=argv[7];
+    if(mode=="--rpc-benchmark")return rpc_batch_benchmark(client,server)?0:11;
+    if(mode=="--tls-duplex"){
+      if(!tls_duplex_roundtrip(client,server))return 38;
+      if(!tls_duplex_timeout(client,server))return 39;
+      return command_window_roundtrip(client,server,true,true)?0:40;
+    }
+    if(mode=="--bulk-window"){
+      for(unsigned i=0;i<3;++i)if(!bulk_window_roundtrip(client,server,i))return 41+i;
+      return 0;
+    }
+    if(mode=="--upload-pump"){
+      for(unsigned i=0;i<4;++i)if(!write_pipeline_roundtrip(client,server,i,true))return 44+i;
+      if(!write_pipeline_fault(client,server,true,true)||!write_pipeline_fault(client,server,false,true))return 48;
+      return 0;
+    }
+    return 1;
+  }
   auto attempt=[&](TlsConfig c,TlsConfig s,bool success){
     auto pair=make_loopback_pair(); if(!pair.client || !pair.server) return false;
     auto deadline=std::chrono::steady_clock::now()+5s;
@@ -955,9 +977,5 @@ int main(int argc,char** argv){
   if(!command_window_roundtrip(client,server,true)||!command_window_roundtrip(client,server,false))return 32;
   if(!read_pipeline_roundtrip(client,server,true,true))return 33;
   for(unsigned mode=0;mode<4;++mode)if(!read_scheduler_fault(client,server,mode))return 34+mode;
-  if(!tls_duplex_roundtrip(client,server))return 38;
-  if(!tls_duplex_timeout(client,server))return 39;
-  if(!command_window_roundtrip(client,server,true,true))return 40;
-  for(unsigned mode=0;mode<3;++mode)if(!bulk_window_roundtrip(client,server,mode))return 41+mode;
   return 0;
 }
