@@ -468,3 +468,6 @@
 
 - [x] Apply transactional private GPU receive staging to TLS, share bounded ledger-charged private scratch cache with fragmented RDMA, hide scratch from wire handles and reclaim at idle/quota/module/reset boundaries. Extend TLS pipeline and reuse/pressure regressions; no wire changes. Physical performance unverified.
 - [ ] Asynchronous peer completion and collective execution APIs, independent hardware measurements, remaining scoped status readback and adaptive receive pipeline cost tuning.
+
+- [x] Add bounded owning AsyncCollectiveJob client API for peer copy and synchronous coordinator collectives, with nonblocking query, deadline wait and exclusive session return, no detached workers or ambiguous retry. Extend TLS loopback with gated pending and broadcast. Server RPCs remain completion-synchronous; no wire changes.
+- [ ] Server-side asynchronous peer receipts / stream-ordered same-session submissions, NCCL ABI and PyTorch backend, actual GPU/NIC overlap benchmarks and lifecycle failure testing.

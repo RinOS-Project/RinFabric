@@ -3,6 +3,7 @@
 #include <rinfabric/session.hpp>
 #include <rinfabric/memory_rpc.hpp>
 #include <rinfabric/collective.hpp>
+#include <rinfabric/async_collective.hpp>
 #include <rinfabric/optimization_policy.hpp>
 #include <future>
 #include <atomic>
@@ -677,7 +678,8 @@ struct TreeOverlapGate {
   bool enter_copy(){return copies.fetch_add(1)!=1||reduced.wait_for(3s)==std::future_status::ready;}
   bool enter_reduce(){if(reductions.fetch_add(1)==0){promise.set_value();return !fail;}return true;}
 };
-struct ReduceTrace{TreeOverlapGate* overlap=nullptr;unsigned prepares=0,adds=0,peer_copies=0,context_fences=0,stream_fences=0,async_adds=0;std::size_t live=0;bool supported=true,native_peer=false,ipc=false,scoped_native=false,scoped_host=false;unsigned scoped_peer_copies=0,host_uploads=0,host_downloads=0,pipeline_calls=0,pipeline_chunks=0;};
+struct AsyncCopyGate{std::promise<void> entered,release;std::shared_future<void> ready=release.get_future().share();};
+struct ReduceTrace{AsyncCopyGate* async_gate=nullptr;TreeOverlapGate* overlap=nullptr;unsigned prepares=0,adds=0,peer_copies=0,context_fences=0,stream_fences=0,async_adds=0;std::size_t live=0;bool supported=true,native_peer=false,ipc=false,scoped_native=false,scoped_host=false;unsigned scoped_peer_copies=0,host_uploads=0,host_downloads=0,pipeline_calls=0,pipeline_chunks=0;};
 struct ReduceBackend final:MemoryBackend{
   ReduceTrace& trace;DeviceAddress next=4096;NativeObject next_sync=1;
   std::map<DeviceAddress,std::vector<std::uint8_t>> buffers;
@@ -717,6 +719,7 @@ struct ReduceBackend final:MemoryBackend{
     if(!trace.scoped_host||n<=chunk)return MemoryStatus::unavailable;
     auto data=range(p,n);if(data.size()!=n)return MemoryStatus::invalid;
     ++trace.pipeline_calls;
+    if(trace.async_gate&&trace.pipeline_calls==1){trace.async_gate->entered.set_value();if(trace.async_gate->ready.wait_for(5s)!=std::future_status::ready)return MemoryStatus::driver_error;}
     for(std::size_t off=0;off<n;off+=chunk){++trace.pipeline_chunks;if(!sink(data.subspan(off,std::min(chunk,n-off))))return MemoryStatus::driver_error;}
     return MemoryStatus::ok;
   }
@@ -878,7 +881,9 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
   auto port=port_probe->port();port_probe.reset();
   constexpr auto features=feature_memory|feature_sync|feature_capability_extensions|feature_read_pipeline|feature_write_pipeline|feature_dependency_retire;
   auto deadline=std::chrono::steady_clock::now()+20s;
+  AsyncCopyGate gate;auto entered=gate.entered.get_future();
   std::array<ReduceTrace,2> traces{};for(auto& trace:traces){trace.ipc=ipc;trace.scoped_host=pipeline;}
+  if(pipeline)traces[0].async_gate=&gate;
   std::array<std::future<bool>,2> workers{};
   std::array<std::unique_ptr<RemoteMemory>,2> remotes{};
   std::array<TensorView,2> views{};
@@ -931,7 +936,29 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
     ok=ok&&stale.io==IoStatus::ok&&stale.status==MemoryStatus::invalid;
     for(auto& r:remotes)r->reset_metrics();
     Collective group(pipeline?512*1024:64*1024);
-    auto r=group.copy_between(views[0],views[1],deadline);
+    CollectiveResult r{};
+    if(pipeline){
+      std::array<AsyncTensorRange,1> in{{{views[0].handle,0,views[0].bytes}}},out{{{views[1].handle,0,views[1].bytes}}};
+      MemoryStatus admission;
+      auto invalid=AsyncCollectiveJob::start(group,AsyncCollectiveOp::copy,remotes,in,{},0,deadline,admission);
+      ok=ok&&!invalid&&admission==MemoryStatus::invalid&&remotes[0]&&remotes[1];
+      auto job=AsyncCollectiveJob::start(group,AsyncCollectiveOp::copy,remotes,in,out,0,deadline,admission);
+      if(job){
+        ok=ok&&admission==MemoryStatus::ok&&!remotes[0]&&!remotes[1];
+        const bool blocked=entered.wait_for(5s)==std::future_status::ready;
+        ok=ok&&blocked&&!job->query()&&!job->wait_until(std::chrono::steady_clock::now())&&
+          job->take_sessions(remotes)==MemoryStatus::not_ready;
+        gate.release.set_value();
+        auto result=job->wait_until(deadline);
+        ok=ok&&result.has_value();
+        // On unexpected test timeout join the job before ending workers;
+        // do not dereference the deliberately empty owner slots.
+        if(!result){job.reset();for(auto& worker:workers)if(worker.valid())worker.get();return false;}
+        r=*result;
+        if(job->take_sessions(remotes)!=MemoryStatus::ok){job.reset();for(auto& worker:workers)if(worker.valid())worker.get();return false;}
+        ok=ok&&job->take_sessions(remotes)==MemoryStatus::invalid;
+      }else{gate.release.set_value();ok=false;}
+    }else r=group.copy_between(views[0],views[1],deadline);
     ok=ok&&r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.common_prefix==data.size()&&r.direct_bytes==data.size();
     for(auto& remote:remotes){auto m=remote->metrics();ok=ok&&m.tx_bytes+m.rx_bytes<4096;}
     if(directory){
@@ -972,6 +999,17 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
     }
     auto read=remotes[1]->download_all(views[1].handle,0,out,deadline);
     ok=ok&&read.io==IoStatus::ok&&read.status==MemoryStatus::ok&&read.completed==out.size()&&out==data;
+    if(pipeline&&ok){
+      std::array<AsyncTensorRange,2> ranges{{{views[0].handle,0,views[0].bytes},{views[1].handle,0,views[1].bytes}}};
+      MemoryStatus admission;
+      auto job=AsyncCollectiveJob::start(group,AsyncCollectiveOp::broadcast,remotes,ranges,{},0,deadline,admission);
+      if(!job)ok=false;
+      else{
+        auto result=job->wait_until(deadline);
+        if(!result||job->take_sessions(remotes)!=MemoryStatus::ok){job.reset();for(auto& w:workers)if(w.valid())w.get();return false;}
+        ok=ok&&result->io==IoStatus::ok&&result->status==MemoryStatus::ok&&result->common_prefix==data.size();
+      }
+    }
     for(auto v:views)ok=ok_reply(v.session->free(v.handle,deadline))&&ok;
   }
   for(auto& remote:remotes)if(remote){ok=ok_reply(remote->close(deadline))&&ok;remote.reset();}

@@ -18,7 +18,7 @@ endif()
 option(RINFABRIC_ENABLE_TLS "Build TLS transport" ON)
 if(RINFABRIC_ENABLE_TLS)
   find_package(OpenSSL 3 REQUIRED)
-  target_sources(rinfabric PRIVATE src/transport/tls/tls.cpp src/protocol/negotiation.cpp src/server/device_service.cpp src/client/device_client.cpp src/server/memory_service.cpp src/server/peer_transfer.cpp src/server/local_peer.cpp src/client/memory_client.cpp src/client/collective.cpp src/proxy/cuda/remote_pointer.cpp)
+  target_sources(rinfabric PRIVATE src/transport/tls/tls.cpp src/protocol/negotiation.cpp src/server/device_service.cpp src/client/device_client.cpp src/server/memory_service.cpp src/server/peer_transfer.cpp src/server/local_peer.cpp src/client/memory_client.cpp src/client/collective.cpp src/client/async_collective.cpp src/proxy/cuda/remote_pointer.cpp)
   target_link_libraries(rinfabric PRIVATE OpenSSL::SSL OpenSSL::Crypto)
   target_sources(rinfabric PRIVATE src/transport/rdma/rdma.cpp src/transport/rdma/seal.cpp)
   # Optional CUDA compiler, no link dependency on CUDA runtime or driver.
