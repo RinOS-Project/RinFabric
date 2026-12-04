@@ -921,55 +921,71 @@ std::optional<CollectiveResult> ring_reduce(std::span<const TensorView> in,std::
         return rpc_result(in[i].session->copy(acc[i],0,in[i].handle,in[i].offset+source[k],length[k],deadline));
       };
       if(!rank_phase(team,exec,ranks,CollectivePhase::reduce,initialize))break;
-      // Every rank sends its current token to the next rank. Read all
-      // outgoing tokens before overwriting any accumulator. Each token
-      // visits every rank exactly once and finishes at its shard owner.
+      // Keep the outgoing accumulator immutable for the entire step.
+      // Each incoming token has a distinct private destination, tmp.
+      // The original rank-local input is still intact until publication:
+      // reduce directly from that range rather than copying it over acc.
       auto exchange=[&](bool reduce){
-        if(topology.any()){
-          // Matching waves keep each session exclusive. All outgoing
-          // buffers remain intact until both direct and relay edges finish.
-          std::array<DirectEdge,collective_rank_limit> edges{};std::size_t count=0;
-          for(std::size_t i=0;i<ranks;++i){
-            auto prev=prev_rank[i],n=length[token[prev]];
-            if(n&&topology.linked(prev,i))edges[count++]={prev,i,{in[prev].session,acc[prev],0,n},{in[i].session,tmp[i],0,n}};
-          }
-          exec.result.phase=CollectivePhase::reduce;
-          if(count&&!direct_edges(*edge_team,std::span(edges).first(count),topology,exec))return false;
-          if(!rank_phase(team,exec,ranks,CollectivePhase::read,[&](std::size_t i){
-            auto n=length[token[i]];if(!n||topology.linked(i,next_rank[i]))return TransferResult{IoStatus::ok,MemoryStatus::ok,0};
-            return exact_transfer(in[i].session->download_all(acc[i],0,std::span(host).subspan(i*chunk,n),deadline),n);
-          }))return false;
-          if(!rank_phase(team,exec,ranks,CollectivePhase::reduce,[&](std::size_t i){
-            auto prev=prev_rank[i],n=length[token[prev]];
-            if(!n||topology.linked(prev,i))return TransferResult{IoStatus::ok,MemoryStatus::ok,0};
-            return exact_transfer(in[i].session->upload_all(tmp[i],0,std::span(host).subspan(prev*chunk,n),deadline),n);
-          }))return false;
-          if(reduce&&!rank_phase(team,exec,ranks,CollectivePhase::reduce,[&](std::size_t i){
-            auto prev=prev_rank[i],k=token[prev],n=length[k];if(!n)return TransferResult{IoStatus::ok,MemoryStatus::ok,0};
-            auto& remote=*in[i].session;
-            auto copy=remote.copy(acc[i],0,in[i].handle,in[i].offset+source[k],n,deadline);
-            if(copy.io!=IoStatus::ok||copy.status!=MemoryStatus::ok)return rpc_result(copy);
-            return rpc_result(remote.reduce_add_f32(tmp[i],0,acc[i],0,n,deadline));
-          }))return false;
-          std::swap(acc,tmp);
-          rotate(token);
-          return true;
+        auto accumulate=[&](std::size_t i){
+          const auto k=token[prev_rank[i]],n=length[k];
+          return rpc_result(in[i].session->reduce_add_f32(tmp[i],0,in[i].handle,in[i].offset+source[k],n,deadline));
+        };
+        std::array<DirectEdge,collective_rank_limit> edges{};
+        std::size_t count=0;
+        std::uint64_t relay_pending=0;
+        for(std::size_t i=0;i<ranks;++i){
+          auto prev=prev_rank[i],n=length[token[prev]];
+          if(!n)continue;
+          if(topology.linked(prev,i))
+            edges[count++]={prev,i,{in[prev].session,acc[prev],0,n},{in[i].session,tmp[i],0,n}};
+          else relay_pending|=rank_bit(i);
         }
-        if(!rank_phase(team,exec,ranks,CollectivePhase::read,[&](std::size_t i){
-          auto n=length[token[i]];if(!n)return TransferResult{IoStatus::ok,MemoryStatus::ok,0};
-          return exact_transfer(in[i].session->download_all(acc[i],0,std::span(host).subspan(i*chunk,n),deadline),n);
-        }))return false;
-        if(!rank_phase(team,exec,ranks,CollectivePhase::reduce,[&](std::size_t i){
-          auto prev=prev_rank[i],k=token[prev],n=length[k];
-          if(!n)return TransferResult{IoStatus::ok,MemoryStatus::ok,0};
-          auto& remote=*in[i].session;
-          auto r=exact_transfer(remote.upload_all(acc[i],0,std::span(host).subspan(prev*chunk,n),deadline),n);
-          if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok||!reduce)return r;
-          auto copy=remote.copy(tmp[i],0,in[i].handle,in[i].offset+source[k],n,deadline);
-          if(copy.io!=IoStatus::ok||copy.status!=MemoryStatus::ok)return rpc_result(copy);
-          return rpc_result(remote.reduce_add_f32(acc[i],0,tmp[i],0,n,deadline));
-        }))return false;
-        rotate(token);
+        EdgeContinuation continuation;
+        if(reduce)continuation=[&](const DirectEdge& edge){return accumulate(edge.destination);};
+        exec.result.phase=CollectivePhase::reduce;
+        if(count&&!direct_edges(*edge_team,std::span(edges).first(count),topology,exec,continuation))return false;
+        // Relay pairs may share endpoints around the cycle. Choose a
+        // matching, so a lane exclusively owns both sessions for its
+        // download, upload and optional local addition. Outgoing acc
+        // is never modified by any of these continuations.
+        while(relay_pending){
+          std::array<std::size_t,collective_parallel_limit> receivers{},failed_at{};
+          std::array<Attempt,collective_parallel_limit> results{};
+          std::array<bool,collective_parallel_limit> reduced{};
+          std::size_t width=0;std::uint64_t occupied=0;
+          for(std::size_t i=0;i<ranks&&width<team.width();++i){
+            if(!(relay_pending&rank_bit(i)))continue;
+            auto endpoints=rank_bit(i)|rank_bit(prev_rank[i]);
+            if(occupied&endpoints)continue;
+            occupied|=endpoints;receivers[width++]=i;
+          }
+          if(!width){exec.result.io=IoStatus::error;exec.result.status=MemoryStatus::driver_error;return false;}
+          team.run(width,[&](std::size_t lane)noexcept{
+            const auto i=receivers[lane],prev=prev_rank[i],n=length[token[prev]];
+            failed_at[lane]=prev;
+            results[lane]=attempt(deadline,[&]{
+              auto data=std::span(host).subspan(prev*chunk,n);
+              auto r=exact_transfer(in[prev].session->download_all(acc[prev],0,data,deadline),n);
+              if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok)return r;
+              failed_at[lane]=i;
+              r=exact_transfer(in[i].session->upload_all(tmp[i],0,data,deadline),n);
+              if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok||!reduce)return r;
+              reduced[lane]=true;return accumulate(i);
+            });
+          });
+          bool ok=true;
+          for(std::size_t lane=0;lane<width;++lane){
+            if(reduced[lane])++exec.result.pipelined_reductions;
+            const auto& r=results[lane].transfer;
+            if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok){relay_pending&=~rank_bit(receivers[lane]);continue;}
+            if(ok){exec.result.failed_rank=failed_at[lane];exec.result.io=r.io;exec.result.status=r.status;}
+            exec.result.failed_ranks|=rank_bit(failed_at[lane]);ok=false;
+          }
+          if(!ok)return false;
+        }
+        // Every admitted edge has joined, including its reduction.
+        // Only now can we recycle the old outgoing storage.
+        std::swap(acc,tmp);rotate(token);
         return true;
       };
       for(std::size_t step=1;step<ranks;++step)if(!exchange(true)){success=false;break;}

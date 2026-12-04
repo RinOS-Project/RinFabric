@@ -440,3 +440,5 @@
 
 - [x] Remove Tree round-wide receive/reduce barrier for disjoint direct edges using receiver-local private reduction continuations, and pipeline disjoint host relay pairs. Preserve exclusive sessions, bounded lanes, deterministic tree arithmetic, join/fail-stop before publication, and endpoint failure attribution. Add four-rank dependency-gated overlap and no-publication-on-failure tests. No extra VRAM or protocol flags. Hardware timing not measured.
 - [ ] Same-GPU independent-stream transfer/compute overlap (requires range/stream-specific dependencies in place of global context fences), Ring pipelining and mixed direct/relay wave scheduling; GPU/NIC timeline validation.
+
+- [x] Pipeline Ring direct and relay receive/reduce on disjoint matching lanes, accumulate from original local input into the incoming private buffer without extra DtoD copies, preserve outgoing storage until step join and stripe publication rules. Add four-rank gated Ring success/refusal test; correct Tree failure fixture to inspect data over an acknowledged non-fatal refusal. GPU hardware timing not measured.

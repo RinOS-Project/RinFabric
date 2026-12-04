@@ -739,7 +739,9 @@ struct ReduceBackend final:MemoryBackend{
   MemoryStatus reduce_add_f32(DeviceAddress dst,DeviceAddress src,std::size_t n)override{
     auto a=range(dst,n),b=range(src,n);if(a.size()!=n||b.size()!=n||n%4)return MemoryStatus::invalid;
     ++trace.adds;
-    if(trace.overlap&&!trace.overlap->enter_reduce())return MemoryStatus::driver_error;
+    // Inject an acknowledged refusal to inspect output after failure. A
+    // driver_error intentionally invalidates the client control stream.
+    if(trace.overlap&&!trace.overlap->enter_reduce())return MemoryStatus::limit;
     auto load=[](std::span<const std::uint8_t> x){std::uint32_t v=0;for(unsigned j=0;j<4;++j)v|=std::uint32_t(x[j])<<(8*j);return std::bit_cast<float>(v);};
     for(std::size_t i=0;i<n;i+=4){auto bits=std::bit_cast<std::uint32_t>(load(a.subspan(i,4))+load(b.subspan(i,4)));
       for(unsigned j=0;j<4;++j)a[i+j]=static_cast<std::uint8_t>(bits>>(8*j));}
@@ -960,7 +962,7 @@ bool local_peer_roundtrip(const TlsConfig& client,const TlsConfig& server,bool n
 // Deterministic dependency gate: the second first-round peer copy
 // cannot complete until the first receiver starts reduction. A global
 // receive barrier deadlocks until the gate's bounded timeout.
-bool tree_overlap_roundtrip(const TlsConfig& client,const TlsConfig& server,bool fail){
+bool tree_overlap_roundtrip(const TlsConfig& client,const TlsConfig& server,bool fail,bool ring=false){
   constexpr std::size_t ranks=4,bytes=64*1024;
   constexpr std::array<std::uint16_t,ranks> ports{30201,30202,30203,30204};
   auto group=make_local_peer_group(ports);if(!group)return false;
@@ -1004,10 +1006,12 @@ bool tree_overlap_roundtrip(const TlsConfig& client,const TlsConfig& server,bool
     if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok||r.completed!=bytes){ok=false;break;}
   }
   if(ok){
-    Collective collective(bytes,4);
-    auto r=collective.allreduce_tree_sum_f32(views,views,deadline);
-    if(fail)ok=r.status==MemoryStatus::driver_error&&r.failed_ranks&&!r.common_prefix&&!r.write_uncertain&&r.pipelined_reductions==2&&r.direct_bytes==2*bytes;
-    else ok=r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.common_prefix==bytes&&r.pipelined_reductions==3&&r.direct_bytes==6*bytes;
+    const auto chunk=ring?bytes/ranks:bytes;
+    Collective collective(chunk,4);
+    auto r=ring?collective.allreduce_ring_sum_f32(views,views,deadline):collective.allreduce_tree_sum_f32(views,views,deadline);
+    if(fail)ok=r.io==IoStatus::ok&&r.status==MemoryStatus::limit&&r.failed_ranks&&!r.common_prefix&&!r.write_uncertain&&r.pipelined_reductions==2&&r.direct_bytes==2*chunk;
+    else ok=r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.common_prefix==bytes&&
+      r.pipelined_reductions==(ring?12u:3u)&&r.direct_bytes==6*bytes;
     for(std::size_t i=0;i<ranks;++i){
       std::vector<std::uint8_t> out(bytes);
       auto got=remotes[i]->download_all(views[i].handle,0,out,deadline);
@@ -1018,7 +1022,7 @@ bool tree_overlap_roundtrip(const TlsConfig& client,const TlsConfig& server,bool
   for(auto& remote:remotes)if(remote){ok=good(remote->close(deadline))&&ok;remote.reset();}
   for(auto& worker:workers)if(worker.valid())ok=worker.get()&&ok;
   for(auto& trace:traces)ok=ok&&!trace.live;
-  if(!ok)std::cerr<<"tree overlap regression: fail="<<fail<<" copies="<<gate.copies<<" reductions="<<gate.reductions<<'\n';
+  if(!ok)std::cerr<<"collective overlap regression: ring="<<ring<<" fail="<<fail<<" copies="<<gate.copies<<" reductions="<<gate.reductions<<'\n';
   return ok;
 }
 bool hybrid_tree_roundtrip(const TlsConfig& client,const TlsConfig& server){
@@ -1965,6 +1969,7 @@ int main(int argc,char** argv){
       for(unsigned i=0;i<3;++i)if(!bulk_window_roundtrip(client,server,i))return 41+i;
       return 0;
     }
+    if(mode=="--ring-overlap")return tree_overlap_roundtrip(client,server,false,true)&&tree_overlap_roundtrip(client,server,true,true)?0:76;
     if(mode=="--tree-overlap")return tree_overlap_roundtrip(client,server,false)&&tree_overlap_roundtrip(client,server,true)?0:75;
     if(mode=="--hybrid-tree")return hybrid_tree_roundtrip(client,server)?0:74;
     if(mode=="--local-peer")return local_peer_roundtrip(client,server,true)&&local_peer_roundtrip(client,server,false)&&local_peer_roundtrip(client,server,true,true)?0:73;
