@@ -781,7 +781,7 @@ ret;
     // edges, invalid targets and executable unguarded exit all fail.
     if(prove_bounded_elementwise_ptx(changed("mad.wide.u32 %rd4,%r4,4,%rd1","mad.wide.u32 %rd4,%r4,4,%rd2"))||
        prove_bounded_elementwise_ptx(changed("mad.wide.u32 %rd4,%r4,4,%rd1","mov.u64 %rd6,%rd1"))||
-       prove_bounded_elementwise_ptx(changed("bra join;","bra alternative;"))||
+       !prove_bounded_elementwise_ptx(changed("bra join;","bra alternative;"))||
        prove_bounded_elementwise_ptx(changed("bra join;","bra missing;"))||
        prove_bounded_elementwise_ptx(changed("join:\nmad","join:\njoin:\nmad"))||
        prove_bounded_elementwise_ptx(changed("done:\nret;","done:\nld.global.f32 %f1,[%rd4];\nret;"))||
@@ -798,6 +798,65 @@ ret;
     if(fn.status!=MemoryStatus::ok||m.launch(fn.handle,st.handle,shape,args)!=MemoryStatus::ok||
        m.collective_copy(c.handle,0,d.handle,0,8)!=MemoryStatus::ok||
        raw->scoped_copies!=1||raw->context_fences!=base)return 149;
+  }
+  {
+    const std::string text=R"ptx(
+.version 8.4
+.target sm_80
+.address_size 64
+.visible .entry loop_elementwise(.param .u64 output,.param .u64 input,.param .u32 length){
+.reg .b32 %r<8>;
+.reg .b64 %rd<7>;
+.reg .pred %p<3>;
+.reg .f32 %f<3>;
+mov.u32 %r1,%ctaid.x;
+mov.u32 %r2,%ntid.x;
+mov.u32 %r3,%tid.x;
+mad.lo.u32 %r4,%r1,%r2,%r3;
+ld.param.u32 %r5,[length];
+setp.ge.u32 %p1,%r4,%r5;
+@%p1 ret;
+ld.param.u64 %rd1,[input];
+ld.param.u64 %rd2,[output];
+mad.wide.u32 %rd4,%r4,4,%rd1;
+mad.wide.u32 %rd5,%r4,4,%rd2;
+mov.u32 %r6,0;
+loop:
+ld.global.f32 %f1,[%rd4];
+ld.global.f32 %f2,[%rd5];
+add.rn.f32 %f2,%f1,%f2;
+st.global.f32 [%rd5],%f2;
+add.u32 %r6,%r6,1;
+setp.lt.u32 %p2,%r6,4;
+@%p2 bra loop;
+ret;
+}
+)ptx";
+    if(prove_bounded_elementwise_ptx(text)!=std::optional<std::string_view>{"loop_elementwise"})return 150;
+    auto changed=[&](std::string_view from,std::string_view to){
+      auto bad=text;auto at=bad.find(from);if(at==std::string::npos)return std::string{};
+      bad.replace(at,from.size(),to);return bad;
+    };
+    // The first pass is valid, but a backedge carrying a different
+    // pointer or index invalidates its invariant on the second pass.
+    if(prove_bounded_elementwise_ptx(changed("@%p2 bra loop;","mov.u64 %rd4,%rd2;\n@%p2 bra loop;"))||
+       prove_bounded_elementwise_ptx(changed("@%p2 bra loop;","mov.u64 %rd5,%rd4;\n@%p2 bra loop;"))||
+       prove_bounded_elementwise_ptx(changed("@%p2 bra loop;","bra loop;"))||
+       prove_bounded_elementwise_ptx(changed("@%p2 bra loop;","@%p1 bra loop;"))||
+       prove_bounded_elementwise_ptx(changed("mad.wide.u32 %rd4,%r4,4,%rd1","mad.wide.u32 %rd4,%r6,4,%rd1"))||
+       prove_bounded_elementwise_ptx(changed("mov.u32 %r6,0;","mov.u32 %r7,0;")))return 151;
+    auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->scoped=true;raw->next=4;
+    auto m_owner=std::make_unique<MemorySession>(std::move(f),8192,24,true,true);auto& m=*m_owner;
+    auto mod=m.load_ptx(text),fn=m.get_function(mod.handle,"loop_elementwise");
+    auto a=m.allocate(8),b=m.allocate(8),c=m.allocate(8),d=m.allocate(8),st=m.create_sync(SyncKind::stream);
+    const LaunchShape shape{{1,1,1},{2,1,1},0};
+    const std::array<KernelArg,3> args{{{ArgKind::buffer,a.handle,0},{ArgKind::buffer,b.handle,0},{ArgKind::u32,2,0}}};
+    auto base=raw->context_fences;
+    if(fn.status!=MemoryStatus::ok||m.launch(fn.handle,st.handle,shape,args)!=MemoryStatus::ok||
+       m.collective_copy(c.handle,0,d.handle,0,8)!=MemoryStatus::ok||
+       raw->scoped_copies!=1||raw->context_fences!=base)return 152;
+    if(m.collective_copy(a.handle,0,c.handle,0,8)!=MemoryStatus::ok||
+       raw->scoped_copies!=1||raw->context_fences!=base+2)return 153;
   }
   auto usage=ipc_scratch_usage();
   if(usage.charged_bytes!=2*ipc_scratch_bytes||usage.quarantined_bytes!=usage.charged_bytes)return 25;

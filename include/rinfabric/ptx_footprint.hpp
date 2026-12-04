@@ -2,6 +2,7 @@
 #pragma once
 #include <rinfabric/bounded_kernel.hpp>
 #include <optional>
+#include <cstdint>
 namespace rinfabric {
 namespace ptx_proof_detail {
 enum class Type {none,u32,u64,f32,pred};
@@ -9,7 +10,7 @@ enum class Value {none,block,width,thread,block_base,index,count,dst,src,
                   wide_index,offset,dst_address,src_address,guard,in_bounds,data_pred,float_data,bit_data};
 struct Register {std::string_view name;Type type=Type::none;Value value=Value::none;};
 // Bounded abstract interpreter: a verified initial bounds guard,
-// followed by a forward-only control-flow graph.
+// followed by a bounded control-flow graph and loop fixed point.
 class Proof {
   std::string_view text_;
   std::array<Register,64> regs_{};
@@ -51,6 +52,18 @@ class Proof {
   }
   static bool pair(Value a,Value b,Value x,Value y){
     return (a==x&&b==y)||(a==y&&b==x);
+  }
+  static bool u32_literal(std::string_view s)noexcept{
+    if(s.empty()||s.size()>10||(s.size()>1&&s.front()=='0'))return false;
+    std::uint64_t n=0;
+    for(char c:s){if(c<'0'||c>'9')return false;n=n*10+unsigned(c-'0');}
+    return n<=0xffffffffu;
+  }
+  Value scalar_operand(std::string_view n){
+    auto v=value(n,Type::u32);
+    // A scalar literal is deliberately not an index, pointer or
+    // count, and cannot be promoted into one by any transfer rule.
+    return guarded_&&u32_literal(n)?Value::bit_data:v;
   }
   bool finish(){return expect(";");}
   bool parameter(std::size_t i,std::string_view type){
@@ -138,7 +151,7 @@ class Proof {
       auto d=take();if(!expect(","))return false;
       auto a=take();if(!finish())return false;
       auto v=a=="%ctaid.x"?Value::block:a=="%ntid.x"?Value::width:
-             a=="%tid.x"?Value::thread:value(a,Type::u32);
+             a=="%tid.x"?Value::thread:scalar_operand(a);
       return put(d,Type::u32,v);
     }
     if(op=="mov.u64"||op=="mov.b64"||op=="cvta.to.global.u64"){
@@ -168,11 +181,11 @@ class Proof {
       return finish()&&put(d,Type::u64,b==Value::dst?Value::dst_address:b==Value::src?Value::src_address:Value::none);
     }
     if(op=="mad.lo.u32"||op=="mul.lo.u32"||op=="add.u32"||
-       op=="mad.lo.s32"||op=="mul.lo.s32"||op=="add.s32"){
+       op=="mad.lo.s32"||op=="mul.lo.s32"||op=="add.s32"||op=="sub.u32"){
       if(op.ends_with(".s32"))signed_bounds_=true;
       auto d=take();if(!expect(","))return false;
-      auto a=value(take(),Type::u32);if(!expect(","))return false;
-      auto b=value(take(),Type::u32);
+      auto a=scalar_operand(take());if(!expect(","))return false;
+      auto b=scalar_operand(take());
       Value v=Value::none;
       if(op=="mad.lo.u32"||op=="mad.lo.s32"){
         if(!expect(","))return false;
@@ -180,20 +193,25 @@ class Proof {
         if(pair(a,b,Value::block,Value::width)&&c==Value::thread)v=Value::index;
       }else if((op=="mul.lo.u32"||op=="mul.lo.s32")&&pair(a,b,Value::block,Value::width))v=Value::block_base;
       else if((op=="add.u32"||op=="add.s32")&&pair(a,b,Value::block_base,Value::thread))v=Value::index;
+      else if(guarded_&&(op=="add.u32"||op=="sub.u32")&&a==Value::bit_data&&b==Value::bit_data)v=Value::bit_data;
       return finish()&&put(d,Type::u32,v);
     }
     if(op=="setp.ge.u32"||op=="setp.lt.u32"||op=="setp.ge.s32"||op=="setp.lt.s32"){
       if(op.ends_with(".s32"))signed_bounds_=true;
       auto d=take();if(!expect(","))return false;
       auto a=value(take(),Type::u32);if(!expect(","))return false;
-      auto b=value(take(),Type::u32);
-      return finish()&&a==Value::index&&b==Value::count&&
-        put(d,Type::pred,op.starts_with("setp.ge.")?Value::guard:Value::in_bounds);
+      auto b=scalar_operand(take());
+      if(!finish())return false;
+      if(a==Value::index&&b==Value::count)
+        return put(d,Type::pred,op.starts_with("setp.ge.")?Value::guard:Value::in_bounds);
+      if(guarded_&&a==Value::bit_data&&(b==Value::bit_data||b==Value::count))
+        return put(d,Type::pred,Value::data_pred);
+      return false;
     }
     if(op=="setp.eq.u32"||op=="setp.ne.u32"){
       auto d=take();if(!expect(","))return false;
       auto a=value(take(),Type::u32);if(!expect(","))return false;
-      auto operand=take();auto b=value(operand,Type::u32);
+      auto operand=take();auto b=scalar_operand(operand);
       // A data predicate is never proof of the initial bounds guard.
       // Both successors will be checked, independent of its value.
       return finish()&&a!=Value::none&&(b!=Value::none||operand=="0")&&put(d,Type::pred,Value::data_pred);
@@ -241,14 +259,18 @@ class Proof {
     std::array<Value,64> values{};
     bool reachable=false;
   };
-  void merge(State& dst)const{
+  bool merge(State& dst)const{
     if(!dst.reachable){
       dst.reachable=true;
       for(std::size_t i=0;i<used_;++i)dst.values[i]=regs_[i].value;
-    }else{
-      for(std::size_t i=0;i<used_;++i)
-        if(dst.values[i]!=regs_[i].value)dst.values[i]=Value::none;
+      return true;
     }
+    bool changed=false;
+    for(std::size_t i=0;i<used_;++i)
+      if(dst.values[i]!=Value::none&&dst.values[i]!=regs_[i].value){
+        dst.values[i]=Value::none;changed=true;
+      }
+    return changed;
   }
   bool run_body(unsigned budget){
     std::array<Node,128> nodes{};
@@ -288,17 +310,20 @@ class Proof {
          !bounded_detail::token(t).empty())return false;
     }
     std::array<State,128> states{};
-    merge(states[0]);
+    std::array<bool,128> dirty{};
+    auto propagate=[&](std::size_t i){if(merge(states[i]))dirty[i]=true;};
+    propagate(0);
     bool returned=false;
-    // All edges must point forward. Lexical order is therefore a
-    // topological order, and every predecessor is merged before use.
-    for(std::size_t i=0;i<count;++i){
-      if(!states[i].reachable){
-        // The initial out-of-bounds edge can be the only predecessor
-        // of its verified terminal return. Other dead code is opaque.
-        if(outside&&i==*outside){returned=true;continue;}
-        return false;
-      }
+    // Each node becomes reachable once and each register fact can
+    // subsequently only be lost once. Revisit downstream statements
+    // when a backedge weakens a loop invariant; a failed memory proof
+    // on any iteration rejects the whole module.
+    std::size_t steps=0;
+    for(;;){
+      std::size_t i=0;while(i<count&&!dirty[i])++i;
+      if(i==count)break;
+      if(++steps>count*(used_+1))return false;
+      dirty[i]=false;
       for(std::size_t j=0;j<used_;++j)regs_[j].value=states[i].values[j];
       text_=nodes[i].text;auto op=peek();
       if(op=="ret"){
@@ -307,19 +332,29 @@ class Proof {
       }
       if(op=="bra"||op=="@"){
         bool conditional=op=="@";
+        Value predicate=Value::none;
         if(conditional){
           take();if(peek()=="!")take();
-          auto p=value(take(),Type::pred);
-          if(p!=Value::guard&&p!=Value::in_bounds&&p!=Value::data_pred)return false;
+          predicate=value(take(),Type::pred);
+          if(predicate!=Value::guard&&predicate!=Value::in_bounds&&predicate!=Value::data_pred)return false;
         }
         if(!expect("bra"))return false;
         auto next=target(take());
-        if(!next||*next<=i||!finish()||!take().empty())return false;
-        merge(states[*next]);
+        if(!next||!finish()||!take().empty())return false;
+        // First loop profile: scalar-predicate conditional backedges
+        // only. Never treat a data-dependent test as a bounds proof;
+        // both taken and fallthrough edges are always checked.
+        if(*next<=i&&(!conditional||predicate!=Value::data_pred||i+1>=count))return false;
+        propagate(*next);
         if(!conditional)continue;
       }else if(!instruction()||!take().empty())return false;
       if(i+1>=count)return false;
-      merge(states[i+1]);
+      propagate(i+1);
+    }
+    for(std::size_t i=0;i<count;++i){
+      if(states[i].reachable)continue;
+      if(outside&&i==*outside){returned=true;continue;}
+      return false;
     }
     return returned&&read_src_&&wrote_dst_;
   }
