@@ -1664,7 +1664,7 @@ RF_EXPORT CUresult CUDAAPI rinfabricDistributedConnectV1(CUcontext context,std::
 }
 namespace {
 CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>& group,RinFabricCollectiveOpV1 op,
-    DistributedType type,CUdeviceptr send,CUdeviceptr recv,std::uint64_t bytes,std::size_t root,TcpDeadline end,
+    DistributedType type,DistributedReduction reduction,CUdeviceptr send,CUdeviceptr recv,std::uint64_t bytes,std::size_t root,TcpDeadline end,
     RinFabricDistributedProgressV1* progress,CUstream stream={},const std::function<void()>& admitted={}){
   if(progress)*progress={};
   try{
@@ -1680,7 +1680,7 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
     const auto n=group->ranks,i=group->rank;
     const auto code=static_cast<std::uint32_t>(op);
     const auto element=distributed_width(type,code);
-    if(!progress||code>3||!bytes||root>=n||(code&&root)||!distributed_type_supported(type,code)||
+    if(!progress||code>3||!bytes||root>=n||(code&&root)||!distributed_reduction_supported(type,code,reduction)||
        bytes%element||((code==1||code==3)&&bytes>std::numeric_limits<std::uint64_t>::max()/n))
       return CUDA_ERROR_INVALID_VALUE;
     const auto in_bytes=code==0?(i==root?bytes:0):code==3?bytes*n:bytes;
@@ -1735,7 +1735,7 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
       if(backend==CUDA_SUCCESS&&r.completed!=expected)backend=CUDA_ERROR_UNKNOWN;
       return backend==CUDA_SUCCESS;
     };
-    const auto result=group->connection->submit_tiles({code,bytes,root,type},
+    const auto result=group->connection->submit_tiles({code,bytes,root,type,reduction},
       [&](std::uint64_t off,std::span<std::uint8_t> data){
         if(off>in_bytes||data.size()>in_bytes-off){backend=CUDA_ERROR_INVALID_VALUE;return false;}
         return check(c->pointers->download(send+off,data,end),data.size());
@@ -1774,14 +1774,20 @@ RF_EXPORT CUresult CUDAAPI rinfabricDistributedSubmitV1(std::uint64_t comm,RinFa
 RF_EXPORT CUresult CUDAAPI rinfabricDistributedSubmitV2(std::uint64_t comm,RinFabricCollectiveOpV1 op,
     RinFabricDistributedTypeV2 type,CUdeviceptr send,CUdeviceptr recv,std::uint64_t bytes,std::size_t root,std::uint32_t timeout_ms,
     RinFabricDistributedProgressV1* progress){
+  return rinfabricDistributedSubmitV3(comm,op,type,RINFABRIC_DIST_SUM_V3,send,recv,bytes,root,timeout_ms,progress);
+}
+RF_EXPORT CUresult CUDAAPI rinfabricDistributedSubmitV3(std::uint64_t comm,RinFabricCollectiveOpV1 op,
+    RinFabricDistributedTypeV2 type,RinFabricDistributedReductionV3 reduction,
+    CUdeviceptr send,CUdeviceptr recv,std::uint64_t bytes,std::size_t root,std::uint32_t timeout_ms,
+    RinFabricDistributedProgressV1* progress){
   if(progress)*progress={};
   if(staged_comm){staged_comm->batch.reject();return CUDA_ERROR_INVALID_VALUE;}
   try{
     auto group=find_distributed(comm);if(!group)return CUDA_ERROR_INVALID_HANDLE;
     // Preserve fail-stop behavior for invalid timeout on a live rank.
     if(!timeout_ms||timeout_ms>600000)
-      return execute_distributed_rank(group,op,static_cast<DistributedType>(type),send,recv,bytes,root,std::chrono::steady_clock::now(),nullptr);
-    return execute_distributed_rank(group,op,static_cast<DistributedType>(type),send,recv,bytes,root,
+      return execute_distributed_rank(group,op,static_cast<DistributedType>(type),static_cast<DistributedReduction>(reduction),send,recv,bytes,root,std::chrono::steady_clock::now(),nullptr);
+    return execute_distributed_rank(group,op,static_cast<DistributedType>(type),static_cast<DistributedReduction>(reduction),send,recv,bytes,root,
       std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms),progress);
   }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
   catch(...){return CUDA_ERROR_UNKNOWN;}
@@ -1793,6 +1799,12 @@ RF_EXPORT CUresult CUDAAPI rinfabricDistributedEnqueueV1(std::uint64_t comm,RinF
 }
 RF_EXPORT CUresult CUDAAPI rinfabricDistributedEnqueueV2(std::uint64_t comm,RinFabricCollectiveOpV1 op,
     RinFabricDistributedTypeV2 type,CUdeviceptr send,CUdeviceptr recv,std::uint64_t bytes,std::size_t root,CUstream stream,
+    std::uint32_t timeout_ms,std::uint64_t* job){
+  return rinfabricDistributedEnqueueV3(comm,op,type,RINFABRIC_DIST_SUM_V3,send,recv,bytes,root,stream,timeout_ms,job);
+}
+RF_EXPORT CUresult CUDAAPI rinfabricDistributedEnqueueV3(std::uint64_t comm,RinFabricCollectiveOpV1 op,
+    RinFabricDistributedTypeV2 type,RinFabricDistributedReductionV3 reduction,
+    CUdeviceptr send,CUdeviceptr recv,std::uint64_t bytes,std::size_t root,CUstream stream,
     std::uint32_t timeout_ms,std::uint64_t* job){
   if(job)*job=0;
   if(staged_comm){staged_comm->batch.reject();return CUDA_ERROR_INVALID_VALUE;}
@@ -1814,10 +1826,10 @@ RF_EXPORT CUresult CUDAAPI rinfabricDistributedEnqueueV2(std::uint64_t comm,RinF
       id=registry.next++;
       auto slot=registry.jobs.try_emplace(id).first;
       try{
-        slot->second=std::async(std::launch::async,[group,op,type,send,recv,bytes,root,stream,end,admission]{
+        slot->second=std::async(std::launch::async,[group,op,type,reduction,send,recv,bytes,root,stream,end,admission]{
           CollectiveJobResult result{};result.distributed=true;
           bool accepted=false;
-          result.status=execute_distributed_rank(group,op,static_cast<DistributedType>(type),send,recv,bytes,root,end,&result.distributed_progress,
+          result.status=execute_distributed_rank(group,op,static_cast<DistributedType>(type),static_cast<DistributedReduction>(reduction),send,recv,bytes,root,end,&result.distributed_progress,
             stream,[&]{admission->set_value(CUDA_SUCCESS);accepted=true;});
           result.completed=result.status==CUDA_SUCCESS?1:0;
           if(!accepted)admission->set_value(result.status);

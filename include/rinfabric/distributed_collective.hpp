@@ -13,8 +13,9 @@ inline constexpr std::size_t distributed_round_budget=8*1024*1024;
 // tensor for broadcast/allreduce, a per-rank shard for gather/scatter.
 // The aggregate input per TILE fits distributed_round_budget; a
 // logical operation may span multiple tiles under one absolute deadline.
-// Typed SUM supports little-endian FP32, FP16 and BF16. Half formats
-// accumulate rank-ordered in FP32 and round once to nearest-even.
+// Typed reductions support little-endian FP16, BF16, FP32 and FP64.
+// Half formats accumulate rank-ordered in FP32 and round once to
+// nearest-even; FP64 is computed in binary64.
 // Stable distributed wire type IDs (not NCCL enum values).
 // Legacy preserves byte-copy and FP32 SUM for untyped V1 callers.
 enum class DistributedType:std::uint32_t {
@@ -32,15 +33,24 @@ constexpr unsigned distributed_width(DistributedType type,std::uint32_t op)noexc
 }
 constexpr bool distributed_type_supported(DistributedType type,std::uint32_t op)noexcept{
   return distributed_width(type,op)&&(op<2||type==DistributedType::legacy||
-    type==DistributedType::f32||type==DistributedType::f16||type==DistributedType::bf16);
+    type==DistributedType::f32||type==DistributedType::f16||type==DistributedType::bf16||
+    type==DistributedType::f64);
+}
+enum class DistributedReduction:std::uint32_t {sum=0,prod=1,max=2,min=3,avg=4};
+constexpr bool distributed_reduction_supported(DistributedType type,std::uint32_t op,DistributedReduction red)noexcept{
+  return op<=3&&distributed_type_supported(type,op)&&
+    static_cast<std::uint32_t>(red)<=4&&
+    ((op>=2&&type!=DistributedType::legacy)||red==DistributedReduction::sum);
 }
 struct DistributedRequest {
   std::uint32_t op=0;
   std::uint64_t bytes=0;
   std::size_t root=0;
   DistributedType type=DistributedType::legacy;
+  DistributedReduction reduction=DistributedReduction::sum;
   constexpr DistributedRequest(std::uint32_t o=0,std::uint64_t b=0,std::size_t r=0,
-      DistributedType t=DistributedType::legacy):op(o),bytes(b),root(r),type(t){}
+      DistributedType t=DistributedType::legacy,DistributedReduction red=DistributedReduction::sum)
+      :op(o),bytes(b),root(r),type(t),reduction(red){}
   constexpr DistributedRequest(RendezvousRequest r):DistributedRequest(r.op,r.bytes,r.root){}
 };
 struct DistributedProgress {

@@ -553,3 +553,5 @@
 - [ ] Extend NCCL bootstrap to automatic group identity/launch and wire datatype validation; add config ABI, additional reduction types/ops, multi-communicator grouping and P2P send/recv before PyTorch drop-in validation.
 
 - [x] Add typed distributed V4 metadata and SubmitV2/EnqueueV2, integrate NCCL FP16/BF16 SUM AllReduce/ReduceScatter with FP32 accumulation, nearest-even output and typed tile alignment; preserve legacy V1 wrappers and global write confirmation. Three-rank TLS numeric/mismatch regression added; CI/hardware pending.
+
+- [x] Extend typed distributed V5 and NCCL to SUM/PROD/MAX/MIN/AVG on FP16/BF16/FP32/FP64, add SubmitV3/EnqueueV3 preserving V1/V2 SUM wrappers, validate reduction metadata before payload and retain global completion. Numeric/mismatch TLS regressions added; CI/hardware pending. Integer reductions remain pending.

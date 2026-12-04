@@ -2,15 +2,16 @@
 #include <rinfabric/distributed_collective.hpp>
 #include <openssl/crypto.h>
 #include <bit>
+#include <cmath>
 #include <limits>
 #include <vector>
 namespace rinfabric {
 namespace {
 using Bytes=std::span<std::uint8_t>;
 using ConstBytes=std::span<const std::uint8_t>;
-// V4 rejects older peers before any payload exchange; request includes type.
+// V5 rejects older peers before any payload exchange; request includes type and reduction.
 // Receipt -> permission to write -> applied -> global confirmation.
-constexpr std::string_view join_tag="RFJOIN04",joined_tag="RFJACK04",round_tag="RFROUND4",receipt_tag="RFRECV04",commit_tag="RFCOMM04",ready_tag="RFREADY4",applied_tag="RFAPPL04",confirmed_tag="RFCONF04";
+constexpr std::string_view join_tag="RFJOIN05",joined_tag="RFJACK05",round_tag="RFROUND5",receipt_tag="RFRECV05",commit_tag="RFCOMM05",ready_tag="RFREADY5",applied_tag="RFAPPL05",confirmed_tag="RFCONF05";
 constexpr std::uint32_t close_op=4;
 void put(Bytes b,std::size_t off,std::uint64_t v,unsigned n){
   for(unsigned i=0;i<n;++i)b[off+i]=static_cast<std::uint8_t>(v>>(8*(n-1-i)));
@@ -31,7 +32,7 @@ IoStatus expect(TlsStream& s,std::string_view t,std::uint64_t seq){
 struct Shape {std::uint64_t input=0,output=0;std::size_t tile=0;};
 std::optional<Shape> shape(DistributedRequest req,std::size_t ranks,std::size_t rank){
   if(!ranks||ranks>collective_rank_limit||rank>=ranks||req.op>3||!req.bytes||
-     req.root>=ranks||(req.op&&req.root)||!distributed_type_supported(req.type,req.op))return {};
+     req.root>=ranks||(req.op&&req.root)||!distributed_reduction_supported(req.type,req.op,req.reduction))return {};
   const auto element=distributed_width(req.type,req.op);
   if(req.bytes%element)return {};
   if((req.op==1||req.op==3)&&req.bytes>std::numeric_limits<std::uint64_t>::max()/ranks)return {};
@@ -51,7 +52,8 @@ IoStatus expect_tile(TlsStream& s,std::string_view t,std::uint64_t seq,std::uint
 std::array<std::uint8_t,40> request_wire(DistributedRequest req,std::uint64_t seq){
   std::array<std::uint8_t,40> b{};tag(b,round_tag);put(b,8,seq,8);
   put(b,16,req.op,4);put(b,20,req.root,4);put(b,24,req.bytes,8);
-  put(b,32,static_cast<std::uint32_t>(req.type),4);return b;
+  put(b,32,static_cast<std::uint32_t>(req.type),4);
+  put(b,36,static_cast<std::uint32_t>(req.reduction),4);return b;
 }
 float load_f32(ConstBytes b,std::size_t at){
   std::uint32_t bits=0;for(unsigned i=0;i<4;++i)bits|=std::uint32_t(b[at+i])<<(8*i);
@@ -62,6 +64,34 @@ void store_f32(Bytes b,std::size_t at,float v){
   for(unsigned i=0;i<4;++i)b[at+i]=static_cast<std::uint8_t>(bits>>(8*i));
 }
 static_assert(sizeof(float)==4&&std::numeric_limits<float>::is_iec559);
+static_assert(sizeof(double)==8&&std::numeric_limits<double>::is_iec559);
+double load_f64(ConstBytes b,std::size_t at){
+  std::uint64_t bits=0;for(unsigned i=0;i<8;++i)bits|=std::uint64_t(b[at+i])<<(8*i);
+  return std::bit_cast<double>(bits);
+}
+void store_f64(Bytes b,std::size_t at,double v){
+  auto bits=std::bit_cast<std::uint64_t>(v);
+  for(unsigned i=0;i<8;++i)b[at+i]=static_cast<std::uint8_t>(bits>>(8*i));
+}
+// Reference floating semantics: rank-ordered arithmetic, MAX/MIN
+// ignore a single NaN and explicitly choose signed zero on equal zero.
+template<class F> F combine(F a,F b,DistributedReduction op){
+  switch(op){
+    case DistributedReduction::sum:case DistributedReduction::avg:return a+b;
+    case DistributedReduction::prod:return a*b;
+    case DistributedReduction::max:
+      if(std::isnan(a))return b;
+      if(std::isnan(b))return a;
+      if(a==F{0}&&b==F{0})return std::signbit(a)&&std::signbit(b)?-F{0}:F{0};
+      return a>b?a:b;
+    case DistributedReduction::min:
+      if(std::isnan(a))return b;
+      if(std::isnan(b))return a;
+      if(a==F{0}&&b==F{0})return std::signbit(a)||std::signbit(b)?-F{0}:F{0};
+      return a<b?a:b;
+  }
+  return std::numeric_limits<F>::quiet_NaN();
+}
 std::uint16_t load16(ConstBytes b,std::size_t at){
   return static_cast<std::uint16_t>(b[at]|(std::uint16_t(b[at+1])<<8));
 }
@@ -243,11 +273,10 @@ IoStatus serve_distributed_group(TcpListener& listener,const TlsConfig& tls,
         if(!tagged(b,round_tag)||get(b,8,8)!=seq||(i&&b!=common))return IoStatus::invalid_frame;
         if(!i)common=b;
       }
-      if(get(common,36,4))return IoStatus::invalid_frame;
       DistributedRequest req{static_cast<std::uint32_t>(get(common,16,4)),get(common,24,8),static_cast<std::size_t>(get(common,20,4)),
-        static_cast<DistributedType>(get(common,32,4))};
+        static_cast<DistributedType>(get(common,32,4)),static_cast<DistributedReduction>(get(common,36,4))};
       if(req.op==close_op){
-        if(req.bytes||req.root||req.type!=DistributedType::legacy)return IoStatus::invalid_frame;
+        if(req.bytes||req.root||req.type!=DistributedType::legacy||req.reduction!=DistributedReduction::sum)return IoStatus::invalid_frame;
         for(std::size_t i=0;i<n;++i){auto io=peers[i]->write_exact(marker(commit_tag,seq));if(io!=IoStatus::ok)return io;}
         return IoStatus::ok;
       }
@@ -274,12 +303,20 @@ IoStatus serve_distributed_group(TcpListener& listener,const TlsConfig& tls,
         const auto width=req.op==3?bytes*n:bytes;
         if(req.op>=2&&n>1){
           const auto element=distributed_width(req.type,req.op);
-          // Accumulate each element in FP32 across all ranks, then
-          // encode once; no half rounding between rank additions.
+          // Half/BF16 narrow once after FP32 accumulation; FP64 never
+          // passes through float. AVG divides once after the rank sum.
           for(std::size_t j=0;j<width;j+=element){
-            float sum=load_sum(data,j,req.type);
-            for(std::size_t i=1;i<n;++i)sum+=load_sum(data,i*width+j,req.type);
-            store_sum(data,j,sum,req.type);
+            if(req.type==DistributedType::f64){
+              double value=load_f64(data,j);
+              for(std::size_t i=1;i<n;++i)value=combine(value,load_f64(data,i*width+j),req.reduction);
+              if(req.reduction==DistributedReduction::avg)value/=static_cast<double>(n);
+              store_f64(data,j,value);
+            }else{
+              float value=load_sum(data,j,req.type);
+              for(std::size_t i=1;i<n;++i)value=combine(value,load_sum(data,i*width+j,req.type),req.reduction);
+              if(req.reduction==DistributedReduction::avg)value/=static_cast<float>(n);
+              store_sum(data,j,value,req.type);
+            }
           }
         }
         for(std::size_t i=0;i<n;++i){

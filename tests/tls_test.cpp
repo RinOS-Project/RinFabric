@@ -2525,6 +2525,74 @@ bool distributed_half_roundtrip(const TlsConfig& client,const TlsConfig& server,
   auto r0=rank(0);auto b=r1.get(),c=r2.get();auto status=service.get();
   return r0&&b&&c&&status==(mismatch?IoStatus::invalid_frame:IoStatus::ok);
 }
+bool distributed_reduction_roundtrip(const TlsConfig& client,const TlsConfig& server,bool mismatch){
+  auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
+  std::array<DistributedTicket,2> tickets{};tickets[0].fill(41);tickets[1].fill(42);
+  auto deadline=std::chrono::steady_clock::now()+10s;
+  auto service=std::async(std::launch::async,[&]{return serve_distributed_group(*listener,server,tickets,deadline,5s);});
+  auto rank=[&](std::size_t i){
+    IoStatus io;auto r=DistributedRank::connect("127.0.0.1",listener->port(),client,i,2,tickets[i],deadline,io);
+    if(!r)return false;
+    using T=DistributedType;using R=DistributedReduction;
+    // Values 2 and 4 (rank-local shards 4 and 8 for scatter shard 1).
+    // Expected SUM=6, PROD=8, MAX=4, MIN=2, AVG=3.
+    const std::array<R,5> ops{R::sum,R::prod,R::max,R::min,R::avg};
+    const std::array<unsigned,5> expected{6,8,4,2,3},scatter_expected{12,32,8,4,6};
+    auto bits=[](T type,unsigned v)->std::uint64_t{
+      if(type==T::f64)return std::bit_cast<std::uint64_t>(double(v));
+      if(type==T::f32)return std::bit_cast<std::uint32_t>(float(v));
+      if(type==T::bf16)return std::bit_cast<std::uint32_t>(float(v))>>16;
+      // All test values are exact binary16 integers.
+      unsigned exponent=0;for(unsigned n=v;n>1;n>>=1)++exponent;
+      return ((exponent+15)<<10)|((v-(1u<<exponent))<<(10-exponent));
+    };
+    auto set=[](std::span<std::uint8_t> out,std::uint64_t value){
+      for(std::size_t j=0;j<out.size();++j)out[j]=static_cast<std::uint8_t>(value>>(8*j));
+    };
+    auto equal=[](std::span<const std::uint8_t> out,std::uint64_t value){
+      for(std::size_t j=0;j<out.size();++j)if(out[j]!=static_cast<std::uint8_t>(value>>(8*j)))return false;
+      return true;
+    };
+    if(mismatch){
+      std::array<std::uint8_t,4> in{},out{91,91,91,91};
+      set(in,bits(T::f32,2));
+      auto result=r->submit_progress({2,4,0,T::f32,i?R::max:R::min},in,out,deadline);
+      return result.io!=IoStatus::ok&&!result.completed&&!result.write_uncertain&&out==std::array<std::uint8_t,4>{91,91,91,91};
+    }
+    for(auto type:{T::f16,T::bf16,T::f32,T::f64}){
+      const auto width=distributed_width(type,2);
+      std::array<std::uint8_t,16> input{};
+      std::array<std::uint8_t,8> output{};
+      auto one=std::span(input).first(width);auto out=std::span(output).first(width);
+      for(std::size_t j=0;j<ops.size();++j){
+        set(one,bits(type,i?4:2));
+        auto result=r->submit_progress({2,width,0,type,ops[j]},one,out,deadline);
+        if(result.io!=IoStatus::ok||result.completed!=width||result.write_uncertain||!equal(out,bits(type,expected[j])))return false;
+        set(one,bits(type,i?4:2));
+        set(std::span(input).subspan(width,width),bits(type,i?8:4));
+        auto own=std::span(input).subspan(i*width,width);
+        result=r->submit_progress({3,width,0,type,ops[j]},std::span(input).first(2*width),own,deadline);
+        if(result.io!=IoStatus::ok||result.completed!=width||!equal(own,bits(type,i?scatter_expected[j]:expected[j])))return false;
+      }
+    }
+    // FP64 sum must retain precision beyond the FP32 mantissa.
+    std::array<std::uint8_t,8> in{},out{};
+    set(in,std::bit_cast<std::uint64_t>(i?1.0:16777216.0));
+    if(r->submit({2,8,0,T::f64,R::sum},in,out,deadline)!=IoStatus::ok||
+       !equal(out,std::bit_cast<std::uint64_t>(16777217.0)))return false;
+    // Single-NaN handling and deterministic signed-zero selection.
+    for(auto op:{R::max,R::min}){
+      set(in,i?0x7ff8000000000000ull:std::bit_cast<std::uint64_t>(2.0));
+      if(r->submit({2,8,0,T::f64,op},in,out,deadline)!=IoStatus::ok||!equal(out,std::bit_cast<std::uint64_t>(2.0)))return false;
+      set(in,i?0x8000000000000000ull:0);
+      if(r->submit({2,8,0,T::f64,op},in,out,deadline)!=IoStatus::ok||!equal(out,op==R::min?0x8000000000000000ull:0))return false;
+    }
+    return r->close(deadline)==IoStatus::ok;
+  };
+  auto r1=std::async(std::launch::async,rank,1);
+  const bool r0=rank(0),other=r1.get();
+  return r0&&other&&service.get()==(mismatch?IoStatus::invalid_frame:IoStatus::ok);
+}
 int main(int argc,char** argv){
   if(argc!=7&&argc!=8)return 1;
   TlsConfig client{TlsRole::client,argv[1],argv[2],argv[3],"server.rinfabric.test"};
@@ -2538,6 +2606,8 @@ int main(int argc,char** argv){
       distributed_roundtrip(client,server,false,false,false,false,2)&&
       distributed_roundtrip(client,server,false,false,false,false,3)&&
       distributed_half_roundtrip(client,server,false)&&distributed_half_roundtrip(client,server,true)?0:96;
+    if(mode=="--distributed-reductions")return distributed_reduction_roundtrip(client,server,false)&&
+      distributed_reduction_roundtrip(client,server,true)?0:97;
     if(mode=="--rpc-benchmark")return rpc_batch_benchmark(client,server)?0:11;
     if(mode=="--tls-duplex"){
       if(!handshake_progress_roundtrip(client,server))return 78;

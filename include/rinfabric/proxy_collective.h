@@ -173,6 +173,20 @@ CUresult CUDAAPI rinfabricDistributedSubmitV2(uint64_t comm,RinFabricCollectiveO
 CUresult CUDAAPI rinfabricDistributedEnqueueV2(uint64_t comm,RinFabricCollectiveOpV1 op,
   RinFabricDistributedTypeV2 type,CUdeviceptr send,CUdeviceptr recv,uint64_t shard_bytes,
   size_t root,CUstream stream,uint32_t timeout_ms,uint64_t* job);
+// V3 adds reduction selection for explicit floating types. Non-reduction
+// operations and legacy datatype require SUM (the neutral metadata value).
+typedef enum RinFabricDistributedReductionV3 {
+  RINFABRIC_DIST_SUM_V3=0,RINFABRIC_DIST_PROD_V3=1,RINFABRIC_DIST_MAX_V3=2,
+  RINFABRIC_DIST_MIN_V3=3,RINFABRIC_DIST_AVG_V3=4
+} RinFabricDistributedReductionV3;
+CUresult CUDAAPI rinfabricDistributedSubmitV3(uint64_t comm,RinFabricCollectiveOpV1 op,
+  RinFabricDistributedTypeV2 type,RinFabricDistributedReductionV3 reduction,
+  CUdeviceptr send,CUdeviceptr recv,uint64_t shard_bytes,size_t root,uint32_t timeout_ms,
+  RinFabricDistributedProgressV1* progress);
+CUresult CUDAAPI rinfabricDistributedEnqueueV3(uint64_t comm,RinFabricCollectiveOpV1 op,
+  RinFabricDistributedTypeV2 type,RinFabricDistributedReductionV3 reduction,
+  CUdeviceptr send,CUdeviceptr recv,uint64_t shard_bytes,size_t root,CUstream stream,
+  uint32_t timeout_ms,uint64_t* job);
 CUresult CUDAAPI rinfabricDistributedCloseV1(uint64_t comm,uint32_t timeout_ms);
 CUresult CUDAAPI rinfabricDistributedAbortV1(uint64_t comm);
 #ifdef __cplusplus

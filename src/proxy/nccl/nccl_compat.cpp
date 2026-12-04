@@ -85,6 +85,7 @@ struct Operation {
   ncclComm_t comm=nullptr;
   RinFabricCollectiveOpV1 op{};
   RinFabricDistributedTypeV2 type=RINFABRIC_DIST_LEGACY_V2;
+  RinFabricDistributedReductionV3 reduction=RINFABRIC_DIST_SUM_V3;
   CUdeviceptr send=0,recv=0;
   uint64_t bytes=0;
   size_t root=0;
@@ -144,11 +145,11 @@ ncclResult_t submit_locked(Comm& c,const Operation& op){
   const auto token=reinterpret_cast<std::uintptr_t>(op.stream);
   CUresult rc;
   if(token>2){
-    rc=rinfabricDistributedEnqueueV2(c.bridge,op.op,op.type,op.send,op.recv,op.bytes,op.root,
+    rc=rinfabricDistributedEnqueueV3(c.bridge,op.op,op.type,op.reduction,op.send,op.recv,op.bytes,op.root,
       reinterpret_cast<CUstream>(op.stream),c.timeout,&c.job);
   }else{
     RinFabricDistributedProgressV1 progress{};
-    rc=rinfabricDistributedSubmitV2(c.bridge,op.op,op.type,op.send,op.recv,op.bytes,op.root,c.timeout,&progress);
+    rc=rinfabricDistributedSubmitV3(c.bridge,op.op,op.type,op.reduction,op.send,op.recv,op.bytes,op.root,c.timeout,&progress);
   }
   if(rc!=CUDA_SUCCESS)c.error=rc==CUDA_ERROR_NOT_READY?ncclTimeout:convert(rc);
   return c.error;
@@ -163,9 +164,21 @@ ncclResult_t dispatch(RinFabricCollectiveOpV1 op,const void* send,void* recv,siz
        (op!=RINFABRIC_BROADCAST_V1&&root)||!recv||
        ((op!=RINFABRIC_BROADCAST_V1||c->rank==root)&&!send))
       return reject(ncclInvalidArgument);
-    if(op>=RINFABRIC_ALLREDUCE_SUM_F32_V1&&((type!=ncclFloat32&&type!=ncclFloat16&&type!=ncclBfloat16)||red!=ncclSum))
+    if(op>=RINFABRIC_ALLREDUCE_SUM_F32_V1&&
+       ((type!=ncclFloat32&&type!=ncclFloat16&&type!=ncclBfloat16&&type!=ncclFloat64)||
+        static_cast<unsigned>(red)>static_cast<unsigned>(ncclAvg)))
       return reject(ncclInvalidUsage);
-    Operation value{handle,op,wire_type(type),static_cast<CUdeviceptr>(reinterpret_cast<std::uintptr_t>(send)),
+    // Explicit mapping: no assumption about future vendor enum additions.
+    RinFabricDistributedReductionV3 reduction=RINFABRIC_DIST_SUM_V3;
+    switch(red){
+      case ncclSum:break;
+      case ncclProd:reduction=RINFABRIC_DIST_PROD_V3;break;
+      case ncclMax:reduction=RINFABRIC_DIST_MAX_V3;break;
+      case ncclMin:reduction=RINFABRIC_DIST_MIN_V3;break;
+      case ncclAvg:reduction=RINFABRIC_DIST_AVG_V3;break;
+      default:return reject(ncclInvalidUsage);
+    }
+    Operation value{handle,op,wire_type(type),reduction,static_cast<CUdeviceptr>(reinterpret_cast<std::uintptr_t>(send)),
       static_cast<CUdeviceptr>(reinterpret_cast<std::uintptr_t>(recv)),count*uint64_t(w),static_cast<size_t>(root),stream};
     if(group.depth){
       if(group.size==group.ops.size()||(group.owner&&group.owner!=handle))return reject(ncclInvalidUsage);
