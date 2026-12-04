@@ -10,7 +10,7 @@ using namespace std::chrono_literals;
 namespace {
 struct StagingTrace {
   unsigned transient=0,limited=0,busy=0,cancelled=0;
-  bool waiting=false;
+  bool waiting=false,allow_upload_reservations=false;
 };
 struct StagingBackend final:MemoryBackend {
   StagingTrace& trace;
@@ -27,6 +27,7 @@ struct StagingBackend final:MemoryBackend {
   MemoryStatus transfer_credits(TransferCredits& out)override{out={8,0};return MemoryStatus::ok;}
   MemoryStatus reserve_staging(bool download,std::uint64_t count)override{
     if(download)return MemoryStatus::unavailable;
+    if(trace.allow_upload_reservations)return count&&count<=8?MemoryStatus::ok:MemoryStatus::invalid;
     switch(count){
       case 1:
         trace.waiting=++trace.transient<=2;
@@ -123,6 +124,9 @@ bool receipt_chunks_roundtrip(const TlsConfig& client,const TlsConfig& server,bo
                           feature_async_h2d|feature_legacy_stream|feature_transfer_receipts|feature_transfer_query_batch|feature_dependency_retire|feature_submission_batch|(v2?(feature_submission_batch_v2|feature_submission_batch_staging|feature_transfer_credits|feature_staging_reserve|feature_staging_control):0u);
   auto deadline=std::chrono::steady_clock::now()+8s;
   StagingTrace trace;
+  // Receipt success fixture must not inherit the deliberate reservation
+  // rejection/timeout script used by staging_roundtrip.
+  trace.allow_upload_reservations=true;
   auto worker=std::async(std::launch::async,[&]{
     IoStatus status;
     auto stream=TlsStream::authenticate(std::move(pair.server),server,deadline,status);
