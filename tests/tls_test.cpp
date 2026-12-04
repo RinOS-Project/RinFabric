@@ -783,7 +783,7 @@ bool gpu_collective_roundtrip(const TlsConfig& client,const TlsConfig& server,bo
   for(auto& w:workers)if(w.valid())ok=w.get()&&ok;
   return ok&&traces[0].adds==(supported?2u:0u)&&traces[1].adds==0&&traces[0].prepares>0&&!traces[0].live&&!traces[1].live;
 }
-bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,bool directory=false,bool ipc=false){
+bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,bool directory=false,bool ipc=false,bool legacy_source=false){
   // Dedicated port on loopback; the server only binds it during prepare.
   auto port_probe=TcpListener::bind_ipv4("127.0.0.1",0);
   if(!port_probe)return false;
@@ -800,7 +800,9 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
     auto pair=make_loopback_pair();if(!pair.client||!pair.server){ok=false;break;}
     workers[i]=std::async(std::launch::async,[&,i,tcp=std::move(pair.server)]()mutable{
       IoStatus io;auto stream=TlsStream::authenticate(std::move(tcp),server,deadline,io);if(!stream)return false;
-      auto n=negotiate_server(*stream,{1,features,256*1024,memory_extensions(true,true,directory)},features,deadline);
+      auto extensions=memory_extensions(true,true,directory);
+      if(legacy_source&&i==0)extensions.words[0]&=~(std::uint32_t{1}<<extension_peer_ipc_consent);
+      auto n=negotiate_server(*stream,{1,features,256*1024,extensions},features,deadline);
       if(n.status!=IoStatus::ok)return false;
       PeerConfig config{"127.0.0.1","127.0.0.1",port,port,i?server:client};
       if(directory){
@@ -858,7 +860,7 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
       ok=ok&&third.io==IoStatus::ok&&third.status==MemoryStatus::ok&&third.direct_bytes==data.size()&&third.peer_channel_probes==1&&third.peer_channel_resets==1;
       for(auto& remote:remotes){PeerTransportStats stats{};ok=ok&&ok_reply(remote->peer_stats(stats,deadline))&&stats.handshakes==2&&stats.reuses==7&&stats.bytes==3*data.size();}
       ok=ok&&ok_reply(remotes[0]->peer_link_samples(links,deadline))&&links[1].samples==9&&links[1].bytes==3*data.size();
-      PeerIpcStats a{},b{};ok=ok&&ok_reply(remotes[0]->peer_ipc_stats(a,deadline))&&ok_reply(remotes[1]->peer_ipc_stats(b,deadline))&&a.exported_bytes==(ipc?3*data.size():0)&&b.imported_bytes==(ipc?3*data.size():0)&&!a.imported_bytes&&!b.exported_bytes;
+      PeerIpcStats a{},b{};ok=ok&&ok_reply(remotes[0]->peer_ipc_stats(a,deadline))&&ok_reply(remotes[1]->peer_ipc_stats(b,deadline))&&a.exported_bytes==(ipc&&!legacy_source?3*data.size():0)&&b.imported_bytes==(ipc&&!legacy_source?3*data.size():0)&&!a.imported_bytes&&!b.exported_bytes;
       GpuLocation location{};ok=ok&&ok_reply(remotes[0]->gpu_location(location,deadline))&&location.uuid[0]==1&&location.pci_bus_id[5]=='0';
       GpuTopology gpu{};DeviceUuid target{};target[0]=2;
       ok=ok&&ok_reply(remotes[0]->gpu_topology(target,gpu,deadline))&&gpu.numa==0&&gpu.pcie_width==16&&gpu.pcie_mgtps==16000&&gpu.peer_access==1&&gpu.performance_rank==3&&gpu.native_atomics==0;
@@ -1874,7 +1876,7 @@ int main(int argc,char** argv){
     if(mode=="--peer-transfer"){
       bool ok=peer_transfer_roundtrip(client,server)&&peer_transfer_roundtrip(client,server,true);
 #ifdef __linux__
-      ok=ok&&peer_transfer_roundtrip(client,server,true,true);
+      ok=ok&&peer_transfer_roundtrip(client,server,true,true)&&peer_transfer_roundtrip(client,server,true,true,true);
 #endif
       return ok?0:72;
     }

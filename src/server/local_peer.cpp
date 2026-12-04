@@ -59,7 +59,7 @@ public:
     {std::lock_guard lock(p->mutex);if(p->phase!=Phase::done)p->finish(MemoryStatus::driver_error);}
     remove(p);
   }
-  MemoryStatus prepare(MemorySession& session,std::uint64_t h,std::uint64_t o,std::uint64_t n,PeerTicket& out,std::uint64_t source,bool reuse)override{
+  MemoryStatus prepare(MemorySession& session,std::uint64_t h,std::uint64_t o,std::uint64_t n,PeerTicket& out,std::uint64_t source,bool reuse,bool /*source_ipc*/)override{
     if(reuse||!(directory().allowed&peer_bit(source))||!n||n>peer_transfer_limit||!session.valid_transfer_range(h,o,n))return MemoryStatus::invalid;
     if(pending())return MemoryStatus::limit;
     auto p=std::make_shared<LocalTicket>();
@@ -193,10 +193,10 @@ public:
     if(prepared_)prepared_->cancel();
     prepared_=nullptr;
   }
-  MemoryStatus prepare(MemorySession& s,std::uint64_t h,std::uint64_t o,std::uint64_t n,PeerTicket& ticket,std::uint64_t from,bool reuse)override{
+  MemoryStatus prepare(MemorySession& s,std::uint64_t h,std::uint64_t o,std::uint64_t n,PeerTicket& ticket,std::uint64_t from,bool reuse,bool source_ipc)override{
     if(pending())return MemoryStatus::limit;
     auto p=route(from);if(!p)return MemoryStatus::invalid;
-    auto result=p->prepare(s,h,o,n,ticket,from,reuse&&p==external_.get());
+    auto result=p->prepare(s,h,o,n,ticket,from,reuse&&p==external_.get(),source_ipc&&p==external_.get());
     if(result==MemoryStatus::ok)prepared_=p;
     return result;
   }

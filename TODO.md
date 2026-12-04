@@ -403,3 +403,5 @@
 
 - [x] Probe actual Linux CUDA device VMM and POSIX-FD attributes plus compatible minimum allocation granularity before advertising IPC; unavailable/unknown capability selects existing non-IPC transport before export. Close exporter FD before releasing scratch quota after importer ACK. GPU-free capability regression registered (not yet run).
 - [ ] Verify CUDA IPC on hardware, mismatched versions/peer negotiation, FD/token/UID fault paths and quota quarantine; RDMA/GPUDirect and NCCL/PyTorch remain pending.
+
+- [x] Negotiate peer IPC source-consent extension (word 0 bit 21), explicitly opt in per directed rendezvous only when both control sessions support the contract; new receivers default to TLS payload for legacy prepare frames, including old coordinators. Integrate copy_between and disjoint collective waves; test mixed capability with IPC configured on both sides (not run). Existing older IPC-enabled receivers must be upgraded or IPC disabled before connecting pre-IPC senders.
