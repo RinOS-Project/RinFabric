@@ -7,7 +7,8 @@ namespace rinfabric {
 namespace ptx_proof_detail {
 enum class Type {none,u16,u32,u64,f32,f64,pred};
 enum class Value {none,block,width,thread,grid_width,grid_stride,block_base,index,next_index,count,dst,src,
-                  wide_index,offset2,offset4,offset8,offset16,dst_address,src_address,guard,in_bounds,next_in_bounds,next_out_of_bounds,data_pred,float_data,bit_data,
+                  wide_index,offset2,offset4,offset8,offset16,dst_address,dst_address1,dst_address2,dst_address3,dst_address4,dst_address5,dst_address6,dst_address7,dst_address8,dst_address9,dst_address10,dst_address11,dst_address12,dst_address13,dst_address14,dst_address15,
+                  src_address,src_address1,src_address2,src_address3,src_address4,src_address5,src_address6,src_address7,src_address8,src_address9,src_address10,src_address11,src_address12,src_address13,src_address14,src_address15,guard,in_bounds,next_in_bounds,next_out_of_bounds,data_pred,float_data,bit_data,
                   tail_index,lane1,lane2,lane3,tail_lt1,tail_lt2,tail_lt3,tail_ge1,tail_ge2,tail_ge3,
                   bit_data2,bit_data3,bit_data4,float_data2,float_data3,float_data4};
 struct Register {std::string_view name;Type type=Type::none;Value value=Value::none;};
@@ -146,6 +147,25 @@ class Proof {
     width=bytes;
     return base==Value::dst?Value::dst_address:Value::src_address;
   }
+  static bool dst_address(Value v){return v>=Value::dst_address&&v<=Value::dst_address15;}
+  static bool src_address(Value v){return v>=Value::src_address&&v<=Value::src_address15;}
+  static bool element_address(Value v){return dst_address(v)||src_address(v);}
+  static unsigned address_offset(Value v){
+    return unsigned(v)-unsigned(dst_address(v)?Value::dst_address:Value::src_address);
+  }
+  unsigned address_span(Value v)const{return (dst_address(v)?dst_bytes_:src_bytes_)*tail_lanes_;}
+  static std::optional<unsigned> small_offset(std::string_view literal){
+    if(!u32_literal(literal)||literal.size()>2)return {};
+    unsigned n=0;for(char c:literal)n=n*10+unsigned(c-'0');
+    if(n>15)return {};
+    return n;
+  }
+  Value shifted_address(Value v,unsigned increment)const{
+    if(!guarded_||!element_address(v))return Value::none;
+    const auto total=address_offset(v)+increment;
+    if(total>=address_span(v)||total>15)return Value::none;
+    return static_cast<Value>(unsigned(dst_address(v)?Value::dst_address:Value::src_address)+total);
+  }
   bool finish(){return expect(";");}
   bool parameter(std::size_t i,std::string_view type){
     if(!expect(".param"))return false;
@@ -244,7 +264,7 @@ class Proof {
       // proven allocation bases or their proven element addresses may
       // be converted; never accept a loaded integer as a pointer.
       if(op=="cvta.to.global.u64"&&v!=Value::dst&&v!=Value::src&&
-         v!=Value::dst_address&&v!=Value::src_address)return false;
+         !element_address(v))return false;
       return put(d,Type::u64,v);
     }
     if(auto conversion=data_conversion(op);conversion.dst!=Type::none){
@@ -294,7 +314,7 @@ class Proof {
         if(dst_bytes_||src_bytes_||grid_stride_bounds_||(tail_lanes_!=1&&tail_lanes_!=lanes))return false;
         for(std::size_t j=0;j<used_;++j){
           auto& old=regs_[j].value;
-          if(old==Value::wide_index||offset_bytes(old)||old==Value::dst_address||old==Value::src_address)return false;
+          if(old==Value::wide_index||offset_bytes(old)||element_address(old))return false;
           if(old==Value::guard||old==Value::in_bounds)old=Value::none;
         }
         tail_lanes_=lanes;return finish()&&put(d,Type::u32,Value::tail_index);
@@ -354,9 +374,14 @@ class Proof {
     }
     if(op=="add.u64"||op=="add.s64"){
       auto d=take();if(!expect(","))return false;
-      auto a=value(take(),Type::u64);if(!expect(","))return false;
-      auto b=value(take(),Type::u64);
-      auto v=offset_bytes(a)?address_value(b,offset_bytes(a)):address_value(a,offset_bytes(b));
+      auto left=take();auto a=value(left,Type::u64);if(!expect(","))return false;
+      auto right=take();auto b=value(right,Type::u64);
+      Value v=Value::none;
+      if(element_address(a)){
+        if(auto n=small_offset(right))v=shifted_address(a,*n);
+      }else if(element_address(b)){
+        if(auto n=small_offset(left))v=shifted_address(b,*n);
+      }else v=offset_bytes(a)?address_value(b,offset_bytes(a)):address_value(a,offset_bytes(b));
       return finish()&&put(d,Type::u64,v);
     }
     if(op.starts_with("ld.global.")||op.starts_with("st.global.")){
@@ -393,23 +418,22 @@ class Proof {
       if(load&&(!registers()||!expect(",")))return false;
       if(!expect("["))return false;
       const auto address=value(take(),Type::u64);
-      if(address!=Value::dst_address&&address!=Value::src_address)return false;
-      const unsigned bytes=address==Value::dst_address?dst_bytes_:src_bytes_;
+      if(!element_address(address))return false;
+      const unsigned bytes=dst_address(address)?dst_bytes_:src_bytes_;
       const unsigned span=bytes*tail_lanes_;
       if(!span||span>16||access_bytes>span||span%access_bytes!=0)return false;
-      unsigned offset=0;
+      unsigned offset=address_offset(address);
       if(peek()=="+"){
         take();
-        auto literal=take();
-        if(!u32_literal(literal)||literal.size()>2)return false;
-        for(char c:literal)offset=offset*10+unsigned(c-'0');
+        auto literal=small_offset(take());if(!literal)return false;
+        offset+=*literal;
       }
       // Base and stride are aligned to the complete element at launch.
       // Reject misaligned, negative, dynamic or cross-element offsets.
       const unsigned proven_bytes=bytes*tail_available_;
       if(access_bytes>proven_bytes||offset>proven_bytes-access_bytes||offset%access_bytes||
          !expect("]"))return false;
-      if(!load&&(address!=Value::dst_address||!expect(",")||!registers()))return false;
+      if(!load&&(!dst_address(address)||!expect(",")||!registers()))return false;
       if(!finish())return false;
       if(load){
         // A skipped load does not define its destination. Keep only
@@ -417,7 +441,7 @@ class Proof {
         // provenance or unconditional data at a CFG join.
         const auto result=written_data(data);
         for(unsigned i=0;i<lanes;++i)if(!put(operands[i],type,result))return false;
-        if(address==Value::src_address)read_src_=true;
+        if(src_address(address))read_src_=true;
       }else{
         for(unsigned i=0;i<lanes;++i)if(!has_data(value(operands[i],type),data))return false;
         wrote_dst_=true;
@@ -674,11 +698,11 @@ public:
 inline std::optional<std::string_view> prove_bounded_elementwise_ptx(std::string_view text,bool* signed_bounds=nullptr,bool* grid_stride_bounds=nullptr,unsigned* element_bytes=nullptr,unsigned* tail_lanes=nullptr,unsigned* source_bytes=nullptr){
   ptx_proof_detail::Proof proof(text);
   auto entry=proof.run();
-  if(signed_bounds)*signed_bounds=entry.has_value()&&proof.requires_signed_bounds();
-  if(grid_stride_bounds)*grid_stride_bounds=entry.has_value()&&proof.requires_grid_stride_bounds();
   // Legacy callers requesting a single width must not silently
   // accept a proof that needs two independent launch intervals.
   if(entry&&!source_bytes&&proof.element_bytes()!=proof.source_bytes())entry.reset();
+  if(signed_bounds)*signed_bounds=entry.has_value()&&proof.requires_signed_bounds();
+  if(grid_stride_bounds)*grid_stride_bounds=entry.has_value()&&proof.requires_grid_stride_bounds();
   if(element_bytes)*element_bytes=entry?proof.element_bytes():0;
   if(source_bytes)*source_bytes=entry?proof.source_bytes():0;
   if(tail_lanes)*tail_lanes=entry?proof.tail_lanes():1;

@@ -1108,6 +1108,38 @@ ret;)ptx");
     };
     if(prove_bounded_elementwise_ptx(predicated,nullptr,nullptr,&width,&lanes)!=std::optional<std::string_view>{"tail_copy"}||
        width!=4||lanes!=2)return 170;
+    // Compiler-generated separate address arithmetic must carry the
+    // exact intra-group offset through moves and CFG joins. The tail
+    // predicate is still required at the actual access.
+    auto shifted=alter(".reg .b64 %rd<5>;",".reg .b64 %rd<8>;");
+    auto edit_shifted=[&](std::string_view from,std::string_view to){
+      auto at=shifted.find(from);if(at==std::string::npos)return false;
+      shifted.replace(at,from.size(),to);return true;
+    };
+    if(!edit_shifted("@%p2 ld.global.b32 %r8,[%rd3+4];",
+      "add.u64 %rd5,%rd3,2;\nadd.u64 %rd5,2,%rd5;\nmov.b64 %rd6,%rd5;\n@%p2 ld.global.b32 %r8,[%rd6];")||
+       !edit_shifted("@%p2 st.global.b32 [%rd4+4],%r8;",
+      "add.u64 %rd7,%rd4,2;\n@%p2 st.global.b32 [%rd7+2],%r8;")||
+       !prove_bounded_elementwise_ptx(shifted))return 195;
+    const auto good_shifted=shifted;
+    if(!edit_shifted("add.u64 %rd5,2,%rd5;","add.u64 %rd5,3,%rd5;")||
+       prove_bounded_elementwise_ptx(shifted))return 196;
+    shifted=good_shifted;
+    if(!edit_shifted("add.u64 %rd5,2,%rd5;","add.u64 %rd5,6,%rd5;")||
+       prove_bounded_elementwise_ptx(shifted))return 197;
+    shifted=good_shifted;
+    if(!edit_shifted("@%p2 ld.global.b32 %r8,[%rd6];","ld.global.b32 %r8,[%rd6];")||
+       prove_bounded_elementwise_ptx(shifted))return 198;
+    shifted=good_shifted;
+    if(!edit_shifted("add.u64 %rd7,%rd4,2;","add.u64 %rd7,%rd4,%rd1;")||
+       prove_bounded_elementwise_ptx(shifted))return 199;
+    shifted=good_shifted;
+    if(!edit_shifted("@%p2 st.global.b32 [%rd7+2],%r8;","@%p2 st.global.b32 [%rd7+6],%r8;")||
+       prove_bounded_elementwise_ptx(shifted))return 200;
+    shifted=good_shifted;
+    if(!edit_shifted("mov.b64 %rd6,%rd5;",
+       "setp.ne.u32 %p1,%r4,0;\n@%p1 bra merge_offset;\nadd.u64 %rd5,%rd3,0;\nmerge_offset:\nmov.b64 %rd6,%rd5;")||
+       prove_bounded_elementwise_ptx(shifted))return 201;
     auto negated=alter("setp.lt.u32 %p2","setp.ge.u32 %p2");
     for(std::size_t pos=0;(pos=negated.find("@%p2",pos))!=std::string::npos;pos+=5)negated.replace(pos,4,"@!%p2");
     if(!prove_bounded_elementwise_ptx(negated)||
@@ -1178,7 +1210,7 @@ ret;)ptx");
     if(prove_bounded_elementwise_ptx(annotated))return 181;
     auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->scoped=true;raw->next=16;
     auto owner=std::make_unique<MemorySession>(std::move(f),8192,24,true,true);auto& m=*owner;
-    auto mod=m.load_ptx(converted),fn=m.get_function(mod.handle,"tail_copy");
+    auto mod=m.load_ptx(good_shifted),fn=m.get_function(mod.handle,"tail_copy");
     auto a=m.allocate(16),b=m.allocate(16),c=m.allocate(8),e=m.allocate(8),st=m.create_sync(SyncKind::stream);
     std::array<KernelArg,3> args{{{ArgKind::buffer,a.handle,0},{ArgKind::buffer,b.handle,0},{ArgKind::u32,3,0}}};
     const LaunchShape shape{{1,1,1},{2,1,1},0};
