@@ -49,6 +49,10 @@ EXPORTS
     rinfabricGroupEndAsyncV1
     rinfabricGroupAbortV1
     rinfabricCommDestroyV1
+    rinfabricDistributedConnectV1
+    rinfabricDistributedSubmitV1
+    rinfabricDistributedCloseV1
+    rinfabricDistributedAbortV1
     cuMemcpyDtoD_v2
     cuMemcpyHtoDAsync_v2
     cuMemcpyDtoHAsync_v2

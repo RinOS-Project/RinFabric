@@ -31,6 +31,7 @@
 #include <cuda.h>
 #include <rinfabric/proxy_collective.h>
 #include <rinfabric/collective_rendezvous.hpp>
+#include <rinfabric/distributed_collective.hpp>
 #include <rinfabric/async_collective.hpp>
 #include <rinfabric/proxy_launch.hpp>
 #include <fstream>
@@ -1194,6 +1195,35 @@ struct ProxyCommunicator {
   CollectiveRendezvous rendezvous;
   ProxyCommunicator(const CUcontext* c,std::size_t n):ranks(n),rendezvous(n){std::copy_n(c,n,contexts.begin());}
 };
+struct DistributedCommunicator {
+  std::mutex mutex;
+  CUcontext context;
+  std::size_t rank,ranks;
+  std::unique_ptr<DistributedRank> connection;
+  DistributedCommunicator(CUcontext c,std::size_t r,std::size_t n):context(c),rank(r),ranks(n){}
+};
+struct DistributedCommunicators {
+  std::mutex mutex;
+  std::uint64_t next=1;
+  std::unordered_map<std::uint64_t,std::shared_ptr<DistributedCommunicator>> groups;
+};
+DistributedCommunicators& distributed_communicators(){static DistributedCommunicators registry;return registry;}
+std::shared_ptr<DistributedCommunicator> find_distributed(std::uint64_t id){
+  auto& registry=distributed_communicators();std::lock_guard lock(registry.mutex);
+  auto it=registry.groups.find(id);return it==registry.groups.end()?nullptr:it->second;
+}
+void erase_distributed(std::uint64_t id){
+  auto& registry=distributed_communicators();std::lock_guard lock(registry.mutex);registry.groups.erase(id);
+}
+CUresult distributed_status(IoStatus io){
+  switch(io){
+    case IoStatus::ok:return CUDA_SUCCESS;
+    case IoStatus::invalid_frame:return CUDA_ERROR_INVALID_VALUE;
+    case IoStatus::timeout:return CUDA_ERROR_NOT_READY;
+    case IoStatus::closed:return CUDA_ERROR_INVALID_HANDLE;
+    default:return CUDA_ERROR_UNKNOWN;
+  }
+}
 struct Communicators {
   std::mutex mutex;
   std::uint64_t next=1;
@@ -1580,6 +1610,137 @@ RF_EXPORT CUresult CUDAAPI rinfabricCommDestroyV1(std::uint64_t comm){
     auto i=registry.groups.find(comm);if(i==registry.groups.end())return CUDA_ERROR_INVALID_HANDLE;
     if(!i->second->rendezvous.close())return CUDA_ERROR_NOT_READY;
     registry.groups.erase(i);return CUDA_SUCCESS;
+  }catch(...){return CUDA_ERROR_UNKNOWN;}
+}
+RF_EXPORT CUresult CUDAAPI rinfabricDistributedConnectV1(CUcontext context,std::size_t rank,std::size_t ranks,
+    const RinFabricDistributedConfigV1* cfg,std::uint32_t timeout_ms,std::uint64_t* comm){
+  if(!comm)return CUDA_ERROR_INVALID_VALUE;
+  *comm=0;
+  if(staged_comm){staged_comm->batch.reject();return CUDA_ERROR_INVALID_VALUE;}
+  if(!cfg||!cfg->address||!cfg->port||!cfg->ca_file||!cfg->certificate_file||!cfg->key_file||
+     !cfg->server_dns_name||!cfg->ticket||!ranks||ranks>collective_rank_limit||rank>=ranks||
+     !timeout_ms||timeout_ms>600000)return CUDA_ERROR_INVALID_VALUE;
+  try{
+    // Validate before network admission, but never hold a context or
+    // lifecycle lock while other ranks may need to initialize.
+    auto& s=state();
+    {
+      auto gate=s.gate.shared();if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;
+      auto* c=find_context(s,context);if(!c)return CUDA_ERROR_INVALID_CONTEXT;
+      std::lock_guard lock(c->operation_mutex);
+      finish_queued_copy(s,*c,true);
+      if(auto rc=take_copy_error(*c);rc!=CUDA_SUCCESS)return rc;
+      if(!live(c))return CUDA_ERROR_INVALID_CONTEXT;
+      if(c->native)return CUDA_ERROR_NOT_SUPPORTED;
+    }
+    TlsConfig tls{TlsRole::client,cfg->ca_file,cfg->certificate_file,cfg->key_file,cfg->server_dns_name};
+    DistributedTicket ticket{};std::copy_n(cfg->ticket,ticket.size(),ticket.begin());
+    auto group=std::make_shared<DistributedCommunicator>(context,rank,ranks);
+    std::unique_lock operation(group->mutex);
+    auto& registry=distributed_communicators();
+    std::uint64_t id=0;
+    {
+      std::lock_guard lock(registry.mutex);
+      if(registry.groups.size()>=64||registry.next==std::numeric_limits<std::uint64_t>::max())return CUDA_ERROR_OUT_OF_MEMORY;
+      id=registry.next++;
+      registry.groups.emplace(id,group);
+    }
+    struct Reservation {
+      std::uint64_t id;bool committed=false;
+      ~Reservation(){if(!committed)erase_distributed(id);}
+    } reservation{id};
+    IoStatus io;
+    const auto end=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms);
+    group->connection=DistributedRank::connect(cfg->address,cfg->port,tls,rank,ranks,ticket,end,io);
+    if(!group->connection)return distributed_status(io);
+    reservation.committed=true;*comm=id;return CUDA_SUCCESS;
+  }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
+  catch(...){return CUDA_ERROR_UNKNOWN;}
+}
+RF_EXPORT CUresult CUDAAPI rinfabricDistributedSubmitV1(std::uint64_t comm,RinFabricCollectiveOpV1 op,
+    CUdeviceptr send,CUdeviceptr recv,std::uint64_t bytes,std::size_t root,std::uint32_t timeout_ms,
+    RinFabricDistributedProgressV1* progress){
+  if(progress)*progress={};
+  if(staged_comm){staged_comm->batch.reject();return CUDA_ERROR_INVALID_VALUE;}
+  try{
+    auto group=find_distributed(comm);if(!group)return CUDA_ERROR_INVALID_HANDLE;
+    std::unique_lock operation(group->mutex,std::try_to_lock);
+    if(!operation.owns_lock())return CUDA_ERROR_NOT_READY;
+    if(!group->connection)return CUDA_ERROR_INVALID_HANDLE;
+    // On every failure after exclusive admission, disconnect so the
+    // other ranks cannot accidentally join a later mismatched round.
+    struct RetireOnFailure {
+      DistributedCommunicator& group;bool success=false;
+      ~RetireOnFailure(){if(!success)group.connection.reset();}
+    } retire{*group};
+    const auto n=group->ranks,i=group->rank;
+    const auto code=static_cast<std::uint32_t>(op);
+    if(!progress||!timeout_ms||timeout_ms>600000||code>3||!bytes||root>=n||(code&&root)||
+       (code>=2&&bytes%4)||((code==1||code==3)&&bytes>std::numeric_limits<std::uint64_t>::max()/n))
+      return CUDA_ERROR_INVALID_VALUE;
+    const auto in_bytes=code==0?(i==root?bytes:0):code==3?bytes*n:bytes;
+    const auto out_bytes=code==1?bytes*n:bytes;
+    const auto end=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms);
+    auto& s=state();auto gate=s.gate.shared();
+    auto* c=find_context(s,group->context);if(!c)return CUDA_ERROR_INVALID_CONTEXT;
+    std::lock_guard lock(c->operation_mutex);
+    finish_queued_copy(s,*c,true);
+    if(auto rc=take_copy_error(*c);rc!=CUDA_SUCCESS)return rc;
+    if(!live(c))return CUDA_ERROR_INVALID_CONTEXT;
+    if(c->native)return CUDA_ERROR_NOT_SUPPORTED;
+    if(!s.addresses.resolve(c->id,recv,out_bytes)||
+       (in_bytes&&!s.addresses.resolve(c->id,send,in_bytes))||
+       (code>=2&&(send%4||recv%4)))return CUDA_ERROR_INVALID_VALUE;
+    const bool overlap=in_bytes&&(send<=recv?recv-send<in_bytes:send-recv<out_bytes);
+    if(overlap&&((code==0||code==2)?send!=recv:
+       code==1?(send<recv||send-recv!=i*bytes):(recv<send||recv-send!=i*bytes)))
+      return CUDA_ERROR_INVALID_VALUE;
+    // The reference transport uses synchronous memory RPCs. A full
+    // context fence is deliberate until cross-process device leases
+    // and stream-ordered DMA are supported.
+    if(auto rc=sync_context(*c,end);rc!=CUDA_SUCCESS)return rc;
+    CUresult backend=CUDA_SUCCESS;
+    auto check=[&](TransferResult r,std::size_t expected){
+      backend=status(r.io,r.status);
+      if(backend==CUDA_SUCCESS&&r.completed!=expected)backend=CUDA_ERROR_UNKNOWN;
+      return backend==CUDA_SUCCESS;
+    };
+    const auto result=group->connection->submit_tiles({code,bytes,root},
+      [&](std::uint64_t off,std::span<std::uint8_t> data){
+        if(off>in_bytes||data.size()>in_bytes-off){backend=CUDA_ERROR_INVALID_VALUE;return false;}
+        return check(c->pointers->download(send+off,data,end),data.size());
+      },
+      [&](std::uint64_t off,std::span<const std::uint8_t> data){
+        if(off>out_bytes||data.size()>out_bytes-off){backend=CUDA_ERROR_INVALID_VALUE;return false;}
+        return check(c->pointers->upload(recv+off,data,end),data.size());
+      },end);
+    progress->completed_shard_bytes=result.completed;
+    progress->write_uncertain=result.write_uncertain?1u:0u;
+    if(result.io!=IoStatus::ok){
+      if(result.write_uncertain||!c->pointers->active())c->writeback_order_uncertain=true;
+      return backend==CUDA_SUCCESS?distributed_status(result.io):backend;
+    }
+    retire.success=true;return CUDA_SUCCESS;
+  }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
+  catch(...){return CUDA_ERROR_UNKNOWN;}
+}
+RF_EXPORT CUresult CUDAAPI rinfabricDistributedCloseV1(std::uint64_t comm,std::uint32_t timeout_ms){
+  if(!timeout_ms||timeout_ms>600000)return CUDA_ERROR_INVALID_VALUE;
+  try{
+    auto group=find_distributed(comm);if(!group)return CUDA_ERROR_INVALID_HANDLE;
+    std::unique_lock operation(group->mutex,std::try_to_lock);
+    if(!operation.owns_lock())return CUDA_ERROR_NOT_READY;
+    if(!group->connection){erase_distributed(comm);return CUDA_ERROR_INVALID_HANDLE;}
+    const auto io=group->connection->close(std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms));
+    group->connection.reset();erase_distributed(comm);return distributed_status(io);
+  }catch(...){return CUDA_ERROR_UNKNOWN;}
+}
+RF_EXPORT CUresult CUDAAPI rinfabricDistributedAbortV1(std::uint64_t comm){
+  try{
+    auto group=find_distributed(comm);if(!group)return CUDA_ERROR_INVALID_HANDLE;
+    std::unique_lock operation(group->mutex,std::try_to_lock);
+    if(!operation.owns_lock())return CUDA_ERROR_NOT_READY;
+    group->connection.reset();erase_distributed(comm);return CUDA_SUCCESS;
   }catch(...){return CUDA_ERROR_UNKNOWN;}
 }
 RF_EXPORT CUresult CUDAAPI cuMemcpyDtoD_v2(CUdeviceptr dst,CUdeviceptr src,std::size_t bytes){

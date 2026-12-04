@@ -542,3 +542,5 @@
 - [x] Fix CUDA Proxy CI missing public header search path for proxy_context_test on Linux and Windows; rerun CI pending.
 
 - [x] Replace cross-process 8 MiB operation ceiling with automatically tiled V2 protocol, bounded per-peer scratch, whole-operation metadata admission, exact per-tile receipts, rank-major offsets and callback streaming/progress APIs. Large and partial-failure TLS regressions added; CI and GPU integration pending.
+
+- [x] Integrate V2 cross-process reference collective transport with remote CUDA proxy rank-local allocation ownership, bounded download/upload callbacks, full pre-context fence, progress/uncertainty and fail-stop connection lifecycle via exported distributed API. GPU-free refusal tests added; CI, positive separate-process CUDA integration and direct GPU/stream paths pending.

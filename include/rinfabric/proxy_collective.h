@@ -112,6 +112,37 @@ CUresult CUDAAPI rinfabricGroupEndV1(size_t* completed);
 CUresult CUDAAPI rinfabricGroupEndAsyncV1(uint64_t* job);
 CUresult CUDAAPI rinfabricGroupAbortV1(void);
 CUresult CUDAAPI rinfabricCommDestroyV1(uint64_t comm);
+// Cross-process synchronous rank bridge, independent of process-local
+// communicator IDs and GroupStart/End. The caller supplies one fresh
+// rank-specific 32-byte ticket and the coordinator's mTLS identity.
+// All strings/ticket are borrowed only during Connect. Connect joins
+// the complete rank set; Close is collective, Abort is local teardown.
+typedef struct RinFabricDistributedConfigV1 {
+  const char* address;
+  uint16_t port;
+  const char* ca_file;
+  const char* certificate_file;
+  const char* key_file;
+  const char* server_dns_name;
+  const uint8_t* ticket; // exactly 32 bytes
+} RinFabricDistributedConfigV1;
+typedef struct RinFabricDistributedProgressV1 {
+  uint64_t completed_shard_bytes;
+  uint32_t write_uncertain;
+} RinFabricDistributedProgressV1;
+CUresult CUDAAPI rinfabricDistributedConnectV1(CUcontext context,size_t rank,size_t rank_count,
+  const RinFabricDistributedConfigV1* config,uint32_t timeout_ms,uint64_t* comm);
+// Uses the rank's bound remote context, positively fences prior work,
+// and streams bounded tiles through the authenticated coordinator.
+// Broadcast: only root send is used. Gather/scatter support exact own
+// shard alias. Any admitted validation/transport failure retires this
+// connection; previously confirmed tiles are not rolled back.
+// No native context, stream enqueue, NCCL ABI or GPU-direct transport.
+CUresult CUDAAPI rinfabricDistributedSubmitV1(uint64_t comm,RinFabricCollectiveOpV1 op,
+  CUdeviceptr send,CUdeviceptr recv,uint64_t shard_bytes,size_t root,uint32_t timeout_ms,
+  RinFabricDistributedProgressV1* progress);
+CUresult CUDAAPI rinfabricDistributedCloseV1(uint64_t comm,uint32_t timeout_ms);
+CUresult CUDAAPI rinfabricDistributedAbortV1(uint64_t comm);
 #ifdef __cplusplus
 }
 #endif

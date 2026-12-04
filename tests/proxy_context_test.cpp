@@ -73,6 +73,21 @@ int main(){
  });
  independent.join();
  if(!isolated||rinfabricGroupEndV1(&completed)!=CUDA_SUCCESS||completed)return 35;
+ // Distributed handles are independent of process-local communicators.
+ uint8_t ticket[32]={1};
+ RinFabricDistributedConfigV1 config{"127.0.0.1",1,"ca","cert","key","server",ticket};
+ uint64_t distributed=123;
+ if(rinfabricDistributedConnectV1(nullptr,0,1,&config,1000,&distributed)!=CUDA_ERROR_NOT_INITIALIZED||distributed)return 36;
+ distributed=123;
+ if(rinfabricDistributedConnectV1(nullptr,1,1,&config,1000,&distributed)!=CUDA_ERROR_INVALID_VALUE||distributed)return 37;
+ RinFabricDistributedProgressV1 progress{123,1};
+ if(rinfabricDistributedSubmitV1(0,RINFABRIC_ALLREDUCE_SUM_F32_V1,1,2,4,0,1000,&progress)!=CUDA_ERROR_INVALID_HANDLE||
+    progress.completed_shard_bytes||progress.write_uncertain)return 38;
+ if(rinfabricDistributedCloseV1(0,1000)!=CUDA_ERROR_INVALID_HANDLE||
+    rinfabricDistributedAbortV1(0)!=CUDA_ERROR_INVALID_HANDLE)return 39;
+ if(rinfabricGroupStartMultiV1(1000)!=CUDA_SUCCESS||
+    rinfabricDistributedConnectV1(nullptr,0,1,&config,1000,&distributed)!=CUDA_ERROR_INVALID_VALUE||
+    rinfabricGroupEndV1(&completed)!=CUDA_ERROR_INVALID_VALUE)return 40;
  std::atomic<int> failures{0};
  auto test=[&]{CUcontext local=nullptr;if(cuCtxGetCurrent(&local)!=CUDA_ERROR_NOT_INITIALIZED)++failures;if(cuCtxSetCurrent(nullptr)!=CUDA_ERROR_NOT_INITIALIZED)++failures;};
  std::thread a(test),b(test);a.join();b.join();
