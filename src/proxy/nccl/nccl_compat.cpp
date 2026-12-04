@@ -121,7 +121,7 @@ ncclResult_t create_bootstrap(ncclUniqueId* out){
     key=std::getenv("RINFABRIC_NCCL_SERVER_KEY"),peer=std::getenv("RINFABRIC_NCCL_CLIENT_DNS");
   if(!present(ca)||!present(cert)||!present(key)||!present(peer))return ncclInvalidUsage;
   unsigned timeout=default_timeout;if(!load_timeout(timeout))return ncclInvalidUsage;
-  auto address=std::getenv("RINFABRIC_NCCL_ADDRESS");if(!address)address="127.0.0.1";
+  const char* address=std::getenv("RINFABRIC_NCCL_ADDRESS");if(!address)address="127.0.0.1";
   TlsConfig tls{TlsRole::server,ca,cert,key,peer};
   // Initialize OpenSSL before the static worker registry so its exit
   // cleanup cannot precede the join of still-owned TLS coordinators.
@@ -228,7 +228,7 @@ ncclResult_t dispatch(RinFabricCollectiveOpV1 op,const void* send,void* recv,siz
     const bool sending=op==RINFABRIC_SEND_V3,receiving=op==RINFABRIC_RECV_V3,peer=sending||receiving;
     // GroupEnd validates a complete supported P2P batch before any
     // submission; it must never replay a cyclic pair as serial sends.
-    if(!w||!count||count>std::numeric_limits<uint64_t>::max()/w||root<0||root>=c->ranks||
+    if(!w||!count||count>(std::numeric_limits<uint64_t>::max)()/w||root<0||root>=c->ranks||
        (peer?root==c->rank:(op!=RINFABRIC_BROADCAST_V1&&root))||
        (!sending&&!recv)||(!receiving&&(op!=RINFABRIC_BROADCAST_V1||c->rank==root)&&!send))
       return reject(ncclInvalidArgument);
@@ -301,7 +301,7 @@ ncclResult_t ncclCommInitRank(ncclComm_t* out,int ranks,ncclUniqueId id,int rank
     auto& r=registry();ncclComm_t handle=nullptr;
     {
       std::lock_guard lock(r.mutex);
-      if(r.comms.size()>=rank_limit||r.next==std::numeric_limits<std::uintptr_t>::max())return ncclSystemError;
+      if(r.comms.size()>=rank_limit||r.next==(std::numeric_limits<std::uintptr_t>::max)())return ncclSystemError;
       const auto token=r.next++;handle=reinterpret_cast<ncclComm_t>(token);
       r.comms.emplace(token,c);
     }
