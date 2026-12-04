@@ -5,6 +5,7 @@
 #include <future>
 #include <thread>
 #include <utility>
+#include <iostream>
 using namespace rinfabric;
 using namespace std::chrono_literals;
 namespace {
@@ -208,6 +209,7 @@ bool receipt_chunks_roundtrip(const TlsConfig& client,const TlsConfig& server,bo
               std::array<std::uint8_t,24> scratch{};scratch.fill(0xcc);
               auto duplicate=requests;duplicate[1]=duplicate[0];
               auto bad=remote.collect_download_batch(duplicate,scratch,deadline);
+              auto before=remote.metrics();
               auto prefix=remote.collect_download_batch(requests,scratch,deadline);
               ok=is(d1,MemoryStatus::ok)&&is(d2,MemoryStatus::ok)&&is(d3,MemoryStatus::ok)&&
                  bad.io==IoStatus::ok&&bad.status==MemoryStatus::invalid&&!bad.completed&&
@@ -216,6 +218,10 @@ bool receipt_chunks_roundtrip(const TlsConfig& client,const TlsConfig& server,bo
               auto suffix=remote.collect_download_batch(std::span(requests).subspan(1),std::span(scratch).subspan(8),deadline);
               ok=ok&&suffix.io==IoStatus::ok&&suffix.status==MemoryStatus::ok&&suffix.completed==16&&
                  scratch[8]==2&&scratch[23]==3&&is(remote.collect_download(d1.handle,8,deadline),MemoryStatus::invalid);
+              auto after=remote.metrics();
+              ok=ok&&after.collection_batches-before.collection_batches==2&&after.collection_records-before.collection_records==5&&
+                after.collection_ok-before.collection_ok==3&&after.collection_bytes-before.collection_bytes==24&&
+                after.collection_partial-before.collection_partial==1&&after.collection_not_ready-before.collection_not_ready==1;
             }
             ok=ok&&is(remote.free(a.handle,deadline),MemoryStatus::ok);
           }
@@ -226,11 +232,77 @@ bool receipt_chunks_roundtrip(const TlsConfig& client,const TlsConfig& server,bo
   }
   return worker.get()&&ok;
 }
+// Actual authenticated loopback RPC benchmark, fake device backend.
+// Counts are regression assertions; timing is informational, not a CI gate.
+bool rpc_batch_benchmark(const TlsConfig& client,const TlsConfig& server){
+  auto pair=make_loopback_pair();
+  if(!pair.client||!pair.server)return false;
+  constexpr auto features=feature_memory|feature_legacy_stream|submission_batch_features|feature_submission_batch_v2;
+  auto deadline=std::chrono::steady_clock::now()+20s;
+  StagingTrace trace;
+  auto worker=std::async(std::launch::async,[&]{
+    IoStatus status;
+    auto stream=TlsStream::authenticate(std::move(pair.server),server,deadline,status);
+    if(!stream)return false;
+    auto agreed=negotiate_server(*stream,{1,features,1024},features,deadline);
+    if(agreed.status!=IoStatus::ok)return false;
+    return serve_memory_session(std::move(stream),agreed.agreed,[&](std::uint32_t,MemoryStatus& s){
+      s=MemoryStatus::ok;return std::make_unique<StagingBackend>(trace);
+    },8192,8,20s)==IoStatus::ok;
+  });
+  bool ok=false;
+  {
+    IoStatus status;
+    auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,status);
+    if(stream){
+      auto agreed=negotiate_client(*stream,{1,features,1024},features,deadline);
+      if(agreed.status==IoStatus::ok){
+        RemoteMemory remote(std::move(stream),agreed.agreed);
+        auto is=[](const MemoryReply& r){return r.io==IoStatus::ok&&r.status==MemoryStatus::ok;};
+        if(is(remote.open(0,deadline))){
+          auto a=remote.allocate(1024,deadline),b=remote.allocate(1024,deadline);
+          if(is(a)&&is(b)){
+            constexpr std::size_t count=8;
+            std::array<SubmissionCommand,count> commands{};
+            std::array<SubmissionResult,count> results{};
+            for(std::size_t i=0;i<count;++i)commands[i]=SubmissionCommand::copy(b.handle,i*16,a.handle,i*16,16,0);
+            remote.reset_metrics();ok=true;
+            for(std::size_t i=0;i<count;++i)ok=is(remote.copy_async(b.handle,i*16,a.handle,i*16,16,0,deadline))&&ok;
+            auto sequential=remote.metrics();
+            ok=is(remote.context_sync(deadline))&&ok;
+            remote.reset_metrics();
+            auto invalid=remote.submit_batch(commands,std::span(results).first(1),deadline);
+            ok=ok&&invalid.io==IoStatus::ok&&invalid.status==MemoryStatus::invalid&&remote.metrics().requests==0;
+            ok=is(remote.submit_batch(commands,results,deadline))&&ok;
+            auto batched=remote.metrics();
+            for(auto result:results)ok=ok&&result.attempted&&result.status==MemoryStatus::ok&&result.receipt;
+            auto frames=[](const RpcMetrics& m,std::uint64_t n){
+              std::uint64_t samples=0;for(auto v:m.latency_bins)samples+=v;
+              return m.requests==n&&m.tx_frames==n&&m.rx_frames==n&&samples==n&&!m.io_errors&&!m.status_errors&&!m.invalid_batch_replies;
+            };
+            ok=ok&&frames(sequential,count)&&frames(batched,1)&&
+               sequential.tx_bytes==count*(header_size+48)&&sequential.rx_bytes==count*(header_size+12)&&
+               batched.tx_bytes==header_size+count*56&&batched.rx_bytes==header_size+4+count*submission_result_bytes&&
+               !sequential.submission_batches&&batched.submission_batches==1&&batched.submission_records==count&&
+               batched.submission_ok==count&&!batched.submission_skipped;
+            std::cout<<"{\"benchmark\":\"dtod_loopback\",\"backend\":\"fake\",\"commands\":"<<count
+                     <<",\"sequential\":"<<sequential.json()<<",\"batched\":"<<batched.json()<<"}\n";
+            ok=is(remote.context_sync(deadline))&&ok;
+            ok=is(remote.free(a.handle,deadline))&&ok;ok=is(remote.free(b.handle,deadline))&&ok;
+          }
+          ok=is(remote.close(deadline))&&ok;
+        }
+      }
+    }
+  }
+  return worker.get()&&ok;
+}
 }
 int main(int argc,char** argv){
-  if(argc!=7) return 1;
+  if(argc!=7&&(argc!=8||std::string_view(argv[7])!="--rpc-benchmark")) return 1;
   TlsConfig client{TlsRole::client,argv[1],argv[2],argv[3],"server.rinfabric.test"};
   TlsConfig server{TlsRole::server,argv[1],argv[4],argv[5],"client.rinfabric.test"};
+  if(argc==8)return rpc_batch_benchmark(client,server)?0:11;
   auto attempt=[&](TlsConfig c,TlsConfig s,bool success){
     auto pair=make_loopback_pair(); if(!pair.client || !pair.server) return false;
     auto deadline=std::chrono::steady_clock::now()+5s;

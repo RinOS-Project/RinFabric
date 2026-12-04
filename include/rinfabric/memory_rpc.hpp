@@ -143,9 +143,26 @@ struct TransferResult {
   MemoryStatus status=MemoryStatus::driver_error;
   std::uint64_t completed=0;
 };
+// Owner-thread counters; frame bytes exclude TLS/TCP/IP overhead.
+// Complete frames only; a failed partial write/read is not counted as bytes.
+struct RpcMetrics {
+  std::uint64_t requests=0,tx_frames=0,rx_frames=0,tx_bytes=0,rx_bytes=0;
+  std::uint64_t io_errors=0,status_errors=0,invalid_batch_replies=0;
+  std::uint64_t total_ns=0,max_ns=0;
+  std::uint64_t submission_batches=0,submission_records=0,submission_ok=0,submission_skipped=0;
+  std::uint64_t collection_batches=0,collection_records=0,collection_ok=0,collection_bytes=0;
+  std::uint64_t collection_partial=0,collection_not_ready=0;
+  // Cumulative exchange counts in <=100us, <=1ms, <=10ms, <=100ms, >100ms bins.
+  std::array<std::uint64_t,5> latency_bins{};
+  std::string json()const;
+};
 class RemoteMemory {
 public:
   RemoteMemory(std::unique_ptr<TlsStream>,Capabilities,std::uint32_t first_request=2);
+  ~RemoteMemory();
+  // Read/reset only on the session owner, never concurrently with RPCs.
+  RpcMetrics metrics()const noexcept{return metrics_;}
+  void reset_metrics()noexcept{metrics_={};}
   MemoryReply reset_context(TcpDeadline);
   MemoryReply memory_info(TcpDeadline);
   MemoryReply transfer_credits(TransferCredits&,TcpDeadline);
@@ -192,9 +209,11 @@ public:
   TransferResult upload_all(std::uint64_t,std::uint64_t,std::span<const std::uint8_t>,TcpDeadline);
   TransferResult download_all(std::uint64_t,std::uint64_t,std::span<std::uint8_t>,TcpDeadline);
 private:
-  MemoryReply call(MemoryOp,std::vector<std::uint8_t>,std::size_t expected,TcpDeadline);
+  MemoryReply call(MemoryOp,std::vector<std::uint8_t>,std::size_t expected,TcpDeadline,std::size_t records=0);
   std::unique_ptr<TlsStream> stream_;
   Capabilities caps_;
   std::uint32_t next_=2;
+  RpcMetrics metrics_{};
+  bool report_metrics_=false;
 };
 }
