@@ -71,6 +71,10 @@ public:
   virtual MemoryStatus prepare_gdr_aead(){return MemoryStatus::unavailable;}
   virtual MemoryStatus validate_gdr_aead(DeviceAddress,std::size_t){return MemoryStatus::unavailable;}
   virtual MemoryStatus gdr_aead(DeviceAddress,std::size_t,std::size_t,std::span<const std::uint8_t>,std::span<const std::uint8_t>,bool){return MemoryStatus::unavailable;}
+  // Owner-local peer scratch work: completed before return, without
+  // retiring unrelated user-stream work. unavailable means no submission.
+  virtual bool scoped_peer_supported()const noexcept{return false;}
+  virtual MemoryStatus peer_copy_completed(DeviceAddress,DeviceAddress,std::size_t){return MemoryStatus::unavailable;}
   virtual bool gdr_supported()const noexcept{return false;}
   virtual MemoryStatus gdr_allocate(GdrRegion&){return MemoryStatus::unavailable;}
   virtual MemoryStatus gdr_flush(){return MemoryStatus::unavailable;}
@@ -234,6 +238,8 @@ private:
   bool gdr_authenticated_=false,gdr_receive_=false,gdr_sealed_=false;
   std::uint64_t gdr_record_bytes_=0;
   MemoryStatus reclaim_gdr_idle();
+  MemoryStatus peer_preflight(std::uint64_t handle);
+  MemoryStatus copy_peer_scratch(DeviceAddress dst,DeviceAddress src,std::size_t n);
   bool ipc_import_started_=false;
   std::unordered_map<std::uint64_t,Allocation> allocations_;
   std::unordered_map<std::uint64_t,SyncObject> sync_;

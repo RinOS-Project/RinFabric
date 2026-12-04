@@ -55,13 +55,13 @@ int main(int argc,char** argv){
       }
       if(gpu){
         auto transform=[&](bool seal){return backend->gdr_aead(device,gdr_scratch_bytes,size,input.key,input.aad,seal);};
-        if(backend->upload(device,plain)!=MemoryStatus::ok||transform(true)!=MemoryStatus::ok||
+        if(backend->upload(device,plain)!=MemoryStatus::ok||backend->synchronize_context()!=MemoryStatus::ok||transform(true)!=MemoryStatus::ok||
            backend->download(device,wire)!=MemoryStatus::ok||wire!=expected)return 4;
         wire.back()^=1;
-        if(backend->upload(device,wire)!=MemoryStatus::ok||transform(false)!=MemoryStatus::invalid)return 5;
+        if(backend->upload(device,wire)!=MemoryStatus::ok||backend->synchronize_context()!=MemoryStatus::ok||transform(false)!=MemoryStatus::invalid)return 5;
         std::vector<Byte> unchanged(wire.size());
         if(backend->download(device,unchanged)!=MemoryStatus::ok||unchanged!=wire)return 6;
-        if(backend->upload(device,expected)!=MemoryStatus::ok||transform(false)!=MemoryStatus::ok||
+        if(backend->upload(device,expected)!=MemoryStatus::ok||backend->synchronize_context()!=MemoryStatus::ok||transform(false)!=MemoryStatus::ok||
            backend->download(device,std::span(wire).first(size))!=MemoryStatus::ok||
            !std::equal(plain.begin(),plain.end(),wire.begin()))return 7;
         wire=expected;

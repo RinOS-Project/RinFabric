@@ -52,8 +52,8 @@ struct VmmIpc {
   bool available()const noexcept{return granularity&&create&&reserve&&map&&access&&unmap&&address_free&&release&&export_fd&&import_fd&&properties&&clear;}
   // All calls are made within one owner-thread CUDA context push.
   // A failed synchronization must not be followed by an unmap.
-  template<class Copy,class Sync>
-  int transfer(int device,DeviceAddress user,std::size_t n,int& fd,bool importing,Copy copy,Sync sync){
+  template<class Copy,class Sync,class Clear>
+  int transfer(int device,DeviceAddress user,std::size_t n,int& fd,bool importing,Copy copy,Sync sync,Clear clear_storage){
     constexpr auto size=ipc_scratch_bytes;
     VmmProp prop{};prop.location.id=device;
     Handle handle=0;DeviceAddress addr=0;bool owned=false,reserved=false,mapped=false;
@@ -81,7 +81,7 @@ struct VmmIpc {
     result=map(addr,size,0,handle,0);if(result)return finish(999);mapped=true;
     VmmAccess permission{{1,device},importing?1:3};
     if(access(addr,size,&permission,1)!=0)return finish(999);
-    if(!importing&&clear(addr,0,size)!=0)return 999; // uncertain; retain mapping
+    if(!importing&&clear_storage(addr,0,size)!=0)return 999; // uncertain; retain mapping
     if(copy(importing?user:addr,importing?addr:user,n)!=0)return 999;
     if(sync()!=0)return 999;
     if(!importing){

@@ -447,3 +447,6 @@
 
 - [x] Integrate tracked explicit-stream FP32 reduction in Tree/Ring/ReduceScatter receiver continuations; reuse one stream per rank, defer positive stream fences to round boundaries, preserve legacy negotiation and drain private work before scratch cleanup. Count async submissions; extend four-rank overlap success/failure regressions. Peer transport itself still synchronous; hardware overlap unverified.
 - [ ] Stream-scoped peer rendezvous and copy/compute overlap on the same GPU, including removal of context-wide fences in authenticated direct/relay paths where dependencies are explicitly proven; asynchronous collective completion API.
+
+- [x] Use owner-private nonblocking CUDA stream for GPUDirect scratch DtoD/AEAD and VMM IPC zero/copy, with scoped completion before NIC submission/publication/unmap. Skip prior global fence only for tracked unleased allocations and no unknown module/ordering; preserve legacy fallback and busy-target fence. Add pending-unrelated-receipt regression. GPU/NIC execution not verified.
+- [ ] Native cross-context P2P async lifetime/quarantine, explicit stream-scoped host staging and status readback, peer rendezvous completion API, actual same-GPU overlap validation.

@@ -92,6 +92,9 @@ public:
   RangeHandle range_handle=nullptr;PointerSet pointer_set=nullptr;FlushGdr flush_gdr=nullptr;
 #endif
   DtoDAsync dtd_async=nullptr;
+  using ClearAsync=int(RF_CUDA_CALL*)(DeviceAddress,unsigned char,std::size_t,void*);
+  ClearAsync clear_async=nullptr;
+  void* peer_stream=nullptr;
   HtoDAsync htd_async=nullptr;
   DtoHAsync dth_async=nullptr;
   ObjectCreate stream_create=nullptr,event_create=nullptr;
@@ -157,7 +160,7 @@ public:
   ~CudaMemory() override {
     session_budget.cancel_wait();
     if(ctx&&destroy){
-      if(synchronize_context()==MemoryStatus::ok){release_copies();if(use_staging){release_downloads();release_uploads();release_staging();}}
+      if(synchronize_context()==MemoryStatus::ok){release_peer_stream();release_copies();if(use_staging){release_downloads();release_uploads();release_staging();}}
       destroy(ctx);
     }
     const auto* report=std::getenv("RINFABRIC_RPC_METRICS");
@@ -179,6 +182,32 @@ public:
     int rc=f();Context popped=nullptr;
     if(pop(&popped)!=0||popped!=ctx){poisoned=true;return MemoryStatus::driver_error;}
     return rc==0?MemoryStatus::ok:MemoryStatus::driver_error;
+  }
+  bool scoped_peer_supported()const noexcept override{
+    return !poisoned&&dtd_async&&stream_create&&stream_destroy&&stream_sync;
+  }
+  MemoryStatus prepare_peer_stream(){
+    if(poisoned)return MemoryStatus::driver_error;
+    if(!scoped_peer_supported())return MemoryStatus::unavailable;
+    if(peer_stream)return MemoryStatus::ok;
+    // CU_STREAM_NON_BLOCKING: no implicit legacy-default-stream barrier.
+    auto rc=invoke([&]{return stream_create(&peer_stream,1u);});
+    if(rc!=MemoryStatus::ok||!peer_stream){poisoned=true;return MemoryStatus::driver_error;}
+    return rc;
+  }
+  bool release_peer_stream(){
+    if(!peer_stream)return true;
+    if(invoke([&]{return stream_destroy(peer_stream);})!=MemoryStatus::ok){poisoned=true;return false;}
+    peer_stream=nullptr;return true;
+  }
+  MemoryStatus peer_copy_completed(DeviceAddress dst,DeviceAddress src,std::size_t n)override{
+    auto rc=prepare_peer_stream();if(rc!=MemoryStatus::ok)return rc;
+    rc=invoke([&]{
+      auto result=dtd_async(dst,src,n,peer_stream);
+      return result?result:stream_sync(peer_stream);
+    });
+    if(rc!=MemoryStatus::ok)poisoned=true;
+    return rc;
   }
   MemoryStatus create_sync(SyncKind k,NativeObject& out) override {
     auto fn=k==SyncKind::stream?stream_create:event_create;
@@ -414,7 +443,7 @@ DONE:
     // Synchronize before destroying the private server context. Do not create
     // another context if teardown failed; caller must terminate this session.
     if(synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
-    if(!release_copies())return MemoryStatus::driver_error;
+    if(!release_peer_stream()||!release_copies())return MemoryStatus::driver_error;
     if(use_staging&&(!release_downloads()||!release_uploads()||!release_staging()))return MemoryStatus::driver_error;
     if(destroy(ctx)!=0){poisoned=true;return MemoryStatus::driver_error;}
     ctx=nullptr;reduction_module=nullptr;reduction_fn=nullptr;
@@ -487,6 +516,9 @@ DONE:
     if(!address||address%4||capacity!=gdr_scratch_bytes||address>std::numeric_limits<DeviceAddress>::max()-capacity||
        !bytes||bytes>gdr_scratch_bytes/2||key.size()!=32||aad.size()!=40)return MemoryStatus::invalid;
     auto status=prepare_gdr_aead();if(status!=MemoryStatus::ok)return status;
+    auto scoped=prepare_peer_stream();if(scoped!=MemoryStatus::ok&&scoped!=MemoryStatus::unavailable)return scoped;
+    auto* work=scoped==MemoryStatus::ok?peer_stream:nullptr;
+    auto fence=[&]{return work?invoke([&]{return stream_sync(work);}):synchronize_context();};
     // Kernel parameter storage is local to the private owner context.
     struct Secret {
       gdr_aead_detail::Input input{};
@@ -499,21 +531,21 @@ DONE:
     void* params[]{&address,&n,&secret.input,&flag};
     const unsigned blocks=(n+63)/64;
     auto run=[&](void* fn,unsigned grid,unsigned threads){
-      auto rc=invoke([&]{return kernel_launch(fn,grid,1,1,threads,1,1,0,nullptr,params,nullptr);});
-      if(rc==MemoryStatus::ok)rc=synchronize_context();
+      auto rc=invoke([&]{return kernel_launch(fn,grid,1,1,threads,1,1,0,work,params,nullptr);});
+      if(rc==MemoryStatus::ok)rc=fence();
       if(rc!=MemoryStatus::ok)poisoned=true;
       return rc;
     };
     auto mac=[&](void* final_fn){
-      // Same private default stream orders partial and final kernels.
-      // One context fence after final completion, no per-stage roundtrip.
+      // Same private stream orders partial and final kernels.
+      // Only fence that stream after final completion.
       constexpr unsigned threads=gdr_aead_detail::reduce_threads;
       const unsigned groups=(gdr_aead_detail::segments(n)+threads-1)/threads;
       auto rc=invoke([&]{
-        int result=kernel_launch(gdr_partial_fn,groups,1,1,threads,1,1,0,nullptr,params,nullptr);
-        return result?result:kernel_launch(final_fn,1,1,1,threads,1,1,0,nullptr,params,nullptr);
+        int result=kernel_launch(gdr_partial_fn,groups,1,1,threads,1,1,0,work,params,nullptr);
+        return result?result:kernel_launch(final_fn,1,1,1,threads,1,1,0,work,params,nullptr);
       });
-      if(rc==MemoryStatus::ok)rc=synchronize_context();
+      if(rc==MemoryStatus::ok)rc=fence();
       if(rc!=MemoryStatus::ok)poisoned=true;
       return rc;
     };
@@ -544,7 +576,7 @@ DONE:
     for(unsigned i=0;i<aad.size();++i)aad[i]=static_cast<std::uint8_t>(i);
     for(unsigned i=0;i<plain.size();++i)plain[i]=static_cast<std::uint8_t>(i);
     auto transform=[&](bool encrypt){return gdr_aead(address,capacity,plain.size(),key,aad,encrypt);};
-    auto put=[&](auto& data){return invoke([&]{return htd(address,data.data(),data.size());});};
+    auto put=[&](auto& data){auto rc=invoke([&]{return htd(address,data.data(),data.size());});return rc==MemoryStatus::ok?synchronize_context():rc;};
     auto get=[&](auto& data){return invoke([&]{return dth(data.data(),address,data.size());});};
     auto reject=[&]{gdr_aead_rejected=true;return MemoryStatus::unavailable;};
     if(put(plain)!=MemoryStatus::ok||transform(true)!=MemoryStatus::ok||get(wire)!=MemoryStatus::ok)return MemoryStatus::driver_error;
@@ -632,11 +664,29 @@ DONE:
     return false;
 #endif
   }
+#ifdef __linux__
+  MemoryStatus ipc_transfer(DeviceAddress user,std::size_t n,int& fd,bool importing,int& result){
+    auto rc=clear_async?prepare_peer_stream():MemoryStatus::unavailable;
+    if(rc!=MemoryStatus::ok&&rc!=MemoryStatus::unavailable)return rc;
+    if(rc==MemoryStatus::ok){
+      // VMM setup, initialization, copy and fence all run while the
+      // owner context is current. Never unmap before the stream fence.
+      return invoke([&]{
+        result=ipc.transfer(device,user,n,fd,importing,
+          [&](DeviceAddress dst,DeviceAddress src,std::size_t bytes){return dtd_async(dst,src,bytes,peer_stream);},
+          [&]{return stream_sync(peer_stream);},
+          [&](DeviceAddress dst,unsigned char value,std::size_t bytes){return clear_async(dst,value,bytes,peer_stream);});
+        return 0;
+      });
+    }
+    return invoke([&]{result=ipc.transfer(device,user,n,fd,importing,dtd,context_sync,ipc.clear);return 0;});
+  }
+#endif
   MemoryStatus ipc_export(DeviceAddress src,std::size_t n,int& fd)override{
 #ifdef __linux__
     if(!ipc_supported())return MemoryStatus::unavailable;
     int result=999;
-    auto status=invoke([&]{result=ipc.transfer(device,src,n,fd,false,dtd,context_sync);return 0;});
+    auto status=ipc_transfer(src,n,fd,false,result);
     if(status==MemoryStatus::ok&&result==0)return MemoryStatus::ok;
     if(fd>=0){::close(fd);fd=-1;}
     if(status==MemoryStatus::ok&&(result==801||result==800))return MemoryStatus::unavailable;
@@ -650,7 +700,7 @@ DONE:
 #ifdef __linux__
     if(!ipc_supported())return MemoryStatus::unavailable;
     int result=999;
-    auto status=invoke([&]{result=ipc.transfer(device,dst,n,fd,true,dtd,context_sync);return 0;});
+    auto status=ipc_transfer(dst,n,fd,true,result);
     if(status==MemoryStatus::ok&&result==0)return MemoryStatus::ok;
     poisoned=true;return MemoryStatus::driver_error;
 #else
@@ -980,6 +1030,7 @@ std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStat
   b->alloc=b->lib.symbol<Alloc>("cuMemAlloc_v2");b->release=b->lib.symbol<Free>("cuMemFree_v2");
   b->htd=b->lib.symbol<HtoD>("cuMemcpyHtoD_v2");b->dth=b->lib.symbol<DtoH>("cuMemcpyDtoH_v2");b->dtd=b->lib.symbol<DtoD>("cuMemcpyDtoD_v2");
   b->dtd_async=b->lib.symbol<DtoDAsync>("cuMemcpyDtoDAsync_v2");
+  b->clear_async=b->lib.symbol<CudaMemory::ClearAsync>("cuMemsetD8Async");
   b->htd_async=b->lib.symbol<HtoDAsync>("cuMemcpyHtoDAsync_v2");
   b->dth_async=b->lib.symbol<DtoHAsync>("cuMemcpyDtoHAsync_v2");
   b->stream_create=b->lib.symbol<ObjectCreate>("cuStreamCreate");

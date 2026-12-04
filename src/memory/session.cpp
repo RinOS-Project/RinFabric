@@ -162,13 +162,31 @@ MemoryStatus MemorySession::reduce_add_f32_async(std::uint64_t dst,std::uint64_t
   else{async_transfers_.uncertain(*ticket);ordering_uncertain_=true;}
   return rc;
 }
+// All asynchronous fixed copies/reductions own allocation leases.
+// With arbitrary loaded modules we cannot prove their access footprint.
+// A download lease may conservatively force a fence even after DMA;
+// never infer completion from the absence of a private backend event.
+MemoryStatus MemorySession::peer_preflight(std::uint64_t handle){
+  if(!dependency_retire_||!backend_->scoped_peer_supported()||ordering_uncertain_||!modules_.empty())
+    return synchronize_context();
+  auto rc=reap_uploads();if(rc!=MemoryStatus::ok)return rc;
+  rc=reap_copies();if(rc!=MemoryStatus::ok)return rc;
+  return async_leases_.busy(handle)?synchronize_context():MemoryStatus::ok;
+}
+MemoryStatus MemorySession::copy_peer_scratch(DeviceAddress dst,DeviceAddress src,std::size_t n){
+  auto rc=backend_->peer_copy_completed(dst,src,n);
+  if(rc!=MemoryStatus::unavailable)return rc;
+  // Old drivers/backends still use the previous positively fenced copy.
+  rc=backend_->copy(dst,src,n);
+  return rc==MemoryStatus::ok?synchronize_context():rc;
+}
 MemoryStatus MemorySession::gdr_prepare(std::uint64_t h,std::uint64_t o,std::uint64_t n,bool receive,GdrRegion& r,bool authenticated){
   auto user=resolve(h,o,n);
   if(!user||!n||n>gdr_scratch_bytes/2||r.address||r.fd>=0||r.uncertain)return MemoryStatus::invalid;
   if(!gdr_supported())return MemoryStatus::unavailable;
   if(authenticated){auto rc=backend_->prepare_gdr_aead();if(rc!=MemoryStatus::ok)return rc;}
   if(gdr_charge_&&!gdr_idle_.address)return MemoryStatus::limit;
-  auto rc=synchronize_context();if(rc!=MemoryStatus::ok)return rc;
+  auto rc=peer_preflight(h);if(rc!=MemoryStatus::ok)return rc;
   if(gdr_idle_.address){
     // New transfer uses its own token; only local allocation/FD are reused.
     auto token=r.token;r=std::exchange(gdr_idle_,GdrRegion{});r.token=token;gdr_idle_since_={};
@@ -191,7 +209,7 @@ MemoryStatus MemorySession::gdr_refill(std::uint64_t h,std::uint64_t o,std::uint
   auto user=resolve(h,o,n);
   if(!gdr_charge_||!user||!n||n>gdr_scratch_bytes/2||n>r.capacity||r.uncertain||!r.address||r.address!=gdr_active_address_||r.fd!=gdr_active_fd_)return MemoryStatus::invalid;
   if(!gdr_supported())return MemoryStatus::unavailable;
-  auto rc=synchronize_context();
+  auto rc=peer_preflight(h);
   if(rc!=MemoryStatus::ok){r.uncertain=true;ordering_uncertain_=true;return rc;}
   gdr_authenticated_=authenticated;gdr_receive_=receive;gdr_sealed_=false;gdr_record_bytes_=n;
   if(authenticated){
@@ -199,8 +217,7 @@ MemoryStatus MemorySession::gdr_refill(std::uint64_t h,std::uint64_t o,std::uint
     if(rc!=MemoryStatus::ok){if(rc==MemoryStatus::driver_error){r.uncertain=true;ordering_uncertain_=true;}return rc;}
   }
   if(!receive){
-    rc=backend_->copy(r.address,*user,static_cast<std::size_t>(n));
-    if(rc==MemoryStatus::ok)rc=synchronize_context();
+    rc=copy_peer_scratch(r.address,*user,static_cast<std::size_t>(n));
     if(rc!=MemoryStatus::ok){r.uncertain=true;ordering_uncertain_=true;}
   }
   return rc;
@@ -223,8 +240,7 @@ MemoryStatus MemorySession::gdr_commit(std::uint64_t h,std::uint64_t o,std::uint
     if(rc==MemoryStatus::invalid){gdr_sealed_=true;return rc;} // consume failed record, never publish
     if(rc==MemoryStatus::ok)gdr_sealed_=true;
   }
-  if(rc==MemoryStatus::ok)rc=backend_->copy(*dst,r.address,static_cast<std::size_t>(n));
-  if(rc==MemoryStatus::ok)rc=synchronize_context();
+  if(rc==MemoryStatus::ok)rc=copy_peer_scratch(*dst,r.address,static_cast<std::size_t>(n));
   if(rc!=MemoryStatus::ok){r.uncertain=true;ordering_uncertain_=true;}
   return rc;
 }
@@ -279,7 +295,7 @@ MemoryStatus MemorySession::ipc_export(std::uint64_t h,std::uint64_t o,std::uint
   auto id=ledger_.reserve(ipc_scratch_bytes);if(!id)return MemoryStatus::limit;
   if(!acquire_ipc_slot()){ledger_.release(*id);return MemoryStatus::limit;}
   ipc_export_charge_=*id;
-  auto rc=synchronize_context();
+  auto rc=peer_preflight(h);
   if(rc!=MemoryStatus::ok){release_ipc_charge(*id);return rc;}
   rc=backend_->ipc_export(*src,static_cast<std::size_t>(n),fd);
   if(rc==MemoryStatus::ok){charge=*id;return rc;}
@@ -295,7 +311,7 @@ MemoryStatus MemorySession::ipc_import(std::uint64_t h,std::uint64_t o,std::uint
   if(!ipc_supported()){cancel_ipc_import();return MemoryStatus::unavailable;}
   if(ipc_import_started_)return MemoryStatus::not_ready;
   if(!ipc_import_charge_){auto rc=reserve_ipc_import();if(rc!=MemoryStatus::ok)return rc;}
-  auto rc=synchronize_context();
+  auto rc=peer_preflight(h);
   if(rc!=MemoryStatus::ok){cancel_ipc_import();return rc;}
   ipc_import_started_=true;
   rc=backend_->ipc_import(*dst,static_cast<std::size_t>(n),fd);

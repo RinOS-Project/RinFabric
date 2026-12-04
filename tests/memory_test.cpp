@@ -8,7 +8,13 @@ struct Fake final:MemoryBackend{
   std::array<std::uint8_t,128> data{};unsigned& frees;bool fail=false;DeviceAddress next=1;
   explicit Fake(unsigned& f):frees(f){}
   bool ipc_enabled=false,fence_fail=false;unsigned ipc_calls=0;
-  bool gdr_enabled=false;unsigned gdr_flushes=0,gdr_releases=0,gdr_allocations=0;
+  bool gdr_enabled=false,scoped=false;unsigned gdr_flushes=0,gdr_releases=0,gdr_allocations=0,scoped_copies=0,context_fences=0;
+  bool scoped_peer_supported()const noexcept override{return scoped;}
+  MemoryStatus peer_copy_completed(DeviceAddress d,DeviceAddress s,std::size_t n)override{if(!scoped)return MemoryStatus::unavailable;++scoped_copies;return copy(d,s,n);}
+  MemoryStatus create_sync(SyncKind,NativeObject& o)override{o=1;return MemoryStatus::ok;}
+  MemoryStatus destroy_sync(SyncKind,NativeObject)override{return MemoryStatus::ok;}
+  MemoryStatus synchronize(SyncKind,NativeObject)override{return MemoryStatus::ok;}
+  MemoryStatus copy_async(DeviceAddress d,DeviceAddress s,std::size_t n,NativeObject)override{return copy(d,s,n);}
   bool gdr_supported()const noexcept override{return gdr_enabled;}
   bool aead_valid=true;unsigned aead_calls=0;
   MemoryStatus prepare_gdr_aead()override{return MemoryStatus::ok;}
@@ -19,7 +25,7 @@ struct Fake final:MemoryBackend{
   MemoryStatus gdr_release(GdrRegion& r)override{++gdr_releases;r.address=0;r.capacity=0;r.fd=-1;return MemoryStatus::ok;}
   MemoryStatus export_result=MemoryStatus::unavailable,import_result=MemoryStatus::unavailable;
   bool ipc_supported()const noexcept override{return ipc_enabled;}
-  MemoryStatus synchronize_context()override{return fence_fail?MemoryStatus::driver_error:MemoryStatus::ok;}
+  MemoryStatus synchronize_context()override{++context_fences;return fence_fail?MemoryStatus::driver_error:MemoryStatus::ok;}
   MemoryStatus ipc_export(DeviceAddress,std::size_t,int&)override{++ipc_calls;return export_result;}
   MemoryStatus ipc_import(DeviceAddress,std::size_t,int)override{++ipc_calls;return import_result;}
   MemoryStatus allocate(std::size_t n,DeviceAddress& p)override{if(fail)return MemoryStatus::driver_error;p=next;next+=n;return MemoryStatus::ok;}
@@ -130,6 +136,24 @@ int main(){
        m.gdr_commit(a.handle,4,4,r,key,aad)!=MemoryStatus::ok||raw->aead_calls!=3||
        m.gdr_commit(a.handle,4,4,r,key,aad)!=MemoryStatus::invalid||
        m.download(a.handle,4,out)!=MemoryStatus::ok||out!=in||m.gdr_release(r)!=MemoryStatus::ok)return 38;
+  }
+  {
+    auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->gdr_enabled=true;raw->scoped=true;
+    auto m_owner=std::make_unique<MemorySession>(std::move(f),gdr_scratch_bytes+64,8,false,true);auto& m=*m_owner;
+    auto a=m.allocate(16),b=m.allocate(16),c=m.allocate(16),stream=m.create_sync(SyncKind::stream);
+    std::array<std::uint8_t,4> in{7,8,9,10};
+    if(m.upload(a.handle,0,in)!=MemoryStatus::ok)return 39;
+    std::uint64_t receipt=0;
+    if(m.copy_async(b.handle,0,c.handle,0,4,stream.handle,&receipt)!=MemoryStatus::ok||!receipt)return 40;
+    auto baseline=raw->context_fences;GdrRegion region{};
+    if(m.gdr_prepare(a.handle,0,4,false,region)!=MemoryStatus::ok||
+       m.gdr_commit(a.handle,4,4,region)!=MemoryStatus::ok||raw->scoped_copies!=2||
+       raw->context_fences!=baseline||m.query_transfer(receipt)!=MemoryStatus::not_ready||
+       m.free(b.handle)!=MemoryStatus::not_ready)return 41;
+    // A busy target cannot skip its dependency fence.
+    if(m.gdr_refill(b.handle,0,4,false,region)!=MemoryStatus::ok||
+       raw->context_fences!=baseline+1||m.query_transfer(receipt)!=MemoryStatus::ok||
+       m.gdr_release(region)!=MemoryStatus::ok)return 42;
   }
   auto usage=ipc_scratch_usage();
   if(usage.charged_bytes!=2*ipc_scratch_bytes||usage.quarantined_bytes!=usage.charged_bytes)return 25;
