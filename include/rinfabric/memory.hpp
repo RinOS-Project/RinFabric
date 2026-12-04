@@ -37,6 +37,9 @@ public:
   virtual MemoryStatus maintain_idle_staging(){return MemoryStatus::ok;}
   virtual MemoryStatus reserve_staging(bool,std::uint64_t) {return MemoryStatus::unavailable;}
   virtual void cancel_staging_wait() noexcept {}
+  // Owner-thread scoped grant: only reserved slots may be consumed.
+  virtual MemoryStatus begin_staging_wave(bool,std::uint64_t){return MemoryStatus::unavailable;}
+  virtual void end_staging_wave() noexcept {}
   virtual MemoryStatus transfer_credits(TransferCredits&) {return MemoryStatus::unavailable;}
   virtual MemoryStatus upload_async(DeviceAddress,std::span<const std::uint8_t>,NativeObject) {return MemoryStatus::unavailable;}
   virtual MemoryStatus upload_tracked(DeviceAddress dst,std::span<const std::uint8_t> data,NativeObject stream,std::uint64_t){return upload_async(dst,data,stream);}
@@ -80,6 +83,8 @@ public:
   MemoryStatus collect_download(std::uint64_t ticket,std::span<std::uint8_t>);
   MemoryStatus reserve_staging(bool download,std::uint64_t count);
   MemoryStatus cancel_staging_wait() noexcept;
+  MemoryStatus begin_staging_wave(bool download,std::uint64_t count);
+  void end_staging_wave() noexcept{if(backend_)backend_->end_staging_wave();}
   MemoryStatus maintain_idle_staging(){
     if(!backend_)return MemoryStatus::unavailable;
     auto rc=reap_uploads();if(rc!=MemoryStatus::ok)return rc;

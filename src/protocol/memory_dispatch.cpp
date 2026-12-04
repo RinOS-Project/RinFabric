@@ -147,6 +147,16 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
       auto& data=result.payload;data.reserve(4+command_count*submission_result_bytes);
       put(data,static_cast<std::uint32_t>(MemoryStatus::ok),4);
       bool stopped=false;
+      // The negotiated extension changes reservation granularity only.
+      // A wave is a contiguous same-direction run (at most eight).
+      // RAII releases unconsumed grants even on a failed command or exception.
+      struct WaveGrant {
+        MemorySession& session;
+        std::size_t remaining=0;
+        void close()noexcept{if(remaining){session.end_staging_wave();remaining=0;}}
+        ~WaveGrant(){close();}
+      } grant{*session_};
+      const bool atomic_wave=op==MemoryOp::submission_batch_v2&&(caps_.features&feature_staging_wave);
       std::uint64_t last_receipt=0,last_download=0;
       for(std::size_t i=0;i<command_count;++i){
         if(stopped){put(data,submission_skipped,4);put(data,0);continue;}
@@ -157,9 +167,16 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
           case MemoryOp::event_record:status=session_->record(w[0],w[1]);break;
           case MemoryOp::stream_wait_event:status=session_->wait_event(w[0],w[1]);break;
           case MemoryOp::upload_async:case MemoryOp::download_async:{
-            // A single nonblocking reservation per staged command. Never
-            // sleep on the session owner or bypass shared staging admission.
-            status=session_->reserve_staging(cmd.download_id(),1);
+            // Legacy peers retain single-record admission. Negotiated
+            // peers reserve the entire homogeneous run before its first DMA.
+            if(atomic_wave){
+              if(!grant.remaining){
+                std::size_t count=1;
+                while(count<8&&i+count<command_count&&commands[i+count].op==cmd.op)++count;
+                status=session_->begin_staging_wave(cmd.download_id(),count);
+                if(status==MemoryStatus::ok)grant.remaining=count;
+              }else status=MemoryStatus::ok;
+            }else status=session_->reserve_staging(cmd.download_id(),1);
             if(status!=MemoryStatus::ok){
               session_->cancel_staging_wait();
               if(status==MemoryStatus::staging_busy)status=MemoryStatus::limit;
@@ -168,6 +185,10 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
             if(cmd.download_id()){
               auto result=session_->download_async(w[0],w[1],w[2],w[3]);status=result.status;receipt=result.handle;
             }else status=session_->upload_async(w[0],w[1],cmd.upload_payload(),w[2],&receipt);
+            if(atomic_wave&&grant.remaining){
+              if(status!=MemoryStatus::ok||grant.remaining==1)grant.close();
+              else --grant.remaining;
+            }
             break;
           }
           case MemoryOp::kernel_launch:status=session_->launch(w[0],w[1],cmd.shape,std::span(cmd.args).first(cmd.arg_count));break;

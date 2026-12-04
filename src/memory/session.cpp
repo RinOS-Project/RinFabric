@@ -135,6 +135,19 @@ MemoryStatus MemorySession::reserve_staging(bool download,std::uint64_t count){
   }
   return backend_->reserve_staging(download,count);
 }
+MemoryStatus MemorySession::begin_staging_wave(bool download,std::uint64_t count){
+  if(!count||count>8)return MemoryStatus::invalid;
+  TransferCredits credits{};
+  auto rc=transfer_credits(credits);
+  if(rc!=MemoryStatus::ok){if(backend_)backend_->cancel_staging_wait();return rc;}
+  std::uint64_t free_downloads=0;for(const auto& slot:downloads_)if(!slot.id)++free_downloads;
+  if(count>(download?free_downloads:async_transfers_.available())){
+    backend_->cancel_staging_wait();return MemoryStatus::limit;
+  }
+  // Observed credits are advisory. The backend performs actual atomic
+  // admission against its session and process-wide pinned budgets.
+  return backend_->begin_staging_wave(download,count);
+}
 MemoryStatus MemorySession::reap_uploads(){
   if(!backend_)return MemoryStatus::unavailable;
   std::array<std::uint64_t,8> ids{};

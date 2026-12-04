@@ -102,6 +102,8 @@ public:
   }
   struct DownloadSlot {void* pointer=nullptr;void* event=nullptr;std::uint64_t ticket=0;std::size_t bytes=0;bool quarantined=false;StagingClock::time_point idle_since{};bool reserved=false;};
   std::array<DownloadSlot,8> downloads{};
+  bool wave_active=false,wave_download=false;
+  std::size_t wave_remaining=0;
   bool release_downloads(){
     bool ok=true;
     for(auto& slot:downloads){
@@ -300,12 +302,15 @@ public:
   MemoryStatus download_async(DeviceAddress src,std::size_t bytes,NativeObject stream,std::uint64_t ticket)override{
     if(!use_staging||!dth_async||!host_alloc||!host_free||!event_query||!event_record||!event_create||!event_destroy)return MemoryStatus::unavailable;
     if(!ticket||!bytes||bytes>PinnedBudget::chunk)return MemoryStatus::invalid;
+    if(wave_active&&(!wave_download||!wave_remaining))return MemoryStatus::limit;
     for(bool existing:{true,false})for(auto& slot:downloads){
+      if(wave_active&&(!slot.reserved||!slot.pointer||!slot.event))continue;
       if(bool(slot.pointer)!=existing)continue;
       if(slot.quarantined||slot.ticket)continue;
       auto prepared=materialize_staging(slot);
       if(prepared==MemoryStatus::limit)continue;
       if(prepared!=MemoryStatus::ok)return prepared;
+      if(wave_active)--wave_remaining;
       slot.ticket=ticket;slot.bytes=bytes;
       auto rc=invoke([&]{return dth_async(slot.pointer,src,bytes,reinterpret_cast<void*>(stream));});
       if(rc!=MemoryStatus::ok){slot.quarantined=true;return rc;}
@@ -403,6 +408,26 @@ public:
     if(download)return prepare(downloads,[](const auto& slot){return !slot.quarantined&&!slot.ticket;});
     return prepare(uploads,[](const auto& slot){return !slot.quarantined&&!slot.busy;});
   }
+  MemoryStatus begin_staging_wave(bool download,std::uint64_t count)override{
+    if(wave_active||!count||count>8)return MemoryStatus::invalid;
+    // Supersede any old, same-direction standalone reservation. Its idle
+    // buffers remain charged caches, but must not become extra wave grants.
+    auto unreserve=[](auto& slots){for(auto& slot:slots)slot.reserved=false;};
+    if(download)unreserve(downloads);else unreserve(uploads);
+    auto rc=reserve_staging(download,count);
+    if(rc!=MemoryStatus::ok){cancel_staging_wait();return rc;}
+    wave_active=true;wave_download=download;wave_remaining=static_cast<std::size_t>(count);
+    return MemoryStatus::ok;
+  }
+  void end_staging_wave()noexcept override{
+    if(!wave_active)return;
+    // Release unused grants immediately; idle allocations are ordinary
+    // charged caches and may be reclaimed by existing pressure maintenance.
+    // Never touch active or quarantined DMA buffers.
+    auto unreserve=[](auto& slots){for(auto& slot:slots)slot.reserved=false;};
+    if(wave_download)unreserve(downloads);else unreserve(uploads);
+    wave_remaining=0;wave_active=false;
+  }
   MemoryStatus reap_uploads(std::array<std::uint64_t,8>& ids)override{
     ids={};
     std::size_t count=0;
@@ -432,7 +457,7 @@ public:
     // chunk even when every session is already within its nominal share.
     const bool waiting=staging_budget.has_waiters(now);
     auto saturated=[&]{return waiting||staging_budget.used()>=PinnedBudget::limit;};
-    auto reclaimable=[&](const auto& slot){return slot.idle_since!=StagingClock::time_point{}&&
+    auto reclaimable=[&](const auto& slot){return !(wave_active&&slot.reserved)&&slot.idle_since!=StagingClock::time_point{}&&
       pinned_idle_reclaimable(now-slot.idle_since,slot.reserved,staging_idle_timeout(),over_quota()||saturated());};
     for(auto& slot:uploads)if(!slot.busy&&reclaimable(slot)){
       if(reclaim_completed_staging(slot,true)!=MemoryStatus::ok)return MemoryStatus::driver_error;
@@ -475,13 +500,16 @@ public:
   MemoryStatus upload_tracked(DeviceAddress dst,std::span<const std::uint8_t> data,NativeObject stream,std::uint64_t tracker_ticket)override{
     if(!use_staging||!htd_async||!host_alloc||!host_free||!event_query||!event_record||!event_create||!event_destroy)return MemoryStatus::unavailable;
     if(data.empty()||data.size()>PinnedBudget::chunk)return MemoryStatus::invalid;
+    if(wave_active&&(wave_download||!wave_remaining))return MemoryStatus::limit;
     for(bool existing:{true,false})for(auto& slot:uploads){
+      if(wave_active&&(!slot.reserved||!slot.pointer||!slot.event))continue;
       if(bool(slot.pointer)!=existing)continue;
       if(slot.quarantined)continue;
       if(slot.busy)continue;
       auto prepared=materialize_staging(slot);
       if(prepared==MemoryStatus::limit)continue;
       if(prepared!=MemoryStatus::ok)return prepared;
+      if(wave_active)--wave_remaining;
       std::memcpy(slot.pointer,data.data(),data.size());
       slot.busy=true;slot.tracker_ticket=tracker_ticket;
       auto rc=invoke([&]{return htd_async(dst,slot.pointer,data.size(),reinterpret_cast<void*>(stream));});

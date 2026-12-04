@@ -30,9 +30,16 @@ struct Fake final:MemoryBackend{
     (download?reserved_download:reserved_upload)=static_cast<unsigned>(count);return MemoryStatus::ok;
   }
   void cancel_staging_wait()noexcept override{++cancel_calls;}
+  unsigned wave_begins=0,wave_ends=0,wave_granted=0,upload_calls=0;
+  MemoryStatus wave_status=MemoryStatus::ok;
+  MemoryStatus begin_staging_wave(bool download,std::uint64_t count)override{
+    ++wave_begins;wave_granted=static_cast<unsigned>(count);
+    return wave_status==MemoryStatus::ok?reserve_staging(download,count):wave_status;
+  }
+  void end_staging_wave()noexcept override{++wave_ends;}
   bool zero_credits=false;
   MemoryStatus transfer_credits(TransferCredits& c)override{c=zero_credits?TransferCredits{}:TransferCredits{8,8};return MemoryStatus::ok;}
-  MemoryStatus upload_async(DeviceAddress,std::span<const std::uint8_t>,NativeObject)override{return MemoryStatus::ok;}
+  MemoryStatus upload_async(DeviceAddress,std::span<const std::uint8_t>,NativeObject)override{++upload_calls;return MemoryStatus::ok;}
   MemoryStatus copy_async(DeviceAddress,DeviceAddress,std::size_t,NativeObject)override{return MemoryStatus::ok;}
   std::uint64_t tracked_copy=0;bool copy_ready=true,copy_query_error=false;
   MemoryStatus copy_tracked(DeviceAddress dst,DeviceAddress src,std::size_t bytes,NativeObject stream,std::uint64_t ticket)override{
@@ -414,6 +421,42 @@ int main(){
        get(partial->payload,16,4)!=static_cast<unsigned>(MemoryStatus::invalid)||get(partial->payload,28,4)!=submission_skipped||
        get(partial->payload,20)||get(partial->payload,32)||fake->pending_download)return 132;
     if(!send(MemoryOp::close))return 133;
+  }
+  // A homogeneous staged run gets one scoped grant before its first DMA.
+  // Admission failure executes no part of that run; invalid later handles
+  // release the unused grant without rolling back an accepted prefix.
+  for(unsigned mode=0;mode<3;++mode){
+    Fake* fake=nullptr;
+    constexpr auto features=feature_memory|feature_legacy_stream|submission_staging_features|feature_async_h2d|feature_staging_wave;
+    MemoryDispatcher dispatcher({1,features,1024},[&](auto,MemoryStatus& s){
+      s=MemoryStatus::ok;auto b=std::make_unique<Fake>(destroyed);fake=b.get();return b;
+    },64,8);
+    unsigned id=2;
+    auto send=[&](MemoryOp op,std::vector<std::uint8_t> payload={}){
+      return dispatcher.dispatch({{static_cast<std::uint32_t>(op),id++,static_cast<std::uint32_t>(payload.size())},std::move(payload)});
+    };
+    if(!send(MemoryOp::open,{0,0,0,0}))return 164;
+    auto a=send(MemoryOp::allocate,words({16}));if(!a||a->payload.size()!=12)return 165;
+    auto handle=get(a->payload,4);
+    std::vector<std::uint8_t> payload;
+    for(unsigned i=0;i<3;++i){
+      put(payload,static_cast<unsigned>(MemoryOp::upload_async),4);put(payload,28,4);
+      put(payload,handle);put(payload,mode==2&&i==1?16:i*4);put(payload,0);
+      payload.insert(payload.end(),4,static_cast<std::uint8_t>(i));
+    }
+    if(mode==1)fake->wave_status=MemoryStatus::staging_busy;
+    auto r=send(MemoryOp::submission_batch_v2,payload);
+    if(!r||r->payload.size()!=40||get(r->payload,0,4)||fake->wave_begins!=1||fake->wave_granted!=3)return 166;
+    if(mode==0){
+      if(fake->upload_calls!=3||fake->wave_ends!=1||get(r->payload,4,4)||get(r->payload,16,4)||get(r->payload,28,4)||
+         !get(r->payload,8)||get(r->payload,20)<=get(r->payload,8)||get(r->payload,32)<=get(r->payload,20))return 167;
+    }else if(mode==1){
+      if(fake->upload_calls||fake->wave_ends||!fake->cancel_calls||
+         get(r->payload,4,4)!=static_cast<unsigned>(MemoryStatus::limit)||get(r->payload,16,4)!=submission_skipped||
+         get(r->payload,28,4)!=submission_skipped)return 168;
+    }else if(fake->upload_calls!=1||fake->wave_ends!=1||get(r->payload,4,4)||!get(r->payload,8)||
+       get(r->payload,16,4)!=static_cast<unsigned>(MemoryStatus::invalid)||get(r->payload,28,4)!=submission_skipped)return 169;
+    if(!send(MemoryOp::context_sync)||!send(MemoryOp::close))return 170;
   }
   return 0;
 }
