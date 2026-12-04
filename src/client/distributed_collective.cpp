@@ -9,13 +9,17 @@
 #include <cmath>
 #include <limits>
 #include <vector>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 namespace rinfabric {
 namespace {
 using Bytes=std::span<std::uint8_t>;
 using ConstBytes=std::span<const std::uint8_t>;
-// V7 adds FP8 and rejects older peers before payload.
+// V8 adds independently sequenced rank requests and paired P2P.
 // Receipt -> permission to write -> applied -> global confirmation.
-constexpr std::string_view join_tag="RFJOIN07",joined_tag="RFJACK07",round_tag="RFROUND7",receipt_tag="RFRECV07",commit_tag="RFCOMM07",ready_tag="RFREADY7",applied_tag="RFAPPL07",confirmed_tag="RFCONF07";
+constexpr std::string_view join_tag="RFJOIN08",joined_tag="RFJACK08",round_tag="RFROUND8",receipt_tag="RFRECV08",commit_tag="RFCOMM08",ready_tag="RFREADY8",applied_tag="RFAPPL08",confirmed_tag="RFCONF08";
 constexpr std::uint32_t close_op=4;
 constexpr std::string_view bootstrap_tag="RFBOOT01";
 void put(Bytes b,std::size_t off,std::uint64_t v,unsigned n){
@@ -67,16 +71,18 @@ IoStatus expect(TlsStream& s,std::string_view t,std::uint64_t seq){
 }
 struct Shape {std::uint64_t input=0,output=0;std::size_t tile=0;};
 std::optional<Shape> shape(DistributedRequest req,std::size_t ranks,std::size_t rank){
-  if(!ranks||ranks>collective_rank_limit||rank>=ranks||req.op>3||!req.bytes||
-     req.root>=ranks||(req.op&&req.root)||!distributed_reduction_supported(req.type,req.op,req.reduction))return {};
+  const bool peer=distributed_peer_op(req.op);
+  if(!ranks||ranks>collective_rank_limit||rank>=ranks||!req.bytes||req.root>=ranks||
+     (peer?req.root==rank:(req.op&&req.root))||
+     !distributed_request_supported(req.type,req.op,req.reduction))return {};
   const auto element=distributed_width(req.type,req.op);
   if(req.bytes%element)return {};
   if((req.op==1||req.op==3)&&req.bytes>std::numeric_limits<std::uint64_t>::max()/ranks)return {};
-  const auto factor=req.op==0?std::size_t{1}:req.op==3?ranks*ranks:ranks;
+  const auto factor=peer||req.op==0?std::size_t{1}:req.op==3?ranks*ranks:ranks;
   auto tile=distributed_round_budget/factor;
   tile-=tile%element;
-  return Shape{req.op==0?(rank==req.root?req.bytes:0):req.op==3?req.bytes*ranks:req.bytes,
-    req.op==1?req.bytes*ranks:req.bytes,tile};
+  return Shape{req.op==distributed_recv_op?0:req.op==0?(rank==req.root?req.bytes:0):req.op==3?req.bytes*ranks:req.bytes,
+    req.op==distributed_send_op?0:req.op==1?req.bytes*ranks:req.bytes,tile};
 }
 std::array<std::uint8_t,24> tile_marker(std::string_view t,std::uint64_t seq,std::uint64_t offset){
   std::array<std::uint8_t,24> b{};tag(b,t);put(b,8,seq,8);put(b,16,offset,8);return b;
@@ -305,14 +311,14 @@ DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const D
   auto fail=[&](IoStatus io){stream_.reset();result.io=io;return result;};
   if(!stream_)return {IoStatus::closed};
   auto sh=shape(req,ranks_,rank_);
-  if(!sh||(sh->input&&!read)||!write||sequence_==std::numeric_limits<std::uint64_t>::max())
+  if(!sh||(sh->input&&!read)||(sh->output&&!write)||sequence_==std::numeric_limits<std::uint64_t>::max())
     return fail(IoStatus::invalid_frame);
   try{
     const auto tile=static_cast<std::size_t>(std::min<std::uint64_t>(req.bytes,sh->tile));
     const auto in_shards=req.op==3?ranks_:sh->input?std::size_t{1}:0;
-    const auto out_shards=req.op==1?ranks_:std::size_t{1};
+    const auto out_shards=req.op==1?ranks_:sh->output?std::size_t{1}:0;
     // Reuse one bounded buffer for each input shard and packed output.
-    std::vector<std::uint8_t> scratch(tile*out_shards);
+    std::vector<std::uint8_t> scratch(tile*std::max<std::size_t>(1,out_shards));
     stream_->set_deadline(d);
     auto io=stream_->write_exact(request_wire(req,sequence_));if(io!=IoStatus::ok)return fail(io);
     // The full logical shape must match on every rank before payload.
@@ -326,13 +332,15 @@ DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const D
         io=stream_->write_exact(part);if(io!=IoStatus::ok)return fail(io);
       }
       auto staged=std::span(scratch).first(n*out_shards);
-      io=stream_->read_exact(staged);if(io!=IoStatus::ok)return fail(io);
-      io=stream_->write_exact(tile_marker(receipt_tag,sequence_,off));if(io!=IoStatus::ok)return fail(io);
+      if(out_shards){
+        io=stream_->read_exact(staged);if(io!=IoStatus::ok)return fail(io);
+        io=stream_->write_exact(tile_marker(receipt_tag,sequence_,off));if(io!=IoStatus::ok)return fail(io);
+      }
       io=expect_tile(*stream_,commit_tag,sequence_,off);if(io!=IoStatus::ok)return fail(io);
-      result.write_uncertain=true;
+      result.write_uncertain=out_shards!=0;
       for(std::size_t i=0;i<out_shards;++i)
         if(!write(i*req.bytes+off,staged.subspan(i*n,n)))return fail(IoStatus::error);
-      if(finish&&!finish())return fail(IoStatus::error);
+      if(out_shards&&finish&&!finish())return fail(IoStatus::error);
       // Never advance the visible prefix or start the next tile until
       // every rank has positively completed its local write.
       io=stream_->write_exact(tile_marker(applied_tag,sequence_,off));if(io!=IoStatus::ok)return fail(io);
@@ -414,31 +422,82 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
     for(std::size_t i=0;i<n;++i){
       auto io=peers[i]->write_exact(marker(joined_tag,0));if(io!=IoStatus::ok)return io;
     }
-    for(std::uint64_t seq=1;;++seq){
-      const auto end=std::chrono::steady_clock::now()+round_timeout;
-      for(std::size_t i=0;i<n;++i)peers[i]->set_deadline(end);
-      std::array<std::uint8_t,40> common{},b{};
-      for(std::size_t i=0;i<n;++i){
-        auto io=peers[i]->read_exact(b);if(io!=IoStatus::ok)return io;
-        if(!tagged(b,round_tag)||get(b,8,8)!=seq||(i&&b!=common))return IoStatus::invalid_frame;
-        if(!i)common=b;
+    // Per-rank reader owns its TLS connection only until it posts a
+    // header, then parks. The dispatcher has exclusive access to posted
+    // peers; no concurrent SSL operations on the same stream.
+    struct Pending {
+      bool ready=false;
+      DistributedRequest req{};
+      std::uint64_t seq=0;
+      TcpDeadline deadline{};
+    };
+    std::array<Pending,collective_rank_limit> pending{};
+    std::array<std::uint64_t,collective_rank_limit> sequences{};
+    std::mutex mutex;
+    std::condition_variable changed;
+    auto stopped=std::make_shared<std::atomic_bool>(false);
+    IoStatus failure=IoStatus::ok;
+    auto fail_locked=[&](IoStatus io){
+      if(failure==IoStatus::ok)failure=io;
+      *stopped=true;changed.notify_all();
+    };
+    std::array<std::jthread,collective_rank_limit> readers{};
+    struct StopReaders {
+      std::mutex& mutex;std::condition_variable& changed;std::atomic_bool& stopped;
+      ~StopReaders(){
+        {std::lock_guard lock(mutex);stopped=true;}
+        changed.notify_all();
       }
-      DistributedRequest req{static_cast<std::uint32_t>(get(common,16,4)),get(common,24,8),static_cast<std::size_t>(get(common,20,4)),
-        static_cast<DistributedType>(get(common,32,4)),static_cast<DistributedReduction>(get(common,36,4))};
-      if(req.op==close_op){
-        if(req.bytes||req.root||req.type!=DistributedType::legacy||req.reduction!=DistributedReduction::sum)return IoStatus::invalid_frame;
-        for(std::size_t i=0;i<n;++i){auto io=peers[i]->write_exact(marker(commit_tag,seq));if(io!=IoStatus::ok)return io;}
-        return IoStatus::ok;
-      }
+    } stop_readers{mutex,changed,*stopped};
+    auto same=[](DistributedRequest a,DistributedRequest b){
+      return a.op==b.op&&a.bytes==b.bytes&&a.root==b.root&&a.type==b.type&&a.reduction==b.reduction;
+    };
+    for(std::size_t rank=0;rank<n;++rank){
+      readers[rank]=std::jthread([&,rank]{
+        try{
+          auto& peer=*peers[rank];
+          peer.set_read_maintenance([stopped]{return !stopped->load();},std::chrono::milliseconds(25));
+          for(std::uint64_t seq=1;;++seq){
+            if(stopped->load())return;
+            const auto end=std::chrono::steady_clock::now()+round_timeout;
+            peer.set_deadline(end);
+            std::array<std::uint8_t,40> wire{};
+            auto io=peer.read_exact(wire);
+            DistributedRequest req{static_cast<std::uint32_t>(get(wire,16,4)),get(wire,24,8),
+              static_cast<std::size_t>(get(wire,20,4)),static_cast<DistributedType>(get(wire,32,4)),
+              static_cast<DistributedReduction>(get(wire,36,4))};
+            std::unique_lock lock(mutex);
+            if(stopped->load())return;
+            if(io!=IoStatus::ok){fail_locked(io);return;}
+            const bool closing=req.op==close_op;
+            if(!tagged(wire,round_tag)||get(wire,8,8)!=seq||
+               (closing?(req.bytes||req.root||req.type!=DistributedType::legacy||req.reduction!=DistributedReduction::sum):
+                (seq==std::numeric_limits<std::uint64_t>::max()||!shape(req,n,rank)))){
+              fail_locked(IoStatus::invalid_frame);return;
+            }
+            pending[rank]={true,req,seq,end};
+            changed.notify_all();
+            // The coordinator controls the posted connection until it
+            // clears ready. On stop, it will never return this peer to IO.
+            changed.wait(lock,[&]{return stopped->load()||!pending[rank].ready;});
+            if(stopped->load()||closing)return;
+          }
+        }catch(...){
+          std::lock_guard lock(mutex);
+          if(!stopped->load())fail_locked(IoStatus::error);
+        }
+      });
+    }
+    auto collective=[&](DistributedRequest req)->IoStatus {
       auto sh=shape(req,n,0);
-      if(!sh||seq==std::numeric_limits<std::uint64_t>::max())return IoStatus::invalid_frame;
+      if(!sh)return IoStatus::invalid_frame;
       // One bounded allocation across the entire logical operation.
       // Tile order is implicit in the agreed shape; receipts bind both
       // the operation sequence and the exact logical byte offset.
       const auto tile=static_cast<std::size_t>(std::min<std::uint64_t>(req.bytes,sh->tile));
       const auto factor=req.op==0?std::size_t{1}:req.op==3?n*n:n;
       std::vector<std::uint8_t> data(tile*factor);
-      for(std::size_t i=0;i<n;++i){auto io=peers[i]->write_exact(marker(ready_tag,seq));if(io!=IoStatus::ok)return io;}
+      for(std::size_t i=0;i<n;++i){auto io=peers[i]->write_exact(marker(ready_tag,sequences[i]));if(io!=IoStatus::ok)return io;}
       for(std::uint64_t off=0;off<req.bytes;){
         const auto bytes=static_cast<std::size_t>(std::min<std::uint64_t>(tile,req.bytes-off));
         std::size_t at=0;
@@ -476,13 +535,99 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
           auto io=peers[i]->write_exact(std::span<const std::uint8_t>(data).subspan(start,req.op==1?bytes*n:bytes));
           if(io!=IoStatus::ok)return io;
         }
-        for(std::size_t i=0;i<n;++i){auto io=expect_tile(*peers[i],receipt_tag,seq,off);if(io!=IoStatus::ok)return io;}
-        for(std::size_t i=0;i<n;++i){auto io=peers[i]->write_exact(tile_marker(commit_tag,seq,off));if(io!=IoStatus::ok)return io;}
+        for(std::size_t i=0;i<n;++i){auto io=expect_tile(*peers[i],receipt_tag,sequences[i],off);if(io!=IoStatus::ok)return io;}
+        for(std::size_t i=0;i<n;++i){auto io=peers[i]->write_exact(tile_marker(commit_tag,sequences[i],off));if(io!=IoStatus::ok)return io;}
         // No rank receives success before all actual output writes
         // (and any device fence) have been acknowledged.
-        for(std::size_t i=0;i<n;++i){auto io=expect_tile(*peers[i],applied_tag,seq,off);if(io!=IoStatus::ok)return io;}
-        for(std::size_t i=0;i<n;++i){auto io=peers[i]->write_exact(tile_marker(confirmed_tag,seq,off));if(io!=IoStatus::ok)return io;}
+        for(std::size_t i=0;i<n;++i){auto io=expect_tile(*peers[i],applied_tag,sequences[i],off);if(io!=IoStatus::ok)return io;}
+        for(std::size_t i=0;i<n;++i){auto io=peers[i]->write_exact(tile_marker(confirmed_tag,sequences[i],off));if(io!=IoStatus::ok)return io;}
         off+=bytes;
+      }
+      return IoStatus::ok;
+    };
+    auto transfer_pair=[&](std::size_t sender,std::size_t receiver,DistributedRequest req)->IoStatus{
+      auto& src=*peers[sender];auto& dst=*peers[receiver];
+      const auto ss=sequences[sender],rs=sequences[receiver];
+      const auto tile=static_cast<std::size_t>(std::min<std::uint64_t>(req.bytes,distributed_round_budget));
+      std::vector<std::uint8_t> data(tile);
+      auto io=src.write_exact(marker(ready_tag,ss));if(io!=IoStatus::ok)return io;
+      io=dst.write_exact(marker(ready_tag,rs));if(io!=IoStatus::ok)return io;
+      for(std::uint64_t off=0;off<req.bytes;){
+        auto count=static_cast<std::size_t>(std::min<std::uint64_t>(tile,req.bytes-off));
+        auto bytes=std::span(data).first(count);
+        io=src.read_exact(bytes);if(io!=IoStatus::ok)return io;
+        io=dst.write_exact(bytes);if(io!=IoStatus::ok)return io;
+        io=expect_tile(dst,receipt_tag,rs,off);if(io!=IoStatus::ok)return io;
+        io=src.write_exact(tile_marker(commit_tag,ss,off));if(io!=IoStatus::ok)return io;
+        io=dst.write_exact(tile_marker(commit_tag,rs,off));if(io!=IoStatus::ok)return io;
+        io=expect_tile(src,applied_tag,ss,off);if(io!=IoStatus::ok)return io;
+        io=expect_tile(dst,applied_tag,rs,off);if(io!=IoStatus::ok)return io;
+        // Sender success is impossible before receiver's write/fence.
+        io=dst.write_exact(tile_marker(confirmed_tag,rs,off));if(io!=IoStatus::ok)return io;
+        io=src.write_exact(tile_marker(confirmed_tag,ss,off));if(io!=IoStatus::ok)return io;
+        off+=count;
+      }
+      return IoStatus::ok;
+    };
+    std::unique_lock lock(mutex);
+    for(;;){
+      if(stopped->load())return failure;
+      std::size_t sender=n,receiver=n,ready=0;
+      bool all_collective=true;
+      auto earliest=TcpDeadline::max();
+      for(std::size_t i=0;i<n;++i){
+        if(!pending[i].ready){all_collective=false;continue;}
+        ++ready;earliest=std::min(earliest,pending[i].deadline);
+        auto req=pending[i].req;
+        if(distributed_peer_op(req.op))all_collective=false;
+        if(req.op!=distributed_send_op||!pending[req.root].ready)continue;
+        auto other=pending[req.root].req;
+        if(other.op!=distributed_recv_op||other.root!=i)continue;
+        // Reciprocal endpoints agree before either payload is admitted.
+        if(req.bytes!=other.bytes||req.type!=other.type||req.reduction!=other.reduction)
+          return IoStatus::invalid_frame;
+        sender=i;receiver=req.root;break;
+      }
+      if(sender<n){
+        const auto end=std::min(pending[sender].deadline,pending[receiver].deadline);
+        auto req=pending[sender].req;
+        sequences[sender]=pending[sender].seq;sequences[receiver]=pending[receiver].seq;
+        lock.unlock();
+        peers[sender]->set_deadline(end);peers[receiver]->set_deadline(end);
+        auto io=transfer_pair(sender,receiver,req);
+        lock.lock();
+        if(stopped->load())return failure;
+        if(io!=IoStatus::ok)return io;
+        pending[sender].ready=pending[receiver].ready=false;changed.notify_all();
+        continue;
+      }
+      if(ready==n){
+        // All ranks are parked and no pair is runnable. A collective
+        // or close must match across the whole group, independent of
+        // how many P2P operations each rank previously executed.
+        auto req=pending[0].req;
+        if(!all_collective)return IoStatus::invalid_frame;
+        for(std::size_t i=0;i<n;++i){
+          if(!same(req,pending[i].req))return IoStatus::invalid_frame;
+          sequences[i]=pending[i].seq;
+        }
+        lock.unlock();
+        for(std::size_t i=0;i<n;++i)peers[i]->set_deadline(earliest);
+        if(req.op==close_op){
+          for(std::size_t i=0;i<n;++i){auto io=peers[i]->write_exact(marker(commit_tag,sequences[i]));if(io!=IoStatus::ok)return io;}
+          return IoStatus::ok;
+        }
+        auto io=collective(req);
+        lock.lock();
+        if(stopped->load())return failure;
+        if(io!=IoStatus::ok)return io;
+        for(std::size_t i=0;i<n;++i)pending[i].ready=false;
+        changed.notify_all();continue;
+      }
+      if(earliest==TcpDeadline::max())changed.wait(lock);
+      else if(changed.wait_until(lock,earliest)==std::cv_status::timeout){
+        // Re-evaluate deadlines after wake, including spurious wakes.
+        if(std::chrono::steady_clock::now()>=earliest)return IoStatus::timeout;
       }
     }
   }catch(...){return IoStatus::error;}

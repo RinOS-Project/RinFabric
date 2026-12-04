@@ -32,5 +32,7 @@ int main(){
   std::thread worker([&]{independent=ncclGroupEnd()==ncclInvalidUsage&&
     ncclGroupStart()==ncclSuccess&&ncclGroupEnd()==ncclSuccess;});
   worker.join();if(!independent||ncclGroupEnd()!=ncclSuccess)return 14;
+  if(ncclSend(nullptr,1,ncclFloat32,0,nullptr,nullptr)!=ncclInvalidArgument||
+     ncclRecv(nullptr,1,ncclFloat32,0,nullptr,nullptr)!=ncclInvalidArgument)return 15;
   return 0;
 }

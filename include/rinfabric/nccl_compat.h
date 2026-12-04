@@ -41,6 +41,8 @@ RF_NCCL_API ncclResult_t ncclBcast(void*,size_t,ncclDataType_t,int,ncclComm_t,cu
 RF_NCCL_API ncclResult_t ncclAllGather(const void*,void*,size_t,ncclDataType_t,ncclComm_t,cudaStream_t);
 RF_NCCL_API ncclResult_t ncclAllReduce(const void*,void*,size_t,ncclDataType_t,ncclRedOp_t,ncclComm_t,cudaStream_t);
 RF_NCCL_API ncclResult_t ncclReduceScatter(const void*,void*,size_t,ncclDataType_t,ncclRedOp_t,ncclComm_t,cudaStream_t);
+RF_NCCL_API ncclResult_t ncclSend(const void*,size_t,ncclDataType_t,int,ncclComm_t,cudaStream_t);
+RF_NCCL_API ncclResult_t ncclRecv(void*,size_t,ncclDataType_t,int,ncclComm_t,cudaStream_t);
 RF_NCCL_API ncclResult_t ncclGroupStart(void);
 RF_NCCL_API ncclResult_t ncclGroupEnd(void);
 #ifdef __cplusplus

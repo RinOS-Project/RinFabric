@@ -224,9 +224,13 @@ ncclResult_t dispatch(RinFabricCollectiveOpV1 op,const void* send,void* recv,siz
     if(group.depth&&group.invalid)return ncclInvalidUsage;
     auto c=find(handle);if(!c)return reject(ncclInvalidArgument);
     const auto w=width(type);
+    const bool sending=op==RINFABRIC_SEND_V3,receiving=op==RINFABRIC_RECV_V3,peer=sending||receiving;
+    // Cyclic grouped P2P requires batched bidirectional admission, not
+    // a serial replay of sends. Refuse this subset rather than deadlock.
+    if(peer&&group.depth)return reject(ncclInvalidUsage);
     if(!w||!count||count>std::numeric_limits<uint64_t>::max()/w||root<0||root>=c->ranks||
-       (op!=RINFABRIC_BROADCAST_V1&&root)||!recv||
-       ((op!=RINFABRIC_BROADCAST_V1||c->rank==root)&&!send))
+       (peer?root==c->rank:(op!=RINFABRIC_BROADCAST_V1&&root))||
+       (!sending&&!recv)||(!receiving&&(op!=RINFABRIC_BROADCAST_V1||c->rank==root)&&!send))
       return reject(ncclInvalidArgument);
     if(op>=RINFABRIC_ALLREDUCE_SUM_F32_V1&&
        static_cast<unsigned>(red)>static_cast<unsigned>(ncclAvg))
@@ -369,6 +373,12 @@ ncclResult_t ncclAllReduce(const void* s,void* r,size_t n,ncclDataType_t t,ncclR
 }
 ncclResult_t ncclReduceScatter(const void* s,void* r,size_t n,ncclDataType_t t,ncclRedOp_t op,ncclComm_t c,cudaStream_t st){
   return dispatch(RINFABRIC_REDUCE_SCATTER_SUM_F32_V1,s,r,n,t,op,0,c,st);
+}
+ncclResult_t ncclSend(const void* s,size_t n,ncclDataType_t t,int peer,ncclComm_t c,cudaStream_t st){
+  return dispatch(RINFABRIC_SEND_V3,s,nullptr,n,t,ncclSum,peer,c,st);
+}
+ncclResult_t ncclRecv(void* r,size_t n,ncclDataType_t t,int peer,ncclComm_t c,cudaStream_t st){
+  return dispatch(RINFABRIC_RECV_V3,nullptr,r,n,t,ncclSum,peer,c,st);
 }
 ncclResult_t ncclGroupStart(){
   if(group.invalid||group.depth==depth_limit)return reject(ncclInvalidUsage);

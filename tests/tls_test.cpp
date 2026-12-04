@@ -2729,6 +2729,71 @@ bool distributed_bootstrap_roundtrip(const TlsConfig& client,const TlsConfig& se
   const bool r0=rank(0),r1_ok=r1.get();const auto status=service.get();
   return r0&&r1_ok&&status==IoStatus::ok;
 }
+bool distributed_peer_roundtrip(const TlsConfig& client,const TlsConfig& server,bool mismatch,bool write_fault=false){
+  auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
+  std::array<DistributedTicket,3> tickets{};for(std::size_t i=0;i<3;++i)tickets[i].fill(static_cast<std::uint8_t>(71+i));
+  auto deadline=std::chrono::steady_clock::now()+15s;
+  auto service=std::async(std::launch::async,[&]{return serve_distributed_group(*listener,server,tickets,deadline,10s);});
+  std::promise<void> pair_done;
+  auto paired=pair_done.get_future().share();
+  auto rank=[&](std::size_t i){
+    IoStatus io;auto r=DistributedRank::connect("127.0.0.1",listener->port(),client,i,3,tickets[i],deadline,io);
+    if(!r){if(i==0)pair_done.set_value();return false;}
+    using T=DistributedType;
+    if(mismatch||write_fault){
+      if(i==2){
+        // Unrelated rank must not be needed to admit this pair.
+        paired.wait();return true;
+      }
+      std::array<std::uint8_t,2> in{11,22},out{91,91};
+      DistributedProgress result;
+      if(i==0){
+        result=r->submit_progress({distributed_send_op,2,1,T::u8},in,{},deadline);
+        pair_done.set_value();
+        return result.io!=IoStatus::ok&&!result.completed&&!result.write_uncertain;
+      }
+      if(mismatch){
+        result=r->submit_progress({distributed_recv_op,2,0,T::i8},{},out,deadline);
+        return result.io!=IoStatus::ok&&!result.completed&&!result.write_uncertain&&out==std::array<std::uint8_t,2>{91,91};
+      }
+      result=r->submit_tiles({distributed_recv_op,2,0,T::u8},{},
+        [&](std::uint64_t,std::span<const std::uint8_t> b){std::copy(b.begin(),b.end(),out.begin());return true;},
+        deadline,[]{return false;});
+      return result.io!=IoStatus::ok&&!result.completed&&result.write_uncertain&&out==in;
+    }
+    bool ok=true;
+    if(i<2){
+      // A transfer larger than the server scratch budget, including a
+      // short final tile. Rank 2 waits for pair completion, so an
+      // accidental all-rank barrier would fail this regression.
+      const std::size_t bytes=distributed_round_budget+7;
+      std::vector<std::uint8_t> data(bytes);
+      if(i==0){
+        for(std::size_t j=0;j<bytes;++j)data[j]=static_cast<std::uint8_t>(j%251);
+        auto result=r->submit_progress({distributed_send_op,bytes,1,T::u8},data,{},deadline);
+        ok=result.io==IoStatus::ok&&result.completed==bytes&&!result.write_uncertain;
+        pair_done.set_value();
+      }else{
+        auto result=r->submit_progress({distributed_recv_op,bytes,0,T::u8},{},data,deadline);
+        ok=result.io==IoStatus::ok&&result.completed==bytes&&!result.write_uncertain;
+        for(std::size_t j=0;j<bytes&&ok;++j)ok=data[j]==static_cast<std::uint8_t>(j%251);
+      }
+    }else paired.wait();
+    if(!ok)return false;
+    // Rank 0 enters a collective while rank 1 sends to rank 2;
+    // per-rank request sequence numbers are deliberately different.
+    std::array<std::uint8_t,1> payload{77};
+    if(i==1&&r->submit({distributed_send_op,1,2,T::u8},payload,{},deadline)!=IoStatus::ok)return false;
+    if(i==2){payload[0]=0;if(r->submit({distributed_recv_op,1,1,T::u8},{},payload,deadline)!=IoStatus::ok||payload[0]!=77)return false;}
+    payload[0]=static_cast<std::uint8_t>(i+1);
+    std::array<std::uint8_t,3> all{};
+    return r->submit({1,1,0,T::u8},payload,all,deadline)==IoStatus::ok&&
+      all==std::array<std::uint8_t,3>{1,2,3}&&r->close(deadline)==IoStatus::ok;
+  };
+  auto a=std::async(std::launch::async,rank,1),b=std::async(std::launch::async,rank,2);
+  const auto r0=rank(0),r1=a.get(),r2=b.get();const auto result=service.get();
+  return r0&&r1&&r2&&(write_fault?result!=IoStatus::ok:mismatch?result==IoStatus::invalid_frame:result==IoStatus::ok);
+}
 int main(int argc,char** argv){
   if(argc!=7&&argc!=8)return 1;
   TlsConfig client{TlsRole::client,argv[1],argv[2],argv[3],"server.rinfabric.test"};
@@ -2747,6 +2812,8 @@ int main(int argc,char** argv){
     if(mode=="--distributed-integers")return distributed_integer_roundtrip(client,server)?0:98;
     if(mode=="--distributed-bootstrap")return distributed_bootstrap_roundtrip(client,server,false)&&
       distributed_bootstrap_roundtrip(client,server,true)?0:100;
+    if(mode=="--distributed-peer")return distributed_peer_roundtrip(client,server,false)&&
+      distributed_peer_roundtrip(client,server,true)&&distributed_peer_roundtrip(client,server,false,true)?0:101;
     if(mode=="--distributed-fp8")return distributed_fp8_roundtrip(client,server,false)&&
       distributed_fp8_roundtrip(client,server,true)?0:99;
     if(mode=="--rpc-benchmark")return rpc_batch_benchmark(client,server)?0:11;

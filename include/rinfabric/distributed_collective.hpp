@@ -44,6 +44,16 @@ constexpr bool distributed_reduction_supported(DistributedType type,std::uint32_
     static_cast<std::uint32_t>(red)<=4&&
     ((op>=2&&type!=DistributedType::legacy)||red==DistributedReduction::sum);
 }
+// Distributed-only operation codes. P2P root is the remote peer rank.
+inline constexpr std::uint32_t distributed_send_op=5,distributed_recv_op=6;
+constexpr bool distributed_peer_op(std::uint32_t op)noexcept{
+  return op==distributed_send_op||op==distributed_recv_op;
+}
+constexpr bool distributed_request_supported(DistributedType type,std::uint32_t op,DistributedReduction red)noexcept{
+  if(distributed_peer_op(op))
+    return type!=DistributedType::legacy&&distributed_width(type,op)&&red==DistributedReduction::sum;
+  return distributed_reduction_supported(type,op,red);
+}
 struct DistributedRequest {
   std::uint32_t op=0;
   std::uint64_t bytes=0;
@@ -57,9 +67,9 @@ struct DistributedRequest {
 };
 struct DistributedProgress {
   IoStatus io=IoStatus::error;
-  // Globally acknowledged bytes per shard, not contiguous total output
-  // bytes for AllGather. Every rank's write and completion callback
-  // succeeded before the coordinator acknowledged this prefix.
+  // Confirmed bytes per shard (AllGather: each output shard prefix).
+  // All participating ranks completed their writes/fences; for P2P
+  // only the receiver writes and the sender waits for its confirmation.
   std::uint64_t completed=0;
   // The next tile may be locally modified but not globally confirmed,
   // including when the final acknowledgement is lost.
@@ -90,7 +100,9 @@ public:
     std::span<std::uint8_t> output,TcpDeadline);
   // Bounded streaming path for remote GPU staging. Callbacks use
   // logical rank-local tensor offsets and must preserve future input
-  // bytes. Writes must be synchronous unless a finish callback positively
+  // bytes. P2P send has only input; receive has only output. The two
+  // peers must submit matching type/extent and reciprocal rank IDs;
+  // other ranks need not submit. Writes must be synchronous unless a finish callback positively
   // completes all deferred writes before it returns. A false/throwing
   // callback closes the connection. No callback may reenter this object;
   // scratch is borrowed only during the call.

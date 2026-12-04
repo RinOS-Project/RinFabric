@@ -1680,11 +1680,13 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
     const auto n=group->ranks,i=group->rank;
     const auto code=static_cast<std::uint32_t>(op);
     const auto element=distributed_width(type,code);
-    if(!progress||code>3||!bytes||root>=n||(code&&root)||!distributed_reduction_supported(type,code,reduction)||
+    const bool peer=distributed_peer_op(code);
+    if(!progress||!bytes||root>=n||(peer?root==i:(code&&root))||
+       !distributed_request_supported(type,code,reduction)||
        bytes%element||((code==1||code==3)&&bytes>std::numeric_limits<std::uint64_t>::max()/n))
       return CUDA_ERROR_INVALID_VALUE;
-    const auto in_bytes=code==0?(i==root?bytes:0):code==3?bytes*n:bytes;
-    const auto out_bytes=code==1?bytes*n:bytes;
+    const auto in_bytes=code==distributed_recv_op?0:code==0?(i==root?bytes:0):code==3?bytes*n:bytes;
+    const auto out_bytes=code==distributed_send_op?0:code==1?bytes*n:bytes;
     auto& s=state();auto gate=s.gate.shared();
     auto* c=find_context(s,group->context);if(!c)return CUDA_ERROR_INVALID_CONTEXT;
     std::lock_guard lock(c->operation_mutex);
@@ -1692,10 +1694,9 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
     if(auto rc=take_copy_error(*c);rc!=CUDA_SUCCESS)return rc;
     if(!live(c))return CUDA_ERROR_INVALID_CONTEXT;
     if(c->native)return CUDA_ERROR_NOT_SUPPORTED;
-    if(!s.addresses.resolve(c->id,recv,out_bytes)||
-       (in_bytes&&!s.addresses.resolve(c->id,send,in_bytes))||
-       (recv%element||(in_bytes&&send%element)))return CUDA_ERROR_INVALID_VALUE;
-    const bool overlap=in_bytes&&(send<=recv?recv-send<in_bytes:send-recv<out_bytes);
+    if((out_bytes&&(!s.addresses.resolve(c->id,recv,out_bytes)||recv%element))||
+       (in_bytes&&(!s.addresses.resolve(c->id,send,in_bytes)||send%element)))return CUDA_ERROR_INVALID_VALUE;
+    const bool overlap=in_bytes&&out_bytes&&(send<=recv?recv-send<in_bytes:send-recv<out_bytes);
     if(overlap&&((code==0||code==2)?send!=recv:
        code==1?(send<recv||send-recv!=i*bytes):(recv<send||recv-send!=i*bytes)))
       return CUDA_ERROR_INVALID_VALUE;

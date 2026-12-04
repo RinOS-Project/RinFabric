@@ -561,3 +561,6 @@
 - [x] Implement distributed V7 E4M3FN/E5M2 and NCCL FP8 typed copies plus five FP32-accumulated reductions, portable nearest-even non-saturating codec, special values and exhaustive codec/TLS regression. CI, vendor numerical parity, GPU-native arithmetic and scaling pending.
 
 - [x] Implement default automatic NCCL bootstrap via ephemeral listener, 128-byte CSPRNG group ID, HMAC rank/world-size tickets, dynamically authenticated world-size admission and bounded owned coordinator workers; retain explicit manual per-rank ticket path. TLS regression added; positive NCCL/actual GPU integration and CI pending. Group ID is bearer secret for trusted peers; certificates remain externally provisioned.
+
+- [x] Implement distributed V8 rank-pair ncclSend/ncclRecv with independent per-rank sequence, bounded header-reader/dispatcher ownership, reciprocal typed admission, tiled payload and receiver GPU completion before pair confirmation; retain full-rank collective semantics and add three-rank TLS regressions. CI and GPU validation pending.
+- [ ] Add batched bidirectional/grouped P2P admission (cannot safely replay cyclic sends serially), concurrent disjoint pair execution and GPU-direct transport.
