@@ -1335,7 +1335,16 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
           ++c->copy_count;
           return CUDA_SUCCESS;
         }
-        std::lock_guard lock(s.host_lease_mutex);c->transfers.cancel_unsubmitted(*ticket);
+        {
+          std::lock_guard lock(s.host_lease_mutex);c->transfers.cancel_unsubmitted(*ticket);
+        }
+        // A concurrent dispatch failure can close admission before its
+        // future becomes ready. Report that original failure, not a quota error.
+        if(queued.admission==HostSubmissionQueue::Admission::closed){
+          finish_queued_copy(s,*c,true);
+          if(auto delayed=take_copy_error(*c);delayed!=CUDA_SUCCESS)return delayed;
+          return CUDA_ERROR_NOT_READY;
+        }
         return queued.admission==HostSubmissionQueue::Admission::expired?CUDA_ERROR_NOT_READY:CUDA_ERROR_OUT_OF_MEMORY;
       }catch(...){
         std::lock_guard lock(s.host_lease_mutex);c->transfers.cancel_unsubmitted(*ticket);return CUDA_ERROR_OUT_OF_MEMORY;
