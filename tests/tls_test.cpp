@@ -6,6 +6,7 @@
 #include <thread>
 #include <utility>
 #include <iostream>
+#include <limits>
 using namespace rinfabric;
 using namespace std::chrono_literals;
 namespace {
@@ -237,7 +238,7 @@ bool receipt_chunks_roundtrip(const TlsConfig& client,const TlsConfig& server,bo
 bool rpc_batch_benchmark(const TlsConfig& client,const TlsConfig& server){
   auto pair=make_loopback_pair();
   if(!pair.client||!pair.server)return false;
-  constexpr auto features=feature_memory|feature_legacy_stream|submission_batch_features|feature_submission_batch_v2;
+  constexpr auto features=feature_memory|feature_legacy_stream|submission_batch_features|feature_submission_batch_v2|feature_query_pipeline|feature_transfer_query_batch;
   auto deadline=std::chrono::steady_clock::now()+20s;
   StagingTrace trace;
   auto worker=std::async(std::launch::async,[&]{
@@ -288,10 +289,80 @@ bool rpc_batch_benchmark(const TlsConfig& client,const TlsConfig& server){
             std::cout<<"{\"benchmark\":\"dtod_loopback\",\"backend\":\"fake\",\"commands\":"<<count
                      <<",\"sequential\":"<<sequential.json()<<",\"batched\":"<<batched.json()<<"}\n";
             ok=is(remote.context_sync(deadline))&&ok;
+            std::array<std::uint64_t,10> ids{};
+            for(std::size_t i=0;i<8;++i)ids[i]=results[i].receipt;
+            ids[8]=results[0].receipt;ids[9]=std::numeric_limits<std::uint64_t>::max();
+            std::array<MemoryStatus,10> serial{},pipelined{};
+            remote.reset_metrics();
+            for(std::size_t i=0;i<ids.size();++i){
+              auto r=remote.query_transfer(ids[i],deadline);ok=ok&&r.io==IoStatus::ok;serial[i]=r.status;
+            }
+            auto queries=remote.metrics();
+            remote.reset_metrics();
+            auto bad_ids=ids;bad_ids.back()=0;
+            auto rejected=remote.query_transfers_pipelined(bad_ids,pipelined,deadline);
+            ok=ok&&rejected.io==IoStatus::ok&&rejected.status==MemoryStatus::invalid&&!remote.metrics().requests;
+            ok=is(remote.query_transfers_pipelined(ids,pipelined,deadline))&&ok;
+            auto pipeline=remote.metrics();
+            ok=ok&&pipelined==serial&&pipelined[0]==MemoryStatus::ok&&pipelined[9]==MemoryStatus::invalid&&
+               pipeline.requests==10&&pipeline.tx_frames==10&&pipeline.rx_frames==10&&pipeline.status_errors==1&&
+               pipeline.pipeline_windows==2&&pipeline.pipeline_requests==10&&pipeline.pipeline_peak_inflight==8&&
+               !pipeline.pipeline_failures&&pipeline.tx_bytes==queries.tx_bytes&&pipeline.rx_bytes==queries.rx_bytes;
+            std::cout<<"{\"benchmark\":\"query_pipeline_loopback\",\"backend\":\"fake\",\"sequential\":"<<queries.json()
+                     <<",\"pipelined\":"<<pipeline.json()<<"}\n";
             ok=is(remote.free(a.handle,deadline))&&ok;ok=is(remote.free(b.handle,deadline))&&ok;
           }
           ok=is(remote.close(deadline))&&ok;
         }
+      }
+    }
+  }
+  return worker.get()&&ok;
+}
+// The test peer reads the entire window before replying. This proves that
+// the client sends multiple requests without waiting for the first reply.
+// Inject a duplicate response ID, truncated response, or fatal status.
+bool query_pipeline_fault(const TlsConfig& client,const TlsConfig& server,unsigned mode){
+  auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
+  constexpr auto features=feature_memory|query_pipeline_features;
+  auto deadline=std::chrono::steady_clock::now()+5s;
+  auto worker=std::async(std::launch::async,[&]{
+    IoStatus io;
+    auto stream=TlsStream::authenticate(std::move(pair.server),server,deadline,io);
+    if(!stream)return false;
+    auto agreed=negotiate_server(*stream,{1,features,1024},features,deadline);
+    if(agreed.status!=IoStatus::ok)return false;
+    std::array<Frame,3> frames{};
+    for(auto& f:frames)if(read_frame(*stream,f,1024)!=IoStatus::ok||f.header.opcode!=static_cast<unsigned>(MemoryOp::transfer_query)||f.payload.size()!=8)return false;
+    if(frames[0].header.request_id+1!=frames[1].header.request_id||frames[1].header.request_id+1!=frames[2].header.request_id)return false;
+    auto send=[&](std::uint32_t id,MemoryStatus status){
+      return write_frame(*stream,Frame{{memory_reply_opcode,id,4},{0,0,0,static_cast<std::uint8_t>(status)}},1024)==IoStatus::ok;
+    };
+    if(!send(frames[0].header.request_id,MemoryStatus::ok))return false;
+    if(mode==1)return send(frames[0].header.request_id,MemoryStatus::ok);
+    if(mode==2)return true; // lost suffix
+    if(mode==3)return send(frames[1].header.request_id,MemoryStatus::driver_error);
+    return send(frames[1].header.request_id,MemoryStatus::not_ready)&&send(frames[2].header.request_id,MemoryStatus::invalid);
+  });
+  bool ok=false;
+  {
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);
+    if(stream){
+      auto agreed=negotiate_client(*stream,{1,features,1024},features,deadline);
+      if(agreed.status==IoStatus::ok){
+        RemoteMemory remote(std::move(stream),agreed.agreed);
+        std::array<std::uint64_t,3> ids{1,2,3};std::array<MemoryStatus,3> out{};
+        auto r=remote.query_transfers_pipelined(ids,out,deadline);
+        auto m=remote.metrics();
+        if(!mode)ok=r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&
+          out==std::array{MemoryStatus::ok,MemoryStatus::not_ready,MemoryStatus::invalid}&&!m.pipeline_failures&&m.rx_frames==3;
+        else{
+          ok=(mode==1?r.io==IoStatus::invalid_frame:mode==2?r.io!=IoStatus::ok:r.io==IoStatus::error&&r.status==MemoryStatus::driver_error)&&
+            out==std::array{MemoryStatus::invalid,MemoryStatus::invalid,MemoryStatus::invalid}&&m.pipeline_failures==1;
+          auto next=remote.query_transfer(1,deadline);
+          ok=ok&&next.io==IoStatus::invalid_frame&&remote.metrics().requests==3;
+        }
+        ok=ok&&m.requests==3&&m.tx_frames==3&&m.pipeline_peak_inflight==3;
       }
     }
   }
@@ -361,5 +432,6 @@ int main(int argc,char** argv){
   if(!staging_roundtrip(client,server,false))return 8;
   if(!receipt_chunks_roundtrip(client,server,false))return 9;
   if(!receipt_chunks_roundtrip(client,server,true))return 10;
+  for(unsigned mode=0;mode<4;++mode)if(!query_pipeline_fault(client,server,mode))return 12+mode;
   return 0;
 }

@@ -27,12 +27,15 @@ std::string RpcMetrics::json()const{
   field("collection_batches",collection_batches);field("collection_records",collection_records);
   field("collection_ok",collection_ok);field("collection_bytes",collection_bytes);
   field("collection_partial",collection_partial);field("collection_not_ready",collection_not_ready);
+  field("pipeline_windows",pipeline_windows);field("pipeline_requests",pipeline_requests);
+  field("pipeline_peak_inflight",pipeline_peak_inflight);field("pipeline_failures",pipeline_failures);
   out<<",\"latency_bins\":[";
   for(std::size_t i=0;i<latency_bins.size();++i){if(i)out<<',';out<<latency_bins[i];}
   out<<"]}";return out.str();
 }
 RemoteMemory::RemoteMemory(std::unique_ptr<TlsStream> s,Capabilities c,std::uint32_t first_request):stream_(std::move(s)),caps_(c),next_(first_request>=2?first_request:0){
   const auto* value=std::getenv("RINFABRIC_RPC_METRICS");report_metrics_=value&&std::strcmp(value,"1")==0;
+  value=std::getenv("RINFABRIC_RPC_QUERY_PIPELINE");prefer_query_pipeline_=value&&std::strcmp(value,"1")==0;
 }
 RemoteMemory::~RemoteMemory(){
   if(report_metrics_)try{
@@ -105,7 +108,74 @@ MemoryReply RemoteMemory::query_transfer(std::uint64_t receipt,TcpDeadline d){
   if(!receipt)return {IoStatus::ok,MemoryStatus::invalid};
   return call(MemoryOp::transfer_query,words({receipt}),0,d);
 }
+MemoryReply RemoteMemory::query_transfers_pipelined(std::span<const std::uint64_t> ids,std::span<MemoryStatus> out,TcpDeadline d){
+  std::fill(out.begin(),out.end(),MemoryStatus::invalid);
+  if((caps_.features&query_pipeline_features)!=query_pipeline_features)return {IoStatus::ok,MemoryStatus::unavailable};
+  if(ids.empty()||ids.size()>MemorySession::transfer_query_batch_limit||ids.size()!=out.size()||
+     caps_.frame_limit<8||std::any_of(ids.begin(),ids.end(),[](auto id){return !id;}))
+    return {IoStatus::ok,MemoryStatus::invalid};
+  if(!stream_||!enabled(caps_)||!next_||ids.size()-1>std::numeric_limits<std::uint32_t>::max()-next_)
+    return {IoStatus::invalid_frame,MemoryStatus::driver_error};
+  using Clock=std::chrono::steady_clock;
+  std::array<MemoryStatus,MemorySession::transfer_query_batch_limit> parsed{};
+  // A window has at most 224 request bytes and 192 response bytes before
+  // TLS overhead. No large bidirectional writes, no concurrent SSL calls.
+  std::array<Frame,query_pipeline_window> requests{};
+  std::array<Clock::time_point,query_pipeline_window> starts{};
+  std::size_t attempted=0,received=0;
+  auto sample=[&](std::size_t i,IoStatus io,MemoryStatus status){
+    auto ns=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-starts[i]).count());
+    metrics_.total_ns+=ns;metrics_.max_ns=std::max(metrics_.max_ns,ns);
+    ++metrics_.latency_bins[ns<=100000?0:ns<=1000000?1:ns<=10000000?2:ns<=100000000?3:4];
+    if(io!=IoStatus::ok)++metrics_.io_errors;
+    else if(status!=MemoryStatus::ok)++metrics_.status_errors;
+  };
+  auto fail=[&](IoStatus io,MemoryStatus status=MemoryStatus::driver_error)->MemoryReply{
+    ++metrics_.pipeline_failures;
+    for(std::size_t i=received;i<attempted;++i)sample(i,io==IoStatus::ok?IoStatus::error:io,status);
+    // Even a validated prefix is not returned after any window fails.
+    // Abandon unread responses rather than reuse a desynchronized session.
+    stream_.reset();return {io,status};
+  };
+  try{
+    for(std::size_t base=0;base<ids.size();){
+      attempted=received=0;
+      if(Clock::now()>=d)return fail(IoStatus::timeout);
+      const auto count=std::min(query_pipeline_window,ids.size()-base);
+      for(std::size_t i=0;i<count;++i)
+        requests[i]={{static_cast<std::uint32_t>(MemoryOp::transfer_query),next_+static_cast<std::uint32_t>(i),8},words({ids[base+i]})};
+      stream_->set_deadline(d);++metrics_.pipeline_windows;
+      for(std::size_t i=0;i<count;++i){
+        starts[i]=Clock::now();++attempted;++next_;++metrics_.requests;++metrics_.pipeline_requests;
+        auto io=write_frame(*stream_,requests[i],caps_.frame_limit);
+        if(io!=IoStatus::ok)return fail(io);
+        ++metrics_.tx_frames;metrics_.tx_bytes+=header_size+8;
+        metrics_.pipeline_peak_inflight=std::max(metrics_.pipeline_peak_inflight,static_cast<std::uint64_t>(i+1));
+      }
+      for(std::size_t i=0;i<count;++i){
+        Frame reply{};auto io=read_frame(*stream_,reply,caps_.frame_limit);
+        if(io!=IoStatus::ok)return fail(io);
+        ++metrics_.rx_frames;metrics_.rx_bytes+=header_size+reply.payload.size();
+        if(reply.header.opcode!=memory_reply_opcode||reply.header.request_id!=requests[i].header.request_id||
+           reply.payload.size()!=4)return fail(IoStatus::invalid_frame);
+        auto raw=get(reply.payload,0,4);
+        if(raw>static_cast<unsigned>(MemoryStatus::not_ready))return fail(IoStatus::invalid_frame);
+        auto status=static_cast<MemoryStatus>(raw);
+        sample(i,IoStatus::ok,status);++received;
+        if(status!=MemoryStatus::ok&&status!=MemoryStatus::not_ready&&status!=MemoryStatus::invalid)
+          return fail(IoStatus::error,status);
+        parsed[base+i]=status;
+      }
+      base+=count;
+    }
+  }catch(...){return fail(IoStatus::error);}
+  std::copy_n(parsed.begin(),ids.size(),out.begin());
+  return {IoStatus::ok,MemoryStatus::ok};
+}
 MemoryReply RemoteMemory::query_transfers(std::span<const std::uint64_t> ids,std::span<MemoryStatus> out,TcpDeadline d){
+  if((caps_.features&query_pipeline_features)==query_pipeline_features&&
+     (prefer_query_pipeline_||!(caps_.features&feature_transfer_query_batch)))
+    return query_transfers_pipelined(ids,out,d);
   std::fill(out.begin(),out.end(),MemoryStatus::invalid);
   if(ids.empty()||ids.size()>MemorySession::transfer_query_batch_limit||ids.size()!=out.size()||
      ids.size()*8>caps_.frame_limit||4+ids.size()*4>caps_.frame_limit)
