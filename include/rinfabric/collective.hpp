@@ -9,7 +9,8 @@ struct TensorView {
   RemoteMemory* session=nullptr;
   std::uint64_t handle=0,offset=0,bytes=0;
 };
-enum class CollectivePhase {validation,prepare,read,write,complete,graph};
+enum class CollectivePhase {validation,prepare,read,write,complete,graph,reduce,cleanup};
+enum class ReductionPath {host,gpu};
 struct CollectiveResult {
   IoStatus io=IoStatus::ok;
   MemoryStatus status=MemoryStatus::invalid;
@@ -20,6 +21,7 @@ struct CollectiveResult {
   std::uint64_t common_prefix=0;
   bool write_uncertain=false;
   std::uint64_t failed_ranks=0,uncertain_ranks=0;
+  ReductionPath reduction=ReductionPath::host;
 };
 struct RankGraph {
   RemoteMemory* session=nullptr;

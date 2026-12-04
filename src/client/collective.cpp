@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/collective.hpp>
+#include <rinfabric/optimization_policy.hpp>
 #include <bit>
 #include <limits>
 #include <condition_variable>
@@ -161,6 +162,95 @@ struct Execution {
     result.io=IoStatus::error;result.status=MemoryStatus::driver_error;return result;
   }
 };
+// GPU reduction uses two quota-accounted temporary allocations on rank
+// zero. No user output is touched until an entire chunk is reduced.
+// A definite unsupported probe or quota refusal before output permits
+// the host reference path; never replay after an ambiguous failure.
+std::optional<CollectiveResult> gpu_reduce(std::span<const TensorView> in,std::span<const TensorView> out,
+    std::size_t chunk,std::size_t parallel,TcpDeadline d){
+  auto& root=*in[0].session;
+  if(in.size()<2||in[0].bytes<64*1024||!root.supports_reduce_f32()||
+     !optimization_enabled("RINFABRIC_COLLECTIVE_GPU_REDUCE"))return {};
+  Execution exec{{},in.size(),d};exec.result.phase=CollectivePhase::prepare;exec.result.reduction=ReductionPath::gpu;
+  std::uint64_t acc=0,tmp=0;
+  auto fail=[&](CollectivePhase phase,std::size_t rank,IoStatus io,MemoryStatus status,bool uncertain=false){
+    exec.result.phase=phase;exec.result.failed_rank=rank;exec.result.failed_ranks|=rank_bit(rank);
+    exec.result.io=io;exec.result.status=status;
+    if(uncertain){exec.result.write_uncertain=true;exec.result.uncertain_ranks|=rank_bit(rank);}
+  };
+  auto ok=[](const MemoryReply& r){return r.io==IoStatus::ok&&r.status==MemoryStatus::ok;};
+  auto cleanup=[&]()noexcept{
+    bool clean=true;
+    for(auto id:{acc,tmp})if(id){
+      try{auto r=root.free(id,d);if(!ok(r))clean=false;}catch(...){clean=false;}
+    }
+    acc=tmp=0;
+    if(!clean&&exec.result.failed_ranks==0)fail(CollectivePhase::cleanup,0,IoStatus::error,MemoryStatus::driver_error);
+    return clean;
+  };
+  try{
+    if(std::chrono::steady_clock::now()>=d){fail(CollectivePhase::prepare,0,IoStatus::timeout,MemoryStatus::driver_error);return exec.result;}
+    auto probe=root.prepare_reduce_f32(d);
+    if(probe.io==IoStatus::ok&&probe.status==MemoryStatus::unavailable)return {};
+    if(!ok(probe)){fail(CollectivePhase::prepare,0,probe.io,probe.status);return exec.result;}
+    RankTeam team(std::min(parallel,in.size()));
+    std::vector<std::uint8_t> scratch(chunk*team.width());
+    auto a=root.allocate(chunk,d);
+    if(ok(a)&&a.handle)acc=a.handle;
+    else{
+      if(a.io==IoStatus::ok&&a.status==MemoryStatus::limit)return {};
+      fail(CollectivePhase::prepare,0,a.io,ok(a)?MemoryStatus::driver_error:a.status);return exec.result;
+    }
+    auto b=root.allocate(chunk,d);
+    if(ok(b)&&b.handle)tmp=b.handle;
+    else{
+      const bool fallback=b.io==IoStatus::ok&&b.status==MemoryStatus::limit;
+      if(!fallback)fail(CollectivePhase::prepare,0,b.io,ok(b)?MemoryStatus::driver_error:b.status);
+      if(cleanup()&&fallback)return {};
+      return exec.result;
+    }
+    bool success=true;
+    for(std::uint64_t at=0;at<in[0].bytes&&success;){
+      auto n=static_cast<std::size_t>(std::min<std::uint64_t>(chunk,in[0].bytes-at));
+      // Rank zero's input stays on GPU. Other ranks are read in bounded
+      // parallel waves, then accumulated in fixed rank order.
+      auto copy=root.copy(acc,0,in[0].handle,in[0].offset+at,n,d);
+      if(!ok(copy)){fail(CollectivePhase::reduce,0,copy.io,copy.status);break;}
+      for(std::size_t first=1;first<in.size();){
+        auto count=std::min(team.width(),in.size()-first);
+        if(!exec.read_wave(team,in,first,count,at,scratch,chunk,n)){success=false;break;}
+        for(std::size_t j=0;j<count;++j){
+          auto part=std::span(scratch).subspan(j*chunk,n);
+          auto upload=root.upload_all(tmp,0,part,d);
+          if(upload.io!=IoStatus::ok||upload.status!=MemoryStatus::ok||upload.completed!=n){
+            fail(CollectivePhase::reduce,0,upload.io,upload.status==MemoryStatus::ok?MemoryStatus::driver_error:upload.status);success=false;break;
+          }
+          auto add=root.reduce_add_f32(acc,0,tmp,0,n,d);
+          if(!ok(add)){fail(CollectivePhase::reduce,0,add.io,add.status);success=false;break;}
+        }
+        if(!success)break;
+        first+=count;
+      }
+      if(!success)break;
+      auto sum=std::span(scratch).first(n);
+      if(!exec.read(TensorView{&root,acc,0,n},0,0,sum))break;
+      // Keep rank zero output on-device; send the one downloaded result
+      // to the other ranks only. No redundant root host upload.
+      auto write=root.copy(out[0].handle,out[0].offset+at,acc,0,n,d);
+      if(!ok(write)){fail(CollectivePhase::write,0,write.io,write.status,true);break;}
+      exec.result.written[0]+=n;exec.prefix();
+      if(!exec.fanout(team,out,at,sum,0))break;
+      at+=n;
+    }
+    const bool complete=exec.result.common_prefix==in[0].bytes&&!exec.result.failed_ranks;
+    const bool clean=cleanup();
+    if(complete&&clean)return exec.complete();
+    return exec.result;
+  }catch(...){
+    fail(exec.result.phase,0,IoStatus::error,MemoryStatus::driver_error,exec.result.phase==CollectivePhase::write);
+    cleanup();return exec.result;
+  }
+}
 static_assert(sizeof(float)==4&&std::numeric_limits<float>::is_iec559);
 float load_f32(std::span<const std::uint8_t> b,std::size_t i)noexcept{
   std::uint32_t bits=0;for(unsigned j=0;j<4;++j)bits|=std::uint32_t(b[i+j])<<(8*j);
@@ -215,6 +305,7 @@ CollectiveResult Collective::allreduce_sum_f32(std::span<const TensorView> in,st
   Execution exec{{},in.size(),d};exec.result.phase=CollectivePhase::prepare;
   try{
     const auto chunk=static_cast<std::size_t>(std::min<std::uint64_t>(chunk_-chunk_%4,in.front().bytes));
+    if(auto result=gpu_reduce(in,out,chunk,parallel_,d))return *result;
     RankTeam team(std::min(parallel_,in.size()));
     std::vector<std::uint8_t> accumulator(chunk),scratch(chunk*team.width());
     for(std::uint64_t at=0;at<in.front().bytes;){

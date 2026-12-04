@@ -1289,6 +1289,17 @@ MemoryReply RemoteMemory::event_destroy(std::uint64_t a,TcpDeadline d){return ca
 MemoryReply RemoteMemory::event_record(std::uint64_t a,std::uint64_t b,TcpDeadline d){if(!b&&!(caps_.features&feature_legacy_stream))return {IoStatus::ok,MemoryStatus::unavailable};return call(MemoryOp::event_record,words({a,b}),0,d);}
 MemoryReply RemoteMemory::event_sync(std::uint64_t a,TcpDeadline d){return call(MemoryOp::event_sync,words({a}),0,d);}
 MemoryReply RemoteMemory::stream_wait_event(std::uint64_t a,std::uint64_t b,TcpDeadline d){if(!a&&!(caps_.features&feature_legacy_stream))return {IoStatus::ok,MemoryStatus::unavailable};return call(MemoryOp::stream_wait_event,words({a,b}),0,d);}
+MemoryReply RemoteMemory::prepare_reduce_f32(TcpDeadline d){
+  if(!supports_reduce_f32())return {IoStatus::ok,MemoryStatus::unavailable};
+  return call(MemoryOp::reduce_f32_prepare,{},0,d);
+}
+MemoryReply RemoteMemory::reduce_add_f32(std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t n,TcpDeadline d){
+  if(!supports_reduce_f32())return {IoStatus::ok,MemoryStatus::unavailable};
+  if(!dst||!src||!n||n>reduction_max_bytes||n%4||doff%4||soff%4||n>std::numeric_limits<std::uint64_t>::max()-doff||n>std::numeric_limits<std::uint64_t>::max()-soff||copy_graph_overlap(dst,doff,n,src,soff,n))return {IoStatus::ok,MemoryStatus::invalid};
+  auto r=call(MemoryOp::reduce_f32_add,words({dst,doff,src,soff,n}),0,d);
+  if(r.io!=IoStatus::ok||r.status==MemoryStatus::driver_error)stream_.reset();
+  return r;
+}
 MemoryReply RemoteMemory::context_sync(TcpDeadline d){return call(MemoryOp::context_sync,{},0,d);}
 MemoryReply RemoteMemory::load_ptx(std::string_view p,TcpDeadline d){
   if(p.empty()||p.size()>max_ptx_bytes||p.size()>caps_.frame_limit)return {IoStatus::invalid_frame};

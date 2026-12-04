@@ -6,6 +6,8 @@
 #include <rinfabric/optimization_policy.hpp>
 #include <future>
 #include <atomic>
+#include <bit>
+#include <map>
 #include <thread>
 #include <utility>
 #include <iostream>
@@ -662,6 +664,88 @@ struct WriteBackend final:MemoryBackend{
 };
 // Two independently authenticated sessions. A rank-local allocation
 // handle can have the same numeric value in both sessions.
+struct ReduceTrace{unsigned prepares=0,adds=0;std::size_t live=0;bool supported=true;};
+struct ReduceBackend final:MemoryBackend{
+  ReduceTrace& trace;DeviceAddress next=4096;
+  std::map<DeviceAddress,std::vector<std::uint8_t>> buffers;
+  explicit ReduceBackend(ReduceTrace& t):trace(t){}
+  MemoryStatus allocate(std::size_t n,DeviceAddress& out)override{
+    out=next;next+=n+4096;buffers.emplace(out,std::vector<std::uint8_t>(n));++trace.live;return MemoryStatus::ok;
+  }
+  MemoryStatus free(DeviceAddress p)override{if(!buffers.erase(p))return MemoryStatus::invalid;--trace.live;return MemoryStatus::ok;}
+  std::span<std::uint8_t> range(DeviceAddress p,std::size_t n){
+    auto i=buffers.upper_bound(p);if(i==buffers.begin())return {};--i;
+    auto offset=p-i->first;if(offset>i->second.size()||n>i->second.size()-offset)return {};
+    return std::span(i->second).subspan(static_cast<std::size_t>(offset),n);
+  }
+  MemoryStatus upload(DeviceAddress p,std::span<const std::uint8_t> bytes)override{
+    auto v=range(p,bytes.size());if(v.size()!=bytes.size())return MemoryStatus::invalid;std::copy(bytes.begin(),bytes.end(),v.begin());return MemoryStatus::ok;
+  }
+  MemoryStatus download(DeviceAddress p,std::span<std::uint8_t> bytes)override{
+    auto v=range(p,bytes.size());if(v.size()!=bytes.size())return MemoryStatus::invalid;std::copy(v.begin(),v.end(),bytes.begin());return MemoryStatus::ok;
+  }
+  MemoryStatus copy(DeviceAddress dst,DeviceAddress src,std::size_t n)override{
+    auto a=range(dst,n),b=range(src,n);if(a.size()!=n||b.size()!=n)return MemoryStatus::invalid;std::copy(b.begin(),b.end(),a.begin());return MemoryStatus::ok;
+  }
+  MemoryStatus synchronize_context()override{return MemoryStatus::ok;}
+  MemoryStatus prepare_reduce_f32()override{++trace.prepares;return trace.supported?MemoryStatus::ok:MemoryStatus::unavailable;}
+  MemoryStatus reduce_add_f32(DeviceAddress dst,DeviceAddress src,std::size_t n)override{
+    auto a=range(dst,n),b=range(src,n);if(a.size()!=n||b.size()!=n||n%4)return MemoryStatus::invalid;
+    ++trace.adds;
+    auto load=[](std::span<const std::uint8_t> x){std::uint32_t v=0;for(unsigned j=0;j<4;++j)v|=std::uint32_t(x[j])<<(8*j);return std::bit_cast<float>(v);};
+    for(std::size_t i=0;i<n;i+=4){auto bits=std::bit_cast<std::uint32_t>(load(a.subspan(i,4))+load(b.subspan(i,4)));
+      for(unsigned j=0;j<4;++j)a[i+j]=static_cast<std::uint8_t>(bits>>(8*j));}
+    return MemoryStatus::ok;
+  }
+};
+bool gpu_collective_roundtrip(const TlsConfig& client,const TlsConfig& server,bool supported){
+  constexpr auto features=feature_memory|feature_sync|feature_capability_extensions|feature_read_pipeline|feature_write_pipeline|feature_dependency_retire;
+  constexpr std::size_t bytes=64*1024+4;
+  auto deadline=std::chrono::steady_clock::now()+12s;
+  std::array<ReduceTrace,2> traces{};traces[0].supported=supported;
+  std::array<std::future<bool>,2> workers{};std::array<std::unique_ptr<RemoteMemory>,2> remotes{};
+  std::array<TensorView,2> tensors{};
+  auto ok_reply=[](const MemoryReply& r){return r.io==IoStatus::ok&&r.status==MemoryStatus::ok;};
+  bool ok=true;
+  for(std::size_t i=0;i<2;++i){
+    auto pair=make_loopback_pair();if(!pair.client||!pair.server){ok=false;break;}
+    workers[i]=std::async(std::launch::async,[&,i,tcp=std::move(pair.server)]()mutable{
+      IoStatus io;auto stream=TlsStream::authenticate(std::move(tcp),server,deadline,io);if(!stream)return false;
+      auto n=negotiate_server(*stream,{1,features,256*1024,memory_extensions(true)},features,deadline);
+      if(n.status!=IoStatus::ok)return false;
+      return serve_memory_session(std::move(stream),n.agreed,[&](std::uint32_t,MemoryStatus& status){
+        status=MemoryStatus::ok;return std::make_unique<ReduceBackend>(traces[i]);
+      },4*bytes,16,12s)==IoStatus::ok;
+    });
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);if(!stream){ok=false;break;}
+    auto n=negotiate_client(*stream,{1,features,256*1024,memory_extensions(true)},features,deadline);
+    if(n.status!=IoStatus::ok){ok=false;break;}
+    remotes[i]=std::make_unique<RemoteMemory>(std::move(stream),n.agreed);auto& remote=*remotes[i];
+    if(!ok_reply(remote.open(0,deadline))){ok=false;break;}
+    auto a=remote.allocate(bytes,deadline);if(!ok_reply(a)){ok=false;break;}
+    tensors[i]={&remote,a.handle,0,bytes};
+    std::vector<std::uint8_t> data(bytes);
+    for(std::size_t j=0;j<bytes;j+=4){data[j+2]=i?0:0x80;data[j+3]=i?0x40:0x3f;}
+    auto r=remote.upload_all(a.handle,0,data,deadline);
+    if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok||r.completed!=bytes){ok=false;break;}
+  }
+  if(ok){
+    Collective group(64*1024);
+    auto bad=remotes[0]->reduce_add_f32(tensors[0].handle,0,tensors[0].handle,0,4,deadline);
+    auto r=group.allreduce_sum_f32(tensors,tensors,deadline);
+    ok=bad.status==MemoryStatus::invalid&&r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.common_prefix==bytes&&
+      r.reduction==(supported?ReductionPath::gpu:ReductionPath::host);
+    for(auto v:tensors){
+      std::vector<std::uint8_t> result(bytes);auto read=v.session->download_all(v.handle,0,result,deadline);
+      ok=ok&&read.io==IoStatus::ok&&read.status==MemoryStatus::ok&&read.completed==bytes;
+      for(std::size_t j=0;j<bytes;j+=4)ok=ok&&!result[j]&&!result[j+1]&&result[j+2]==0x40&&result[j+3]==0x40;
+      ok=ok_reply(v.session->free(v.handle,deadline))&&ok;
+    }
+  }
+  for(auto& remote:remotes)if(remote){ok=ok_reply(remote->close(deadline))&&ok;remote.reset();}
+  for(auto& w:workers)if(w.valid())ok=w.get()&&ok;
+  return ok&&traces[0].adds==(supported?2u:0u)&&traces[1].adds==0&&traces[0].prepares>0&&!traces[0].live&&!traces[1].live;
+}
 bool collective_roundtrip(const TlsConfig& client,const TlsConfig& server,bool fail){
   constexpr auto features=feature_memory|feature_read_pipeline|feature_write_pipeline|feature_capability_extensions|submission_batch_features|feature_submission_batch_v2;
   auto deadline=std::chrono::steady_clock::now()+12s;
@@ -1442,6 +1526,7 @@ int main(int argc,char** argv){
       for(unsigned i=0;i<3;++i)if(!bulk_window_roundtrip(client,server,i))return 41+i;
       return 0;
     }
+    if(mode=="--gpu-collective")return gpu_collective_roundtrip(client,server,true)&&gpu_collective_roundtrip(client,server,false)?0:69;
     if(mode=="--collective"){
       return collective_roundtrip(client,server,false)&&collective_roundtrip(client,server,true)?0:68;
     }

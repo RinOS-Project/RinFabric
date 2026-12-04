@@ -82,6 +82,18 @@ MemoryStatus MemorySession::download(std::uint64_t id,std::uint64_t offset,std::
   auto rc=backend_->download(*p,b);if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return rc;}
   return synchronize_context();
 }
+MemoryStatus MemorySession::reduce_add_f32(std::uint64_t dst,std::uint64_t d,std::uint64_t src,std::uint64_t s,std::uint64_t n){
+  if(!n||n>reduction_max_bytes||n%4||d%4||s%4)return MemoryStatus::invalid;
+  auto a=resolve(dst,d,n),b=resolve(src,s,n);
+  if(!a||!b||*a%4||*b%4||(*a>*b?*a-*b:*b-*a)<n)return MemoryStatus::invalid;
+  auto rc=backend_->prepare_reduce_f32();if(rc!=MemoryStatus::ok)return rc;
+  // Fixed kernel uses the private context's legacy stream. Fence external
+  // work first, then positively confirm the result before returning.
+  rc=synchronize_context();if(rc!=MemoryStatus::ok)return rc;
+  rc=backend_->reduce_add_f32(*a,*b,static_cast<std::size_t>(n));
+  if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return rc;}
+  return synchronize_context();
+}
 MemoryStatus MemorySession::copy(std::uint64_t dst,std::uint64_t d,std::uint64_t src,std::uint64_t s,std::uint64_t n){
   auto a=resolve(dst,d,n),b=resolve(src,s,n);
   if(!a||!b||n>std::numeric_limits<std::size_t>::max())return MemoryStatus::invalid;

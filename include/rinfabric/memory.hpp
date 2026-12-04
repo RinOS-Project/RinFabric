@@ -20,6 +20,7 @@ struct LaunchShape {std::array<std::uint32_t,3> grid,block;std::uint32_t shared_
 enum class ArgKind:std::uint32_t { u32=1,u64=2,buffer=3,u8=4,u16=5 };
 struct KernelArg {ArgKind kind;std::uint64_t value;std::uint64_t offset=0;};
 inline constexpr std::size_t max_kernel_args=64, max_ptx_bytes=512*1024;
+inline constexpr std::size_t reduction_max_bytes=2*1024*1024;
 class MemoryBackend {
 public:
   virtual ~MemoryBackend()=default;
@@ -61,6 +62,9 @@ public:
   virtual MemoryStatus parameter_info(NativeObject,std::size_t,ParameterInfo&) {return MemoryStatus::unavailable;}
   virtual MemoryStatus launch(NativeObject,NativeObject,LaunchShape,std::span<const KernelArg>) {return MemoryStatus::unavailable;}
   virtual MemoryStatus synchronize_context() {return MemoryStatus::unavailable;}
+  // Fixed, server-owned FP32 addition; no client code or launch parameters.
+  virtual MemoryStatus prepare_reduce_f32(){return MemoryStatus::unavailable;}
+  virtual MemoryStatus reduce_add_f32(DeviceAddress,DeviceAddress,std::size_t){return MemoryStatus::unavailable;}
 };
 // Dedicated CUDA context; create, use and destroy on the same worker thread.
 // Driver symbol probe only; no CUDA context or pinned allocation is created.
@@ -111,6 +115,8 @@ public:
   MemoryStatus record(std::uint64_t event,std::uint64_t stream);
   MemoryStatus wait_event(std::uint64_t stream,std::uint64_t event);
   MemoryStatus synchronize_context();
+  MemoryStatus prepare_reduce_f32(){return backend_?backend_->prepare_reduce_f32():MemoryStatus::unavailable;}
+  MemoryStatus reduce_add_f32(std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes);
   AllocationResult load_ptx(std::string_view);
   AllocationResult load_image(ImageKind,std::span<const std::uint8_t>);
   MemoryStatus unload_module(std::uint64_t);

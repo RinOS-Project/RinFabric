@@ -79,6 +79,7 @@ public:
   FunctionGet function_get=nullptr;
   ParamInfo param_info=nullptr;
   Launch kernel_launch=nullptr;
+  void* reduction_module=nullptr;void* reduction_fn=nullptr;
   std::thread::id owner=std::this_thread::get_id();
   bool poisoned=false;
   bool staging_cleanup_failed=false;
@@ -184,6 +185,56 @@ public:
   MemoryStatus synchronize_context() override {
     return context_sync?invoke([&]{return context_sync();}):MemoryStatus::unavailable;
   }
+  MemoryStatus prepare_reduce_f32()override{
+    if(poisoned||std::this_thread::get_id()!=owner)return MemoryStatus::driver_error;
+    if(reduction_fn)return MemoryStatus::ok;
+    if(!module_load||!module_unload||!function_get||!kernel_launch||!context_sync)return MemoryStatus::unavailable;
+    // Fixed bounded kernel; the remote peer cannot supply PTX or select
+    // launch dimensions. Cached for the lifetime of this private context.
+    static constexpr char ptx[]=R"ptx(
+.version 6.0
+.target sm_50
+.address_size 64
+.visible .entry rf_add_f32(
+ .param .u64 dst, .param .u64 src, .param .u32 count
+){
+ .reg .pred %p;
+ .reg .b32 %r<6>;
+ .reg .b64 %rd<6>;
+ .reg .f32 %f<4>;
+ ld.param.u64 %rd1,[dst];
+ ld.param.u64 %rd2,[src];
+ ld.param.u32 %r1,[count];
+ mov.u32 %r2,%ctaid.x;
+ mov.u32 %r3,%ntid.x;
+ mov.u32 %r4,%tid.x;
+ mad.lo.u32 %r5,%r2,%r3,%r4;
+ setp.ge.u32 %p,%r5,%r1;
+ @%p bra DONE;
+ mul.wide.u32 %rd3,%r5,4;
+ add.u64 %rd4,%rd1,%rd3;
+ add.u64 %rd5,%rd2,%rd3;
+ ld.global.f32 %f1,[%rd4];
+ ld.global.f32 %f2,[%rd5];
+ add.rn.f32 %f3,%f1,%f2;
+ st.global.f32 [%rd4],%f3;
+DONE:
+ ret;
+}
+)ptx";
+    auto status=invoke([&]{return module_load(&reduction_module,ptx);});
+    if(status!=MemoryStatus::ok||!reduction_module){poisoned=true;return MemoryStatus::driver_error;}
+    status=invoke([&]{return function_get(&reduction_fn,reduction_module,"rf_add_f32");});
+    if(status!=MemoryStatus::ok||!reduction_fn){poisoned=true;return MemoryStatus::driver_error;}
+    return MemoryStatus::ok;
+  }
+  MemoryStatus reduce_add_f32(DeviceAddress dst,DeviceAddress src,std::size_t bytes)override{
+    if(!bytes||bytes>reduction_max_bytes||bytes%4||dst%4||src%4)return MemoryStatus::invalid;
+    auto status=prepare_reduce_f32();if(status!=MemoryStatus::ok)return status;
+    auto count=static_cast<std::uint32_t>(bytes/4);
+    void* params[]{&dst,&src,&count};
+    return invoke([&]{return kernel_launch(reduction_fn,(count+255)/256,1,1,256,1,1,0,nullptr,params,nullptr);});
+  }
   MemoryStatus load_ptx(std::string_view text,NativeObject& out) override{
     if(!module_load||!module_unload||!function_get||!param_info||!kernel_launch)return MemoryStatus::unavailable;
     std::string terminated(text);void* m=nullptr;
@@ -258,7 +309,7 @@ public:
     if(!release_copies())return MemoryStatus::driver_error;
     if(use_staging&&(!release_downloads()||!release_uploads()||!release_staging()))return MemoryStatus::driver_error;
     if(destroy(ctx)!=0){poisoned=true;return MemoryStatus::driver_error;}
-    ctx=nullptr;
+    ctx=nullptr;reduction_module=nullptr;reduction_fn=nullptr;
     if(create_context(&ctx,0,device)!=0){poisoned=true;return MemoryStatus::driver_error;}
     Context popped=nullptr;
     if(pop(&popped)!=0||popped!=ctx){poisoned=true;return MemoryStatus::driver_error;}

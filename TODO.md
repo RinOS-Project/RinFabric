@@ -353,3 +353,6 @@
 
 - [x] Implement default bounded concurrent collective rank waves with reusable per-operation workers, parallel fanout and read/reduce/fanout, deterministic FP32 order, joined failure accounting and per-rank masks. Integrate rank-local DAG submit and distinct-stream completion fences with allreduce_after_graphs; all-rank client preflight and graph failure gate. Add gated two-session overlap and graph/fence regression (implementation only).
 - [ ] Verify concurrent collective CI and earlier mixed DAG CI; add GPU-native reduction, pipelined ring/tree algorithms, cross-rank data dependencies/rendezvous, NCCL/PyTorch and hardware benchmarking. Host-mediated barrier and reduction remain synchronous APIs.
+
+- [x] Implement fixed GPU FP32 addition RPC (bit 10/opcodes 80/81), bounded validated memory ranges, cached server-owned PTX and context fences independent of arbitrary kernel authorization. Default large AllReduce selects root GPU accumulator with quota-accounted scratch, parallel peer reads and GPU-local root input/output; safe pre-output fallback and cleanup. GPU-free mTLS selection/result regression (implementation only).
+- [ ] Verify CI backlog and actual PTX on CUDA hardware; measure host versus GPU route costs and implement distributed ring/reduce-scatter/allgather rather than centralized GPU gather. No real-device speedup claim.
