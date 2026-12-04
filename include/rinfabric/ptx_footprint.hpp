@@ -30,9 +30,16 @@ class Proof {
     const auto first=data==Value::bit_data?Value::bit_data2:Value::float_data2;
     return static_cast<Value>(unsigned(first)+lanes-2);
   }
-  static bool float_arithmetic(std::string_view op){
-    return op=="add.rn.f32"||op=="mul.rn.f32"||op=="add.rn.f64"||op=="mul.rn.f64"||
-           op=="add.rn.f16"||op=="mul.rn.f16"||op=="add.rn.bf16"||op=="mul.rn.bf16";
+  // Return the exact source operand count for explicitly supported
+  // data-only floating instructions. No prefix-based opcode admission.
+  static unsigned float_arithmetic(std::string_view op){
+    if(op=="neg.f32"||op=="abs.f32"||op=="neg.f64"||op=="abs.f64")return 1;
+    if(op=="add.rn.f32"||op=="mul.rn.f32"||op=="sub.rn.f32"||
+       op=="add.rn.f64"||op=="mul.rn.f64"||op=="sub.rn.f64"||
+       op=="add.rn.f16"||op=="mul.rn.f16"||op=="sub.rn.f16"||
+       op=="add.rn.bf16"||op=="mul.rn.bf16"||op=="sub.rn.bf16")return 2;
+    if(op=="fma.rn.f32"||op=="fma.rn.f64"||op=="fma.rn.f16"||op=="fma.rn.bf16")return 3;
+    return 0;
   }
   Value written_data(Value data)const{
     return conditional_write_lanes_?conditional_data(data,conditional_write_lanes_):data;
@@ -375,13 +382,13 @@ class Proof {
       }
       return true;
     }
-    if(float_arithmetic(op)){
+    if(auto arity=float_arithmetic(op)){
       auto type=op.ends_with(".f32")?Type::f32:op.ends_with(".f64")?Type::f64:Type::u16;
       auto data=type==Type::u16?Value::bit_data:Value::float_data;
-      auto d=take();if(!expect(","))return false;
-      auto a=value(take(),type);if(!expect(","))return false;
-      auto b=value(take(),type);
-      return finish()&&has_data(a,data)&&has_data(b,data)&&put(d,type,written_data(data));
+      auto d=take();
+      for(unsigned n=0;n<arity;++n)
+        if(!expect(",")||!has_data(value(take(),type),data))return false;
+      return finish()&&put(d,type,written_data(data));
     }
     return false;
   }
@@ -558,7 +565,7 @@ public:
   unsigned element_bytes()const noexcept{return element_bytes_;}
   unsigned tail_lanes()const noexcept{return tail_lanes_;}
   std::optional<std::string_view> run(){
-    if(text_.size()>8192||!expect(".version"))return {};
+    if(text_.size()>8192||!bounded_detail::source_ascii(text_)||!expect(".version"))return {};
     // Explicit ISA/target allowlists; the driver still validates actual
     // version/target compatibility. No new instruction semantics are
     // inferred from a version string.

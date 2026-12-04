@@ -98,8 +98,8 @@ DONE:
 }
 )ptx";
 // Match the complete token stream, never strip arbitrary characters or
-// concatenate tokens across whitespace. Restricted to ASCII spelling;
-// comments, extra declarations and unsupported syntax remain opaque.
+// concatenate tokens across whitespace or comments. Restricted to
+// ASCII source; extra declarations and unsupported syntax remain opaque.
 enum class BoundedKernelProfile {opaque,add_f32,mul_f32,copy_f32,verified_elementwise,verified_signed_elementwise,verified_grid_stride,verified_signed_grid_stride};
 namespace bounded_detail {
 inline constexpr bool whitespace(char c)noexcept{
@@ -109,8 +109,30 @@ inline constexpr bool word(char c)noexcept{
   return (c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||
     c=='_'||c==36||c=='%'||c=='.';
 }
+inline constexpr bool source_ascii(std::string_view s)noexcept{
+  for(unsigned char c:s)if(!whitespace(static_cast<char>(c))&&(c<32||c>126))return false;
+  return true;
+}
 inline constexpr std::string_view token(std::string_view& s)noexcept{
-  while(!s.empty()&&whitespace(s.front()))s.remove_prefix(1);
+  // Comments are token separators, never removed by concatenation.
+  // Malformed comments yield a nonempty invalid token so that an
+  // unterminated suffix cannot masquerade as end of source.
+  auto invalid=[&](){auto t=s.substr(0,1);s.remove_prefix(1);return t;};
+  for(;;){
+    while(!s.empty()&&whitespace(s.front()))s.remove_prefix(1);
+    if(s.starts_with("//")){
+      auto end=s.find_first_of("\r\n",2);
+      if(end==std::string_view::npos){s={};return {};}
+      if(s[end]=='\r'&&(end+1==s.size()||s[end+1]!='\n'))return invalid();
+      s.remove_prefix(end);continue;
+    }
+    if(s.starts_with("/*")){
+      auto end=s.find("*/",2);
+      if(end==std::string_view::npos||s.substr(2,end-2).find("/*")!=std::string_view::npos)return invalid();
+      s.remove_prefix(end+2);continue;
+    }
+    break;
+  }
   if(s.empty())return {};
   std::size_t n=1;
   if(word(s.front()))while(n<s.size()&&word(s[n]))++n;
@@ -134,7 +156,7 @@ struct Symbol {
 inline constexpr bool same_tokens(std::string_view a,std::string_view b)noexcept{
   // Alpha-equivalence to a known complete program, not an arbitrary
   // instruction whitelist. Only declared symbols may vary.
-  if(a.size()>8192)return false;
+  if(a.size()>8192||!source_ascii(a))return false;
   std::array<Symbol,9> symbols{{
     {"dst",{},false,false},{"src",{},false,false},{"count",{},false,false},
     {"%rd",{},true,true},{"%r",{},true,true},{"%f",{},true,true},

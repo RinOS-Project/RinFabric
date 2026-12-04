@@ -513,6 +513,16 @@ static int run_memory_test(){
       if(ch=='\n')spaced+="\r\n\t";else spaced+=ch;
     }
     if(bounded_kernel_profile(spaced)!=Profile::mul_f32)return 126;
+    auto commented=std::string("// compiler header\r\n")+bounded_mul_f32_ptx+"// trailing";
+    commented.insert(commented.find("mul.rn.f32"),"/* atom.global.add.f32; } */ ");
+    auto broken=std::string(bounded_mul_f32_ptx);broken.insert(broken.find("mul.rn.f32")+3,"/**/");
+    auto nul=std::string(bounded_mul_f32_ptx)+"//";nul.push_back('\0');
+    if(bounded_kernel_profile(commented)!=Profile::mul_f32||
+       bounded_kernel_profile(broken)!=Profile::opaque||
+       bounded_kernel_profile(std::string(bounded_mul_f32_ptx)+"/*")!=Profile::opaque||
+       bounded_kernel_profile(std::string(bounded_mul_f32_ptx)+"/* /* */")!=Profile::opaque||
+       bounded_kernel_profile(std::string(bounded_mul_f32_ptx)+"//\r.global .u32 extra;")!=Profile::opaque||
+       bounded_kernel_profile(nul)!=Profile::opaque)return 176;
     std::string split=bounded_mul_f32_ptx;split.insert(split.find("mul.rn.f32")+3," ");
     if(bounded_kernel_profile(split)!=Profile::opaque||
        bounded_kernel_profile(std::string(bounded_copy_f32_ptx)+"\n.global .u32 extra;")!=Profile::opaque||
@@ -1102,8 +1112,26 @@ ret;)ptx");
     swap("%r7","%f1");swap("%r8","%f2");
     swap("@%p2 st.global.f32 [%rd4+4],%f2;","@%p2 mul.rn.f32 %f3,%f2,%f1;\n@%p2 st.global.f32 [%rd4+4],%f3;");
     if(!prove_bounded_elementwise_ptx(floating))return 174;
+    auto original_float=floating;
+    swap("@%p2 mul.rn.f32 %f3,%f2,%f1;",
+         "@%p2 neg.f32 %f3,%f2;\n@%p2 abs.f32 %f3,%f3;\n@%p2 sub.rn.f32 %f3,%f3,%f1;\n@%p2 fma.rn.f32 %f3,%f3,%f2,%f1;");
+    if(!prove_bounded_elementwise_ptx(floating))return 177;
+    auto fused=floating;
+    swap("@%p2 fma.rn.f32","fma.rn.f32");
+    if(prove_bounded_elementwise_ptx(floating))return 178;
+    floating=fused;swap("%f3,%f3,%f2,%f1","%f3,%f3,%f2,%f0");
+    if(prove_bounded_elementwise_ptx(floating))return 179;
+    floating=original_float;
     swap("@%p2 mul.rn.f32","mul.rn.f32");
     if(prove_bounded_elementwise_ptx(floating))return 175;
+    auto annotated=std::string("// generated PTX\n")+fused+"/* EOF */";
+    auto at=annotated.find("fma.rn.f32");
+    annotated.insert(at,"/* compiler note: } ; */ ");
+    if(!prove_bounded_elementwise_ptx(annotated)||
+       prove_bounded_elementwise_ptx(annotated+"/*")||
+       prove_bounded_elementwise_ptx(annotated+"\n.global .u32 extra;"))return 180;
+    annotated.insert(annotated.find("fma.rn.f32")+3,"/**/");
+    if(prove_bounded_elementwise_ptx(annotated))return 181;
     auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->scoped=true;raw->next=16;
     auto owner=std::make_unique<MemorySession>(std::move(f),8192,24,true,true);auto& m=*owner;
     auto mod=m.load_ptx(arithmetic),fn=m.get_function(mod.handle,"tail_copy");
