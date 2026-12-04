@@ -9,10 +9,13 @@
 #include <cerrno>
 #include <cstring>
 #include <utility>
+#include <algorithm>
+#include <cstddef>
 namespace rinfabric::ipc_detail {
 struct Fd {
   int value=-1;
-  explicit Fd(int v=-1):value(v){}
+  Fd()=default;
+  explicit Fd(int v):value(v){}
   ~Fd(){if(value>=0)::close(value);}
   Fd(const Fd&)=delete;Fd& operator=(const Fd&)=delete;
   Fd(Fd&& x)noexcept:value(std::exchange(x.value,-1)){}

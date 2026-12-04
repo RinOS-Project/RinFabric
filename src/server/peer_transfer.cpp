@@ -23,6 +23,7 @@ class DirectPeer final:public PeerTransfer {
   // eviction: the remote endpoint must not silently expect a stale socket.
   std::array<std::unique_ptr<TlsStream>,65> incoming_{},outgoing_{};
   PeerTransportStats stats_{};
+  PeerIpcStats ipc_stats_{};
   PeerLinkTable samples_{};
   const PeerEndpoint* endpoint(std::uint64_t id)const noexcept{
     for(const auto& p:cfg_.peers)if(p.id==id)return &p;return nullptr;
@@ -46,6 +47,7 @@ public:
     PeerDirectory d{cfg_.local_id,0};for(const auto& p:cfg_.peers)d.allowed|=peer_bit(p.id);return d;
   }
   PeerTransportStats stats()const noexcept override{return stats_;}
+  PeerIpcStats ipc_stats()const noexcept override{return ipc_stats_;}
   PeerLinkTable link_samples()const noexcept override{return samples_;}
   MemoryStatus reset_channel(std::uint64_t id,bool outgoing)override{
     if(pending()||!endpoint(id))return MemoryStatus::invalid;
@@ -101,7 +103,6 @@ public:
     auto deadline=expiry_;auto expected=header(PeerTicket{listener_->port(),token_},bytes_);
     auto h=handle_,o=offset_,n=bytes_;auto source=source_;auto reuse=reuse_;auto token=token_;cancel();
     if(!valid(s,h,o,n))return MemoryStatus::invalid;
-    std::vector<std::uint8_t> data(static_cast<std::size_t>(n));
     std::unique_ptr<TlsStream> peer;
     if(reuse)peer=std::move(incoming_[source]);
     if(peer){++stats_.reuses;peer->set_deadline(deadline);}
@@ -135,13 +136,14 @@ public:
 #endif
     if(peer->write_exact(yes)!=IoStatus::ok)return MemoryStatus::driver_error;
     if(!imported){
+      std::vector<std::uint8_t> data(static_cast<std::size_t>(n));
       if(peer->read_exact(data)!=IoStatus::ok)return MemoryStatus::driver_error;
       // No destination write until the entire authenticated payload arrives.
       status=s.upload(h,o,data);
     }
     if(status!=MemoryStatus::ok)return reuse?MemoryStatus::driver_error:status;
     if(peer->write_exact(yes)!=IoStatus::ok)return MemoryStatus::driver_error;
-    stats_.bytes+=n;
+    stats_.bytes+=n;if(imported)ipc_stats_.imported_bytes+=n;
     if(reuse)incoming_[source]=std::move(peer);
     return MemoryStatus::ok;
   }
@@ -204,7 +206,7 @@ public:
       auto ns=[](auto elapsed){return static_cast<std::uint64_t>(std::max<std::int64_t>(1,std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()));};
       ++s.samples;s.bytes+=n;s.admission_ns+=ns(admission_end-admission_start);s.payload_ns+=ns(payload_end-payload_start);
     }
-    stats_.bytes+=n;
+    stats_.bytes+=n;if(exported)ipc_stats_.exported_bytes+=n;
     if(reuse)outgoing_[destination]=std::move(peer);
     return MemoryStatus::ok;
   }

@@ -398,3 +398,5 @@
 
 - [x] Implement opt-in same-host Linux CUDA VMM POSIX-FD peer transfer using dedicated quota-accounted initialized 2 MiB allocations, authenticated one-use token and same-UID abstract Unix SCM_RIGHTS, read-only import/fence/cleanup and pre-export fallback. No legacy raw-allocation IPC (implementation only).
 - [ ] Validate GPU VMM import/export across processes and devices, partial FD transfer, UID/token rejection, allocation/cleanup faults, quota and old-peer compatibility; add separate IPC route counters and GPU-free FD transport test. CI backlog remains pending. RDMA/GPUDirect and NCCL/PyTorch pending.
+
+- [x] Separate IPC byte counters (bit 20/opcode 99), avoid receiver host payload allocation on IPC path and add Linux fake-backend real FD transfer regression (not run).

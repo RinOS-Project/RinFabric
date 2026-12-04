@@ -8,6 +8,7 @@ using PeerToken=std::array<std::uint8_t,32>;
 struct PeerTicket {std::uint16_t port=0;PeerToken token{};};
 struct PeerDirectory {std::uint64_t id=0,allowed=0;};
 struct PeerTransportStats {std::uint64_t handshakes=0,reuses=0,bytes=0;};
+struct PeerIpcStats {std::uint64_t exported_bytes=0,imported_bytes=0;};
 // Successful outgoing transfers only. Admission is header/ACK time;
 // payload includes receiver upload and final ACK, excludes local DtoH.
 struct PeerLinkSample {std::uint64_t samples=0,bytes=0,admission_ns=0,payload_ns=0;};
@@ -23,6 +24,7 @@ public:
   virtual PeerDirectory directory()const noexcept{return {};}
   virtual std::uint64_t local_members()const noexcept{return 0;}
   virtual PeerTransportStats stats()const noexcept{return {};}
+  virtual PeerIpcStats ipc_stats()const noexcept{return {};}
   virtual PeerLinkTable link_samples()const noexcept{return {};}
   // No memory operation or new connection. unavailable means no usable
   // cached channel remains in this direction. Other errors are final.

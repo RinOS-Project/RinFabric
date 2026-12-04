@@ -12,6 +12,10 @@
 #include <utility>
 #include <iostream>
 #include <limits>
+#ifdef __linux__
+#include <unistd.h>
+#include <cstdio>
+#endif
 using namespace rinfabric;
 using namespace std::chrono_literals;
 namespace {
@@ -664,7 +668,7 @@ struct WriteBackend final:MemoryBackend{
 };
 // Two independently authenticated sessions. A rank-local allocation
 // handle can have the same numeric value in both sessions.
-struct ReduceTrace{unsigned prepares=0,adds=0,peer_copies=0;std::size_t live=0;bool supported=true,native_peer=false;};
+struct ReduceTrace{unsigned prepares=0,adds=0,peer_copies=0;std::size_t live=0;bool supported=true,native_peer=false,ipc=false;};
 struct ReduceBackend final:MemoryBackend{
   ReduceTrace& trace;DeviceAddress next=4096;
   std::map<DeviceAddress,std::vector<std::uint8_t>> buffers;
@@ -694,6 +698,28 @@ struct ReduceBackend final:MemoryBackend{
     auto offset=src-i->first;if(offset>i->second.size()||n>i->second.size()-offset)return MemoryStatus::invalid;
     auto out=range(dst,n);if(out.size()!=n)return MemoryStatus::invalid;
     std::copy_n(i->second.begin()+offset,n,out.begin());++trace.peer_copies;return MemoryStatus::ok;
+  }
+  bool ipc_supported()const noexcept override{return trace.ipc;}
+  MemoryStatus ipc_export(DeviceAddress src,std::size_t n,int& fd)override{
+#ifdef __linux__
+    if(!trace.ipc)return MemoryStatus::unavailable;
+    auto bytes=range(src,n);if(bytes.size()!=n)return MemoryStatus::invalid;
+    auto file=std::tmpfile();if(!file)return MemoryStatus::driver_error;
+    auto raw=::fileno(file);
+    bool ok=::ftruncate(raw,ipc_scratch_bytes)==0&&::pwrite(raw,bytes.data(),n,0)==static_cast<ssize_t>(n);
+    fd=ok?::dup(raw):-1;std::fclose(file);return fd>=0?MemoryStatus::ok:MemoryStatus::driver_error;
+#else
+    return MemoryStatus::unavailable;
+#endif
+  }
+  MemoryStatus ipc_import(DeviceAddress dst,std::size_t n,int fd)override{
+#ifdef __linux__
+    if(!trace.ipc)return MemoryStatus::unavailable;
+    auto bytes=range(dst,n);if(bytes.size()!=n)return MemoryStatus::invalid;
+    return ::pread(fd,bytes.data(),n,0)==static_cast<ssize_t>(n)?MemoryStatus::ok:MemoryStatus::driver_error;
+#else
+    return MemoryStatus::unavailable;
+#endif
   }
   MemoryStatus synchronize_context()override{return MemoryStatus::ok;}
   MemoryStatus gpu_location(GpuLocation& out)override{out={};out.uuid[0]=1;constexpr char bus[]="0000:01:00.0";std::copy_n(bus,sizeof(bus),out.pci_bus_id.begin());return MemoryStatus::ok;}
@@ -757,14 +783,14 @@ bool gpu_collective_roundtrip(const TlsConfig& client,const TlsConfig& server,bo
   for(auto& w:workers)if(w.valid())ok=w.get()&&ok;
   return ok&&traces[0].adds==(supported?2u:0u)&&traces[1].adds==0&&traces[0].prepares>0&&!traces[0].live&&!traces[1].live;
 }
-bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,bool directory=false){
+bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,bool directory=false,bool ipc=false){
   // Dedicated port on loopback; the server only binds it during prepare.
   auto port_probe=TcpListener::bind_ipv4("127.0.0.1",0);
   if(!port_probe)return false;
   auto port=port_probe->port();port_probe.reset();
   constexpr auto features=feature_memory|feature_sync|feature_capability_extensions|feature_read_pipeline|feature_write_pipeline;
   auto deadline=std::chrono::steady_clock::now()+20s;
-  std::array<ReduceTrace,2> traces{};
+  std::array<ReduceTrace,2> traces{};for(auto& trace:traces)trace.ipc=ipc;
   std::array<std::future<bool>,2> workers{};
   std::array<std::unique_ptr<RemoteMemory>,2> remotes{};
   std::array<TensorView,2> views{};
@@ -779,14 +805,14 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
       PeerConfig config{"127.0.0.1","127.0.0.1",port,port,i?server:client};
       if(directory){
         config.local_id=i+1;
-        config.peers.push_back(PeerEndpoint{2-i,"127.0.0.1",port,config.tls.peer_dns_name});
+        config.peers.push_back(PeerEndpoint{2-i,"127.0.0.1",port,config.tls.peer_dns_name,ipc});
         config.peers.push_back(PeerEndpoint{3,"127.0.0.1",static_cast<std::uint16_t>(port==65535?port-1:port+1),"other.rinfabric.test"});
       }
       auto peer=make_peer_transfer(std::move(config));
       if(!peer)return false;
       return serve_memory_session(std::move(stream),n.agreed,[&](std::uint32_t,MemoryStatus& status){
         status=MemoryStatus::ok;return std::make_unique<ReduceBackend>(traces[i]);
-      },512*1024,8,20s,nullptr,std::move(peer))==IoStatus::ok;
+      },ipc?3*1024*1024:512*1024,8,20s,nullptr,std::move(peer))==IoStatus::ok;
     });
     IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);if(!stream){ok=false;break;}
     auto n=negotiate_client(*stream,{1,features,256*1024,memory_extensions(true,true,directory)},features,deadline);
@@ -832,6 +858,7 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
       ok=ok&&third.io==IoStatus::ok&&third.status==MemoryStatus::ok&&third.direct_bytes==data.size()&&third.peer_channel_probes==1&&third.peer_channel_resets==1;
       for(auto& remote:remotes){PeerTransportStats stats{};ok=ok&&ok_reply(remote->peer_stats(stats,deadline))&&stats.handshakes==2&&stats.reuses==7&&stats.bytes==3*data.size();}
       ok=ok&&ok_reply(remotes[0]->peer_link_samples(links,deadline))&&links[1].samples==9&&links[1].bytes==3*data.size();
+      PeerIpcStats a{},b{};ok=ok&&ok_reply(remotes[0]->peer_ipc_stats(a,deadline))&&ok_reply(remotes[1]->peer_ipc_stats(b,deadline))&&a.exported_bytes==(ipc?3*data.size():0)&&b.imported_bytes==(ipc?3*data.size():0)&&!a.imported_bytes&&!b.exported_bytes;
       GpuLocation location{};ok=ok&&ok_reply(remotes[0]->gpu_location(location,deadline))&&location.uuid[0]==1&&location.pci_bus_id[5]=='0';
       GpuTopology gpu{};DeviceUuid target{};target[0]=2;
       ok=ok&&ok_reply(remotes[0]->gpu_topology(target,gpu,deadline))&&gpu.numa==0&&gpu.pcie_width==16&&gpu.pcie_mgtps==16000&&gpu.peer_access==1&&gpu.performance_rank==3&&gpu.native_atomics==0;
@@ -1844,7 +1871,13 @@ int main(int argc,char** argv){
     }
     if(mode=="--hybrid-tree")return hybrid_tree_roundtrip(client,server)?0:74;
     if(mode=="--local-peer")return local_peer_roundtrip(client,server,true)&&local_peer_roundtrip(client,server,false)&&local_peer_roundtrip(client,server,true,true)?0:73;
-    if(mode=="--peer-transfer")return peer_transfer_roundtrip(client,server)&&peer_transfer_roundtrip(client,server,true)?0:72;
+    if(mode=="--peer-transfer"){
+      bool ok=peer_transfer_roundtrip(client,server)&&peer_transfer_roundtrip(client,server,true);
+#ifdef __linux__
+      ok=ok&&peer_transfer_roundtrip(client,server,true,true);
+#endif
+      return ok?0:72;
+    }
     if(mode=="--tree-collective")return ring_collective_roundtrip(client,server,true,true)&&ring_collective_roundtrip(client,server,false,true)?0:71;
     if(mode=="--ring-collective")return ring_collective_roundtrip(client,server,true)&&ring_collective_roundtrip(client,server,false)?0:70;
     if(mode=="--gpu-collective")return gpu_collective_roundtrip(client,server,true)&&gpu_collective_roundtrip(client,server,false)?0:69;

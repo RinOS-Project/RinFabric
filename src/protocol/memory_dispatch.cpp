@@ -421,6 +421,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
   if(op>=MemoryOp::peer_prepare_reuse&&op<=MemoryOp::peer_stats&&!peer_reuse_enabled(caps_))return {};
   if((op==MemoryOp::reduce_f32_prepare||op==MemoryOp::reduce_f32_add)&&!reduce_f32_enabled(caps_))return {};
   if((op==MemoryOp::peer_channel_probe||op==MemoryOp::peer_channel_reset)&&(!peer_||!peer_reuse_enabled(caps_)||!caps_.extensions.has(extension_peer_recovery)))return {};
+  if(op==MemoryOp::peer_ipc_stats&&(!peer_||!peer_directory_enabled(caps_)||!caps_.extensions.has(extension_peer_ipc_stats)))return {};
   if(op==MemoryOp::peer_locality&&(!peer_||!peer_directory_enabled(caps_)||!caps_.extensions.has(extension_peer_locality)))return {};
   if(op==MemoryOp::peer_link_samples&&(!peer_||!peer_link_samples_enabled(caps_)))return {};
   if(op==MemoryOp::gpu_location&&!gpu_location_enabled(caps_))return {};
@@ -527,7 +528,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     case MemoryOp::download_async:if(b.size()!=32||!get(b,16)||get(b,16)>caps_.frame_limit-4||get(b,16)>1024*1024)return {};break;
     case MemoryOp::download_collect:if(b.size()!=16||!get(b,8)||get(b,8)>caps_.frame_limit-4||get(b,8)>1024*1024)return {};break;
     case MemoryOp::upload_async:if(b.size()<=24||b.size()-24>1024*1024)return {};break;
-    case MemoryOp::peer_locality:case MemoryOp::gpu_location:case MemoryOp::peer_link_samples:case MemoryOp::peer_stats:case MemoryOp::peer_directory:case MemoryOp::peer_receive:case MemoryOp::peer_cancel:case MemoryOp::reduce_f32_prepare:case MemoryOp::staging_cancel:case MemoryOp::transfer_credits:case MemoryOp::context_reset:case MemoryOp::memory_info:case MemoryOp::close:case MemoryOp::stream_create:case MemoryOp::event_create:case MemoryOp::context_sync:if(!b.empty())return {};break;
+    case MemoryOp::peer_ipc_stats:case MemoryOp::peer_locality:case MemoryOp::gpu_location:case MemoryOp::peer_link_samples:case MemoryOp::peer_stats:case MemoryOp::peer_directory:case MemoryOp::peer_receive:case MemoryOp::peer_cancel:case MemoryOp::reduce_f32_prepare:case MemoryOp::staging_cancel:case MemoryOp::transfer_credits:case MemoryOp::context_reset:case MemoryOp::memory_info:case MemoryOp::close:case MemoryOp::stream_create:case MemoryOp::event_create:case MemoryOp::context_sync:if(!b.empty())return {};break;
     case MemoryOp::stream_destroy:case MemoryOp::stream_sync:case MemoryOp::event_destroy:case MemoryOp::event_sync:case MemoryOp::stream_query:case MemoryOp::event_query:if(b.size()!=8)return {};break;
     case MemoryOp::event_record:case MemoryOp::stream_wait_event:if(b.size()!=16)return {};break;
     case MemoryOp::module_load:if(b.empty()||b.size()>max_ptx_bytes)return {};break;
@@ -753,6 +754,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     case MemoryOp::context_sync:return reply(id,session_->synchronize_context());
     case MemoryOp::peer_channel_probe:return reply(id,peer_->probe_channel(get(b,0),get(b,8)==1));
     case MemoryOp::peer_channel_reset:return reply(id,peer_->reset_channel(get(b,0),get(b,8)==1));
+    case MemoryOp::peer_ipc_stats:{auto s=peer_->ipc_stats();return reply(id,MemoryStatus::ok,words({s.exported_bytes,s.imported_bytes}));}
     case MemoryOp::peer_locality:return reply(id,MemoryStatus::ok,words({peer_->local_members()}));
     case MemoryOp::peer_directory:{auto dir=peer_->directory();return reply(id,MemoryStatus::ok,words({dir.id,dir.allowed}));}
     case MemoryOp::peer_stats:{auto s=peer_->stats();return reply(id,MemoryStatus::ok,words({s.handshakes,s.reuses,s.bytes}));}
