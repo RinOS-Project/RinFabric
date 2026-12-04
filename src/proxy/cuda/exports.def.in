@@ -58,6 +58,8 @@ EXPORTS
     rinfabricDistributedEnqueueV3
     rinfabricDistributedSubmitV4
     rinfabricDistributedEnqueueV4
+    rinfabricDistributedPeerBatchV1
+    rinfabricDistributedPeerBatchEnqueueV1
     rinfabricDistributedJobResultV1
     rinfabricDistributedCloseV1
     rinfabricDistributedAbortV1

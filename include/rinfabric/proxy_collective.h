@@ -205,6 +205,22 @@ CUresult CUDAAPI rinfabricDistributedEnqueueV4(uint64_t comm,RinFabricCollective
   RinFabricDistributedTypeV2 type,RinFabricDistributedReductionV3 reduction,
   CUdeviceptr send,CUdeviceptr recv,uint64_t shard_bytes,size_t root,size_t source,
   CUstream stream,uint32_t timeout_ms,uint64_t* job);
+// Grouped P2P: one communicator and one stream, up to 16 messages.
+// Send/receive ranges must not overlap (send/send overlap is allowed).
+// Progress is total confirmed local bytes across all message descriptors.
+typedef struct RinFabricDistributedPeerMessageV1 {
+  RinFabricCollectiveOpV1 op; // SEND_V3 or RECV_V3
+  RinFabricDistributedTypeV2 type;
+  CUdeviceptr buffer;
+  uint64_t bytes;
+  size_t peer;
+} RinFabricDistributedPeerMessageV1;
+CUresult CUDAAPI rinfabricDistributedPeerBatchV1(uint64_t comm,
+  const RinFabricDistributedPeerMessageV1* messages,size_t count,uint32_t timeout_ms,
+  RinFabricDistributedProgressV1* progress);
+CUresult CUDAAPI rinfabricDistributedPeerBatchEnqueueV1(uint64_t comm,
+  const RinFabricDistributedPeerMessageV1* messages,size_t count,CUstream stream,
+  uint32_t timeout_ms,uint64_t* job);
 CUresult CUDAAPI rinfabricDistributedCloseV1(uint64_t comm,uint32_t timeout_ms);
 CUresult CUDAAPI rinfabricDistributedAbortV1(uint64_t comm);
 #ifdef __cplusplus

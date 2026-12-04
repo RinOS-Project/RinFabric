@@ -84,6 +84,15 @@ using DistributedWrite=std::function<bool(std::uint64_t,std::span<const std::uin
 // Called once after all local shard writes for a tile, before sending
 // the positive applied receipt. Must positively fence deferred writes.
 using DistributedFinish=std::function<bool()>;
+inline constexpr std::size_t distributed_batch_limit=16;
+struct DistributedPeerMessage {
+  bool send=false;
+  std::size_t peer=0;
+  DistributedType type=DistributedType::legacy;
+  std::uint64_t bytes=0;
+};
+using DistributedBatchRead=std::function<bool(std::size_t,std::uint64_t,std::span<std::uint8_t>)>;
+using DistributedBatchWrite=std::function<bool(std::size_t,std::uint64_t,std::span<const std::uint8_t>)>;
 class DistributedRank {
   std::unique_ptr<TlsStream> stream_;
   std::size_t rank_,ranks_;
@@ -114,6 +123,12 @@ public:
   // scratch is borrowed only during the call.
   DistributedProgress submit_tiles(DistributedRequest,const DistributedRead&,
     const DistributedWrite&,TcpDeadline,const DistributedFinish& finish={});
+  // Batch of 1..16 send/recv messages, matched FIFO per directed edge.
+  // Callbacks must keep all sends readable and receive ranges disjoint.
+  // completed counts confirmed LOCAL bytes summed across messages.
+  // Success requires completion of the entire connected component.
+  DistributedProgress submit_peer_batch(std::span<const DistributedPeerMessage>,
+    const DistributedBatchRead&,const DistributedBatchWrite&,TcpDeadline,const DistributedFinish& finish={});
   // Collective close: every rank must call in matching sequence.
   IoStatus close(TcpDeadline);
 };

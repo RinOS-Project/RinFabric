@@ -1860,6 +1860,138 @@ RF_EXPORT CUresult CUDAAPI rinfabricDistributedEnqueueV4(std::uint64_t comm,RinF
   }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
   catch(...){return CUDA_ERROR_UNKNOWN;}
 }
+namespace {
+CUresult execute_peer_batch(const std::shared_ptr<DistributedCommunicator>& group,
+    std::span<const RinFabricDistributedPeerMessageV1> ops,TcpDeadline end,
+    RinFabricDistributedProgressV1& progress,CUstream stream={},const std::function<void()>& admitted={}){
+  progress={};
+  try{
+    std::unique_lock operation(group->mutex,std::try_to_lock);
+    if(!operation.owns_lock())return CUDA_ERROR_NOT_READY;
+    if(!group->connection)return CUDA_ERROR_INVALID_HANDLE;
+    struct Retire {DistributedCommunicator& group;bool success=false;
+      ~Retire(){if(!success)group.connection.reset();}} retire{*group};
+    if(ops.empty()||ops.size()>distributed_batch_limit)return CUDA_ERROR_INVALID_VALUE;
+    auto& s=state();auto gate=s.gate.shared();
+    auto* c=find_context(s,group->context);if(!c)return CUDA_ERROR_INVALID_CONTEXT;
+    std::lock_guard lock(c->operation_mutex);
+    finish_queued_copy(s,*c,true);
+    if(auto rc=take_copy_error(*c);rc!=CUDA_SUCCESS)return rc;
+    if(!live(c))return CUDA_ERROR_INVALID_CONTEXT;
+    if(c->native)return CUDA_ERROR_NOT_SUPPORTED;
+    std::array<DistributedPeerMessage,distributed_batch_limit> messages{};
+    std::uint64_t total=0;
+    for(std::size_t j=0;j<ops.size();++j){
+      const auto& op=ops[j];
+      const auto type=static_cast<DistributedType>(op.type);
+      const auto width=distributed_width(type,distributed_send_op);
+      const bool send=op.op==RINFABRIC_SEND_V3;
+      if((!send&&op.op!=RINFABRIC_RECV_V3)||type==DistributedType::legacy||!width||
+         !op.bytes||op.bytes%width||op.buffer%width||op.peer>=group->ranks||op.peer==group->rank||
+         op.bytes>std::numeric_limits<std::uint64_t>::max()-total||
+         !s.addresses.resolve(c->id,op.buffer,op.bytes))return CUDA_ERROR_INVALID_VALUE;
+      total+=op.bytes;
+      for(std::size_t k=0;k<j;++k){
+        const auto& prior=ops[k];
+        if(send&&prior.op==RINFABRIC_SEND_V3)continue;
+        if(op.buffer<=prior.buffer?prior.buffer-op.buffer<op.bytes:op.buffer-prior.buffer<prior.bytes)
+          return CUDA_ERROR_INVALID_VALUE;
+      }
+      messages[j]={send,op.peer,type,op.bytes};
+    }
+    std::uint64_t remote_stream=0;
+    CompletionStream identity=CompletionStream::object(0);
+    bool scoped=false;
+    if(admitted){
+      auto token=reinterpret_cast<std::uintptr_t>(stream);
+      if(token<=2)return CUDA_ERROR_INVALID_HANDLE;
+      auto it=c->objects.find(token);
+      if(it==c->objects.end()||it->second.kind!=SyncKind::stream||!it->second.remote)return CUDA_ERROR_INVALID_HANDLE;
+      remote_stream=it->second.remote;identity=CompletionStream::object(token);
+      scoped=(c->features&feature_dependency_retire)&&!c->writeback_order_uncertain&&
+        !c->transfers.untracked_legacy_writeback(identity,c->transfers.snapshot_dependencies(identity));
+    }
+    if(std::chrono::steady_clock::now()>=end)return CUDA_ERROR_NOT_READY;
+    CUresult terminal=CUDA_ERROR_UNKNOWN;
+    struct Publish {Context& c;CUresult& rc;bool active=false;
+      ~Publish(){if(active&&rc!=CUDA_SUCCESS){if(c.pending_copy_error==CUDA_SUCCESS)c.pending_copy_error=rc;c.writeback_order_uncertain=true;}}} publish{*c,terminal};
+    if(admitted){admitted();publish.active=true;}
+    auto run=[&]()->CUresult{
+      if(auto rc=scoped?sync_stream_context(s,*c,remote_stream,identity,end):sync_context(*c,end);rc!=CUDA_SUCCESS)return rc;
+      CUresult backend=CUDA_SUCCESS;
+      auto check=[&](TransferResult r,std::size_t size){
+        backend=status(r.io,r.status);
+        if(backend==CUDA_SUCCESS&&r.completed!=size)backend=CUDA_ERROR_UNKNOWN;
+        return backend==CUDA_SUCCESS;
+      };
+      auto result=group->connection->submit_peer_batch(std::span(messages).first(ops.size()),
+        [&](std::size_t i,std::uint64_t off,std::span<std::uint8_t> data){
+          return check(c->pointers->download(ops[i].buffer+off,data,end),data.size());
+        },[&](std::size_t i,std::uint64_t off,std::span<const std::uint8_t> data){
+          return check(c->pointers->upload(ops[i].buffer+off,data,end),data.size());
+        },end,[&]{backend=sync_context(*c,end);return backend==CUDA_SUCCESS;});
+      progress.completed_shard_bytes=result.completed;
+      progress.write_uncertain=result.write_uncertain?1u:0u;
+      if(result.io!=IoStatus::ok){
+        if(result.write_uncertain||!c->pointers->active())c->writeback_order_uncertain=true;
+        return backend==CUDA_SUCCESS?distributed_status(result.io):backend;
+      }
+      return CUDA_SUCCESS;
+    };
+    try{terminal=run();}catch(const std::bad_alloc&){terminal=CUDA_ERROR_OUT_OF_MEMORY;}catch(...){terminal=CUDA_ERROR_UNKNOWN;}
+    retire.success=terminal==CUDA_SUCCESS;return terminal;
+  }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}catch(...){return CUDA_ERROR_UNKNOWN;}
+}
+}
+RF_EXPORT CUresult CUDAAPI rinfabricDistributedPeerBatchV1(std::uint64_t comm,
+    const RinFabricDistributedPeerMessageV1* messages,std::size_t count,std::uint32_t timeout_ms,
+    RinFabricDistributedProgressV1* progress){
+  if(progress)*progress={};
+  if(staged_comm){staged_comm->batch.reject();return CUDA_ERROR_INVALID_VALUE;}
+  if(!messages||!count||count>distributed_batch_limit||!progress||!timeout_ms||timeout_ms>600000)return CUDA_ERROR_INVALID_VALUE;
+  try{
+    auto group=find_distributed(comm);if(!group)return CUDA_ERROR_INVALID_HANDLE;
+    return execute_peer_batch(group,{messages,count},std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms),*progress);
+  }catch(...){return CUDA_ERROR_UNKNOWN;}
+}
+RF_EXPORT CUresult CUDAAPI rinfabricDistributedPeerBatchEnqueueV1(std::uint64_t comm,
+    const RinFabricDistributedPeerMessageV1* messages,std::size_t count,CUstream stream,
+    std::uint32_t timeout_ms,std::uint64_t* job){
+  if(job)*job=0;
+  if(staged_comm){staged_comm->batch.reject();return CUDA_ERROR_INVALID_VALUE;}
+  if(!messages||!count||count>distributed_batch_limit||!job||!timeout_ms||timeout_ms>600000)return CUDA_ERROR_INVALID_VALUE;
+  try{
+    auto group=find_distributed(comm);if(!group)return CUDA_ERROR_INVALID_HANDLE;
+    (void)state();
+    std::array<RinFabricDistributedPeerMessageV1,distributed_batch_limit> copy{};
+    std::copy_n(messages,count,copy.begin());
+    const auto end=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms);
+    auto admission=std::make_shared<std::promise<CUresult>>();
+    auto ready=admission->get_future();
+    auto& registry=collective_jobs();std::uint64_t id=0;
+    {
+      std::lock_guard lock(registry.mutex);
+      if(registry.jobs.size()>=async_collective_limit||registry.next==std::numeric_limits<std::uint64_t>::max())return CUDA_ERROR_OUT_OF_MEMORY;
+      id=registry.next++;auto slot=registry.jobs.try_emplace(id).first;
+      try{
+        slot->second=std::async(std::launch::async,[group,copy,count,stream,end,admission]{
+          CollectiveJobResult result{};result.distributed=true;bool accepted=false;
+          result.status=execute_peer_batch(group,std::span(copy).first(count),end,result.distributed_progress,stream,
+            [&]{admission->set_value(CUDA_SUCCESS);accepted=true;});
+          result.completed=result.status==CUDA_SUCCESS?1:0;
+          if(!accepted)admission->set_value(result.status);
+          return result;
+        }).share();
+      }catch(...){registry.jobs.erase(slot);throw;}
+    }
+    auto rc=ready.get();
+    if(rc!=CUDA_SUCCESS){
+      auto f=find_collective_job(id);if(f.valid())f.wait();
+      std::lock_guard lock(registry.mutex);registry.jobs.erase(id);return rc;
+    }
+    *job=id;return CUDA_SUCCESS;
+  }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}catch(...){return CUDA_ERROR_UNKNOWN;}
+}
 RF_EXPORT CUresult CUDAAPI rinfabricDistributedJobResultV1(std::uint64_t job,CUresult* completion,
     RinFabricDistributedProgressV1* progress){
   if(!completion||!progress)return CUDA_ERROR_INVALID_VALUE;

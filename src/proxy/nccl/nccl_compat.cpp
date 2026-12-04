@@ -397,21 +397,28 @@ ncclResult_t ncclGroupEnd(){
     const bool p2p=std::any_of(batch.ops.begin(),batch.ops.begin()+batch.size,
       [&](const auto& op){return is_peer(op.op);});
     if(p2p){
-      // One unidirectional op, or one Send+Recv of identical local
-      // count/type/stream. Same-peer duplex retains its fast path;
-      // distinct peers use directed cycle matching on the coordinator.
-      if(batch.size==1)return submit_locked(*c,batch.ops[0]);
-      if(batch.size!=2)return ncclInvalidUsage;
-      const auto& a=batch.ops[0];const auto& b=batch.ops[1];
-      if(!is_peer(a.op)||!is_peer(b.op)||a.op==b.op||
-         a.type!=b.type||a.bytes!=b.bytes||a.stream!=b.stream)return ncclInvalidUsage;
-      const auto& send=a.op==RINFABRIC_SEND_V3?a:b;
-      const auto& recv=a.op==RINFABRIC_RECV_V3?a:b;
-      auto exchange=send;
-      exchange.recv=recv.recv;
-      if(send.root==recv.root)exchange.op=RINFABRIC_EXCHANGE_V3;
-      else{exchange.op=RINFABRIC_CYCLE_V4;exchange.source=recv.root;}
-      return submit_locked(*c,exchange);
+      // Every grouped P2P rank uses the same batch protocol, even
+      // when it has only one message. Local shape cannot determine
+      // whether remote ranks have larger batches.
+      if(c->closed||c->finalized)return ncclInvalidUsage;
+      std::array<RinFabricDistributedPeerMessageV1,group_limit> messages{};
+      const auto stream=batch.ops[0].stream;
+      for(std::size_t i=0;i<batch.size;++i){
+        const auto& op=batch.ops[i];
+        if(!is_peer(op.op)||op.stream!=stream)return ncclInvalidUsage;
+        messages[i]={op.op,op.type,op.op==RINFABRIC_SEND_V3?op.send:op.recv,op.bytes,op.root};
+      }
+      auto prior=reap(*c,true);if(prior!=ncclSuccess)return prior;
+      CUresult rc;
+      if(reinterpret_cast<std::uintptr_t>(stream)>2){
+        rc=rinfabricDistributedPeerBatchEnqueueV1(c->bridge,messages.data(),batch.size,
+          reinterpret_cast<CUstream>(stream),c->timeout,&c->job);
+      }else{
+        RinFabricDistributedProgressV1 progress{};
+        rc=rinfabricDistributedPeerBatchV1(c->bridge,messages.data(),batch.size,c->timeout,&progress);
+      }
+      if(rc!=CUDA_SUCCESS)c->error=rc==CUDA_ERROR_NOT_READY?ncclTimeout:convert(rc);
+      return c->error;
     }
     for(std::size_t i=0;i<batch.size;++i){
       auto rc=submit_locked(*c,batch.ops[i]);if(rc!=ncclSuccess)return rc;

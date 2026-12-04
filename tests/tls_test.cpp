@@ -2893,6 +2893,49 @@ bool distributed_cycle_roundtrip(const TlsConfig& client,const TlsConfig& server
   auto r0=rank(0),r1=a.get(),r2=b.get(),r3=c.get();auto status=service.get();
   return r0&&r1&&r2&&r3&&(fault==1?status==IoStatus::invalid_frame:fault==2?status!=IoStatus::ok:status==IoStatus::ok);
 }
+bool distributed_batch_roundtrip(const TlsConfig& client,const TlsConfig& server,bool mismatch){
+  auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
+  std::array<DistributedTicket,4> tickets{};for(std::size_t i=0;i<4;++i)tickets[i].fill(static_cast<std::uint8_t>(101+i));
+  auto deadline=std::chrono::steady_clock::now()+15s;
+  auto service=std::async(std::launch::async,[&]{return serve_distributed_group(*listener,server,tickets,deadline,10s);});
+  std::promise<void> finished;auto done=finished.get_future().share();
+  auto rank=[&](std::size_t i){
+    IoStatus io;auto r=DistributedRank::connect("127.0.0.1",listener->port(),client,i,4,tickets[i],deadline,io);
+    if(!r){if(i==0)finished.set_value();return false;}
+    using T=DistributedType;
+    const std::size_t large=distributed_round_budget+4;
+    // Open chain plus repeated directed edges and one reverse message.
+    // Local descriptor ordering differs, but each directed FIFO matches.
+    std::vector<DistributedPeerMessage> messages;
+    if(i==0)messages={{true,1,T::u8,3},{false,1,T::u32,4},{true,1,T::f32,large}};
+    if(i==1)messages={{true,2,T::bf16,6},{false,0,T::u8,3},{true,0,T::u32,4},{false,0,mismatch?T::i32:T::f32,large}};
+    if(i==2)messages={{false,1,T::bf16,6}};
+    if(i<3){
+      std::vector<std::vector<std::uint8_t>> buffers;
+      std::uint64_t expected=0;
+      for(auto m:messages){buffers.emplace_back(static_cast<std::size_t>(m.bytes),m.send?static_cast<std::uint8_t>(i+31):91);expected+=m.bytes;}
+      auto result=r->submit_peer_batch(messages,[&](std::size_t j,std::uint64_t off,std::span<std::uint8_t> b){
+        std::copy_n(buffers[j].begin()+static_cast<std::size_t>(off),b.size(),b.begin());return true;
+      },[&](std::size_t j,std::uint64_t off,std::span<const std::uint8_t> b){
+        std::copy(b.begin(),b.end(),buffers[j].begin()+static_cast<std::size_t>(off));return true;
+      },deadline);
+      if(i==0)finished.set_value();
+      if(mismatch)return result.io!=IoStatus::ok&&!result.completed&&!result.write_uncertain;
+      if(result.io!=IoStatus::ok||result.completed!=expected||result.write_uncertain)return false;
+      for(std::size_t j=0;j<messages.size();++j)if(!messages[j].send&&
+         !std::all_of(buffers[j].begin(),buffers[j].end(),[&](auto v){return v==messages[j].peer+31;}))return false;
+    }else{
+      if(done.wait_until(deadline)!=std::future_status::ready)return false;
+      if(mismatch)return true;
+    }
+    std::array<std::uint8_t,1> in{static_cast<std::uint8_t>(i)};
+    std::array<std::uint8_t,4> out{};
+    return r->submit({1,1,0,T::u8},in,out,deadline)==IoStatus::ok&&out==std::array<std::uint8_t,4>{0,1,2,3}&&r->close(deadline)==IoStatus::ok;
+  };
+  auto a=std::async(std::launch::async,rank,1),b=std::async(std::launch::async,rank,2),c=std::async(std::launch::async,rank,3);
+  auto r0=rank(0),r1=a.get(),r2=b.get(),r3=c.get();auto status=service.get();
+  return r0&&r1&&r2&&r3&&status==(mismatch?IoStatus::invalid_frame:IoStatus::ok);
+}
 int main(int argc,char** argv){
   if(argc!=7&&argc!=8)return 1;
   TlsConfig client{TlsRole::client,argv[1],argv[2],argv[3],"server.rinfabric.test"};
@@ -2917,6 +2960,8 @@ int main(int argc,char** argv){
       distributed_duplex_roundtrip(client,server,true)?0:102;
     if(mode=="--distributed-cycle")return distributed_cycle_roundtrip(client,server,0)&&
       distributed_cycle_roundtrip(client,server,1)&&distributed_cycle_roundtrip(client,server,2)?0:103;
+    if(mode=="--distributed-batch")return distributed_batch_roundtrip(client,server,false)&&
+      distributed_batch_roundtrip(client,server,true)?0:104;
     if(mode=="--distributed-fp8")return distributed_fp8_roundtrip(client,server,false)&&
       distributed_fp8_roundtrip(client,server,true)?0:99;
     if(mode=="--rpc-benchmark")return rpc_batch_benchmark(client,server)?0:11;

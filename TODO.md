@@ -568,3 +568,5 @@
 - [x] Add distributed V9 bounded paired duplex and up to four concurrently active disjoint P2P pairs; fuse same-peer same-shape Send+Recv inside NCCL GroupEnd, preserve device fences and no replay. TLS overlap/fault regression added; CI/hardware pending. General multi-peer/unequal-size/grouped P2P and multi-communicator admission remain pending.
 
 - [x] Add distributed V10 directed-cycle exchange and typed SubmitV4/EnqueueV4; NCCL GroupEnd fuses same-shape different-peer Send+Recv, closed subset validation, bounded tiled all-member completion, exact aliases and regression for a 3-of-4 ring and faults. CI/hardware pending. General arbitrary batches, unequal shapes and open chains remain pending.
+
+- [x] Implement V11 bounded heterogeneous grouped P2P graph batches and proxy/NCCL integration, FIFO reciprocal descriptor matching, open chains and multi-message groups with per-edge tiled device completion and connected-component terminal confirmation. TLS tests added; CI/hardware pending. Generic batch requires nonoverlapping receive ranges; grouped/ungrouped matching, mixed collectives, multiple streams and communicators remain pending.
