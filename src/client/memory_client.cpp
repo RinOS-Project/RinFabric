@@ -379,18 +379,25 @@ MemoryReply RemoteMemory::query_transfers(std::span<const std::uint64_t> ids,std
   for(std::size_t i=0;i<ids.size();++i)out[i]=static_cast<MemoryStatus>(get(r.data,i*4,4));
   return r;
 }
-MemoryReply RemoteMemory::submit_graph(std::span<const SubmissionCommand> commands,std::span<const std::uint32_t> after,std::span<SubmissionResult> out,TcpDeadline d){
-  std::fill(out.begin(),out.end(),SubmissionResult{});
-  if(!submission_graph_enabled(caps_))return {IoStatus::ok,MemoryStatus::unavailable};
-  auto planned=plan_submission_graph(commands,after,caps_.features);
-  if(!planned||out.size()!=commands.size()||4+commands.size()*submission_result_bytes>caps_.frame_limit)return {IoStatus::ok,MemoryStatus::invalid};
+MemoryStatus RemoteMemory::validate_graph(std::span<const SubmissionCommand> commands,std::span<const std::uint32_t> after)const noexcept{
+  if(!submission_graph_enabled(caps_))return MemoryStatus::unavailable;
+  if(!plan_submission_graph(commands,after,caps_.features)||4+commands.size()*submission_result_bytes>caps_.frame_limit)
+    return MemoryStatus::invalid;
   std::size_t size=0;
   for(const auto& cmd:commands){
     if((cmd.download_id()&&cmd.words[2]>caps_.frame_limit-4)||4+cmd.wire_bytes(true)>caps_.frame_limit-size)
-      return {IoStatus::ok,MemoryStatus::invalid};
+      return MemoryStatus::invalid;
     size+=4+cmd.wire_bytes(true);
   }
-  if(!stream_||!next_)return {IoStatus::invalid_frame,MemoryStatus::driver_error};
+  return stream_&&next_?MemoryStatus::ok:MemoryStatus::driver_error;
+}
+MemoryReply RemoteMemory::submit_graph(std::span<const SubmissionCommand> commands,std::span<const std::uint32_t> after,std::span<SubmissionResult> out,TcpDeadline d){
+  std::fill(out.begin(),out.end(),SubmissionResult{});
+  if(out.size()!=commands.size())return {IoStatus::ok,MemoryStatus::invalid};
+  auto checked=validate_graph(commands,after);
+  if(checked!=MemoryStatus::ok)return {checked==MemoryStatus::driver_error?IoStatus::invalid_frame:IoStatus::ok,checked};
+  auto planned=plan_submission_graph(commands,after,caps_.features);
+  std::size_t size=0;for(const auto& cmd:commands)size+=4+cmd.wire_bytes(true);
   std::vector<std::uint8_t> payload;payload.reserve(size);
   for(std::size_t i=0;i<commands.size();++i){
     const auto& cmd=commands[i];put(payload,after[i],4);

@@ -381,6 +381,7 @@ public:
   MemoryReply submit_copy_graph(std::span<const CopyGraphNode>,std::span<SubmissionResult>,TcpDeadline);
   // Explicit mixed graph, after masks refer to earlier input indices.
   // Kernel effects are conservatively global; DtoH receipts are tickets.
+  MemoryStatus validate_graph(std::span<const SubmissionCommand>,std::span<const std::uint32_t> after)const noexcept;
   MemoryReply submit_graph(std::span<const SubmissionCommand>,std::span<const std::uint32_t> after,std::span<SubmissionResult>,TcpDeadline);
   MemoryReply open(std::uint32_t ordinal,TcpDeadline);
   MemoryReply open(std::uint32_t ordinal,const DeviceUuid&,TcpDeadline);

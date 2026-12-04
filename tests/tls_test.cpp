@@ -5,6 +5,7 @@
 #include <rinfabric/collective.hpp>
 #include <rinfabric/optimization_policy.hpp>
 #include <future>
+#include <atomic>
 #include <thread>
 #include <utility>
 #include <iostream>
@@ -630,7 +631,13 @@ bool read_scheduler_fault(const TlsConfig& client,const TlsConfig& server,unsign
 }
 // Exercise real server fail-stop behavior, including an error after one
 // successful write and a later window that cannot be admitted.
-struct WriteTrace {unsigned calls=0,fail_at=0;std::vector<std::uint8_t> bytes;};
+struct CollectiveGate{
+  std::atomic<unsigned> arrived{0};
+  std::promise<void> promise;
+  std::shared_future<void> ready=promise.get_future().share();
+  bool enter(){if(arrived.fetch_add(1)==1)promise.set_value();return ready.wait_for(3s)==std::future_status::ready;}
+};
+struct WriteTrace {unsigned calls=0,fail_at=0;std::vector<std::uint8_t> bytes;CollectiveGate* gate=nullptr;unsigned fences=0;};
 struct WriteBackend final:MemoryBackend{
   WriteTrace& trace;
   explicit WriteBackend(WriteTrace& t):trace(t){}
@@ -641,20 +648,33 @@ struct WriteBackend final:MemoryBackend{
     std::copy(in.begin(),in.end(),trace.bytes.begin()+(p-4096));return MemoryStatus::ok;
   }
   MemoryStatus download(DeviceAddress p,std::span<std::uint8_t> out)override{
+    if(trace.gate){auto* gate=trace.gate;trace.gate=nullptr;if(!gate->enter())return MemoryStatus::driver_error;}
     std::copy_n(trace.bytes.begin()+(p-4096),out.size(),out.begin());return MemoryStatus::ok;
   }
   MemoryStatus copy(DeviceAddress,DeviceAddress,std::size_t)override{return MemoryStatus::unavailable;}
+  MemoryStatus copy_async(DeviceAddress dst,DeviceAddress src,std::size_t bytes,NativeObject)override{
+    std::copy_n(trace.bytes.begin()+(src-4096),bytes,trace.bytes.begin()+(dst-4096));return MemoryStatus::ok;
+  }
+  MemoryStatus create_sync(SyncKind kind,NativeObject& out)override{if(kind!=SyncKind::stream)return MemoryStatus::unavailable;out=1;return MemoryStatus::ok;}
+  MemoryStatus destroy_sync(SyncKind,NativeObject)override{return MemoryStatus::ok;}
+  MemoryStatus synchronize(SyncKind kind,NativeObject)override{if(kind!=SyncKind::stream)return MemoryStatus::unavailable;++trace.fences;return MemoryStatus::ok;}
+  MemoryStatus synchronize_context()override{return MemoryStatus::ok;}
 };
 // Two independently authenticated sessions. A rank-local allocation
 // handle can have the same numeric value in both sessions.
 bool collective_roundtrip(const TlsConfig& client,const TlsConfig& server,bool fail){
-  constexpr auto features=feature_memory|feature_read_pipeline|feature_write_pipeline|feature_capability_extensions;
+  constexpr auto features=feature_memory|feature_read_pipeline|feature_write_pipeline|feature_capability_extensions|submission_batch_features|feature_submission_batch_v2;
   auto deadline=std::chrono::steady_clock::now()+12s;
+  CollectiveGate gate;
   std::array<WriteTrace,2> traces{};
+  for(auto& trace:traces)trace.gate=&gate;
   traces[1].fail_at=fail?2:0;
   std::array<std::future<bool>,2> workers{};
   std::array<std::unique_ptr<RemoteMemory>,2> remotes{};
-  std::array<TensorView,2> input{},output{};
+  std::array<TensorView,2> input{},output{},graph_input{};
+  std::array<std::array<SubmissionCommand,1>,2> commands{};
+  std::array<std::uint32_t,1> after{};
+  std::array<RankGraph,2> graphs{};
   auto is=[](const MemoryReply& r){return r.io==IoStatus::ok&&r.status==MemoryStatus::ok;};
   auto transferred=[](const TransferResult& r,std::size_t n){return r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.completed==n;};
   bool ok=true;
@@ -680,6 +700,11 @@ bool collective_roundtrip(const TlsConfig& client,const TlsConfig& server,bool f
     auto a=remote.allocate(128,deadline);
     if(!is(a)){ok=false;break;}
     input[i]={&remote,a.handle,0,12};output[i]={&remote,a.handle,32,24};
+    graph_input[i]={&remote,a.handle,16,12};
+    auto stream_id=remote.stream_create(deadline);
+    if(!is(stream_id)){ok=false;break;}
+    commands[i][0]=SubmissionCommand::copy(a.handle,16,a.handle,0,12,stream_id.handle);
+    graphs[i]={&remote,commands[i],after};
     // rank0 = [1,1,1], rank1 = [2,2,2], little endian binary32.
     std::array<std::uint8_t,12> data{};
     for(std::size_t j=0;j<data.size();j+=4){data[j+2]=i?0:0x80;data[j+3]=i?0x40:0x3f;}
@@ -690,10 +715,16 @@ bool collective_roundtrip(const TlsConfig& client,const TlsConfig& server,bool f
     auto invalid=output;invalid[1].session=invalid[0].session;
     auto bad=collective.allgather(input,invalid,deadline);
     ok=bad.phase==CollectivePhase::validation&&bad.status==MemoryStatus::invalid;
-    auto r=collective.allreduce_sum_f32(input,input,deadline);
+    GraphGroupResult group{};
+    auto invalid_graphs=graphs;invalid_graphs[1].session=invalid_graphs[0].session;
+    auto rejected=collective.run_graphs(invalid_graphs,deadline);
+    ok=ok&&rejected.status==MemoryStatus::invalid&&!rejected.ranks[0].attempted;
+    auto r=collective.allreduce_after_graphs(graphs,graph_input,input,group,deadline);
+    ok=ok&&group.status==MemoryStatus::ok&&group.io==IoStatus::ok&&group.ranks[0].fenced&&group.ranks[1].fenced&&
+      group.ranks[0].nodes[0].receipt&&group.ranks[1].nodes[0].receipt;
     if(fail){
       ok=ok&&r.io==IoStatus::ok&&r.status==MemoryStatus::limit&&r.phase==CollectivePhase::write&&
-        r.failed_rank==1&&r.written[0]==8&&!r.written[1]&&!r.common_prefix&&r.write_uncertain;
+        r.failed_rank==1&&r.written[0]==8&&!r.written[1]&&!r.common_prefix&&r.write_uncertain&&r.failed_ranks==2&&r.uncertain_ranks==2;
     }else{
       ok=ok&&r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.common_prefix==12&&r.written[1]==12;
       for(auto v:input){
@@ -720,6 +751,7 @@ bool collective_roundtrip(const TlsConfig& client,const TlsConfig& server,bool f
   }
   for(auto& remote:remotes)if(remote){ok=is(remote->close(deadline))&&ok;remote.reset();}
   for(auto& worker:workers)if(worker.valid())ok=worker.get()&&ok;
+  ok=ok&&gate.arrived.load()==2&&traces[0].fences==1&&traces[1].fences==1;
   if(!ok)std::cerr<<"collective roundtrip failed; failure injection="<<fail<<"\n";
   return ok;
 }
