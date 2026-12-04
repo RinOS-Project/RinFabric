@@ -4,6 +4,7 @@
 #include <rinfabric/queued_download.hpp>
 #include <rinfabric/queued_kernel.hpp>
 #include <atomic>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 using namespace rinfabric;
@@ -14,7 +15,7 @@ int main(){
  std::promise<void> entered,release;
  auto ready=entered.get_future();auto unblock=release.get_future();
  std::vector<int> order;
- Q q(16);
+ auto q_storage=std::make_unique<Q>(16);auto& q=*q_storage;
  auto first=q.enqueue(8,deadline,[&]{entered.set_value();unblock.wait();order.push_back(1);return Q::Dispatch::submitted;});
  if(first.admission!=Q::Admission::accepted||ready.wait_for(2s)!=std::future_status::ready){release.set_value();return 1;}
  auto task=[&]{order.push_back(2);return Q::Dispatch::submitted;};
@@ -47,7 +48,7 @@ int main(){
  for(auto& r:pending)if(r.result.get()!=Q::Outcome::cancelled)return 7;
  if(order!=std::vector<int>{1,3,4})return 8;
  // A queued deadline expires without invoking its callback.
- Q expiry(8);
+ auto expiry_storage=std::make_unique<Q>(8);auto& expiry=*expiry_storage;
  std::promise<void> entered3,release3;
  auto ready3=entered3.get_future();auto unblock3=release3.get_future();
  auto block=expiry.enqueue(1,deadline,[&]{entered3.set_value();unblock3.wait();return Q::Dispatch::submitted;});
@@ -62,7 +63,7 @@ int main(){
  // an uncertain delivery or a queue deadline. First hold the executor so
  // both successor jobs are certainly admitted before the failure.
  for(auto failure:{Q::Outcome::rejected,Q::Outcome::uncertain,Q::Outcome::expired}){
-   Q lane(0,true);
+   auto lane_storage=std::make_unique<Q>(0,true);auto& lane=*lane_storage;
    std::promise<void> started,go;
    auto started_future=started.get_future();auto go_future=go.get_future();
    auto end=Q::Clock::now()+5s;
@@ -88,7 +89,7 @@ int main(){
    std::array<std::uint8_t,8> source{1,2,3,4,5,6,7,8};
    auto upload=std::make_shared<QueuedUpload>(source,2);
    source.fill(0);
-   Q lane(8,true);
+   auto lane_storage=std::make_unique<Q>(8,true);auto& lane=*lane_storage;
    auto sent=lane.enqueue(8,Q::Clock::now()+5s,[upload]{
      return upload->dispatch([](auto data,auto ids){
        if(data[0]!=1||data[7]!=8||ids.size()!=2)return TransferResult{IoStatus::error};
@@ -171,7 +172,7 @@ int main(){
    auto started=entered.get_future();auto go=release.get_future();
    std::vector<unsigned> groups;unsigned direct=0;
    auto end=Q::Clock::now()+5s,early=end-1s;
-   Q lane(0,true,3,[&](auto commands,auto results,auto deadline)->MemoryReply{
+   auto lane_storage=std::make_unique<Q>(0,true,3,[&](auto commands,auto results,auto deadline)->MemoryReply{
      groups.push_back(static_cast<unsigned>(commands.size()));
      if(groups.size()==1){
        if(commands.size()!=3||deadline!=early||commands[0].op!=MemoryOp::copy_async||
@@ -184,7 +185,7 @@ int main(){
        for(auto& r:results)r={true,MemoryStatus::ok,0};
      }
      return {IoStatus::ok,MemoryStatus::ok};
-   });
+   });auto& lane=*lane_storage;
    auto head=lane.enqueue(0,end,[&]{entered.set_value();go.wait();return Q::Dispatch::submitted;});
    if(head.admission!=Q::Admission::accepted||started.wait_for(2s)!=std::future_status::ready){release.set_value();return 25;}
    auto single=[&]{++direct;return Q::Dispatch::submitted;};
@@ -220,13 +221,13 @@ int main(){
  {
    std::promise<void> entered,release;auto started=entered.get_future();auto go=release.get_future();
    unsigned calls=0,singles=0;auto end=Q::Clock::now()+5s;
-   Q lane(0,true,16,[&](auto cmds,auto out,auto)->MemoryReply{
+   auto lane_storage=std::make_unique<Q>(0,true,16,[&](auto cmds,auto out,auto)->MemoryReply{
      ++calls;
      if(cmds.size()!=2||cmds[0].op!=MemoryOp::kernel_launch||cmds[0].args[0].value!=42||
         cmds[1].op!=MemoryOp::event_record)return {IoStatus::error};
      for(auto& r:out)r={true,MemoryStatus::ok,0};
      return {IoStatus::ok,MemoryStatus::ok};
-   },132,true);
+   },132,true);auto& lane=*lane_storage;
    auto head=lane.enqueue(0,end,[&]{entered.set_value();go.wait();return Q::Dispatch::submitted;});
    if(head.admission!=Q::Admission::accepted||started.wait_for(2s)!=std::future_status::ready){release.set_value();return 31;}
    std::array<KernelArg,1> args{{{ArgKind::u32,42,0}}};
@@ -245,13 +246,13 @@ int main(){
  {
    std::promise<void> entered,release;auto started=entered.get_future();auto go=release.get_future();
    auto end=Q::Clock::now()+5s;unsigned sends=0;
-   Q lane(16,true,16,[&](auto cmds,auto out,auto)->MemoryReply{
+   auto lane_storage=std::make_unique<Q>(16,true,16,[&](auto cmds,auto out,auto)->MemoryReply{
      ++sends;
      if(cmds.size()!=3||!cmds[0].upload_data||cmds[0].upload_data->at(0)!=7||
         !cmds[1].download_id()||cmds[2].op!=MemoryOp::copy_async)return {IoStatus::error};
      out[0]={true,MemoryStatus::ok,9};out[1]={true,MemoryStatus::ok,1};out[2]={true,MemoryStatus::ok,10};
      return {IoStatus::ok,MemoryStatus::ok};
-   },256,true);
+   },256,true);auto& lane=*lane_storage;
    auto head=lane.enqueue(0,end,[&]{entered.set_value();go.wait();return Q::Dispatch::submitted;});
    if(head.admission!=Q::Admission::accepted||started.wait_for(2s)!=std::future_status::ready){release.set_value();return 34;}
    auto bytes=std::make_shared<const std::vector<std::uint8_t>>(8,7);
@@ -308,11 +309,11 @@ int main(){
  {
    std::promise<void> entered,release;auto started=entered.get_future();auto go=release.get_future();
    auto end=Q::Clock::now()+5s;
-   Q lane(16,true,16,[](auto cmds,auto out,auto)->MemoryReply{
+   auto lane_storage=std::make_unique<Q>(16,true,16,[](auto cmds,auto out,auto)->MemoryReply{
      if(cmds.size()!=2)return {IoStatus::error};
      for(auto& result:out)result={true,MemoryStatus::ok,0};
      return {IoStatus::ok,MemoryStatus::ok};
-   });
+   });auto& lane=*lane_storage;
    auto head=lane.enqueue(4,end,[&]{entered.set_value();go.wait();return Q::Dispatch::submitted;});
    if(head.admission!=Q::Admission::accepted||started.wait_for(2s)!=std::future_status::ready){release.set_value();return 42;}
    auto task=[](){return Q::Dispatch::submitted;};
