@@ -2,6 +2,7 @@
 #pragma once
 #include <string_view>
 #include <array>
+#include <cstdint>
 namespace rinfabric {
 // This complete source, not a function name or an untrusted argument
 // annotation, is the first server-owned bounded kernel profile.
@@ -99,7 +100,7 @@ DONE:
 // Match the complete token stream, never strip arbitrary characters or
 // concatenate tokens across whitespace. Restricted to ASCII spelling;
 // comments, extra declarations and unsupported syntax remain opaque.
-enum class BoundedKernelProfile {opaque,add_f32,mul_f32,copy_f32,verified_elementwise,verified_signed_elementwise};
+enum class BoundedKernelProfile {opaque,add_f32,mul_f32,copy_f32,verified_elementwise,verified_signed_elementwise,verified_grid_stride,verified_signed_grid_stride};
 namespace bounded_detail {
 inline constexpr bool whitespace(char c)noexcept{
   return c==' '||c=='\t'||c=='\r'||c=='\n';
@@ -184,6 +185,18 @@ inline constexpr std::string_view bounded_kernel_entry(BoundedKernelProfile prof
     case BoundedKernelProfile::copy_f32:return "rf_copy_f32";
     default:return {};
   }
+}
+inline constexpr bool bounded_launch_domain(BoundedKernelProfile profile,std::uint64_t count,std::uint64_t threads)noexcept{
+  if(profile==BoundedKernelProfile::opaque||!count||!threads||count>0xffffffffu||threads>(std::uint64_t{1}<<32))return false;
+  const bool signed_domain=profile==BoundedKernelProfile::verified_signed_elementwise||
+    profile==BoundedKernelProfile::verified_signed_grid_stride;
+  const bool stride=profile==BoundedKernelProfile::verified_grid_stride||
+    profile==BoundedKernelProfile::verified_signed_grid_stride;
+  const std::uint64_t limit=signed_domain?0x7fffffffu:0xffffffffu;
+  if(count>limit||threads>limit+1)return false;
+  // The last valid element may still execute the increment before
+  // testing the loop condition. Prove the addition itself cannot wrap.
+  return !stride||(threads<=limit&&count-1<=limit-threads);
 }
 inline constexpr bool is_bounded_add_f32_module(std::string_view text)noexcept{
   return bounded_kernel_profile(text)==BoundedKernelProfile::add_f32;

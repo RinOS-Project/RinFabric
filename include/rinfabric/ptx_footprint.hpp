@@ -6,8 +6,8 @@
 namespace rinfabric {
 namespace ptx_proof_detail {
 enum class Type {none,u32,u64,f32,pred};
-enum class Value {none,block,width,thread,block_base,index,count,dst,src,
-                  wide_index,offset,dst_address,src_address,guard,in_bounds,data_pred,float_data,bit_data};
+enum class Value {none,block,width,thread,grid_width,grid_stride,block_base,index,next_index,count,dst,src,
+                  wide_index,offset,dst_address,src_address,guard,in_bounds,next_in_bounds,data_pred,float_data,bit_data};
 struct Register {std::string_view name;Type type=Type::none;Value value=Value::none;};
 // Bounded abstract interpreter: a verified initial bounds guard,
 // followed by a bounded control-flow graph and loop fixed point.
@@ -19,7 +19,7 @@ class Proof {
   std::array<std::string_view,3> params_{};
   std::string_view entry_,exit_;
   bool guarded_=false,early_return_=false,read_src_=false,wrote_dst_=false;
-  bool signed_bounds_=false;
+  bool signed_bounds_=false,grid_stride_bounds_=false;
   std::string_view take(){return bounded_detail::token(text_);}
   std::string_view peek()const{auto t=text_;return bounded_detail::token(t);}
   bool expect(std::string_view t){return take()==t;}
@@ -151,7 +151,7 @@ class Proof {
       auto d=take();if(!expect(","))return false;
       auto a=take();if(!finish())return false;
       auto v=a=="%ctaid.x"?Value::block:a=="%ntid.x"?Value::width:
-             a=="%tid.x"?Value::thread:scalar_operand(a);
+             a=="%tid.x"?Value::thread:a=="%nctaid.x"?Value::grid_width:scalar_operand(a);
       return put(d,Type::u32,v);
     }
     if(op=="mov.u64"||op=="mov.b64"||op=="cvta.to.global.u64"){
@@ -192,7 +192,13 @@ class Proof {
         auto c=value(take(),Type::u32);
         if(pair(a,b,Value::block,Value::width)&&c==Value::thread)v=Value::index;
       }else if((op=="mul.lo.u32"||op=="mul.lo.s32")&&pair(a,b,Value::block,Value::width))v=Value::block_base;
+      else if((op=="mul.lo.u32"||op=="mul.lo.s32")&&pair(a,b,Value::grid_width,Value::width))v=Value::grid_stride;
       else if((op=="add.u32"||op=="add.s32")&&pair(a,b,Value::block_base,Value::thread))v=Value::index;
+      else if(guarded_&&(op=="add.u32"||op=="add.s32")&&pair(a,b,Value::index,Value::grid_stride)){
+        // An incremented index is NOT a valid address operand until
+        // the exact comparison and taken edge prove it below count.
+        v=Value::next_index;grid_stride_bounds_=true;
+      }
       else if(guarded_&&(op=="add.u32"||op=="sub.u32")&&a==Value::bit_data&&b==Value::bit_data)v=Value::bit_data;
       return finish()&&put(d,Type::u32,v);
     }
@@ -204,6 +210,8 @@ class Proof {
       if(!finish())return false;
       if(a==Value::index&&b==Value::count)
         return put(d,Type::pred,op.starts_with("setp.ge.")?Value::guard:Value::in_bounds);
+      if(guarded_&&a==Value::next_index&&b==Value::count&&op.starts_with("setp.lt."))
+        return put(d,Type::pred,Value::next_in_bounds);
       if(guarded_&&a==Value::bit_data&&(b==Value::bit_data||b==Value::count))
         return put(d,Type::pred,Value::data_pred);
       return false;
@@ -333,19 +341,40 @@ class Proof {
       if(op=="bra"||op=="@"){
         bool conditional=op=="@";
         Value predicate=Value::none;
+        bool inverted=false;
+        std::string_view predicate_name;
         if(conditional){
-          take();if(peek()=="!")take();
-          predicate=value(take(),Type::pred);
-          if(predicate!=Value::guard&&predicate!=Value::in_bounds&&predicate!=Value::data_pred)return false;
+          take();if(peek()=="!"){take();inverted=true;}
+          predicate_name=take();predicate=value(predicate_name,Type::pred);
+          if(predicate!=Value::guard&&predicate!=Value::in_bounds&&predicate!=Value::data_pred&&predicate!=Value::next_in_bounds)return false;
         }
         if(!expect("bra"))return false;
         auto next=target(take());
         if(!next||!finish()||!take().empty())return false;
-        // First loop profile: scalar-predicate conditional backedges
-        // only. Never treat a data-dependent test as a bounds proof;
-        // both taken and fallthrough edges are always checked.
-        if(*next<=i&&(!conditional||predicate!=Value::data_pred||i+1>=count))return false;
-        propagate(*next);
+        if(predicate==Value::next_in_bounds){
+          // The immediately preceding comparison must define this exact
+          // predicate. No label may enter at the branch, bypassing the
+          // comparison. Refine only its tested register, only on the
+          // positive taken backedge. The fallthrough remains unproved.
+          if(inverted||!i||*next>=i||i+1>=count)return false;
+          for(std::size_t j=0;j<label_count;++j)if(labels[j].target==i)return false;
+          auto cmp=nodes[i-1].text;
+          auto token=[&](){return bounded_detail::token(cmp);};
+          auto compare=token();
+          if((compare!="setp.lt.u32"&&compare!="setp.lt.s32")||
+             token()!=predicate_name||token()!=",")return false;
+          auto tested=token();
+          if(token()!=",")return false;
+          auto bound=token();
+          if(token()!=";"||!token().empty()||value(bound,Type::u32)!=Value::count||
+             value(tested,Type::u32)!=Value::next_index)return false;
+          auto* index=lookup(tested);
+          index->value=Value::index;propagate(*next);index->value=Value::next_index;
+        }else{
+          // Scalar-predicate backedges carry no new bounds facts.
+          if(*next<=i&&(!conditional||predicate!=Value::data_pred||i+1>=count))return false;
+          propagate(*next);
+        }
         if(!conditional)continue;
       }else if(!instruction()||!take().empty())return false;
       if(i+1>=count)return false;
@@ -361,6 +390,7 @@ class Proof {
 public:
   explicit Proof(std::string_view text):text_(text){}
   bool requires_signed_bounds()const noexcept{return signed_bounds_;}
+  bool requires_grid_stride_bounds()const noexcept{return grid_stride_bounds_;}
   std::optional<std::string_view> run(){
     if(text_.size()>8192||!expect(".version"))return {};
     // Explicit ISA/target allowlists; the driver still validates actual
@@ -390,10 +420,11 @@ public:
 }
 // Returns the single proved entry name, borrowed from the supplied source.
 // The proof assumes the same launch/interval checks as the fixed profiles.
-inline std::optional<std::string_view> prove_bounded_elementwise_ptx(std::string_view text,bool* signed_bounds=nullptr){
+inline std::optional<std::string_view> prove_bounded_elementwise_ptx(std::string_view text,bool* signed_bounds=nullptr,bool* grid_stride_bounds=nullptr){
   ptx_proof_detail::Proof proof(text);
   auto entry=proof.run();
   if(signed_bounds)*signed_bounds=entry.has_value()&&proof.requires_signed_bounds();
+  if(grid_stride_bounds)*grid_stride_bounds=entry.has_value()&&proof.requires_grid_stride_bounds();
   return entry;
 }
 }

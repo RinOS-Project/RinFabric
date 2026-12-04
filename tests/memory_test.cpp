@@ -858,6 +858,71 @@ ret;
     if(m.collective_copy(a.handle,0,c.handle,0,8)!=MemoryStatus::ok||
        raw->scoped_copies!=1||raw->context_fences!=base+2)return 153;
   }
+  {
+    const std::string text=R"ptx(
+.version 8.4
+.target sm_80
+.address_size 64
+.visible .entry stride_elementwise(.param .u64 output,.param .u64 input,.param .u32 length){
+.reg .b32 %r<8>;
+.reg .b64 %rd<6>;
+.reg .pred %p<3>;
+.reg .f32 %f<2>;
+mov.u32 %r1,%ctaid.x;
+mov.u32 %r2,%ntid.x;
+mov.u32 %r3,%tid.x;
+mad.lo.u32 %r4,%r1,%r2,%r3;
+ld.param.u32 %r5,[length];
+setp.ge.u32 %p1,%r4,%r5;
+@%p1 ret;
+mov.u32 %r6,%nctaid.x;
+mul.lo.u32 %r7,%r6,%r2;
+ld.param.u64 %rd1,[input];
+ld.param.u64 %rd2,[output];
+loop:
+mad.wide.u32 %rd3,%r4,4,%rd1;
+mad.wide.u32 %rd4,%r4,4,%rd2;
+ld.global.f32 %f1,[%rd3];
+st.global.f32 [%rd4],%f1;
+add.u32 %r4,%r4,%r7;
+setp.lt.u32 %p2,%r4,%r5;
+@%p2 bra loop;
+ret;
+}
+)ptx";
+    bool signed_bounds=false,stride_bounds=false;
+    if(prove_bounded_elementwise_ptx(text,&signed_bounds,&stride_bounds)!=std::optional<std::string_view>{"stride_elementwise"}||
+       signed_bounds||!stride_bounds)return 154;
+    auto changed=[&](std::string_view from,std::string_view to){
+      auto bad=text;auto at=bad.find(from);if(at==std::string::npos)return std::string{};
+      bad.replace(at,from.size(),to);return bad;
+    };
+    if(prove_bounded_elementwise_ptx(changed("setp.lt.u32 %p2,%r4,%r5","setp.lt.u32 %p2,%r3,%r5"))||
+       prove_bounded_elementwise_ptx(changed("@%p2 bra loop;","@!%p2 bra loop;"))||
+       prove_bounded_elementwise_ptx(changed("setp.lt.u32 %p2,%r4,%r5;","mad.wide.u32 %rd3,%r4,4,%rd1;\nsetp.lt.u32 %p2,%r4,%r5;"))||
+       prove_bounded_elementwise_ptx(changed("@%p2 bra loop;","skip:\n@%p2 bra loop;"))||
+       prove_bounded_elementwise_ptx(changed("@%p2 bra loop;\nret;","@%p2 bra loop;\nmad.wide.u32 %rd3,%r4,4,%rd1;\nret;"))||
+       prove_bounded_elementwise_ptx(changed("mul.lo.u32 %r7,%r6,%r2","mul.lo.u32 %r7,%r1,%r2")))return 155;
+    using Profile=BoundedKernelProfile;
+    if(!bounded_launch_domain(Profile::verified_grid_stride,16,4)||
+       bounded_launch_domain(Profile::verified_grid_stride,16,0xffffffffu)||
+       bounded_launch_domain(Profile::verified_signed_grid_stride,16,0x7fffffffu)||
+       !bounded_launch_domain(Profile::verified_signed_grid_stride,1,0x7fffffffu))return 156;
+    auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->scoped=true;raw->next=4;
+    auto m_owner=std::make_unique<MemorySession>(std::move(f),8192,24,true,true);auto& m=*m_owner;
+    auto mod=m.load_ptx(text),fn=m.get_function(mod.handle,"stride_elementwise");
+    auto a=m.allocate(8),b=m.allocate(8),c=m.allocate(8),d=m.allocate(8),st=m.create_sync(SyncKind::stream);
+    const LaunchShape shape{{1,1,1},{1,1,1},0};
+    const std::array<KernelArg,3> args{{{ArgKind::buffer,a.handle,0},{ArgKind::buffer,b.handle,0},{ArgKind::u32,2,0}}};
+    auto base=raw->context_fences;
+    if(fn.status!=MemoryStatus::ok||m.launch(fn.handle,st.handle,shape,args)!=MemoryStatus::ok||
+       m.collective_copy(c.handle,0,d.handle,0,8)!=MemoryStatus::ok||
+       raw->scoped_copies!=1||raw->context_fences!=base||m.synchronize(SyncKind::stream,st.handle)!=MemoryStatus::ok)return 157;
+    auto huge=shape;huge.grid[0]=0xffffffffu;
+    if(m.launch(fn.handle,st.handle,huge,args)!=MemoryStatus::ok||
+       m.collective_copy(c.handle,0,d.handle,0,8)!=MemoryStatus::ok||
+       raw->scoped_copies!=1||raw->context_fences!=base+2)return 158;
+  }
   auto usage=ipc_scratch_usage();
   if(usage.charged_bytes!=2*ipc_scratch_bytes||usage.quarantined_bytes!=usage.charged_bytes)return 25;
   return 0;
