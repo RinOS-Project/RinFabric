@@ -982,6 +982,89 @@ bool staged_scatter_roundtrip(const TlsConfig& client,const TlsConfig& server,bo
   }
   return worker.get()&&ok&&trace.checked_uploads==1;
 }
+struct GraphTrace {
+  std::vector<std::size_t> copies;
+  std::vector<std::pair<NativeObject,NativeObject>> records,waits;
+  unsigned created_events=0,destroyed_events=0,fail_at=0;
+};
+struct GraphBackend final:MemoryBackend{
+  GraphTrace& trace;DeviceAddress next=4096;NativeObject object=1;
+  explicit GraphBackend(GraphTrace& t):trace(t){}
+  MemoryStatus allocate(std::size_t n,DeviceAddress& out)override{out=next;next+=n+4096;return MemoryStatus::ok;}
+  MemoryStatus free(DeviceAddress)override{return MemoryStatus::ok;}
+  MemoryStatus upload(DeviceAddress,std::span<const std::uint8_t>)override{return MemoryStatus::unavailable;}
+  MemoryStatus download(DeviceAddress,std::span<std::uint8_t>)override{return MemoryStatus::unavailable;}
+  MemoryStatus copy(DeviceAddress,DeviceAddress,std::size_t)override{return MemoryStatus::unavailable;}
+  MemoryStatus copy_async(DeviceAddress,DeviceAddress,std::size_t n,NativeObject)override{
+    trace.copies.push_back(n);return trace.copies.size()==trace.fail_at?MemoryStatus::limit:MemoryStatus::ok;
+  }
+  MemoryStatus create_sync(SyncKind kind,NativeObject& out)override{
+    out=object++;if(kind==SyncKind::event)++trace.created_events;return MemoryStatus::ok;
+  }
+  MemoryStatus destroy_sync(SyncKind kind,NativeObject)override{if(kind==SyncKind::event)++trace.destroyed_events;return MemoryStatus::ok;}
+  MemoryStatus record(NativeObject event,NativeObject stream)override{trace.records.emplace_back(event,stream);return MemoryStatus::ok;}
+  MemoryStatus wait_event(NativeObject stream,NativeObject event)override{trace.waits.emplace_back(event,stream);return MemoryStatus::ok;}
+  MemoryStatus synchronize_context()override{return MemoryStatus::ok;}
+};
+bool copy_graph_roundtrip(const TlsConfig& client,const TlsConfig& server,bool fail){
+  auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
+  constexpr auto features=feature_memory|submission_batch_features|feature_capability_extensions;
+  auto deadline=std::chrono::steady_clock::now()+8s;
+  GraphTrace trace;trace.fail_at=fail?2:0;
+  auto worker=std::async(std::launch::async,[&]{
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.server),server,deadline,io);
+    if(!stream)return false;
+    auto n=negotiate_server(*stream,{1,features,1024,memory_extensions(true)},features,deadline);
+    if(n.status!=IoStatus::ok||!copy_graph_enabled(n.agreed))return false;
+    return serve_memory_session(std::move(stream),n.agreed,[&](std::uint32_t,MemoryStatus& status){
+      status=MemoryStatus::ok;return std::make_unique<GraphBackend>(trace);
+    },4096,32,8s)==IoStatus::ok;
+  });
+  bool ok=false;
+  {
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);
+    if(stream){
+      auto n=negotiate_client(*stream,{1,features,1024,memory_extensions(true)},features,deadline);
+      if(n.status==IoStatus::ok){
+        RemoteMemory remote(std::move(stream),n.agreed);
+        auto is=[](const MemoryReply& r,MemoryStatus status=MemoryStatus::ok){return r.io==IoStatus::ok&&r.status==status;};
+        if(is(remote.open(0,deadline))){
+          auto a=remote.allocate(128,deadline),b=remote.allocate(128,deadline),c=remote.allocate(128,deadline),d=remote.allocate(128,deadline);
+          auto s1=remote.stream_create(deadline),s2=remote.stream_create(deadline);
+          if(is(a)&&is(b)&&is(c)&&is(d)&&is(s1)&&is(s2)){
+            std::array nodes{CopyGraphNode{b.handle,0,a.handle,0,8,s1.handle},
+              CopyGraphNode{c.handle,32,a.handle,32,32,s2.handle},
+              CopyGraphNode{d.handle,0,b.handle,0,8,s2.handle},
+              CopyGraphNode{c.handle,0,d.handle,0,8,s1.handle}};
+            const auto plan=plan_copy_graph(nodes);
+            auto bad=nodes;bad[0].after=1;
+            auto unknown=nodes;unknown[3].dst=9999;
+            std::array<SubmissionResult,4> out{};
+            remote.reset_metrics();
+            ok=plan&&plan->order[0]==1&&plan->order[1]==0&&plan->order[2]==2&&plan->order[3]==3&&
+              plan->event_mask==5&&plan->waves==3&&!plan_copy_graph(bad)&&
+              is(remote.submit_copy_graph(bad,out,deadline),MemoryStatus::invalid)&&!remote.metrics().requests&&
+              is(remote.submit_copy_graph(unknown,out,deadline),MemoryStatus::invalid)&&is(remote.submit_copy_graph(nodes,out,deadline));
+            ok=ok&&out[1].attempted&&out[1].status==MemoryStatus::ok&&out[1].receipt&&
+              remote.metrics().copy_graph_batches==2&&remote.metrics().copy_graph_nodes==8;
+            if(fail)ok=ok&&out[0].attempted&&out[0].status==MemoryStatus::limit&&!out[0].receipt&&!out[2].attempted&&!out[3].attempted;
+            else ok=ok&&out[0].attempted&&out[0].receipt>out[1].receipt&&out[2].receipt>out[0].receipt&&out[3].receipt>out[2].receipt;
+            ok=is(remote.context_sync(deadline))&&ok;
+            ok=is(remote.stream_destroy(s1.handle,deadline))&&is(remote.stream_destroy(s2.handle,deadline))&&ok;
+          }
+          ok=is(remote.close(deadline))&&ok;
+        }
+      }
+    }
+  }
+  const auto served=worker.get();
+  const std::vector<std::size_t> expected=fail?std::vector<std::size_t>{32,8}:std::vector<std::size_t>{32,8,8,8};
+  return served&&ok&&trace.copies==expected&&trace.created_events==2&&trace.destroyed_events==2&&
+    (fail?trace.records.empty()&&trace.waits.empty():
+      trace.records.size()==2&&trace.waits.size()==2&&trace.records[0].first==trace.waits[0].first&&
+      trace.records[1].first==trace.waits[1].first&&trace.records[0].second!=trace.waits[0].second&&
+      trace.records[1].second!=trace.waits[1].second);
+}
 bool collection_stream_roundtrip(const TlsConfig& client,const TlsConfig& server,bool direct){
   auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
   constexpr auto features=feature_memory|feature_legacy_stream|download_collect_batch_features|feature_capability_extensions;
@@ -1143,6 +1226,9 @@ int main(int argc,char** argv){
     if(mode=="--bulk-window"){
       for(unsigned i=0;i<3;++i)if(!bulk_window_roundtrip(client,server,i))return 41+i;
       return 0;
+    }
+    if(mode=="--copy-graph"){
+      return copy_graph_roundtrip(client,server,false)&&copy_graph_roundtrip(client,server,true)?0:65;
     }
     if(mode=="--collection-stream"){
       if(!collection_stream_roundtrip(client,server,true)||!collection_stream_roundtrip(client,server,false))return 60;

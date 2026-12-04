@@ -190,6 +190,79 @@ std::optional<std::vector<Frame>> MemoryDispatcher::dispatch_read_response_windo
   });
   return responses;
 }
+std::optional<Frame> MemoryDispatcher::dispatch_copy_graph(const Frame& f){
+  const auto& b=f.payload;const auto id=f.header.request_id;
+  if(!session_||!copy_graph_enabled(caps_)||b.empty()||b.size()%copy_graph_record_bytes||
+     b.size()/copy_graph_record_bytes>copy_graph_limit)return {};
+  const auto count=b.size()/copy_graph_record_bytes;
+  if(4+count*submission_result_bytes>caps_.frame_limit)return {};
+  std::array<CopyGraphNode,copy_graph_limit> nodes{};
+  for(std::size_t i=0;i<count;++i){
+    const auto p=i*copy_graph_record_bytes;
+    nodes[i]={get(b,p),get(b,p+8),get(b,p+16),get(b,p+24),get(b,p+32),get(b,p+40),static_cast<std::uint32_t>(get(b,p+48,4))};
+  }
+  const auto group=std::span(nodes).first(count);
+  const auto plan=plan_copy_graph(group);
+  if(!plan)return {};
+  last_id_=id;
+  // All logical ranges and explicit streams checked before allocating
+  // dependency events or submitting any DMA.
+  for(const auto& n:group)
+    if(!session_->valid_explicit_stream(n.stream)||!session_->valid_transfer_range(n.dst,n.dst_offset,n.bytes)||
+       !session_->valid_transfer_range(n.src,n.src_offset,n.bytes))return reply(id,MemoryStatus::invalid);
+  Frame result{{memory_reply_opcode,id,static_cast<std::uint32_t>(4+count*submission_result_bytes)},
+    std::vector<std::uint8_t>(4+count*submission_result_bytes)};
+  std::array<std::uint64_t,copy_graph_limit> events{};
+  auto cleanup=[&]{
+    bool ok=true;
+    for(auto event:events)if(event&&session_->destroy_sync(SyncKind::event,event)!=MemoryStatus::ok)ok=false;
+    return ok;
+  };
+  // Reserve event handles before submitting copies. They remain owned by
+  // the session ledger on failure; CUDA event destruction is deferred by
+  // the driver until recorded/waiting work has released it.
+  for(std::size_t i=0;i<count;++i)if(plan->event_mask&(std::uint32_t{1}<<i)){
+    const auto event=session_->create_sync(SyncKind::event);
+    if(event.status!=MemoryStatus::ok||!event.handle){
+      auto status=event.status;
+      if(!cleanup()||status==MemoryStatus::ok||status>MemoryStatus::limit)status=MemoryStatus::driver_error;
+      return reply(id,status);
+    }
+    events[i]=event.handle;
+  }
+  std::array<SubmissionResult,copy_graph_limit> outcomes{};
+  std::uint64_t last_receipt=0;
+  for(std::size_t k=0;k<count;++k){
+    const auto i=plan->order[k];const auto& n=nodes[i];
+    for(std::size_t j=0;j<i;++j)if((plan->predecessors[i]&(std::uint32_t{1}<<j))&&nodes[j].stream!=n.stream){
+      if(session_->wait_event(n.stream,events[j])!=MemoryStatus::ok){
+        cleanup();return reply(id,MemoryStatus::driver_error);
+      }
+    }
+    std::uint64_t receipt=0;
+    auto status=session_->copy_async(n.dst,n.dst_offset,n.src,n.src_offset,n.bytes,n.stream,&receipt);
+    if(status>MemoryStatus::limit)status=MemoryStatus::driver_error;
+    if(status==MemoryStatus::driver_error||(status==MemoryStatus::ok?receipt<=last_receipt:receipt!=0)){
+      cleanup();return reply(id,MemoryStatus::driver_error);
+    }
+    outcomes[i]={true,status,receipt};
+    if(status!=MemoryStatus::ok)break;
+    last_receipt=receipt;
+    if(events[i]&&session_->record(events[i],n.stream)!=MemoryStatus::ok){
+      cleanup();return reply(id,MemoryStatus::driver_error);
+    }
+  }
+  if(!cleanup())return reply(id,MemoryStatus::driver_error);
+  // Report in original index order; the client verifies the attempted
+  // prefix and monotonic receipts in the shared deterministic plan order.
+  for(std::size_t i=0;i<count;++i){
+    const auto p=4+i*submission_result_bytes;const auto& r=outcomes[i];
+    const auto status=r.attempted?static_cast<std::uint32_t>(r.status):submission_skipped;
+    for(unsigned j=0;j<4;++j)result.payload[p+j]=static_cast<std::uint8_t>(status>>(24-8*j));
+    for(unsigned j=0;j<8;++j)result.payload[p+4+j]=static_cast<std::uint8_t>(r.receipt>>(56-8*j));
+  }
+  return result;
+}
 std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
   return dispatch_impl(f,nullptr);
 }
@@ -219,6 +292,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
      f.header.opcode==static_cast<std::uint32_t>(MemoryOp::command_window))return dispatch_copy_window(f);
   if(f.header.opcode==static_cast<std::uint32_t>(MemoryOp::upload_window))return dispatch_upload_window(f);
   if(f.header.opcode==static_cast<std::uint32_t>(MemoryOp::bulk_window))return dispatch_bulk_window(f);
+  if(f.header.opcode==static_cast<std::uint32_t>(MemoryOp::copy_graph))return dispatch_copy_graph(f);
   if(f.header.opcode==list_devices_opcode){
     if(!devices_||session_||!(caps_.features&feature_device_list)||!b.empty())return {};
     last_id_=id;
