@@ -50,7 +50,7 @@ IoStatus serve(std::unique_ptr<TcpStream> tcp,const Config& cfg,std::unique_ptr<
  if(!optimization_enabled("RINFABRIC_PEER_RDMA")||!rdma_runtime_available())
    extensions.words[0]&=~((std::uint32_t{1}<<extension_peer_rdma)|(std::uint32_t{1}<<extension_peer_rdma_reuse));
  if(!cfg.peer||!std::any_of(cfg.peer->peers.begin(),cfg.peer->peers.end(),[](const auto& p){return p.trusted_gdr;})||!gdr_runtime_available()||!extensions.has(extension_peer_rdma))
-   extensions.words[0]&=~(std::uint32_t{1}<<extension_peer_gdr);
+   extensions.words[0]&=~((std::uint32_t{1}<<extension_peer_gdr)|(std::uint32_t{1}<<extension_peer_gdr_reuse));
  auto n=negotiate_server(*tls,{1,features,1024*1024,extensions},feature_memory,deadline);
  if(n.status!=IoStatus::ok)return n.status;
  if(n.agreed.frame_limit<memory_min_frame)return IoStatus::invalid_frame;

@@ -40,9 +40,11 @@ public:
   // cached channel remains in this direction. Other errors are final.
   virtual MemoryStatus probe_channel(std::uint64_t,bool){return MemoryStatus::unavailable;}
   virtual MemoryStatus reset_channel(std::uint64_t,bool){return MemoryStatus::unavailable;}
+  // Owner-thread: release cached NIC registration before resetting the GPU.
+  virtual MemoryStatus reclaim_direct(bool){return MemoryStatus::ok;}
   virtual bool pending()noexcept=0;
   virtual void cancel()noexcept=0;
-  virtual MemoryStatus prepare(MemorySession&,std::uint64_t,std::uint64_t,std::uint64_t,PeerTicket&,std::uint64_t source=0,bool reuse=false,bool source_ipc=false,bool source_rdma=false,bool source_rdma_reuse=false,bool source_gdr=false)=0;
+  virtual MemoryStatus prepare(MemorySession&,std::uint64_t,std::uint64_t,std::uint64_t,PeerTicket&,std::uint64_t source=0,bool reuse=false,bool source_ipc=false,bool source_rdma=false,bool source_rdma_reuse=false,bool source_gdr=false,bool source_gdr_reuse=false)=0;
   virtual MemoryStatus receive(MemorySession&)=0;
   virtual MemoryStatus send(MemorySession&,std::uint64_t,std::uint64_t,std::uint64_t,const PeerTicket&,std::uint64_t destination=0,bool reuse=false)=0;
 };

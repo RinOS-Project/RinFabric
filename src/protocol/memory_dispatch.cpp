@@ -522,11 +522,12 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
       if((b.size()!=32&&b.size()!=40)||!peer_bit(get(b,24)))return {};
       if(b.size()==40){
         const auto routes=get(b,32);
-        if(!routes||(routes&~std::uint64_t{15})||
+        if(!routes||(routes&~std::uint64_t{31})||
            ((routes&1)&&!caps_.extensions.has(extension_peer_ipc_consent))||
            ((routes&2)&&!caps_.extensions.has(extension_peer_rdma))||
            ((routes&4)&&(!(routes&2)||op!=MemoryOp::peer_prepare_reuse||!caps_.extensions.has(extension_peer_rdma_reuse)))||
-           ((routes&8)&&(!(routes&2)||!caps_.extensions.has(extension_peer_gdr))))return {};
+           ((routes&8)&&(!(routes&2)||!caps_.extensions.has(extension_peer_gdr)))||
+           ((routes&16)&&((routes&14)!=14||op!=MemoryOp::peer_prepare_reuse||!caps_.extensions.has(extension_peer_gdr_reuse))))return {};
       }
       break;
     case MemoryOp::peer_send:if(b.size()!=58)return {};break;
@@ -652,7 +653,8 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
       result.header.payload_size=static_cast<std::uint32_t>(data.size());return result;
     }
     case MemoryOp::context_reset:{
-      auto status=session_->reset_context();
+      auto status=peer_?peer_->reclaim_direct(true):MemoryStatus::ok;
+      if(status==MemoryStatus::ok)status=session_->reset_context();
       if(status==MemoryStatus::ok&&expected_uuid_){
         DeviceUuid actual{};status=session_->context_uuid(actual);
         if(status==MemoryStatus::ok&&actual!=*expected_uuid_)status=MemoryStatus::invalid;
@@ -673,6 +675,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     case MemoryOp::transfer_credits:{TransferCredits credits{};auto status=session_->transfer_credits(credits);if(!(caps_.features&feature_async_h2d))credits.upload=0;if(!(caps_.features&feature_async_d2h))credits.download=0;return reply(id,status,words({credits.upload,credits.download}));}
     case MemoryOp::memory_info:{MemoryInfo info{};auto status=session_->memory_info(info);return reply(id,status,words({info.free_bytes,info.total_bytes}));}
     case MemoryOp::allocate:{
+      if(peer_&&session_->allocation_pressure(get(b,0))){auto rc=peer_->reclaim_direct(true);if(rc!=MemoryStatus::ok)return reply(id,rc);}
       auto a=session_->allocate(get(b,0));return reply(id,a.status,words({a.handle}));
     }
     case MemoryOp::free:return reply(id,session_->free(get(b,0)));
@@ -811,7 +814,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     case MemoryOp::peer_prepare_reuse:case MemoryOp::peer_prepare_from:case MemoryOp::peer_prepare:{
       // Reserve reply storage before creating the listening endpoint.
       std::vector<std::uint8_t> data;data.reserve(34);PeerTicket ticket{};
-      auto status=peer_->prepare(*session_,get(b,0),get(b,8),get(b,16),ticket,op==MemoryOp::peer_prepare?0:get(b,24),op==MemoryOp::peer_prepare_reuse,b.size()==40&&(get(b,32)&1),b.size()==40&&(get(b,32)&2),b.size()==40&&(get(b,32)&4),b.size()==40&&(get(b,32)&8));
+      auto status=peer_->prepare(*session_,get(b,0),get(b,8),get(b,16),ticket,op==MemoryOp::peer_prepare?0:get(b,24),op==MemoryOp::peer_prepare_reuse,b.size()==40&&(get(b,32)&1),b.size()==40&&(get(b,32)&2),b.size()==40&&(get(b,32)&4),b.size()==40&&(get(b,32)&8),b.size()==40&&(get(b,32)&16));
       if(status!=MemoryStatus::ok)return reply(id,status);
       put(data,ticket.port,2);data.insert(data.end(),ticket.token.begin(),ticket.token.end());
       return reply(id,status,std::move(data));
@@ -848,7 +851,10 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
       for(auto a:args)if((a.kind==ArgKind::u8||a.kind==ArgKind::u16)&&!(caps_.features&feature_small_scalar))return {};
       return reply(id,session_->launch(get(b,0),get(b,8),shape,args));
     }
-    case MemoryOp::close:session_.reset();closed_=true;return reply(id,MemoryStatus::ok);
+    case MemoryOp::close:{
+      if(peer_){peer_->cancel();auto rc=peer_->reclaim_direct(true);if(rc!=MemoryStatus::ok)return {};}
+      session_.reset();closed_=true;return reply(id,MemoryStatus::ok);
+    }
     default:return {};
   }
 }

@@ -156,6 +156,14 @@ MemoryStatus MemorySession::gdr_prepare(std::uint64_t h,std::uint64_t o,std::uin
     if(!r.address||r.fd<0||r.capacity!=gdr_scratch_bytes){r.uncertain=true;ordering_uncertain_=true;return MemoryStatus::driver_error;}
   }
   gdr_active_address_=r.address;gdr_active_fd_=r.fd;
+  return gdr_refill(h,o,n,receive,r);
+}
+MemoryStatus MemorySession::gdr_refill(std::uint64_t h,std::uint64_t o,std::uint64_t n,bool receive,GdrRegion& r){
+  auto user=resolve(h,o,n);
+  if(!gdr_charge_||!user||!n||n>gdr_scratch_bytes/2||n>r.capacity||r.uncertain||!r.address||r.address!=gdr_active_address_||r.fd!=gdr_active_fd_)return MemoryStatus::invalid;
+  if(!gdr_supported())return MemoryStatus::unavailable;
+  auto rc=synchronize_context();
+  if(rc!=MemoryStatus::ok){r.uncertain=true;ordering_uncertain_=true;return rc;}
   if(!receive){
     rc=backend_->copy(r.address,*user,static_cast<std::size_t>(n));
     if(rc==MemoryStatus::ok)rc=synchronize_context();

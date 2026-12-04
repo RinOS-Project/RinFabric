@@ -93,7 +93,7 @@ struct RdmaRecord::Impl {
     if(charged)records.fetch_sub(1);
   }
   bool init(std::size_t n,bool persist,GdrRegion* region){
-    if(region){if(persist||!n||n>rdma_payload_limit||n>region->capacity||!region->address||region->fd<0||region->uncertain||!register_dmabuf())return false;}
+    if(region){if(!n||n>rdma_payload_limit||n>region->capacity||!region->address||region->fd<0||region->uncertain||!register_dmabuf())return false;}
     else if(n<=rdma_tag_bytes||n>rdma_payload_limit+rdma_tag_bytes)return false;
     if(!acquire())return false;
     charged=true;persistent=persist;length=n;direct=region;
@@ -175,7 +175,9 @@ std::unique_ptr<RdmaRecord> RdmaRecord::connect(std::string_view local,std::stri
 }
 bool RdmaRecord::prepare_record(std::size_t n){
   auto& p=*impl_;
-  if(!p.persistent||!p.ready||!p.used||!p.completed||n<=rdma_tag_bytes||n>p.data->size())return false;
+  if(!p.persistent||!p.ready||!p.used||!p.completed)return false;
+  if(p.direct){if(p.direct->uncertain||!n||n>rdma_payload_limit||n>p.direct->capacity)return false;}
+  else if(n<=rdma_tag_bytes||n>p.data->size())return false;
   p.length=n;return p.arm();
 }
 std::span<std::uint8_t> RdmaRecord::buffer()noexcept{return impl_->data?std::span<std::uint8_t>(*impl_->data).first(impl_->length):std::span<std::uint8_t>{};}

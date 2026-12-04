@@ -135,6 +135,8 @@ public:
   void mark_peer_uncertain()noexcept{ordering_uncertain_=true;}
   bool gdr_supported()const noexcept{return backend_&&backend_->gdr_supported();}
   MemoryStatus gdr_prepare(std::uint64_t,std::uint64_t,std::uint64_t,bool receive,GdrRegion&);
+  MemoryStatus gdr_refill(std::uint64_t,std::uint64_t,std::uint64_t,bool receive,GdrRegion&);
+  bool allocation_pressure(std::uint64_t n)const noexcept{return !ledger_.object_available()||n>ledger_.byte_limit()-ledger_.used_bytes();}
   MemoryStatus gdr_commit(std::uint64_t,std::uint64_t,std::uint64_t,GdrRegion&);
   MemoryStatus gdr_release(GdrRegion&);
   // Only after CQ completion and confirmed MR deregistration, never on error.

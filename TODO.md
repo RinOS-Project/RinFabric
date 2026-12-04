@@ -424,3 +424,5 @@
 
 - [x] Correct hybrid-tree loopback credentials: independent named peer certificates with both TLS EKUs, leaving role-only control fixtures and production verification intact. CI history first failed when the bidirectional test was introduced (e1617b7); new CI verification pending.
 - [x] Cache one completed, deregistered GPUDirect scratch allocation/DMA-BUF FD per owner session, reuse fresh token with bounded quota, reclaim idle on user allocation pressure/30s maintenance/reset/teardown. Never cache uncertain NIC/driver work. Fake-backend cache/pressure regression added. Persistent registered GPU MR/QP reuse and hardware validation remain pending.
+
+- [x] Implement negotiated persistent GPUDirect MR/QP (extension 26/admission 7–8) with single owner cache, exact-length rearm, CUDA refill/flush on each record, readiness fallback and explicit registration retirement before reset/close/pressure. Fake-backend refill/identity regression added; NIC hardware tests pending.

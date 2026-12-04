@@ -98,6 +98,8 @@ int main(){
     std::array<std::uint8_t,4> in{5,6,7,8},out{};
     if(m.upload(a.handle,0,in)!=MemoryStatus::ok||m.gdr_prepare(a.handle,0,4,false,r)!=MemoryStatus::ok||m.used_bytes()!=gdr_scratch_bytes+16)return 26;
     if(m.reset_context()!=MemoryStatus::not_ready||m.gdr_commit(a.handle,4,4,r)!=MemoryStatus::ok||raw->gdr_flushes!=1)return 27;
+    if(m.gdr_refill(a.handle,4,4,false,r)!=MemoryStatus::ok||raw->gdr_allocations!=1||m.gdr_commit(a.handle,8,4,r)!=MemoryStatus::ok||raw->gdr_flushes!=2)return 32;
+    auto wrong=r;wrong.fd=1;if(m.gdr_refill(a.handle,0,4,false,wrong)!=MemoryStatus::invalid)return 33;
     if(m.gdr_recycle(r)!=MemoryStatus::ok||r.address||r.fd>=0||m.used_bytes()!=gdr_scratch_bytes+16||raw->gdr_releases)return 28;
     r.token[0]=9;
     if(m.gdr_prepare(a.handle,4,4,false,r)!=MemoryStatus::ok||raw->gdr_allocations!=1||r.token[0]!=9)return 29;
