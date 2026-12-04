@@ -268,9 +268,12 @@ class Proof {
       else if(suffix=="f32"){scalar_bytes=4;type=Type::f32;data=Value::float_data;}
       else if(suffix=="f64"){scalar_bytes=8;type=Type::f64;data=Value::float_data;}
       else return false;
-      // Count is in complete access units (not scalar lanes).
-      // All scale operations and all memory instructions must agree.
-      if(!width(scalar_bytes*lanes))return false;
+      // The stride defines the complete element interval. Sub-accesses
+      // may be narrower, but must fit entirely inside that interval.
+      // Only the already-proven index scale can establish its size.
+      const unsigned access_bytes=scalar_bytes*lanes;
+      if(!element_bytes_||access_bytes>element_bytes_||
+         element_bytes_%access_bytes!=0)return false;
       std::array<std::string_view,4> operands{};
       auto registers=[&](){
         if(lanes>1&&!expect("{"))return false;
@@ -286,7 +289,18 @@ class Proof {
       if(load&&(!registers()||!expect(",")))return false;
       if(!expect("["))return false;
       const auto address=value(take(),Type::u64);
-      if(!expect("]")||(address!=Value::dst_address&&address!=Value::src_address))return false;
+      if(address!=Value::dst_address&&address!=Value::src_address)return false;
+      unsigned offset=0;
+      if(peek()=="+"){
+        take();
+        auto literal=take();
+        if(!u32_literal(literal)||literal.size()>2)return false;
+        for(char c:literal)offset=offset*10+unsigned(c-'0');
+      }
+      // Base and stride are aligned to the complete element at launch.
+      // Reject misaligned, negative, dynamic or cross-element offsets.
+      if(offset>element_bytes_-access_bytes||offset%access_bytes||
+         !expect("]"))return false;
       if(!load&&(address!=Value::dst_address||!expect(",")||!registers()))return false;
       if(!finish())return false;
       if(load){

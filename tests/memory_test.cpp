@@ -925,7 +925,7 @@ ret;
   }
   {
     // Count refers to access units. For v4.b32 each unit is 16 bytes,
-    // not four. All accesses and the address scale must agree.
+    // not four. Narrow sub-accesses must remain inside the same unit.
     const std::string base_ptx=R"ptx(
 .version 8.4
 .target sm_80
@@ -956,12 +956,14 @@ ret;
       while((pos=text.find(from,pos))!=std::string::npos){text.replace(pos,from.size(),to);pos+=to.size();}
     };
     struct Case {unsigned width;const char* decl;const char* load;const char* store;};
-    const std::array<Case,5> cases{{
+    const std::array<Case,7> cases{{
       {2,".reg .b16 %rs<2>;","ld.global.b16 %rs1,[%rd3];","st.global.b16 [%rd4],%rs1;"},
       {8,".reg .f64 %fd<2>;","ld.global.f64 %fd1,[%rd3];","st.global.f64 [%rd4],%fd1;"},
       {4,".reg .b16 %rs<3>;","ld.global.v2.b16 {%rs1,%rs2},[%rd3];","st.global.v2.b16 [%rd4],{%rs1,%rs2};"},
       {16,".reg .b32 %r<10>;","ld.global.v4.b32 {%r6,%r7,%r8,%r9},[%rd3];","st.global.v4.b32 [%rd4],{%r6,%r7,%r8,%r9};"},
-      {16,".reg .b64 %rf_bits<2>;","ld.global.v2.b64 {%rf_bits0,%rf_bits1},[%rd3];","st.global.v2.b64 [%rd4],{%rf_bits0,%rf_bits1};"}
+      {16,".reg .b64 %rf_bits<2>;","ld.global.v2.b64 {%rf_bits0,%rf_bits1},[%rd3];","st.global.v2.b64 [%rd4],{%rf_bits0,%rf_bits1};"},
+      {8,".reg .b16 %rs<3>;","ld.global.v2.b16 {%rs1,%rs2},[%rd3+4];","st.global.b16 [%rd4+4],%rs1;\nst.global.b16 [%rd4+6],%rs2;"},
+      {16,".reg .b32 %r<10>;","ld.global.b32 %r6,[%rd3+0];\nld.global.b32 %r7,[%rd3+4];","st.global.v2.b32 [%rd4+8],{%r6,%r7};"}
     }};
     for(const auto& test:cases){
       auto text=base_ptx;
@@ -972,6 +974,16 @@ ret;
       if(prove_bounded_elementwise_ptx(text,nullptr,nullptr,&width)!=std::optional<std::string_view>{"width_elementwise"}||width!=test.width)return 159;
       auto bad=text;substitute(bad,"mad.wide.u32 %rd4,%r4,"+std::to_string(test.width),"mad.wide.u32 %rd4,%r4,"+std::to_string(test.width==2?4:2));
       if(prove_bounded_elementwise_ptx(bad))return 160;
+      if(std::string_view(test.load).find("[%rd3+4]")!=std::string_view::npos){
+        for(auto invalid:{"[%rd3+1]","[%rd3+16]","[%rd3-4]","[%rd3+%r4]","[%rd3+4294967295]"}){
+          auto rejected=text;substitute(rejected,"[%rd3+4]",invalid);
+          if(prove_bounded_elementwise_ptx(rejected))return 164;
+        }
+      }
+      if(std::string_view(test.store).find("[%rd4+6]")!=std::string_view::npos){
+        auto rejected=text;substitute(rejected,"[%rd4+6]","[%rd4+7]");
+        if(prove_bounded_elementwise_ptx(rejected))return 165;
+      }
       auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->scoped=true;raw->next=16;
       auto m_owner=std::make_unique<MemorySession>(std::move(f),8192,24,true,true);auto& m=*m_owner;
       auto mod=m.load_ptx(text),fn=m.get_function(mod.handle,"width_elementwise");
