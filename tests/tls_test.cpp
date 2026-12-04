@@ -2212,6 +2212,50 @@ bool extension_fault(const TlsConfig& client,const TlsConfig& server,bool unknow
   }
   return worker.get()&&ok;
 }
+// Force a handshake read stall by withholding the client hello until
+// the owner callback runs. Also verify the callback cannot escape into
+// application reads and refusal/exception abort authentication.
+bool handshake_progress_roundtrip(const TlsConfig& client,const TlsConfig& server){
+  for(unsigned mode=0;mode<3;++mode){
+    auto pair=make_loopback_pair();
+    if(!pair.client||!pair.server)return false;
+    const auto deadline=std::chrono::steady_clock::now()+5s;
+    std::promise<void> entered,reading;
+    auto ready=entered.get_future(),read_ready=reading.get_future();
+    auto worker=std::async(std::launch::async,[&]{
+      const auto owner=std::this_thread::get_id();
+      unsigned calls=0;
+      IoStatus io;
+      auto stream=TlsStream::authenticate(std::move(pair.server),server,deadline,io,[&]{
+        if(std::this_thread::get_id()!=owner)return false;
+        if(++calls==1)entered.set_value();
+        if(mode==2)throw 1;
+        return mode==0;
+      },2ms);
+      if(mode)return !stream&&io==IoStatus::error&&calls==1;
+      if(!stream||io!=IoStatus::ok||!calls)return false;
+      const auto before=calls;
+      reading.set_value();
+      Frame f{};
+      return read_frame(*stream,f)==IoStatus::ok&&f.header.request_id==123&&
+        f.payload==std::vector<std::uint8_t>{7}&&calls==before;
+    });
+    bool ok=ready.wait_until(deadline)==std::future_status::ready;
+    if(!mode&&ok){
+      IoStatus io;
+      auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);
+      ok=stream&&io==IoStatus::ok&&read_ready.wait_until(deadline)==std::future_status::ready;
+      if(ok){
+        // Long enough to trigger the former 2 ms callback if retained.
+        std::this_thread::sleep_for(20ms);
+        ok=write_frame(*stream,Frame{{3,123,1},{7}})==IoStatus::ok;
+      }
+    }
+    if(!ok)pair.client.reset();
+    if(!worker.get()||!ok)return false;
+  }
+  return true;
+}
 }
 int main(int argc,char** argv){
   if(argc!=7&&argc!=8)return 1;
@@ -2221,6 +2265,7 @@ int main(int argc,char** argv){
     const std::string_view mode=argv[7];
     if(mode=="--rpc-benchmark")return rpc_batch_benchmark(client,server)?0:11;
     if(mode=="--tls-duplex"){
+      if(!handshake_progress_roundtrip(client,server))return 78;
       if(!tls_duplex_roundtrip(client,server))return 38;
       if(!tls_duplex_timeout(client,server))return 39;
       return command_window_roundtrip(client,server,true,true)?0:40;

@@ -108,6 +108,9 @@ bool TlsStream::export_peer_rdma_key(std::span<const std::uint8_t> header,std::s
     SSL_export_keying_material(impl_->ssl.get(),key.data(),key.size(),label,sizeof(label)-1,header.data(),header.size(),1)==1;
 }
 std::unique_ptr<TlsStream> TlsStream::authenticate(std::unique_ptr<TcpStream> tcp,const TlsConfig& cfg,TcpDeadline deadline,IoStatus& status){
+  return authenticate(std::move(tcp),cfg,deadline,status,{},std::chrono::seconds(1));
+}
+std::unique_ptr<TlsStream> TlsStream::authenticate(std::unique_ptr<TcpStream> tcp,const TlsConfig& cfg,TcpDeadline deadline,IoStatus& status,std::function<bool()> progress,std::chrono::milliseconds interval){
   status=IoStatus::error;
   if(!tcp || !valid_name(cfg.peer_dns_name) || !path_ok(cfg.ca_file) || !path_ok(cfg.certificate_file) || !path_ok(cfg.key_file)) return {};
   auto p=std::make_unique<Impl>(); p->tcp=std::move(tcp); p->deadline=deadline; p->tcp->set_deadline(deadline);
@@ -133,7 +136,11 @@ std::unique_ptr<TlsStream> TlsStream::authenticate(std::unique_ptr<TcpStream> tc
     if(SSL_set_tlsext_host_name(p->ssl.get(),cfg.peer_dns_name.c_str())!=1) return {};
     SSL_set_connect_state(p->ssl.get());
   }else SSL_set_accept_state(p->ssl.get());
+  p->maintenance_interval=std::clamp(interval,std::chrono::milliseconds(1),std::chrono::milliseconds(1000));
+  p->read_maintenance=std::move(progress);
   status=p->run([&]{return SSL_do_handshake(p->ssl.get());});
+  p->read_maintenance={};
+  p->maintenance_interval=std::chrono::seconds(1);
   if(status!=IoStatus::ok) return {};
   auto* cert=SSL_get1_peer_certificate(p->ssl.get());
   bool verified=cert && SSL_get_verify_result(p->ssl.get())==X509_V_OK;

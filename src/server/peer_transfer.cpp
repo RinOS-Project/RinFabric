@@ -202,7 +202,7 @@ public:
     if(!peer)cached_rdma.reset();
     if(peer){++stats_.reuses;peer->set_deadline(deadline);}
     else{
-      // Only the pre-authentication accept wait is cooperative here. No
+      // Pre-authentication accept and handshake read waits are cooperative. No
       // imported allocation, posted RDMA record, or borrowed CUDA context
       // exists; the original destination handle remains protected.
       auto tcp=listener_->accept_until(progress?std::min(deadline,Clock::now()+2ms):deadline);
@@ -214,7 +214,9 @@ public:
       if(tcp.status!=IoStatus::ok)return MemoryStatus::driver_error;
       auto cfg=cfg_.tls;cfg.role=TlsRole::server;
       if(auto p=endpoint(source))cfg.peer_dns_name=p->dns;
-      IoStatus io;peer=TlsStream::authenticate(std::move(tcp.stream),cfg,deadline,io);
+      IoStatus io;
+      if(progress)peer=TlsStream::authenticate(std::move(tcp.stream),cfg,deadline,io,[&]{return progress(h);},2ms);
+      else peer=TlsStream::authenticate(std::move(tcp.stream),cfg,deadline,io);
       if(!peer)return MemoryStatus::driver_error;
       ++stats_.handshakes;
     }

@@ -43,6 +43,9 @@ public:
   TlsExchangeResult exchange_exact(std::span<const std::span<const std::uint8_t>>,std::span<std::uint8_t>);
   // Consumes TCP ownership even on failure. No plaintext fallback.
   static std::unique_ptr<TlsStream> authenticate(std::unique_ptr<TcpStream>,const TlsConfig&,TcpDeadline,IoStatus&);
+  // Owner-only progress on handshake read stalls, never on writes. The
+  // callback is removed before a successfully authenticated stream returns.
+  static std::unique_ptr<TlsStream> authenticate(std::unique_ptr<TcpStream>,const TlsConfig&,TcpDeadline,IoStatus&,std::function<bool()>,std::chrono::milliseconds interval);
 private:
   explicit TlsStream(std::unique_ptr<Impl>);
   std::unique_ptr<Impl> impl_;
