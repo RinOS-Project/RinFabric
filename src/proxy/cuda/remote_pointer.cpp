@@ -102,6 +102,12 @@ MemoryReply RemotePointers::upload_async(std::uint64_t dst,std::span<const std::
   auto reply=remote_->upload_async(a->handle,a->offset,data,stream,d);
   if(reply.io!=IoStatus::ok)invalidate();return reply;
 }
+MemoryReply RemotePointers::submit_batch(std::span<const SubmissionCommand> commands,std::span<SubmissionResult> results,TcpDeadline d){
+  if(!remote_)return invalid();
+  auto reply=remote_->submit_batch(commands,results,d);
+  if(reply.io!=IoStatus::ok)invalidate();
+  return reply;
+}
 MemoryReply RemotePointers::copy_async(std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,std::uint64_t stream,TcpDeadline d){
   auto a=space_.resolve(session_,dst,bytes),b=space_.resolve(session_,src,bytes);
   if(!remote_||!a||!b)return invalid();

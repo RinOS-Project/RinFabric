@@ -164,5 +164,56 @@ int main(){
    shape.block={1,1,1};args[0]={ArgKind::u8,1,0};
    if(job.prepare(8,0,shape,args,features,1024))return 24;
  }
+ // Deterministically queue a contiguous prefix behind a blocked worker.
+ // Mixed ordinary jobs split groups; a failed batch never dispatches suffix.
+ for(unsigned mode=0;mode<3;++mode){
+   std::promise<void> entered,release;
+   auto started=entered.get_future();auto go=release.get_future();
+   std::vector<unsigned> groups;unsigned direct=0;
+   auto end=Q::Clock::now()+5s,early=end-1s;
+   Q lane(0,true,3,[&](auto commands,auto results,auto deadline)->MemoryReply{
+     groups.push_back(static_cast<unsigned>(commands.size()));
+     if(groups.size()==1){
+       if(commands.size()!=3||deadline!=early||commands[0].op!=MemoryOp::copy_async||
+          commands[1].op!=MemoryOp::event_record||commands[2].op!=MemoryOp::stream_wait_event)return {IoStatus::error};
+       if(mode==2)return {IoStatus::error};
+       results[0]={true,MemoryStatus::ok,1};
+       results[1]={true,mode==1?MemoryStatus::driver_error:MemoryStatus::ok,0};
+       if(mode==0)results[2]={true,MemoryStatus::ok,0};
+     }else{
+       for(auto& r:results)r={true,MemoryStatus::ok,0};
+     }
+     return {IoStatus::ok,MemoryStatus::ok};
+   });
+   auto head=lane.enqueue(0,end,[&]{entered.set_value();go.wait();return Q::Dispatch::submitted;});
+   if(head.admission!=Q::Admission::accepted||started.wait_for(2s)!=std::future_status::ready){release.set_value();return 25;}
+   auto single=[&]{++direct;return Q::Dispatch::submitted;};
+   std::array commands{SubmissionCommand::copy(1,0,2,0,8,0),SubmissionCommand::record(3,0),
+     SubmissionCommand::wait(0,3),SubmissionCommand::record(4,0),SubmissionCommand::wait(0,4)};
+   std::array<std::shared_ptr<MemoryReply>,5> replies;
+   std::array<Q::Receipt,5> jobs;
+   for(unsigned i=0;i<3;++i){
+     replies[i]=std::make_shared<MemoryReply>();
+     jobs[i]=lane.enqueue(0,i==1?early:end,single,Q::BatchItem{commands[i],replies[i]});
+   }
+   auto barrier=lane.enqueue(0,end,single);
+   for(unsigned i=3;i<5;++i){
+     replies[i]=std::make_shared<MemoryReply>();
+     jobs[i]=lane.enqueue(0,end,single,Q::BatchItem{commands[i],replies[i]});
+   }
+   release.set_value();
+   if(head.result.get()!=Q::Outcome::submitted||barrier.admission!=Q::Admission::accepted)return 26;
+   for(auto& j:jobs)if(j.admission!=Q::Admission::accepted)return 27;
+   if(!mode){
+     for(auto& j:jobs)if(j.result.get()!=Q::Outcome::submitted)return 28;
+     if(barrier.result.get()!=Q::Outcome::submitted||groups!=std::vector<unsigned>{3,2}||direct!=1||replies[0]->handle!=1)return 29;
+   }else{
+     if(jobs[0].result.get()!=(mode==1?Q::Outcome::submitted:Q::Outcome::uncertain)||
+        jobs[1].result.get()!=Q::Outcome::uncertain||
+        jobs[2].result.get()!=(mode==1?Q::Outcome::cancelled:Q::Outcome::uncertain)||
+        barrier.result.get()!=Q::Outcome::cancelled||jobs[3].result.get()!=Q::Outcome::cancelled||
+        jobs[4].result.get()!=Q::Outcome::cancelled||groups!=std::vector<unsigned>{3}||direct)return 30;
+   }
+ }
  return 0;
 }
