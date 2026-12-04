@@ -753,7 +753,8 @@ TransferResult RemoteMemory::collect_download_batch(std::span<const DownloadRequ
   for(auto req:requests){put(payload,req.id);put(payload,req.bytes);}
   std::vector<std::uint8_t> body;
   std::size_t data_begin=0;
-  if(prefer_tls_exchange_&&size<=tls_exchange_byte_limit-header_size){
+  const bool pump=prefer_tls_exchange_&&size<=tls_exchange_byte_limit-header_size;
+  if(streaming||pump){
     // Collection consumes server-side IDs. Reserve the entire private
     // receive buffer before sending, never receive directly into caller
     // memory, and never retry an ambiguous destructive request.
@@ -780,12 +781,24 @@ TransferResult RemoteMemory::collect_download_batch(std::span<const DownloadRequ
       std::array<std::span<const std::uint8_t>,2> parts{*hdr,payload};
       WireHeader reply_header{};
       stream_->set_deadline(d);++next_;++metrics_.requests;++metrics_.collection_batches;
-      metrics_.collection_records+=requests.size();++metrics_.collection_direct_batches;++metrics_.tls_exchange_windows;
+      metrics_.collection_records+=requests.size();++metrics_.collection_direct_batches;
       if(streaming)++metrics_.collection_stream_batches;
       Sample sample{metrics_,received};
-      auto x=stream_->exchange_exact(parts,reply_header);
-      if(x.status!=IoStatus::ok){++metrics_.tls_exchange_failures;return fail(x.status);}
-      ++metrics_.tx_frames;metrics_.tx_bytes+=header_size+payload.size();
+      if(pump){
+        ++metrics_.tls_exchange_windows;
+        auto x=stream_->exchange_exact(parts,reply_header);
+        if(x.status!=IoStatus::ok){++metrics_.tls_exchange_failures;return fail(x.status);}
+        ++metrics_.tx_frames;metrics_.tx_bytes+=header_size+payload.size();
+      }else{
+        // Even without duplex exchange, a destructive streamed response
+        // must use the preallocated private body, never generic call().
+        auto rc=stream_->write_exact(*hdr);
+        if(rc==IoStatus::ok)rc=stream_->write_exact(payload);
+        if(rc!=IoStatus::ok)return fail(rc);
+        ++metrics_.tx_frames;metrics_.tx_bytes+=header_size+payload.size();
+        rc=stream_->read_exact(reply_header);
+        if(rc!=IoStatus::ok)return fail(rc);
+      }
       auto reply=decode(reply_header);
       if(!reply||reply->opcode!=memory_reply_opcode||reply->request_id!=id||
          (reply->payload_size!=size&&reply->payload_size!=4)){

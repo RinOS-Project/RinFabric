@@ -1110,8 +1110,12 @@ bool collection_stream_roundtrip(const TlsConfig& client,const TlsConfig& server
               std::all_of(scratch.begin()+chunk,scratch.begin()+2*chunk,[](auto b){return b==2;})&&
               std::all_of(scratch.begin()+2*chunk,scratch.end(),[](auto b){return b==3;})&&
               metrics.collection_stream_batches==2&&metrics.requests==2&&metrics.rx_frames==2&&
-              metrics.collection_direct_batches==(direct?2u:0u)&&metrics.collection_bytes==3*chunk&&
-              metrics.rx_bytes==5*chunk+2*(header_size+4)+5*4;
+              metrics.collection_direct_batches==2&&metrics.tls_exchange_windows==(direct?2u:0u)&&
+              metrics.collection_bytes==3*chunk&&metrics.rx_bytes==5*chunk+2*(header_size+4)+5*4;
+            if(!ok)std::cerr<<"collection_stream: pump="<<direct<<" bad="<<static_cast<int>(bad.io)<<"/"<<static_cast<int>(bad.status)
+              <<" prefix="<<static_cast<int>(prefix.io)<<"/"<<static_cast<int>(prefix.status)<<"/"<<prefix.completed
+              <<" suffix="<<static_cast<int>(suffix.io)<<"/"<<static_cast<int>(suffix.status)<<"/"<<suffix.completed
+              <<" metrics="<<metrics.json()<<"\n";
             ok=is(remote.collect_download(d1.handle,chunk,deadline),MemoryStatus::invalid)&&ok;
             ok=is(remote.free(a.handle,deadline))&&ok;
           }
@@ -1144,7 +1148,13 @@ bool direct_collection_fault(const TlsConfig& client,const TlsConfig& server,uns
         stream->write_exact(std::span(response.payload).first(8+nbytes))==IoStatus::ok;
     }
     if(mode==2){response.header.payload_size=4;response.payload.resize(4);response.payload[3]=static_cast<std::uint8_t>(MemoryStatus::invalid);}
-    if(mode==3)response.header.request_id++;
+    if(mode==3){
+      ++response.header.request_id;
+      // Receiver must reject at the header; sending a large body after
+      // that deliberate disconnect makes the fault fixture racy.
+      auto hdr=encode(response.header);
+      return hdr&&stream->write_exact(*hdr)==IoStatus::ok;
+    }
     return write_frame(*stream,response,frame)==IoStatus::ok;
   });
   bool ok=false;
@@ -1231,8 +1241,9 @@ int main(int argc,char** argv){
       return copy_graph_roundtrip(client,server,false)&&copy_graph_roundtrip(client,server,true)?0:65;
     }
     if(mode=="--collection-stream"){
-      if(!collection_stream_roundtrip(client,server,true)||!collection_stream_roundtrip(client,server,false))return 60;
-      for(unsigned i=0;i<4;++i)if(!direct_collection_fault(client,server,i,true))return 61+i;
+      if(!collection_stream_roundtrip(client,server,true)){std::cerr<<"collection stream pump roundtrip failed\n";return 60;}
+      if(!collection_stream_roundtrip(client,server,false)){std::cerr<<"collection stream sequential receive failed\n";return 66;}
+      for(unsigned i=0;i<4;++i)if(!direct_collection_fault(client,server,i,true)){std::cerr<<"collection stream fault mode "<<i<<" failed\n";return 61+i;}
       return 0;
     }
     if(mode=="--submission-stream"){
