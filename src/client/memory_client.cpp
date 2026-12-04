@@ -132,7 +132,7 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
       r.handle=get(f.payload,4);
       if(op==MemoryOp::upload_async&&!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}
     }else if(op==MemoryOp::download_async||op==MemoryOp::allocate||op==MemoryOp::stream_create||op==MemoryOp::event_create||op==MemoryOp::module_load||op==MemoryOp::function_get||op==MemoryOp::module_image_load){r.handle=get(f.payload,4);if(!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}}
-    else if(op==MemoryOp::peer_ipc_stats||op==MemoryOp::peer_locality||op==MemoryOp::nvlink_topology||op==MemoryOp::gpu_topology||op==MemoryOp::gpu_location||op==MemoryOp::peer_link_samples||op==MemoryOp::peer_stats||op==MemoryOp::peer_prepare_reuse||op==MemoryOp::peer_directory||op==MemoryOp::peer_prepare_from||op==MemoryOp::peer_prepare||op==MemoryOp::submission_graph||op==MemoryOp::copy_graph||op==MemoryOp::collection_stream||op==MemoryOp::download_collect_batch||op==MemoryOp::download_collect||op==MemoryOp::download||op==MemoryOp::function_param_info||op==MemoryOp::memory_info||op==MemoryOp::transfer_credits||op==MemoryOp::transfer_query_batch||op==MemoryOp::submission_batch||op==MemoryOp::submission_batch_v2||op==MemoryOp::submission_stream)r.data.assign(f.payload.begin()+4,f.payload.end());
+    else if(op==MemoryOp::peer_route_stats||op==MemoryOp::peer_ipc_stats||op==MemoryOp::peer_locality||op==MemoryOp::nvlink_topology||op==MemoryOp::gpu_topology||op==MemoryOp::gpu_location||op==MemoryOp::peer_link_samples||op==MemoryOp::peer_stats||op==MemoryOp::peer_prepare_reuse||op==MemoryOp::peer_directory||op==MemoryOp::peer_prepare_from||op==MemoryOp::peer_prepare||op==MemoryOp::submission_graph||op==MemoryOp::copy_graph||op==MemoryOp::collection_stream||op==MemoryOp::download_collect_batch||op==MemoryOp::download_collect||op==MemoryOp::download||op==MemoryOp::function_param_info||op==MemoryOp::memory_info||op==MemoryOp::transfer_credits||op==MemoryOp::transfer_query_batch||op==MemoryOp::submission_batch||op==MemoryOp::submission_batch_v2||op==MemoryOp::submission_stream)r.data.assign(f.payload.begin()+4,f.payload.end());
   }
   return r;
 }
@@ -1346,6 +1346,22 @@ MemoryReply RemoteMemory::peer_link_samples(PeerLinkTable& out,TcpDeadline d){
       }
     }
     out=value;
+  }
+  return r;
+}
+MemoryReply RemoteMemory::peer_route_stats(std::uint64_t peer,PeerRouteStats& out,TcpDeadline d){
+  out={};
+  if(!peer_bit(peer))return {IoStatus::ok,MemoryStatus::invalid};
+  if(!peer_route_stats_enabled(caps_))return {IoStatus::ok,MemoryStatus::unavailable};
+  auto r=call(MemoryOp::peer_route_stats,words({peer}),peer_route_stats_bytes,d);
+  if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok){
+    std::size_t offset=0;
+    for(auto* direction:{&out.outgoing,&out.incoming}){
+      for(auto& sample:direction->routes){
+        sample={get(r.data,offset),get(r.data,offset+8),get(r.data,offset+16)};offset+=24;
+      }
+      direction->rdma_fallbacks=get(r.data,offset);direction->policy_tls=get(r.data,offset+8);offset+=16;
+    }
   }
   return r;
 }

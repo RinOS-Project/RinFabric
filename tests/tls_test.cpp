@@ -861,6 +861,16 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
       for(auto& remote:remotes){PeerTransportStats stats{};ok=ok&&ok_reply(remote->peer_stats(stats,deadline))&&stats.handshakes==2&&stats.reuses==7&&stats.bytes==3*data.size();}
       ok=ok&&ok_reply(remotes[0]->peer_link_samples(links,deadline))&&links[1].samples==9&&links[1].bytes==3*data.size();
       PeerIpcStats a{},b{};ok=ok&&ok_reply(remotes[0]->peer_ipc_stats(a,deadline))&&ok_reply(remotes[1]->peer_ipc_stats(b,deadline))&&a.exported_bytes==(ipc&&!legacy_source?3*data.size():0)&&b.imported_bytes==(ipc&&!legacy_source?3*data.size():0)&&!a.imported_bytes&&!b.exported_bytes;
+      PeerRouteStats from_routes{},to_routes{},unused_routes{};
+      const auto tls_bytes=ipc&&!legacy_source?0:3*data.size();
+      ok=ok&&ok_reply(remotes[0]->peer_route_stats(2,from_routes,deadline))&&ok_reply(remotes[1]->peer_route_stats(1,to_routes,deadline))&&
+        ok_reply(remotes[0]->peer_route_stats(3,unused_routes,deadline))&&
+        from_routes.outgoing.routes[0].bytes==tls_bytes&&to_routes.incoming.routes[0].bytes==tls_bytes&&
+        from_routes.outgoing.routes[0].transfers==(tls_bytes?9:0)&&to_routes.incoming.routes[0].transfers==(tls_bytes?9:0)&&
+        !from_routes.incoming.routes[0].bytes&&!to_routes.outgoing.routes[0].bytes&&!unused_routes.outgoing.routes[0].bytes&&
+        !from_routes.outgoing.routes[1].bytes&&!from_routes.outgoing.routes[2].bytes;
+      auto invalid_route=remotes[0]->peer_route_stats(4,unused_routes,deadline);
+      ok=ok&&invalid_route.io==IoStatus::ok&&invalid_route.status==MemoryStatus::invalid;
       GpuLocation location{};ok=ok&&ok_reply(remotes[0]->gpu_location(location,deadline))&&location.uuid[0]==1&&location.pci_bus_id[5]=='0';
       GpuTopology gpu{};DeviceUuid target{};target[0]=2;
       ok=ok&&ok_reply(remotes[0]->gpu_topology(target,gpu,deadline))&&gpu.numa==0&&gpu.pcie_width==16&&gpu.pcie_mgtps==16000&&gpu.peer_access==1&&gpu.performance_rank==3&&gpu.native_atomics==0;

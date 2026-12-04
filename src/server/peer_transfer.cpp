@@ -6,6 +6,7 @@
 #include <limits>
 #include "ipc_socket.hpp"
 #include <rinfabric/rdma.hpp>
+#include <rinfabric/rdma_policy.hpp>
 #include <rinfabric/optimization_policy.hpp>
 namespace rinfabric {
 namespace {
@@ -29,6 +30,8 @@ class DirectPeer final:public PeerTransfer {
   PeerTransportStats stats_{};
   PeerIpcStats ipc_stats_{};
   PeerLinkTable samples_{};
+  std::array<PeerRouteStats,65> route_stats_{};
+  std::array<RdmaRoutePolicy,65> rdma_policy_{};
   const PeerEndpoint* endpoint(std::uint64_t id)const noexcept{
     for(const auto& p:cfg_.peers)if(p.id==id)return &p;return nullptr;
   }
@@ -53,6 +56,9 @@ class DirectPeer final:public PeerTransfer {
     if(!s.export_peer_rdma_key(h,key.bytes))return false;
     return encrypt?rdma_seal(key.bytes,h,plain,wire):rdma_open(key.bytes,h,wire,plain);
   }
+  static std::uint64_t elapsed_ns(Clock::time_point start){
+    return static_cast<std::uint64_t>(std::max<std::int64_t>(1,std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count()));
+  }
   static bool ack(TlsStream& s){
     std::array<std::uint8_t,1> b{};return s.read_exact(b)==IoStatus::ok&&b[0]==1;
   }
@@ -64,6 +70,7 @@ public:
   }
   PeerTransportStats stats()const noexcept override{return stats_;}
   PeerIpcStats ipc_stats()const noexcept override{return ipc_stats_;}
+  PeerRouteStats route_stats(std::uint64_t id)const noexcept override{return endpoint(id)?route_stats_[id]:PeerRouteStats{};}
   PeerLinkTable link_samples()const noexcept override{return samples_;}
   MemoryStatus reset_channel(std::uint64_t id,bool outgoing)override{
     if(pending()||!endpoint(id))return MemoryStatus::invalid;
@@ -140,7 +147,9 @@ public:
     constexpr std::array<std::uint8_t,1> yes{1};
     if(peer->read_exact(got)!=IoStatus::ok||CRYPTO_memcmp(expected.data(),got.data(),got.size())!=0)return reuse?MemoryStatus::driver_error:MemoryStatus::invalid;
     MemoryStatus status=MemoryStatus::unavailable;
-    bool imported=false,rdma_received=false;
+    bool imported=false,rdma_received=false,rdma_reused=false,clean_tls=false,train_policy=false;
+    const auto route_start=Clock::now();
+    auto& route=route_stats_[source].incoming;
     auto configured=endpoint(source);
 #ifdef __linux__
     auto local=source_ipc&&configured&&configured->ipc&&s.ipc_scratch_available()?ipc_detail::listener(token):ipc_detail::Fd{};
@@ -159,8 +168,12 @@ public:
 #endif
     {
       const auto wire_bytes=static_cast<std::size_t>(n)+rdma_tag_bytes;
-      const bool eligible=source_rdma&&configured&&n>=rdma_threshold&&!rdma_in_failed_[source]&&optimization_enabled("RINFABRIC_PEER_RDMA");
-      const bool use_cache=eligible&&persistent&&bool(cached_rdma);
+      const bool candidate=source_rdma&&configured&&n>=rdma_threshold&&!rdma_in_failed_[source]&&optimization_enabled("RINFABRIC_PEER_RDMA");
+      const bool has_cache=persistent&&bool(cached_rdma);
+      const bool eligible=candidate&&rdma_policy_[source].prefer_rdma(n,has_cache,persistent);
+      const bool use_cache=eligible&&has_cache;
+      train_policy=candidate;
+      if(candidate&&!eligible)peer_route_increment(route.policy_tls);
       if(eligible&&!use_cache)cached_rdma.reset();
       auto rdma=use_cache?std::move(cached_rdma):eligible?RdmaRecord::listen(cfg_.bind_ip,wire_bytes,persistent):nullptr;
       if(rdma&&(use_cache||rdma->port())){
@@ -172,11 +185,12 @@ public:
         if(both){
           std::vector<std::uint8_t> data(static_cast<std::size_t>(n));
           if(!rdma->receive(deadline)||!rdma_crypt(*peer,expected,data,rdma->buffer(),false))return MemoryStatus::driver_error;
-          status=s.upload(h,o,data);rdma_received=true;
+          status=s.upload(h,o,data);rdma_received=true;rdma_reused=use_cache;
           if(persistent&&status==MemoryStatus::ok)cached_rdma=std::move(rdma);
-        }else rdma_in_failed_[source]=true;
+        }else{rdma_in_failed_[source]=true;peer_route_increment(route.rdma_fallbacks);}
       }else{
-        if(eligible)rdma_in_failed_[source]=true;
+        if(eligible){rdma_in_failed_[source]=true;peer_route_increment(route.rdma_fallbacks);}
+        else clean_tls=true;
         if(peer->write_exact(yes)!=IoStatus::ok)return MemoryStatus::driver_error;
       }
     }
@@ -189,6 +203,12 @@ public:
     if(status!=MemoryStatus::ok)return reuse?MemoryStatus::driver_error:status;
     if(peer->write_exact(yes)!=IoStatus::ok)return MemoryStatus::driver_error;
     stats_.bytes+=n;if(imported)ipc_stats_.imported_bytes+=n;
+    if(!imported){
+      const auto kind=rdma_received?(rdma_reused?PeerRoute::rdma_reused:PeerRoute::rdma_new):PeerRoute::tls;
+      const auto ns=elapsed_ns(route_start);
+      record_peer_route(route,kind,n,ns);
+      if(train_policy&&(rdma_received||clean_tls))rdma_policy_[source].observe(n,kind,ns);
+    }
     if(reuse){incoming_[source]=std::move(peer);rdma_in_[source]=std::move(cached_rdma);}
     return MemoryStatus::ok;
   }
@@ -220,6 +240,7 @@ public:
     const auto admission_end=Clock::now();
     const auto payload_start=Clock::now();
     bool exported=false,rdma_sent=false;
+    auto& route=route_stats_[destination].outgoing;
     if(admission[0]>=3){
       const bool persistent=admission[0]>=4,use_cache=admission[0]==5;
       std::uint16_t rdma_port=0;
@@ -245,7 +266,7 @@ public:
            !rdma->send(deadline)||!ack(*peer))return MemoryStatus::driver_error;
         rdma_sent=true;
         if(persistent)cached_rdma=std::move(rdma);
-      }else rdma_out_failed_[destination]=true;
+      }else{rdma_out_failed_[destination]=true;peer_route_increment(route.rdma_fallbacks);}
     }
     if(admission[0]==2){
       std::array<std::uint8_t,1> mode{0};
@@ -287,6 +308,7 @@ public:
       ++s.samples;s.bytes+=n;s.admission_ns+=ns(admission_end-admission_start);s.payload_ns+=ns(payload_end-payload_start);
     }
     stats_.bytes+=n;if(exported)ipc_stats_.exported_bytes+=n;
+    if(!exported)record_peer_route(route,rdma_sent?(admission[0]==5?PeerRoute::rdma_reused:PeerRoute::rdma_new):PeerRoute::tls,n,elapsed_ns(admission_start));
     if(reuse){outgoing_[destination]=std::move(peer);rdma_out_[destination]=std::move(cached_rdma);}
     return MemoryStatus::ok;
   }

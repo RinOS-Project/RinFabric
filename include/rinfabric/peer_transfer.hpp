@@ -9,6 +9,15 @@ struct PeerTicket {std::uint16_t port=0;PeerToken token{};};
 struct PeerDirectory {std::uint64_t id=0,allowed=0;};
 struct PeerTransportStats {std::uint64_t handshakes=0,reuses=0,bytes=0;};
 struct PeerIpcStats {std::uint64_t exported_bytes=0,imported_bytes=0;};
+// Per named peer, outgoing then incoming. TLS fallback timing includes setup.
+enum class PeerRoute : std::size_t { tls=0,rdma_new=1,rdma_reused=2 };
+struct PeerRouteSample {std::uint64_t transfers=0,bytes=0,elapsed_ns=0;};
+struct PeerRouteDirection {
+  std::array<PeerRouteSample,3> routes{};
+  std::uint64_t rdma_fallbacks=0,policy_tls=0;
+};
+struct PeerRouteStats {PeerRouteDirection outgoing{},incoming{};};
+inline constexpr std::size_t peer_route_stats_bytes=2*(3*3+2)*8;
 // Successful outgoing transfers only. Admission is header/ACK time;
 // payload includes receiver upload and final ACK, excludes local DtoH.
 struct PeerLinkSample {std::uint64_t samples=0,bytes=0,admission_ns=0,payload_ns=0;};
@@ -25,6 +34,7 @@ public:
   virtual std::uint64_t local_members()const noexcept{return 0;}
   virtual PeerTransportStats stats()const noexcept{return {};}
   virtual PeerIpcStats ipc_stats()const noexcept{return {};}
+  virtual PeerRouteStats route_stats(std::uint64_t)const noexcept{return {};}
   virtual PeerLinkTable link_samples()const noexcept{return {};}
   // No memory operation or new connection. unavailable means no usable
   // cached channel remains in this direction. Other errors are final.

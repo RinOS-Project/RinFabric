@@ -172,6 +172,7 @@ public:
   std::uint64_t local_members()const noexcept override{return local_->local_members();}
   PeerTransportStats stats()const noexcept override{return external_->stats();}
   PeerIpcStats ipc_stats()const noexcept override{return external_->ipc_stats();}
+  PeerRouteStats route_stats(std::uint64_t id)const noexcept override{return external_->route_stats(id);}
   MemoryStatus probe_channel(std::uint64_t id,bool outgoing)override{
     if(pending())return MemoryStatus::invalid;
     auto p=route(id);return p?p->probe_channel(id,outgoing):MemoryStatus::invalid;

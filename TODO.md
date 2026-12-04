@@ -416,3 +416,5 @@
 - [ ] Validate actual RDMA/RoCE setup, success and failure paths with Soft-RoCE and real NICs; add dedicated route counters, persistent QP/registered pool, active cost selection and GPUDirect registered device staging. Current route is host-staged, not zero-copy or NCCL/PyTorch.
 
 - [x] Add negotiated persistent RDMA records (extension 23, admission 4/5) tied to authenticated TLS peer/direction lifetime, bounded maximum-capacity MR, variable exact record length, CQ-completion rearm, setup-only fallback, and coordinated cache reset. Preserve legacy one-shot mode and per-ticket AEAD. Add optional hardware roundtrip tool/test separately; actual RDMA execution and speedup unverified.
+
+- [x] Add per-peer directional TLS/new RDMA/reused RDMA acknowledged counters and durations, setup-fallback and policy-TLS counts (extension 24/opcode 100); integrate receiver-side size-band adaptive route selection with bounded observations, hysteresis and ongoing exploration. Exclude IPC and failed setup from clean TLS policy measurements, retain existing fail-closed post-submit semantics. GPU-free policy and TLS/IPC metric regression added (not run).
