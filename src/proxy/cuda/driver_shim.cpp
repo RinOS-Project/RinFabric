@@ -366,7 +366,9 @@ CUresult connect_discover(State& s,RemoteDevice& slot,TcpDeadline d){
   if(tcp.status!=IoStatus::ok)return CUDA_ERROR_UNKNOWN;
   IoStatus io;auto tls=TlsStream::authenticate(std::move(tcp.stream),slot.tls_config,d,io);
   if(!tls)return CUDA_ERROR_UNKNOWN;
-  auto n=negotiate_client(*tls,{1,s.requested_features,1024*1024,memory_extensions()},required,d);
+  const auto* worker=env("RINFABRIC_RPC_READ_STREAM_WORKER");
+  const bool stream_worker=worker&&std::strcmp(worker,"1")==0;
+  auto n=negotiate_client(*tls,{1,s.requested_features,1024*1024,memory_extensions(stream_worker)},required,d);
   if(n.status!=IoStatus::ok||n.agreed.frame_limit<memory_min_frame)return CUDA_ERROR_UNKNOWN;
   auto info=query_devices(*tls,n.agreed,2,d);
   if(info.io!=IoStatus::ok||info.list.status!=DeviceStatus::ok)return CUDA_ERROR_UNKNOWN;

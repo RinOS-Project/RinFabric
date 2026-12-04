@@ -389,12 +389,12 @@ struct ReadBackend final:MemoryBackend{
     return MemoryStatus::ok;
   }
 };
-bool read_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,bool enabled,bool scheduler=false,bool grouped=false){
+bool read_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,bool enabled,bool scheduler=false,bool grouped=false,bool streaming=false){
   auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
   const auto marker=scheduler?feature_capability_extensions:0u;
   const auto requested=feature_memory|feature_read_pipeline|marker;
   auto offered=feature_memory|(enabled?feature_read_pipeline:0u)|marker;
-  auto extensions=scheduler?memory_extensions():CapabilityExtensions{};
+  auto extensions=scheduler?memory_extensions(streaming):CapabilityExtensions{};
   if(!grouped)extensions.words[0]&=~(std::uint32_t{1}<<extension_read_response_window);
   auto deadline=std::chrono::steady_clock::now()+5s;
   auto worker=std::async(std::launch::async,[&]{
@@ -436,7 +436,8 @@ bool read_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
                 m.rx_bytes==output.size()+10*(header_size+4);
               if(grouped)ok=ok&&m.read_response_groups==2&&m.read_response_records==10&&
                 m.tx_bytes==2*(header_size+read_response_window_header)+10*24;
-              if(scheduler)ok=ok&&m.read_scheduler_windows==2&&m.read_scheduler_reordered==(grouped?1u:0u)&&
+              if(streaming)ok=ok&&m.read_stream_groups==2;
+              if(scheduler)ok=ok&&m.read_scheduler_windows==2&&m.read_scheduler_reordered==(grouped&&!streaming?1u:0u)&&
                 m.read_scheduler_request_peak<=read_scheduler_request_budget&&m.read_scheduler_reply_peak<=read_scheduler_reply_budget;
               for(std::size_t i=0;i<output.size();++i)ok=ok&&output[i]==(4096+7+i)%251;
             }else{
@@ -453,6 +454,70 @@ bool read_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
     }
   }
   return worker.get()&&ok;
+}
+// The second backend read cannot finish until the first authenticated
+// response arrives at the client. This proves execution/send overlap,
+// rather than merely running the old group on another thread.
+struct StreamOverlapBackend final:MemoryBackend{
+  std::shared_future<void> first_received;
+  std::thread::id owner,network;
+  bool& destroyed_on_owner;
+  unsigned reads=0;
+  StreamOverlapBackend(std::shared_future<void> received,std::thread::id net,bool& destroyed):
+    first_received(std::move(received)),owner(std::this_thread::get_id()),network(net),destroyed_on_owner(destroyed){}
+  ~StreamOverlapBackend()override{destroyed_on_owner=std::this_thread::get_id()==owner&&owner!=network;}
+  MemoryStatus allocate(std::size_t,DeviceAddress& out)override{out=4096;return check();}
+  MemoryStatus free(DeviceAddress)override{return check();}
+  MemoryStatus upload(DeviceAddress,std::span<const std::uint8_t>)override{return MemoryStatus::unavailable;}
+  MemoryStatus copy(DeviceAddress,DeviceAddress,std::size_t)override{return MemoryStatus::unavailable;}
+  MemoryStatus check()const{return std::this_thread::get_id()==owner&&owner!=network?MemoryStatus::ok:MemoryStatus::driver_error;}
+  MemoryStatus download(DeviceAddress,std::span<std::uint8_t> out)override{
+    if(check()!=MemoryStatus::ok)return MemoryStatus::driver_error;
+    if(++reads==2&&first_received.wait_for(3s)!=std::future_status::ready)return MemoryStatus::driver_error;
+    std::fill(out.begin(),out.end(),static_cast<std::uint8_t>(reads));return MemoryStatus::ok;
+  }
+};
+bool stream_worker_overlap(const TlsConfig& client,const TlsConfig& server){
+  auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
+  constexpr auto features=feature_memory|feature_read_pipeline|feature_capability_extensions;
+  auto deadline=std::chrono::steady_clock::now()+8s;
+  std::promise<void> received;auto signal=received.get_future().share();
+  bool destroyed=false;
+  auto worker=std::async(std::launch::async,[&]{
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.server),server,deadline,io);
+    if(!stream)return false;
+    auto n=negotiate_server(*stream,{1,features,1024,memory_extensions(true)},features,deadline);
+    if(n.status!=IoStatus::ok||!read_stream_window_enabled(n.agreed))return false;
+    const auto network=std::this_thread::get_id();
+    return serve_memory_session(std::move(stream),n.agreed,[&](std::uint32_t,MemoryStatus& s){
+      s=MemoryStatus::ok;return std::make_unique<StreamOverlapBackend>(signal,network,destroyed);
+    },4096,8,8s)==IoStatus::ok;
+  });
+  bool ok=false;
+  {
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);
+    if(stream&&negotiate_client(*stream,{1,features,1024,memory_extensions(true)},features,deadline).status==IoStatus::ok){
+      auto send=[&](MemoryOp op,std::uint32_t id,std::vector<std::uint8_t> data){
+        return write_frame(*stream,Frame{{static_cast<std::uint32_t>(op),id,static_cast<std::uint32_t>(data.size())},std::move(data)},1024)==IoStatus::ok;
+      };
+      auto read=[&](std::uint32_t id,Frame& f){return read_frame(*stream,f,1024)==IoStatus::ok&&f.header.request_id==id&&
+        f.header.opcode==memory_reply_opcode&&f.payload.size()>=4&&std::all_of(f.payload.begin(),f.payload.begin()+4,[](auto b){return b==0;});};
+      Frame f{};
+      if(send(MemoryOp::open,2,{0,0,0,0})&&read(2,f)&&
+         send(MemoryOp::allocate,3,{0,0,0,0,0,0,0,64})&&read(3,f)&&f.payload.size()==12){
+        std::vector<std::uint8_t> body{0,0,0,36,0,0,0,2};
+        for(unsigned i=0;i<2;++i){
+          body.insert(body.end(),f.payload.begin()+4,f.payload.end());
+          body.insert(body.end(),{0,0,0,0,0,0,0,static_cast<std::uint8_t>(i*8),0,0,0,0,0,0,0,8});
+        }
+        if(send(MemoryOp::read_stream_window,4,std::move(body))&&read(4,f)&&f.payload.size()==12&&f.payload[4]==1){
+          received.set_value();
+          ok=read(5,f)&&f.payload.size()==12&&f.payload[4]==2&&send(MemoryOp::close,6,{})&&read(6,f);
+        }
+      }
+    }
+  }
+  return worker.get()&&ok&&destroyed;
 }
 // Withhold replies until all requests arrive, then fault the second reply.
 // No bytes beyond the positively validated first chunk may be published.
@@ -1015,6 +1080,9 @@ int main(int argc,char** argv){
     if(mode=="--bulk-window"){
       for(unsigned i=0;i<3;++i)if(!bulk_window_roundtrip(client,server,i))return 41+i;
       return 0;
+    }
+    if(mode=="--stream-worker"){
+      return read_pipeline_roundtrip(client,server,true,true,true,true)&&stream_worker_overlap(client,server)?0:56;
     }
     if(mode=="--read-response-window"){
       return read_pipeline_roundtrip(client,server,true,true,true)?0:55;

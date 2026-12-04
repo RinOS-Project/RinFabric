@@ -7,7 +7,7 @@
 #include <rinfabric/device_rpc.hpp>
 namespace rinfabric {
 inline constexpr std::uint32_t feature_memory=2u, feature_sync=4u, feature_kernel=8u, feature_binary_module=16u, feature_small_scalar=32u, feature_param_info=64u, feature_memory_info=128u, feature_context_reset=256u, feature_uuid_open=1024u, feature_legacy_stream=2048u, feature_thread_streams=4096u, feature_sync_query=8192u, feature_async_d2d=16384u, feature_async_h2d=32768u, feature_async_d2h=65536u, feature_dependency_retire=131072u, feature_transfer_credits=262144u, feature_staging_reserve=524288u, feature_staging_control=1048576u, feature_transfer_receipts=2097152u, feature_transfer_query_batch=4194304u, feature_submission_batch=8388608u, feature_submission_batch_v2=16777216u, feature_submission_batch_staging=33554432u, feature_download_collect_batch=67108864u, feature_staging_wave=134217728u, feature_query_pipeline=268435456u, feature_read_pipeline=536870912u, feature_write_pipeline=1073741824u;
-enum class MemoryOp:std::uint32_t { context_reset=30, memory_info=31, open=32, allocate=33, free=34, upload=35, download=36, copy=37, close=38, stream_create=40, stream_destroy=41, stream_sync=42, event_create=43, event_destroy=44, event_record=45, event_sync=46, stream_wait_event=47, context_sync=48, module_load=49, module_unload=50, function_get=51, function_release=52, kernel_launch=53, module_image_load=54, function_param_info=55, stream_query=56, event_query=57, copy_async=58, upload_async=59, download_async=60, download_collect=61, transfer_credits=62, staging_reserve=63, staging_cancel=64, transfer_query=65, transfer_query_batch=66, submission_batch=67, submission_batch_v2=68, download_collect_batch=69, upload_window=70, copy_window=71, command_window=72, bulk_window=73, read_response_window=74 };
+enum class MemoryOp:std::uint32_t { context_reset=30, memory_info=31, open=32, allocate=33, free=34, upload=35, download=36, copy=37, close=38, stream_create=40, stream_destroy=41, stream_sync=42, event_create=43, event_destroy=44, event_record=45, event_sync=46, stream_wait_event=47, context_sync=48, module_load=49, module_unload=50, function_get=51, function_release=52, kernel_launch=53, module_image_load=54, function_param_info=55, stream_query=56, event_query=57, copy_async=58, upload_async=59, download_async=60, download_collect=61, transfer_credits=62, staging_reserve=63, staging_cancel=64, transfer_query=65, transfer_query_batch=66, submission_batch=67, submission_batch_v2=68, download_collect_batch=69, upload_window=70, copy_window=71, command_window=72, bulk_window=73, read_response_window=74, read_stream_window=75 };
 // Fixed-width v1 submission batch: opcode + six u64 words, big endian.
 inline constexpr std::size_t submission_batch_limit=16,submission_command_bytes=52,submission_result_bytes=12;
 inline constexpr std::uint32_t submission_skipped=0xffffffffu;
@@ -34,9 +34,9 @@ inline constexpr std::size_t upload_window_chunk(std::size_t frame)noexcept{retu
 inline constexpr auto submission_batch_features=feature_submission_batch|feature_sync|feature_sync_query|feature_async_d2d|feature_transfer_receipts|feature_dependency_retire;
 // Extension word zero, bit zero. The legacy marker alone grants no operation.
 inline constexpr std::size_t extension_copy_window=0,copy_window_limit=8,copy_window_request_bytes=56,copy_window_reply_bytes=16;
-inline constexpr std::size_t extension_command_window=1,command_window_header=12,extension_read_scheduler=2,extension_bulk_window=3,extension_read_response_window=4;
-inline constexpr CapabilityExtensions memory_extensions() noexcept{
-  CapabilityExtensions e{};e.set(extension_copy_window);e.set(extension_command_window);e.set(extension_read_scheduler);e.set(extension_bulk_window);e.set(extension_read_response_window);return e;
+inline constexpr std::size_t extension_command_window=1,command_window_header=12,extension_read_scheduler=2,extension_bulk_window=3,extension_read_response_window=4,extension_read_stream_window=5;
+inline constexpr CapabilityExtensions memory_extensions(bool stream_worker=false) noexcept{
+  CapabilityExtensions e{};e.set(extension_copy_window);e.set(extension_command_window);e.set(extension_read_scheduler);e.set(extension_bulk_window);e.set(extension_read_response_window);if(stream_worker)e.set(extension_read_stream_window);return e;
 }
 inline constexpr bool copy_window_enabled(const Capabilities& c) noexcept{
   return (c.features&(feature_capability_extensions|feature_memory|submission_batch_features))==
@@ -57,6 +57,9 @@ inline constexpr bool read_scheduler_enabled(const Capabilities& c) noexcept{
 inline constexpr std::size_t read_response_window_header=8;
 inline constexpr bool read_response_window_enabled(const Capabilities& c) noexcept{
   return read_scheduler_enabled(c)&&c.extensions.has(extension_read_response_window);
+}
+inline constexpr bool read_stream_window_enabled(const Capabilities& c) noexcept{
+  return read_response_window_enabled(c)&&c.extensions.has(extension_read_stream_window);
 }
 // Bulk windows reserve complete application-frame bytes in each direction.
 inline constexpr std::size_t bulk_window_limit=8,bulk_window_header=36,bulk_window_reply_header=8;
@@ -183,6 +186,12 @@ public:
   // Prevalidate the entire bounded group, execute on the session owner in
   // logical order, then schedule complete responses by wire size.
   std::optional<std::vector<Frame>> dispatch_read_response_window(const Frame&);
+  // Entire envelope admitted before execution. Callback owns each reply;
+  // false stops further dispatch (e.g. connection teardown).
+  IoStatus stream_read_response_window(const Frame&,const std::function<bool(Frame&&)>&);
+private:
+  IoStatus execute_read_group(const Frame&,const std::function<bool(Frame&&)>&);
+public:
 private:
   DeviceBackend* devices_=nullptr;
   Capabilities caps_;
@@ -204,7 +213,8 @@ private:
   std::optional<Frame> dispatch_bulk_window(const Frame&);
 };
 // Owns the authenticated stream for the duration of the session, including cleanup.
-// Caller must perform authentication and admission control first. One worker thread.
+// Caller must perform authentication and admission control first. A negotiated
+// stream worker adds one dedicated dispatcher owner; TLS stays on the caller. 
 IoStatus serve_memory_session(std::unique_ptr<TlsStream>,Capabilities,MemoryFactory,std::uint64_t,std::size_t,std::chrono::milliseconds idle_timeout,DeviceBackend* devices=nullptr);
 struct TransferResult {
   IoStatus io=IoStatus::error;
@@ -224,7 +234,7 @@ struct RpcMetrics {
   std::uint64_t upload_window_ok_bytes=0,upload_window_skipped=0;
   std::uint64_t read_scheduler_windows=0,read_scheduler_reordered=0;
   std::uint64_t read_scheduler_request_peak=0,read_scheduler_reply_peak=0;
-  std::uint64_t read_response_groups=0,read_response_records=0;
+  std::uint64_t read_response_groups=0,read_response_records=0,read_stream_groups=0;
   std::uint64_t tls_exchange_windows=0,tls_exchange_failures=0;
   std::uint64_t staged_scatter_batches=0,staged_scatter_upload_bytes=0;
   std::uint64_t collection_direct_batches=0,collection_direct_bytes=0;

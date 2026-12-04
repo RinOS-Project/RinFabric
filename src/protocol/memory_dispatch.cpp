@@ -131,13 +131,15 @@ std::optional<Frame> MemoryDispatcher::dispatch_bulk_window(const Frame& f){
   last_id_=id;if(++w.index==w.count)w={};
   return response;
 }
-std::optional<std::vector<Frame>> MemoryDispatcher::dispatch_read_response_window(const Frame& f){
+IoStatus MemoryDispatcher::execute_read_group(const Frame& f,const std::function<bool(Frame&&)>& emit){
   const auto& b=f.payload;const auto first=f.header.request_id;
+  const bool streaming=f.header.opcode==static_cast<std::uint32_t>(MemoryOp::read_stream_window);
+  if(!emit)return IoStatus::invalid_frame;
   if(closed_||!session_||!enabled(caps_)||!read_response_window_enabled(caps_)||
      upload_window_.count||copy_window_.count||bulk_window_.count||first<=last_id_||
-     f.header.opcode!=static_cast<std::uint32_t>(MemoryOp::read_response_window)||
+     (streaming?!read_stream_window_enabled(caps_):f.header.opcode!=static_cast<std::uint32_t>(MemoryOp::read_response_window))||
      f.header.payload_size!=b.size()||b.size()>caps_.frame_limit||
-     b.size()<read_response_window_header)return {};
+     b.size()<read_response_window_header)return IoStatus::invalid_frame;
   const auto op=static_cast<MemoryOp>(get(b,0,4));
   const auto count=get(b,4,4);
   const bool query=op==MemoryOp::transfer_query;
@@ -146,21 +148,20 @@ std::optional<std::vector<Frame>> MemoryDispatcher::dispatch_read_response_windo
   if((!query&&op!=MemoryOp::download)||(caps_.features&required)!=required||
      !count||count>query_pipeline_window||count-1>std::numeric_limits<std::uint32_t>::max()-first||
      b.size()!=read_response_window_header+count*record||
-     count*(header_size+record)>read_scheduler_request_budget)return {};
+     count*(header_size+record)>read_scheduler_request_budget)return IoStatus::invalid_frame;
   // Admit every record and its worst-case response before any backend
   // operation. No destructive collection, mutation or lifecycle opcode.
   std::size_t reply_budget=0;
   for(std::size_t i=0;i<count;++i){
     const auto pos=read_response_window_header+i*record;
-    if(!get(b,pos))return {};
+    if(!get(b,pos))return IoStatus::invalid_frame;
     const auto n=query?0:get(b,pos+16);
     if(!query&&(!n||n>read_pipeline_chunk||n>caps_.frame_limit-4||
-       n>std::numeric_limits<std::uint64_t>::max()-get(b,pos+8)))return {};
+       n>std::numeric_limits<std::uint64_t>::max()-get(b,pos+8)))return IoStatus::invalid_frame;
     const auto charge=header_size+4+static_cast<std::size_t>(n);
-    if(charge>read_scheduler_reply_budget-reply_budget)return {};
+    if(charge>read_scheduler_reply_budget-reply_budget)return IoStatus::invalid_frame;
     reply_budget+=charge;
   }
-  std::vector<Frame> responses;responses.reserve(static_cast<std::size_t>(count));
   // Query may retire receipts, and synchronous reads may synchronize
   // dependencies. Keep exact logical order and the CUDA owner thread.
   for(std::size_t i=0;i<count;++i){
@@ -168,9 +169,19 @@ std::optional<std::vector<Frame>> MemoryDispatcher::dispatch_read_response_windo
     Frame req{{static_cast<std::uint32_t>(op),first+static_cast<std::uint32_t>(i),static_cast<std::uint32_t>(record)},
       std::vector<std::uint8_t>(b.begin()+pos,b.begin()+pos+record)};
     auto response=dispatch(req);
-    if(!response)return {};
-    responses.push_back(std::move(*response));
+    if(!response)return IoStatus::invalid_frame;
+    if(!emit(std::move(*response)))return IoStatus::error;
   }
+  return IoStatus::ok;
+}
+IoStatus MemoryDispatcher::stream_read_response_window(const Frame& f,const std::function<bool(Frame&&)>& emit){
+  if(f.header.opcode!=static_cast<std::uint32_t>(MemoryOp::read_stream_window))return IoStatus::invalid_frame;
+  return execute_read_group(f,emit);
+}
+std::optional<std::vector<Frame>> MemoryDispatcher::dispatch_read_response_window(const Frame& f){
+  if(f.header.opcode!=static_cast<std::uint32_t>(MemoryOp::read_response_window))return {};
+  std::vector<Frame> responses;responses.reserve(query_pipeline_window);
+  if(execute_read_group(f,[&](Frame&& response){responses.push_back(std::move(response));return true;})!=IoStatus::ok)return {};
   // Only response emission may reorder. Short replies first; ties retain
   // the original request order. No later request enters until all drain.
   std::sort(responses.begin(),responses.end(),[](const Frame& x,const Frame& y){

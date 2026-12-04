@@ -33,6 +33,7 @@ std::string RpcMetrics::json()const{
   field("read_scheduler_windows",read_scheduler_windows);field("read_scheduler_reordered",read_scheduler_reordered);
   field("read_scheduler_request_peak",read_scheduler_request_peak);field("read_scheduler_reply_peak",read_scheduler_reply_peak);
   field("read_response_groups",read_response_groups);field("read_response_records",read_response_records);
+  field("read_stream_groups",read_stream_groups);
   field("tls_exchange_windows",tls_exchange_windows);field("tls_exchange_failures",tls_exchange_failures);
   field("staged_scatter_batches",staged_scatter_batches);field("staged_scatter_upload_bytes",staged_scatter_upload_bytes);
   field("collection_direct_batches",collection_direct_batches);field("collection_direct_bytes",collection_direct_bytes);
@@ -162,6 +163,7 @@ MemoryReply RemoteMemory::read_credit_window(MemoryOp op,std::span<const ReadReq
     }
     stream_->set_deadline(d);++metrics_.pipeline_windows;++metrics_.read_scheduler_windows;
     const bool grouped=read_response_window_enabled(caps_);
+    const bool streaming=read_stream_window_enabled(caps_);
     while(published<reads.size()){
       if(grouped&&awaiting==0){
         if(issued!=published)return fail(IoStatus::invalid_frame);
@@ -179,7 +181,7 @@ MemoryReply RemoteMemory::read_credit_window(MemoryOp op,std::span<const ReadReq
         put(payload,static_cast<std::uint32_t>(op),4);put(payload,count,4);
         for(std::size_t i=base;i<base+count;++i)
           payload.insert(payload.end(),slots[i].request.payload.begin(),slots[i].request.payload.end());
-        Frame envelope{{static_cast<std::uint32_t>(MemoryOp::read_response_window),
+        Frame envelope{{static_cast<std::uint32_t>(streaming?MemoryOp::read_stream_window:MemoryOp::read_response_window),
           slots[base].request.header.request_id,static_cast<std::uint32_t>(payload.size())},std::move(payload)};
         tx_charge+=tx;rx_charge+=rx;
         metrics_.read_scheduler_request_peak=std::max(metrics_.read_scheduler_request_peak,static_cast<std::uint64_t>(tx_charge));
@@ -189,6 +191,7 @@ MemoryReply RemoteMemory::read_credit_window(MemoryOp op,std::span<const ReadReq
         issued+=count;awaiting+=count;next_+=static_cast<std::uint32_t>(count);
         ++metrics_.requests;metrics_.pipeline_requests+=count;
         ++metrics_.read_response_groups;metrics_.read_response_records+=count;
+        if(streaming)++metrics_.read_stream_groups;
         auto io=write_frame(*stream_,envelope,caps_.frame_limit);
         if(io!=IoStatus::ok)return fail(io);
         ++metrics_.tx_frames;metrics_.tx_bytes+=header_size+envelope.payload.size();
