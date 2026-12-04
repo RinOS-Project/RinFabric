@@ -46,7 +46,13 @@ struct Fake final:MemoryBackend{
   MemoryStatus add(DeviceAddress d,DeviceAddress s,std::size_t n){for(std::size_t i=0;i<n;i+=4){float x,y;std::memcpy(&x,data.data()+d+i,4);std::memcpy(&y,data.data()+s+i,4);x+=y;std::memcpy(data.data()+d+i,&x,4);}return MemoryStatus::ok;}
   MemoryStatus reduce_add_f32(DeviceAddress d,DeviceAddress s,std::size_t n)override{++legacy_adds;return add(d,s,n);}
   MemoryStatus reduce_add_f32_completed(DeviceAddress d,DeviceAddress s,std::size_t n)override{if(!scoped)return MemoryStatus::unavailable;++scoped_adds;if(scoped_fail)return MemoryStatus::driver_error;return add(d,s,n);}
-  MemoryStatus create_sync(SyncKind,NativeObject& o)override{o=1;return MemoryStatus::ok;}
+  bool unique_sync=false;NativeObject next_sync=1;
+  unsigned stream_queries=0;std::array<MemoryStatus,16> query_results{};bool query_enabled=false;
+  MemoryStatus create_sync(SyncKind,NativeObject& o)override{o=unique_sync?next_sync++:1;return MemoryStatus::ok;}
+  MemoryStatus query(SyncKind k,NativeObject o)override{
+    if(!query_enabled||k!=SyncKind::stream)return MemoryStatus::unavailable;
+    ++stream_queries;return o<query_results.size()?query_results[o]:MemoryStatus::invalid;
+  }
   MemoryStatus destroy_sync(SyncKind,NativeObject)override{return MemoryStatus::ok;}
   MemoryStatus synchronize(SyncKind,NativeObject)override{return MemoryStatus::ok;}
   MemoryStatus copy_async(DeviceAddress d,DeviceAddress s,std::size_t n,NativeObject)override{return copy(d,s,n);}
@@ -424,6 +430,42 @@ int main(){
     if(launch(other.handle)!=MemoryStatus::driver_error)return 106;
     raw->fence_fail=true;
     if(m.free(a.handle)!=MemoryStatus::driver_error||m.collective_copy(a.handle,0,b.handle,0,4)!=MemoryStatus::driver_error||raw->scoped_copies!=4)return 107;
+    raw->fence_fail=false;
+  }
+  {
+    auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->scoped=true;raw->unique_sync=true;raw->query_enabled=true;
+    raw->query_results.fill(MemoryStatus::not_ready);
+    MemorySession m(std::move(f),64,16,true,true);
+    auto mod=m.load_ptx("test"),fn=m.get_function(mod.handle,"kernel");
+    auto a=m.allocate(8),b=m.allocate(8),c=m.allocate(8),d=m.allocate(8);
+    auto st=m.create_sync(SyncKind::stream),other=m.create_sync(SyncKind::stream);
+    const LaunchShape shape{{1,1,1},{1,1,1},0};
+    auto launch=[&](std::uint64_t stream){return m.launch(fn.handle,stream,shape,{});};
+    if(launch(st.handle)!=MemoryStatus::ok||launch(other.handle)!=MemoryStatus::ok)return 108;
+    raw->query_results[1]=MemoryStatus::ok;
+    auto base=raw->context_fences;
+    // One incomplete opaque kernel still requires the full fence.
+    if(m.collective_copy(a.handle,0,b.handle,0,4)!=MemoryStatus::ok||raw->stream_queries!=2||raw->scoped_copies||raw->context_fences!=base+2)return 109;
+    if(launch(st.handle)!=MemoryStatus::ok)return 110;
+    base=raw->context_fences;auto queries=raw->stream_queries;
+    std::uint64_t receipt=0;
+    if(m.copy_async(c.handle,0,d.handle,0,4,other.handle,&receipt)!=MemoryStatus::ok||
+       m.collective_copy(a.handle,0,b.handle,0,4)!=MemoryStatus::ok||
+       raw->stream_queries!=queries+1||raw->scoped_copies!=1||raw->context_fences!=base||
+       m.query_transfer(receipt)!=MemoryStatus::not_ready)return 111;
+    // A positive query at free time does not fence unrelated streams.
+    if(launch(st.handle)!=MemoryStatus::ok||m.free(a.handle)!=MemoryStatus::ok||
+       raw->context_fences!=base||m.query_transfer(receipt)!=MemoryStatus::not_ready)return 112;
+    auto e=m.allocate(8);
+    if(e.status!=MemoryStatus::ok)return 113;
+    for(std::size_t i=0;i<TransferCompletion::capacity+1;++i)if(launch(st.handle)!=MemoryStatus::ok)return 114;
+    if(raw->context_fences!=base)return 115;
+    // Fatal query is not evidence of completion and must never fall back.
+    raw->query_results[1]=MemoryStatus::driver_error;
+    if(m.collective_copy(e.handle,0,b.handle,0,4)!=MemoryStatus::driver_error||
+       raw->scoped_copies!=1||raw->context_fences!=base)return 116;
+    raw->fence_fail=true;
+    if(m.free(e.handle)!=MemoryStatus::driver_error)return 117;
     raw->fence_fail=false;
   }
   auto usage=ipc_scratch_usage();

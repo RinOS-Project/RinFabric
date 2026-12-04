@@ -114,7 +114,7 @@ private:
    std::size_t receipt_count=0,receipt_cursor=0;
  };
  std::array<Slot,capacity> slots_{};
- std::size_t poll_cursor_=0,native_poll_cursor_=0;
+ std::size_t poll_cursor_=0,native_poll_cursor_=0,kernel_poll_cursor_=0;
  struct Dependency {CompletionStream stream{};TicketSet tickets{};std::size_t queued_pins=0;};
  std::array<Dependency,capacity> dependencies_{};
  void prune_dependencies()noexcept{
@@ -165,6 +165,21 @@ public:
  bool has_unknown_kernel(CompletionStream stream)const noexcept{
    for(const auto& slot:slots_)if(slot.ticket.value&&slot.unknown_kernel&&slot.stream==stream)return true;
    return false;
+ }
+ // A bounded rotating snapshot of streams containing submitted opaque
+ // kernels. Never query a reserved or uncertain marker as proof.
+ static constexpr std::size_t kernel_poll_limit=4;
+ std::array<CompletionStream,kernel_poll_limit> pollable_kernel_streams()noexcept{
+   std::array<CompletionStream,kernel_poll_limit> result{};
+   std::size_t n=0;
+   for(std::size_t visited=0;visited<capacity&&n<result.size();++visited){
+     const auto& slot=slots_[kernel_poll_cursor_++%capacity];
+     if(!slot.ticket.value||!slot.unknown_kernel||slot.phase!=Phase::submitted)continue;
+     bool duplicate=false;
+     for(std::size_t i=0;i<n;++i)if(result[i]==slot.stream){duplicate=true;break;}
+     if(!duplicate)result[n++]=slot.stream;
+   }
+   return result;
  }
  // Explicit wait dependencies only. Implicit legacy-stream edges require
  // submission-time ordering information and must not be inferred at query time.

@@ -226,6 +226,7 @@ public:
     auto rc=reclaim_collective_cache(true);if(rc!=MemoryStatus::ok)return rc;
     rc=reap_uploads();if(rc!=MemoryStatus::ok)return rc;
     rc=reap_copies();if(rc!=MemoryStatus::ok)return rc;
+    rc=poll_unknown_kernels();if(rc!=MemoryStatus::ok)return rc;
     return backend_->maintain_idle_staging();
   }
   MemoryStatus transfer_credits(TransferCredits&);
@@ -304,6 +305,7 @@ private:
   MemoryStatus peer_preflight(std::uint64_t handle);
   // Return unavailable only for a definite safe fallback to legacy ordering.
   MemoryStatus collective_preflight(std::uint64_t dst,std::uint64_t src);
+  MemoryStatus poll_unknown_kernels();
   bool unknown_kernel_pending()const noexcept{
     return dependency_retire_?async_transfers_.has_unknown_kernel():!modules_.empty();
   }

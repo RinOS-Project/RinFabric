@@ -208,6 +208,7 @@ MemoryStatus MemorySession::free(std::uint64_t id){
   if(peer_quarantined_)return MemoryStatus::driver_error;
   auto i=allocations_.find(id);if(i==allocations_.end())return MemoryStatus::invalid;
   if(i->second.uncertain)return MemoryStatus::driver_error;
+  if(auto rc=poll_unknown_kernels();rc!=MemoryStatus::ok)return rc;
   if(async_leases_.busy(id))return MemoryStatus::not_ready;
   if((ordering_uncertain_||unknown_kernel_pending())&&synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
   auto status=i->second.ordered?backend_->free_ordered(i->second.address):backend_->free(i->second.address);
@@ -252,9 +253,30 @@ MemoryStatus MemorySession::reduce_add_f32(std::uint64_t dst,std::uint64_t d,std
   if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return rc;}
   return synchronize_context();
 }
+MemoryStatus MemorySession::poll_unknown_kernels(){
+  if(!dependency_retire_||ordering_uncertain_||!async_transfers_.has_unknown_kernel())return MemoryStatus::ok;
+  if(!backend_||peer_quarantined_)return MemoryStatus::driver_error;
+  const auto streams=async_transfers_.pollable_kernel_streams();
+  for(auto identity:streams){
+    if(!identity.valid()||!async_transfers_.has_unknown_kernel(identity))continue;
+    auto native=operation_stream(identity.id);
+    if(!native){ordering_uncertain_=true;async_transfers_.mark_uncertain();return MemoryStatus::driver_error;}
+    auto rc=backend_->query(SyncKind::stream,*native);
+    if(rc==MemoryStatus::not_ready||rc==MemoryStatus::unavailable)continue;
+    if(rc!=MemoryStatus::ok){
+      ordering_uncertain_=true;async_transfers_.mark_uncertain();return MemoryStatus::driver_error;
+    }
+    // Owner thread serializes submission and query. A positive query
+    // covers precisely the dependency snapshot at this point.
+    async_transfers_.confirm_dependencies(async_transfers_.snapshot_dependencies(identity));
+  }
+  return MemoryStatus::ok;
+}
 MemoryStatus MemorySession::collective_preflight(std::uint64_t dst,std::uint64_t src){
   if(peer_quarantined_||!backend_)return MemoryStatus::driver_error;
-  if(!dependency_retire_||ordering_uncertain_||unknown_kernel_pending()||!backend_->scoped_peer_supported())return MemoryStatus::unavailable;
+  if(!dependency_retire_||ordering_uncertain_||!backend_->scoped_peer_supported())return MemoryStatus::unavailable;
+  if(auto rc=poll_unknown_kernels();rc!=MemoryStatus::ok)return rc;
+  if(unknown_kernel_pending())return MemoryStatus::unavailable;
   auto rc=reap_uploads();if(rc!=MemoryStatus::ok)return rc==MemoryStatus::unavailable?MemoryStatus::driver_error:rc;
   rc=reap_copies();if(rc!=MemoryStatus::ok)return rc==MemoryStatus::unavailable?MemoryStatus::driver_error:rc;
   // Whole allocation leases are intentionally conservative; unrelated
@@ -307,8 +329,10 @@ MemoryStatus MemorySession::reduce_add_f32_async(std::uint64_t dst,std::uint64_t
 // A download lease may conservatively force a fence even after DMA;
 // never infer completion from the absence of a private backend event.
 MemoryStatus MemorySession::peer_preflight(std::uint64_t handle){
-  if(!dependency_retire_||!backend_->scoped_peer_supported()||ordering_uncertain_||unknown_kernel_pending())
+  if(!dependency_retire_||!backend_->scoped_peer_supported()||ordering_uncertain_)
     return synchronize_context();
+  if(auto rc=poll_unknown_kernels();rc!=MemoryStatus::ok)return rc;
+  if(unknown_kernel_pending())return synchronize_context();
   auto rc=reap_uploads();if(rc!=MemoryStatus::ok)return rc;
   rc=reap_copies();if(rc!=MemoryStatus::ok)return rc;
   return async_leases_.busy(handle)?synchronize_context():MemoryStatus::ok;
@@ -896,13 +920,13 @@ MemoryStatus MemorySession::synchronize(SyncKind kind,std::uint64_t id){
   auto object=kind==SyncKind::stream?operation_stream(id):sync_object(kind,id);
   if(!object)return MemoryStatus::invalid;
   if(dependency_retire_&&ordering_uncertain_&&!async_transfers_.empty())return MemoryStatus::unavailable;
-  auto result=backend_->synchronize(kind,*object);if(result==MemoryStatus::ok)confirm_sync(kind,id);else async_transfers_.mark_uncertain();return result;
+  auto result=backend_->synchronize(kind,*object);if(result==MemoryStatus::ok)confirm_sync(kind,id);else{ordering_uncertain_=true;async_transfers_.mark_uncertain();}return result;
 }
 MemoryStatus MemorySession::query(SyncKind kind,std::uint64_t id){
   auto object=kind==SyncKind::stream?operation_stream(id):sync_object(kind,id);
   if(!object)return MemoryStatus::invalid;
   if(dependency_retire_&&ordering_uncertain_&&!async_transfers_.empty())return MemoryStatus::unavailable;
-  auto result=backend_->query(kind,*object);if(result==MemoryStatus::ok)confirm_sync(kind,id);else if(result!=MemoryStatus::not_ready)async_transfers_.mark_uncertain();return result;
+  auto result=backend_->query(kind,*object);if(result==MemoryStatus::ok)confirm_sync(kind,id);else if(result!=MemoryStatus::not_ready&&result!=MemoryStatus::unavailable){ordering_uncertain_=true;async_transfers_.mark_uncertain();}return result;
 }
 MemoryStatus MemorySession::record(std::uint64_t e,std::uint64_t s){
   auto event=sync_object(SyncKind::event,e),stream=operation_stream(s);
@@ -1008,6 +1032,7 @@ MemoryStatus MemorySession::launch(std::uint64_t fn,std::uint64_t stream,LaunchS
     if(!async_transfers_.available()){
       auto rc=reap_uploads();if(rc!=MemoryStatus::ok)return rc;
       rc=reap_copies();if(rc!=MemoryStatus::ok)return rc;
+      rc=poll_unknown_kernels();if(rc!=MemoryStatus::ok)return rc;
       if(!async_transfers_.available()&&synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
     }
     marker=async_transfers_.reserve_unknown_kernel(identity);
