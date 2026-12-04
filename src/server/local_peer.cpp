@@ -106,7 +106,8 @@ public:
       return finish(status==MemoryStatus::ok?status:MemoryStatus::driver_error);
     }catch(...){session.mark_peer_uncertain();return finish(MemoryStatus::driver_error);}
   }
-  MemoryStatus send(MemorySession& session,std::uint64_t h,std::uint64_t o,std::uint64_t n,const PeerTicket& ticket,std::uint64_t destination,bool reuse)override{
+  MemoryStatus send(MemorySession& session,std::uint64_t h,std::uint64_t o,std::uint64_t n,const PeerTicket& ticket,std::uint64_t destination,bool reuse)override{return send_with_progress(session,h,o,n,ticket,destination,reuse,{});}
+  MemoryStatus send_with_progress(MemorySession& session,std::uint64_t h,std::uint64_t o,std::uint64_t n,const PeerTicket& ticket,std::uint64_t destination,bool reuse,const ReceiveWaitHook& progress)override{
     if(reuse||pending()||!(directory().allowed&peer_bit(destination))||ticket.port!=group_->ports[destination]||
        !n||n>peer_transfer_limit||!session.valid_transfer_range(h,o,n))return MemoryStatus::invalid;
     std::shared_ptr<LocalTicket> p;
@@ -119,6 +120,7 @@ public:
        CRYPTO_memcmp(p->token.data(),ticket.token.data(),ticket.token.size())!=0)return MemoryStatus::invalid;
     auto start=Clock::now();
     p->source=&session;p->src_handle=h;p->src_offset=o;p->phase=Phase::offered;p->cv.notify_all();
+    bool side_failed=false;
     try{
       // wait_until reacquires the lock. A submitted native call holds
       // that lock to completion even beyond the deadline; no UAF.
@@ -130,12 +132,29 @@ public:
         else{
           // Source DMA is positively complete, even on the legacy path.
           p->scoped_completed=true;
+          // No further source access is allowed after publishing staged
+          // bytes. Only now may its owner run disjoint fixed work.
+          p->source=nullptr;
           p->phase=Phase::staged;p->cv.notify_all();
-          if(!p->cv.wait_until(lock,p->expiry,[&]{return p->phase==Phase::done;}))p->finish(MemoryStatus::driver_error);
+          if(progress){
+            while(p->phase==Phase::staged){
+              if(Clock::now()>=p->expiry){p->finish(MemoryStatus::driver_error);break;}
+              lock.unlock();
+              bool ok=false;try{ok=progress(h);}catch(...){}
+              lock.lock();
+              if(!ok){
+                side_failed=true;
+                // Receiver may have published successfully while unlocked.
+                // Never overwrite its terminal result; sender fails closed.
+                if(p->phase!=Phase::done)p->finish(MemoryStatus::driver_error);
+                break;
+              }
+            }
+          }else if(!p->cv.wait_until(lock,p->expiry,[&]{return p->phase==Phase::done;}))p->finish(MemoryStatus::driver_error);
         }
       }
     }catch(...){p->finish(MemoryStatus::driver_error);}
-    const auto result=p->result;
+    const auto result=side_failed?MemoryStatus::driver_error:p->result;
     const auto admitted=p->admitted;
     const bool scoped=p->scoped_completed;
     lock.unlock();

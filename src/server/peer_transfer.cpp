@@ -238,6 +238,10 @@ public:
     if(header_progress)peer->set_read_maintenance({});
     if(header_io!=IoStatus::ok)return (reuse||header_progress)?MemoryStatus::driver_error:MemoryStatus::invalid;
     if(CRYPTO_memcmp(expected.data(),got.data(),got.size())!=0)return reuse?MemoryStatus::driver_error:MemoryStatus::invalid;
+    // The private receive scratch and MR do not resolve as user handles.
+    // Do not pump inside an IPC reservation/import or backend invocation.
+    RdmaRecord::WaitProgress socket_progress;
+    if(progress)socket_progress=[&]{return progress(h);};
     MemoryStatus status=MemoryStatus::unavailable;
     bool imported=false,rdma_received=false,rdma_reused=false,gdr_received=false,gdr_offered=false,gdr_reused=false,train_policy=false,setup_failed=false;
     const auto route_start=Clock::now();
@@ -286,7 +290,7 @@ public:
         if(reused||(record&&record->port())){
           const auto port=record?record->port():0;
           const std::array<std::uint8_t,3> offer{static_cast<std::uint8_t>((reused?8:gdr_persist?7:6)+(secure?3:0)),static_cast<std::uint8_t>(port>>8),static_cast<std::uint8_t>(port)};
-          if(peer->write_exact(std::span<const std::uint8_t>(offer).first(reused?1:3))!=IoStatus::ok)return MemoryStatus::driver_error;
+          if(peer->write_exact(std::span<const std::uint8_t>(offer).first(reused?1:3),socket_progress,2ms)!=IoStatus::ok)return MemoryStatus::driver_error;
           // GDR targets a dedicated private scratch allocation, never a
           // user handle. The owner only admits fixed work on disjoint
           // allocations/streams; MR lifetime remains with this record.
@@ -298,7 +302,7 @@ public:
           };
           const bool local_ready=prepared==MemoryStatus::ok&&record&&(reused?record->prepare_record(direct_bytes):record->accept(std::min(deadline,Clock::now()+2s),direct_progress));
           if(progress_failed)return MemoryStatus::driver_error;
-          bool both=false;if(!rdma_ready(*peer,local_ready,both))return MemoryStatus::driver_error;
+          bool both=false;if(!rdma_ready(*peer,local_ready,both,direct_progress))return MemoryStatus::driver_error;
           gdr_offered=true;
           if(both){
             if(!record->receive(deadline,direct_progress))return MemoryStatus::driver_error;
@@ -323,7 +327,7 @@ public:
       if(rdma&&(use_cache||rdma->port())){
         const auto port=rdma->port();
         const std::array<std::uint8_t,3> offer{static_cast<std::uint8_t>((use_cache?5:persistent?4:3)+(fragments?9:0)),static_cast<std::uint8_t>(port>>8),static_cast<std::uint8_t>(port)};
-        if(peer->write_exact(std::span<const std::uint8_t>(offer).first(use_cache?1:3))!=IoStatus::ok)return MemoryStatus::driver_error;
+        if(peer->write_exact(std::span<const std::uint8_t>(offer).first(use_cache?1:3),socket_progress,2ms)!=IoStatus::ok)return MemoryStatus::driver_error;
         // Host MR owns private storage, not a CUDA allocation. Only the
         // destination remains protected. Callback failure is fatal, not
         // an ordinary RDMA setup refusal eligible for TLS fallback.
@@ -335,7 +339,7 @@ public:
         };
         const bool local_ready=use_cache?rdma->prepare_record(wire_bytes):rdma->accept(std::min(deadline,Clock::now()+std::chrono::seconds(2)),host_progress);
         if(progress_failed)return MemoryStatus::driver_error;
-        bool both=false;if(!rdma_ready(*peer,local_ready,both))return MemoryStatus::driver_error;
+        bool both=false;if(!rdma_ready(*peer,local_ready,both,host_progress))return MemoryStatus::driver_error;
         if(both){
           status=MemoryStatus::unavailable;
           if(fragments){
@@ -367,7 +371,7 @@ public:
         }else{setup_failed=true;rdma_in_failed_[source]=true;peer_route_increment(route.rdma_fallbacks);}
       }else{
         if(eligible){setup_failed=true;rdma_in_failed_[source]=true;peer_route_increment(route.rdma_fallbacks);}
-        if(peer->write_exact(yes)!=IoStatus::ok)return MemoryStatus::driver_error;
+        if(peer->write_exact(yes,socket_progress,2ms)!=IoStatus::ok)return MemoryStatus::driver_error;
       }
       }
     }
@@ -378,15 +382,16 @@ public:
       status=MemoryStatus::unavailable;
       if(n>rdma_fragment_bytes)
         status=s.peer_receive_transaction(h,o,static_cast<std::size_t>(n),rdma_fragment_bytes,
-          [&](std::span<std::uint8_t> bytes){return peer->read_exact(bytes)==IoStatus::ok;});
+          [&](std::span<std::uint8_t> bytes){return read_wait(*peer,bytes,socket_progress);});
       if(status==MemoryStatus::unavailable){
         std::vector<std::uint8_t> data(static_cast<std::size_t>(n));
-        if(peer->read_exact(data)!=IoStatus::ok)return MemoryStatus::driver_error;
+        if(!read_wait(*peer,data,socket_progress))return MemoryStatus::driver_error;
         status=s.peer_upload(h,o,data);
       }
     }
     if(status!=MemoryStatus::ok)return reuse?MemoryStatus::driver_error:status;
-    if(peer->write_exact(yes)!=IoStatus::ok)return MemoryStatus::driver_error;
+    // IPC retains its original non-cooperative acknowledgement path.
+    if((imported?peer->write_exact(yes):peer->write_exact(yes,socket_progress,2ms))!=IoStatus::ok)return MemoryStatus::driver_error;
     stats_.bytes+=n;if(imported)ipc_stats_.imported_bytes+=n;
     if(!imported){
       const auto kind=gdr_received?(secure?(gdr_reused?PeerRoute::gdr_aead_reused:PeerRoute::gdr_aead_new):(gdr_reused?PeerRoute::gdr_reused:PeerRoute::gdr_new)):
