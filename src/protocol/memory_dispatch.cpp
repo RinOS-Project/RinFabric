@@ -598,6 +598,32 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
       return MemoryStatus::driver_error; // data may already be published
     return rc;
   };
+  auto side_progress=[&](std::uint64_t protected_handle){
+    return (*pump)([&](const Frame& side){
+      const auto sid=side.header.request_id;const auto& data=side.payload;
+      if(side.header.opcode!=static_cast<std::uint32_t>(MemoryOp::peer_side_work)||sid<=last_id_||data.size()!=60||
+         side.header.payload_size!=60||get(data,0)!=id)return reply(sid,MemoryStatus::invalid);
+      last_id_=sid;
+      const auto operation=static_cast<MemoryOp>(get(data,8,4));
+      const auto dst=get(data,12),doff=get(data,20),src=get(data,28),soff=get(data,36),n=get(data,44),stream=get(data,52);
+      if(!session_->peer_independent_work_allowed())return reply(sid,MemoryStatus::unavailable);
+      if(!dst||!src||dst==src||dst==protected_handle||src==protected_handle||!n||n>peer_transfer_limit||
+         stream==peer_stream||!session_->valid_explicit_stream(stream)||
+         !session_->valid_transfer_range(dst,doff,n)||!session_->valid_transfer_range(src,soff,n))
+        return reply(sid,MemoryStatus::invalid);
+      if(operation!=MemoryOp::copy_async&&operation!=MemoryOp::reduce_f32_async)return reply(sid,MemoryStatus::invalid);
+      if(operation==MemoryOp::reduce_f32_async&&!reduce_f32_async_enabled(caps_))return reply(sid,MemoryStatus::unavailable);
+      // Allocate response before submission. Existing async lease
+      // ledger protects both allocations until a positive fence.
+      auto response=reply(sid,MemoryStatus::ok,words({0}));
+      std::uint64_t receipt=0;
+      auto rc=operation==MemoryOp::copy_async?session_->copy_async(dst,doff,src,soff,n,stream,&receipt):
+        session_->reduce_add_f32_async(dst,doff,src,soff,n,stream,&receipt);
+      if(rc!=MemoryStatus::ok||!receipt)return reply(sid,rc==MemoryStatus::ok?MemoryStatus::driver_error:rc);
+      for(unsigned j=0;j<8;++j)response.payload[4+j]=static_cast<std::uint8_t>(receipt>>(56-8*j));
+      return response;
+    });
+  };
   if(graph)return execute_submission_graph(id,std::span(commands).first(command_count),std::span(graph_after).first(command_count));
   switch(op){
     case MemoryOp::submission_batch:case MemoryOp::submission_batch_v2:{
@@ -846,37 +872,18 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     }
     case MemoryOp::peer_receive:return reply(id,ordered_peer([&]{
       if(!pump||!peer_stream||!peer_side_work_enabled(caps_))return peer_->receive(*session_);
-      return peer_->receive_with_progress(*session_,[&](std::uint64_t protected_handle){
-        return (*pump)([&](const Frame& side){
-          const auto sid=side.header.request_id;const auto& data=side.payload;
-          if(side.header.opcode!=static_cast<std::uint32_t>(MemoryOp::peer_side_work)||sid<=last_id_||data.size()!=60||
-             side.header.payload_size!=60||get(data,0)!=id)return reply(sid,MemoryStatus::invalid);
-          last_id_=sid;
-          const auto operation=static_cast<MemoryOp>(get(data,8,4));
-          const auto dst=get(data,12),doff=get(data,20),src=get(data,28),soff=get(data,36),n=get(data,44),stream=get(data,52);
-          if(!session_->peer_independent_work_allowed())return reply(sid,MemoryStatus::unavailable);
-          if(!dst||!src||dst==src||dst==protected_handle||src==protected_handle||!n||n>peer_transfer_limit||
-             stream==peer_stream||!session_->valid_explicit_stream(stream)||
-             !session_->valid_transfer_range(dst,doff,n)||!session_->valid_transfer_range(src,soff,n))
-            return reply(sid,MemoryStatus::invalid);
-          if(operation!=MemoryOp::copy_async&&operation!=MemoryOp::reduce_f32_async)return reply(sid,MemoryStatus::invalid);
-          if(operation==MemoryOp::reduce_f32_async&&!reduce_f32_async_enabled(caps_))return reply(sid,MemoryStatus::unavailable);
-          // Allocate response before submission. Existing async lease
-          // ledger protects both allocations until a positive fence.
-          auto response=reply(sid,MemoryStatus::ok,words({0}));
-          std::uint64_t receipt=0;
-          auto rc=operation==MemoryOp::copy_async?session_->copy_async(dst,doff,src,soff,n,stream,&receipt):
-            session_->reduce_add_f32_async(dst,doff,src,soff,n,stream,&receipt);
-          if(rc!=MemoryStatus::ok||!receipt)return reply(sid,rc==MemoryStatus::ok?MemoryStatus::driver_error:rc);
-          for(unsigned j=0;j<8;++j)response.payload[4+j]=static_cast<std::uint8_t>(receipt>>(56-8*j));
-          return response;
-        });
-      });
+      return peer_->receive_with_progress(*session_,side_progress);
     }));
     case MemoryOp::peer_send_reuse:case MemoryOp::peer_send_to:case MemoryOp::peer_send:{
       PeerTicket ticket{};ticket.port=static_cast<std::uint16_t>(get(b,24,2));
       std::copy_n(b.begin()+26,ticket.token.size(),ticket.token.begin());
-      return reply(id,ordered_peer([&]{return peer_->send(*session_,get(b,0),get(b,8),get(b,16),ticket,op==MemoryOp::peer_send?0:get(b,58),op==MemoryOp::peer_send_reuse);}));
+      return reply(id,ordered_peer([&]{
+        const auto destination=op==MemoryOp::peer_send?0:get(b,58);
+        const bool reuse=op==MemoryOp::peer_send_reuse;
+        if(pump&&peer_stream&&peer_send_side_work_enabled(caps_))
+          return peer_->send_with_progress(*session_,get(b,0),get(b,8),get(b,16),ticket,destination,reuse,side_progress);
+        return peer_->send(*session_,get(b,0),get(b,8),get(b,16),ticket,destination,reuse);
+      }));
     }
     case MemoryOp::peer_cancel:peer_->cancel();return reply(id,MemoryStatus::ok);
     case MemoryOp::reduce_f32_prepare:return reply(id,session_->prepare_reduce_f32());

@@ -221,10 +221,11 @@ public:
     if(!pending())return MemoryStatus::invalid;
     auto p=prepared_;prepared_=nullptr;return p->receive_with_progress(s,hook);
   }
-  MemoryStatus send(MemorySession& s,std::uint64_t h,std::uint64_t o,std::uint64_t n,const PeerTicket& ticket,std::uint64_t to,bool reuse)override{
+  MemoryStatus send(MemorySession& s,std::uint64_t h,std::uint64_t o,std::uint64_t n,const PeerTicket& ticket,std::uint64_t to,bool reuse)override{return send_with_progress(s,h,o,n,ticket,to,reuse,{});}
+  MemoryStatus send_with_progress(MemorySession& s,std::uint64_t h,std::uint64_t o,std::uint64_t n,const PeerTicket& ticket,std::uint64_t to,bool reuse,const ReceiveWaitHook& hook)override{
     if(pending())return MemoryStatus::invalid;
     auto p=route(to);if(!p)return MemoryStatus::invalid;
-    return p->send(s,h,o,n,ticket,to,reuse&&p==external_.get());
+    return p->send_with_progress(s,h,o,n,ticket,to,reuse&&p==external_.get(),hook);
   }
 };
 }

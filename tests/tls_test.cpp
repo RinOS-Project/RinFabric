@@ -1053,6 +1053,46 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
         }
       }
       if(ok){
+        // Invert the rendezvous: the listener is prepared but the receiver
+        // owner does not start until sender-side work has been admitted.
+        auto side_s=src.stream_create(deadline),sa=src.allocate(4,deadline),sb=src.allocate(4,deadline);
+        ok=src.supports_peer_send_side_work()&&ok_reply(side_s)&&ok_reply(sa)&&ok_reply(sb)&&ok_reply(src.upload(sa.handle,0,expected,deadline))&&
+          ok_reply(dst.peer_prepare(views[1].handle,0,4,ticket,deadline,directory?1:0,directory));
+        if(ok){
+          auto send=src.peer_send_ordered(views[0].handle,0,4,ticket,ss.handle,se.handle,deadline,directory?2:0,directory);
+          auto submit=[&](std::uint64_t target,std::uint64_t stream){
+            for(unsigned i=0;i<40;++i){
+              auto r=src.peer_side_work(send.handle,MemoryOp::copy_async,target,0,sa.handle,0,4,stream,deadline);
+              if(r.io!=IoStatus::ok||r.status!=MemoryStatus::limit)return r;
+            }
+            return MemoryReply{IoStatus::ok,MemoryStatus::limit};
+          };
+          const bool rejected=submit(views[0].handle,side_s.handle).status==MemoryStatus::invalid&&submit(sb.handle,ss.handle).status==MemoryStatus::invalid;
+          auto work=submit(sb.handle,side_s.handle);
+          const bool admitted=ok_reply(work)&&work.handle&&src.peer_completion(send.handle,deadline).status==MemoryStatus::not_ready;
+          auto receive=dst.peer_receive_ordered(ds.handle,de.handle,deadline);
+          auto poll=[&](RemoteMemory& remote,MemoryReply start){
+            if(!ok_reply(start))return start;
+            while(std::chrono::steady_clock::now()<deadline){
+              auto r=remote.peer_completion(start.handle,deadline);
+              if(r.io!=IoStatus::ok||r.status!=MemoryStatus::not_ready)return r;
+              std::this_thread::sleep_for(1ms);
+            }
+            return MemoryReply{IoStatus::timeout,MemoryStatus::driver_error};
+          };
+          auto sr=poll(src,send),dr=poll(dst,receive);
+          ok=rejected&&admitted&&ok_reply(sr)&&ok_reply(dr);
+          if(ok){
+            std::array<std::uint8_t,4> actual{};
+            ok=ok_reply(src.stream_sync(side_s.handle,deadline))&&ok_reply(src.query_transfer(work.handle,deadline));
+            auto read=src.download_all(sb.handle,0,actual,deadline);
+            ok=ok&&read.io==IoStatus::ok&&read.status==MemoryStatus::ok&&actual==expected;
+            if(directory){for(auto& remote:remotes){PeerTransportStats stats{};ok=ok&&ok_reply(remote->peer_stats(stats,deadline))&&stats.handshakes==2&&stats.reuses==9;}}
+          }
+        }
+        if(ok)ok=ok_reply(src.free(sa.handle,deadline))&&ok_reply(src.free(sb.handle,deadline))&&ok_reply(src.stream_destroy(side_s.handle,deadline));
+      }
+      if(ok){
         ok=ok_reply(src.event_sync(se.handle,deadline))&&ok_reply(dst.event_sync(de.handle,deadline))&&
           ok_reply(dst.free(a.handle,deadline))&&ok_reply(dst.free(b.handle,deadline))&&
           ok_reply(dst.stream_destroy(side.handle,deadline))&&ok_reply(src.event_destroy(se.handle,deadline))&&

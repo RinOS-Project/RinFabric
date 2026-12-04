@@ -54,6 +54,8 @@ public:
   using ReceiveWaitHook=std::function<bool(std::uint64_t protected_handle)>;
   virtual MemoryStatus receive_with_progress(MemorySession& s,const ReceiveWaitHook&){return receive(s);}
   virtual MemoryStatus send(MemorySession&,std::uint64_t,std::uint64_t,std::uint64_t,const PeerTicket&,std::uint64_t destination=0,bool reuse=false)=0;
+  // A sender must never pump while its context is borrowed by a receiver.
+  virtual MemoryStatus send_with_progress(MemorySession& s,std::uint64_t h,std::uint64_t o,std::uint64_t n,const PeerTicket& ticket,std::uint64_t destination,bool reuse,const ReceiveWaitHook&){return send(s,h,o,n,ticket,destination,reuse);}
 };
 struct PeerConfig {
   std::string bind_ip,peer_ip;

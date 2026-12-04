@@ -132,7 +132,7 @@ IoStatus serve_stream_worker(TlsStream& stream,Capabilities caps,MemoryFactory f
   // validated dispatcher operation; no CUDA call on this TLS thread.
   std::uint32_t peer_receipt=0,last_request=0;
   unsigned side_count=0;
-  bool ordered_receive=false;
+  bool ordered_side_work=false;
   std::optional<MemoryStatus> peer_outcome;
   stream.set_read_maintenance([&]{
     if(peer_receipt)return true;
@@ -172,7 +172,7 @@ IoStatus serve_stream_worker(TlsStream& stream,Capabilities caps,MemoryFactory f
       status=write_frame(stream,memory_wire::reply(id,outcome),caps.frame_limit);
       if(status!=IoStatus::ok)return status;
       if(consume){
-        peer_receipt=0;peer_outcome.reset();ordered_receive=false;
+        peer_receipt=0;peer_outcome.reset();ordered_side_work=false;
         if(outcome==MemoryStatus::driver_error)return IoStatus::error;
       }
       continue;
@@ -180,7 +180,7 @@ IoStatus serve_stream_worker(TlsStream& stream,Capabilities caps,MemoryFactory f
     if(op==MemoryOp::peer_side_work){
       if(!peer_side_work_enabled(caps)||request.payload.size()!=60)return IoStatus::invalid_frame;
       auto result=memory_wire::reply(id,MemoryStatus::invalid);
-      if(peer_receipt&&memory_wire::get(request.payload,0)==peer_receipt&&ordered_receive){
+      if(peer_receipt&&memory_wire::get(request.payload,0)==peer_receipt&&ordered_side_work){
         if(side_count>=16)result=memory_wire::reply(id,MemoryStatus::limit);
         else{
           auto response=lane.side_request(std::move(request),deadline);
@@ -215,7 +215,7 @@ IoStatus serve_stream_worker(TlsStream& stream,Capabilities caps,MemoryFactory f
       request.payload.erase(request.payload.begin(),request.payload.begin()+prefix);
       request.header.payload_size=static_cast<std::uint32_t>(n);
       if(!lane.begin(std::move(request),ordered_stream,ordered_event))return IoStatus::error;
-      peer_receipt=id;side_count=0;ordered_receive=ordered&&inner==MemoryOp::peer_receive;
+      peer_receipt=id;side_count=0;ordered_side_work=ordered&&(inner==MemoryOp::peer_receive||peer_send_side_work_enabled(caps));
       status=write_frame(stream,admission,caps.frame_limit);
       if(status!=IoStatus::ok)return status;
       continue;

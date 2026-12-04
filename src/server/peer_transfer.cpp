@@ -391,7 +391,8 @@ public:
     if(reuse){incoming_[source]=std::move(peer);rdma_in_[source]=std::move(cached_rdma);if(direct){if(gdr_received)direct->idle_since=Clock::now();gdr_cache_=std::move(direct);}}
     return MemoryStatus::ok;
   }
-  MemoryStatus send(MemorySession& s,std::uint64_t h,std::uint64_t o,std::uint64_t n,const PeerTicket& ticket,std::uint64_t destination,bool reuse)override{
+  MemoryStatus send(MemorySession& s,std::uint64_t h,std::uint64_t o,std::uint64_t n,const PeerTicket& ticket,std::uint64_t destination,bool reuse)override{return send_with_progress(s,h,o,n,ticket,destination,reuse,{});}
+  MemoryStatus send_with_progress(MemorySession& s,std::uint64_t h,std::uint64_t o,std::uint64_t n,const PeerTicket& ticket,std::uint64_t destination,bool reuse,const ReceiveWaitHook& progress)override{
     if(reuse&&!destination)return MemoryStatus::invalid;
     auto p=endpoint(destination);
     if(cfg_.local_id?!p:destination!=0)return MemoryStatus::invalid;
@@ -409,14 +410,25 @@ public:
       auto tcp=connect_tcp(p?p->ip:cfg_.peer_ip,port,deadline);
       if(tcp.status!=IoStatus::ok)return MemoryStatus::driver_error;
       auto cfg=cfg_.tls;cfg.role=TlsRole::client;if(p)cfg.peer_dns_name=p->dns;
-      IoStatus io;peer=TlsStream::authenticate(std::move(tcp.stream),cfg,deadline,io);
+      IoStatus io;
+      if(progress)peer=TlsStream::authenticate(std::move(tcp.stream),cfg,deadline,io,[&]{return progress(h);},2ms);
+      else peer=TlsStream::authenticate(std::move(tcp.stream),cfg,deadline,io);
       if(!peer)return MemoryStatus::driver_error;
       ++stats_.handshakes;
     }
     auto hello=header(ticket,n);
     const auto admission_start=Clock::now();
+    // Scope callbacks to authenticated reads outside CUDA/IPC operations.
+    // The original source handle remains protected even before staging.
+    auto read_progress=[&](std::span<std::uint8_t> bytes){
+      const bool enabled=progress&&!direct&&!cached_rdma;
+      if(enabled)peer->set_read_maintenance([&]{return progress(h);},2ms);
+      auto io=peer->read_exact(bytes);
+      if(enabled)peer->set_read_maintenance({});
+      return io==IoStatus::ok;
+    };
     std::array<std::uint8_t,1> admission{};
-    if(peer->write_exact(hello)!=IoStatus::ok||peer->read_exact(admission)!=IoStatus::ok||
+    if(peer->write_exact(hello)!=IoStatus::ok||!read_progress(admission)||
        (admission[0]<1||admission[0]>14))return MemoryStatus::driver_error;
     const auto admission_end=Clock::now();
     const auto payload_start=Clock::now();
@@ -522,7 +534,8 @@ public:
       auto status=s.peer_download_to(h,o,static_cast<std::size_t>(n),
         [&](std::span<const std::uint8_t> chunk){return peer->write_exact(chunk)==IoStatus::ok;});
       if(status!=MemoryStatus::ok)return MemoryStatus::driver_error;
-      if(!ack(*peer))return MemoryStatus::driver_error;
+      std::array<std::uint8_t,1> final_ack{};
+      if(!read_progress(final_ack)||final_ack[0]!=1)return MemoryStatus::driver_error;
     }
     const auto payload_end=Clock::now();
     if(destination){
