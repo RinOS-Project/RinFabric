@@ -677,7 +677,7 @@ struct TreeOverlapGate {
   bool enter_copy(){return copies.fetch_add(1)!=1||reduced.wait_for(3s)==std::future_status::ready;}
   bool enter_reduce(){if(reductions.fetch_add(1)==0){promise.set_value();return !fail;}return true;}
 };
-struct ReduceTrace{TreeOverlapGate* overlap=nullptr;unsigned prepares=0,adds=0,peer_copies=0,context_fences=0,stream_fences=0;std::size_t live=0;bool supported=true,native_peer=false,ipc=false;};
+struct ReduceTrace{TreeOverlapGate* overlap=nullptr;unsigned prepares=0,adds=0,peer_copies=0,context_fences=0,stream_fences=0,async_adds=0;std::size_t live=0;bool supported=true,native_peer=false,ipc=false;};
 struct ReduceBackend final:MemoryBackend{
   ReduceTrace& trace;DeviceAddress next=4096;NativeObject next_sync=1;
   std::map<DeviceAddress,std::vector<std::uint8_t>> buffers;
@@ -739,7 +739,7 @@ struct ReduceBackend final:MemoryBackend{
   MemoryStatus record(NativeObject,NativeObject)override{return MemoryStatus::ok;}
   MemoryStatus wait_event(NativeObject,NativeObject)override{return MemoryStatus::ok;}
   MemoryStatus copy_async(DeviceAddress dst,DeviceAddress src,std::size_t n,NativeObject)override{return copy(dst,src,n);}
-  MemoryStatus reduce_add_f32_tracked(DeviceAddress dst,DeviceAddress src,std::size_t n,NativeObject,std::uint64_t)override{return reduce_add_f32(dst,src,n);}
+  MemoryStatus reduce_add_f32_tracked(DeviceAddress dst,DeviceAddress src,std::size_t n,NativeObject,std::uint64_t)override{auto rc=reduce_add_f32(dst,src,n);if(rc==MemoryStatus::ok)++trace.async_adds;return rc;}
   MemoryStatus gpu_location(GpuLocation& out)override{out={};out.uuid[0]=1;constexpr char bus[]="0000:01:00.0";std::copy_n(bus,sizeof(bus),out.pci_bus_id.begin());return MemoryStatus::ok;}
   MemoryStatus gpu_topology(const DeviceUuid& peer,GpuTopology& out)override{out={};out.numa=0;out.pcie_width=16;out.pcie_mgtps=16000;if(peer[0]==2){out.peer_access=1;out.performance_rank=3;out.native_atomics=0;}return MemoryStatus::ok;}
   MemoryStatus nvlink_topology(const DeviceUuid& peer,NvlinkTopology& out)override{out={7,3,3,2,peer[0]==2?1u:0u,peer[0]==2};return MemoryStatus::ok;}
@@ -1022,11 +1022,12 @@ bool local_peer_roundtrip(const TlsConfig& client,const TlsConfig& server,bool n
 // Deterministic dependency gate: the second first-round peer copy
 // cannot complete until the first receiver starts reduction. A global
 // receive barrier deadlocks until the gate's bounded timeout.
-bool tree_overlap_roundtrip(const TlsConfig& client,const TlsConfig& server,bool fail,bool ring=false){
+bool tree_overlap_roundtrip(const TlsConfig& client,const TlsConfig& server,bool fail,bool ring=false,bool async=false){
   constexpr std::size_t ranks=4,bytes=64*1024;
   constexpr std::array<std::uint16_t,ranks> ports{30201,30202,30203,30204};
   auto group=make_local_peer_group(ports);if(!group)return false;
-  constexpr auto features=feature_memory|feature_sync|feature_capability_extensions|feature_dependency_retire|feature_read_pipeline|feature_write_pipeline;
+  const auto features=feature_memory|feature_sync|feature_capability_extensions|feature_dependency_retire|feature_read_pipeline|feature_write_pipeline|
+    (async?(feature_transfer_receipts|feature_sync_query|feature_async_d2d):0u);
   auto deadline=std::chrono::steady_clock::now()+15s;
   TreeOverlapGate gate;gate.fail=fail;
   std::array<ReduceTrace,ranks> traces{};
@@ -1072,6 +1073,7 @@ bool tree_overlap_roundtrip(const TlsConfig& client,const TlsConfig& server,bool
     if(fail)ok=r.io==IoStatus::ok&&r.status==MemoryStatus::limit&&r.failed_ranks&&!r.common_prefix&&!r.write_uncertain&&r.pipelined_reductions==2&&r.direct_bytes==2*chunk;
     else ok=r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.common_prefix==bytes&&
       r.pipelined_reductions==(ring?12u:3u)&&r.direct_bytes==6*bytes;
+    ok=ok&&r.async_reductions==(async?(fail?1u:ring?12u:3u):0u);
     for(std::size_t i=0;i<ranks;++i){
       std::vector<std::uint8_t> out(bytes);
       auto got=remotes[i]->download_all(views[i].handle,0,out,deadline);
@@ -1081,7 +1083,9 @@ bool tree_overlap_roundtrip(const TlsConfig& client,const TlsConfig& server,bool
   }
   for(auto& remote:remotes)if(remote){ok=good(remote->close(deadline))&&ok;remote.reset();}
   for(auto& worker:workers)if(worker.valid())ok=worker.get()&&ok;
-  for(auto& trace:traces)ok=ok&&!trace.live;
+  unsigned adds=0,fences=0;
+  for(auto& trace:traces){ok=ok&&!trace.live;adds+=trace.async_adds;fences+=trace.stream_fences;}
+  ok=ok&&adds==(async?(fail?1u:ring?12u:3u):0u)&&fences==adds;
   if(!ok)std::cerr<<"collective overlap regression: ring="<<ring<<" fail="<<fail<<" copies="<<gate.copies<<" reductions="<<gate.reductions<<'\n';
   return ok;
 }
@@ -2029,8 +2033,8 @@ int main(int argc,char** argv){
       for(unsigned i=0;i<3;++i)if(!bulk_window_roundtrip(client,server,i))return 41+i;
       return 0;
     }
-    if(mode=="--ring-overlap")return tree_overlap_roundtrip(client,server,false,true)&&tree_overlap_roundtrip(client,server,true,true)?0:76;
-    if(mode=="--tree-overlap")return tree_overlap_roundtrip(client,server,false)&&tree_overlap_roundtrip(client,server,true)?0:75;
+    if(mode=="--ring-overlap")return tree_overlap_roundtrip(client,server,false,true)&&tree_overlap_roundtrip(client,server,true,true)&&tree_overlap_roundtrip(client,server,false,true,true)&&tree_overlap_roundtrip(client,server,true,true,true)?0:76;
+    if(mode=="--tree-overlap")return tree_overlap_roundtrip(client,server,false)&&tree_overlap_roundtrip(client,server,true)&&tree_overlap_roundtrip(client,server,false,false,true)&&tree_overlap_roundtrip(client,server,true,false,true)?0:75;
     if(mode=="--hybrid-tree")return hybrid_tree_roundtrip(client,server)?0:74;
     if(mode=="--local-peer")return local_peer_roundtrip(client,server,true)&&local_peer_roundtrip(client,server,false)&&local_peer_roundtrip(client,server,true,true)?0:73;
     if(mode=="--peer-transfer"){

@@ -44,6 +44,8 @@ struct CollectiveResult {
   std::uint64_t direct_bytes=0;
   // Private receiver-local reductions started without a round-wide receive barrier (Tree/Ring).
   std::uint64_t pipelined_reductions=0;
+  // Positively acknowledged fixed reductions on private explicit streams.
+  std::uint64_t async_reductions=0;
   std::size_t peer_channel_probes=0,peer_channel_resets=0;
   bool hierarchical=false;
   std::size_t local_groups=0,intergroup_tree_edges=0;

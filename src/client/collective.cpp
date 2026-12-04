@@ -278,6 +278,68 @@ template<class F>bool rank_phase(RankTeam& team,Execution& exec,std::size_t rank
   return true;
 }
 TransferResult rpc_result(const MemoryReply& r)noexcept{return {r.io,r.status,0};}
+// One lazily created compute stream per rank for the whole collective.
+// Each rank's lane exclusively owns its slot. Coordinator reads the
+// slots only after joining workers. All user-visible outputs remain
+// synchronous: finish the submitted private work before dependent rounds.
+class ReductionStreams {
+  struct Slot {std::uint64_t stream=0,submitted=0;bool pending=false,disabled=false;};
+  std::array<Slot,collective_rank_limit> slots_{};
+  std::span<const TensorView> ranks_;
+  TcpDeadline deadline_;
+public:
+  ReductionStreams(std::span<const TensorView> ranks,TcpDeadline d):ranks_(ranks),deadline_(d){}
+  TransferResult submit(std::size_t i,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t n){
+    auto& s=slots_[i];auto& remote=*ranks_[i].session;
+    if(s.pending)return {IoStatus::error,MemoryStatus::driver_error,0};
+    if(!s.disabled&&remote.supports_reduce_f32_async()){
+      if(!s.stream){
+        auto r=remote.stream_create(deadline_);
+        if(r.io!=IoStatus::ok)return rpc_result(r);
+        if(r.status==MemoryStatus::ok){
+          if(!r.handle)return {IoStatus::invalid_frame,MemoryStatus::driver_error,0};
+          s.stream=r.handle;
+        }else if(r.status==MemoryStatus::unavailable||r.status==MemoryStatus::limit)s.disabled=true;
+        else return rpc_result(r);
+      }
+      if(!s.disabled){
+        // Mark pending before the RPC; an exception/lost reply is not
+        // evidence that no kernel was launched.
+        s.pending=true;
+        auto r=remote.reduce_add_f32_async(dst,doff,src,soff,n,s.stream,deadline_);
+        if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.handle){++s.submitted;return rpc_result(r);}
+        if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok)return {IoStatus::invalid_frame,MemoryStatus::driver_error,0};
+        if(r.io==IoStatus::ok&&(r.status==MemoryStatus::unavailable||r.status==MemoryStatus::limit||r.status==MemoryStatus::invalid))s.pending=false;
+        // Only an explicit unsupported rejection permits synchronous
+        // fallback. No retry on uncertain work or other refusals.
+        if(r.io==IoStatus::ok&&r.status==MemoryStatus::unavailable)s.disabled=true;
+        else return rpc_result(r);
+      }
+    }
+    return rpc_result(remote.reduce_add_f32(dst,doff,src,soff,n,deadline_));
+  }
+  TransferResult finish(std::size_t i){
+    auto& s=slots_[i];if(!s.pending)return {IoStatus::ok,MemoryStatus::ok,0};
+    auto r=ranks_[i].session->stream_sync(s.stream,deadline_);
+    if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok)s.pending=false;
+    return rpc_result(r);
+  }
+  bool finish_round(RankTeam& team,Execution& exec){
+    return rank_phase(team,exec,ranks_.size(),CollectivePhase::reduce,[&](std::size_t i){return finish(i);});
+  }
+  bool close(std::size_t i)noexcept{
+    try{
+      auto r=finish(i);if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok)return false;
+      auto& s=slots_[i];if(!s.stream)return true;
+      auto closed=ranks_[i].session->stream_destroy(s.stream,deadline_);
+      if(closed.io!=IoStatus::ok||closed.status!=MemoryStatus::ok)return false;
+      s.stream=0;return true;
+    }catch(...){return false;}
+  }
+  std::uint64_t submitted()const noexcept{
+    std::uint64_t total=0;for(const auto& s:slots_)total+=s.submitted;return total;
+  }
+};
 TransferResult exact_transfer(TransferResult r,std::size_t bytes)noexcept{
   if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.completed!=bytes)
     return {IoStatus::invalid_frame,MemoryStatus::driver_error,0};
@@ -676,15 +738,26 @@ std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::
   Execution exec{{},ranks,deadline};exec.result.reduction=ReductionPath::tree;
   exec.result.phase=CollectivePhase::prepare;
   std::array<std::uint64_t,collective_rank_limit> acc{},tmp{};
+  ReductionStreams reductions(in,deadline);
   auto cleanup=[&]()noexcept{
     bool clean=true;
-    for(std::size_t i=0;i<ranks;++i)for(auto id:{acc[i],tmp[i]})if(id){
+    exec.result.async_reductions=reductions.submitted();
+    for(std::size_t i=0;i<ranks;++i){
+      // Drain private GPU work before freeing scratch. If completion
+      // is uncertain retain allocations for owner session teardown.
+      if(!reductions.close(i)){
+        clean=false;
+        if(!exec.result.failed_ranks){exec.result.phase=CollectivePhase::cleanup;exec.result.failed_rank=i;exec.result.io=IoStatus::error;exec.result.status=MemoryStatus::driver_error;}
+        exec.result.failed_ranks|=rank_bit(i);continue;
+      }
+      for(auto id:{acc[i],tmp[i]})if(id){
       bool freed=false;
       try{auto r=in[i].session->free(id,deadline);freed=r.io==IoStatus::ok&&r.status==MemoryStatus::ok;}catch(...){}
       if(!freed){
         clean=false;
         if(!exec.result.failed_ranks){exec.result.phase=CollectivePhase::cleanup;exec.result.failed_rank=i;exec.result.io=IoStatus::error;exec.result.status=MemoryStatus::driver_error;}
         exec.result.failed_ranks|=rank_bit(i);
+      }
       }
     }
     return clean;
@@ -743,7 +816,7 @@ std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::
         EdgeContinuation continuation;
         if(reducing)continuation=[&](const DirectEdge& e){
           auto i=e.destination;
-          return rpc_result(in[i].session->reduce_add_f32(acc[i],0,tmp[i],0,n,deadline));
+          return reductions.submit(i,acc[i],0,tmp[i],0,n);
         };
         exec.result.phase=CollectivePhase::reduce;
         if(edge_count&&!direct_edges(*edge_team,std::span(edges).first(edge_count),topology,exec,continuation))return false;
@@ -770,7 +843,7 @@ std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::
               auto& remote=*in[i].session;
               r=exact_transfer(remote.upload_all(reducing?tmp[i]:acc[i],0,data,deadline),n);
               if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok||!reducing)return r;
-              return rpc_result(remote.reduce_add_f32(acc[i],0,tmp[i],0,n,deadline));
+              return reductions.submit(i,acc[i],0,tmp[i],0,n);
             });
           });
           bool ok=true;
@@ -783,7 +856,7 @@ std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::
           if(!ok)return false;
           first+=width;
         }
-        return true;
+        return !reducing||reductions.finish_round(team,exec);
       };
       bool ok=true;
       for(std::size_t round=0;round<schedule.rounds;++round)if(!level(round,true)){ok=false;break;}
@@ -825,15 +898,26 @@ std::optional<CollectiveResult> ring_reduce(std::span<const TensorView> in,std::
   Execution exec{{},ranks,deadline};exec.result.reduction=ReductionPath::ring;
   exec.result.phase=CollectivePhase::prepare;
   std::array<std::uint64_t,collective_rank_limit> acc{},tmp{};
+  ReductionStreams reductions(in,deadline);
   auto cleanup=[&]()noexcept{
     bool clean=true;
-    for(std::size_t i=0;i<ranks;++i)for(auto id:{acc[i],tmp[i]})if(id){
+    exec.result.async_reductions=reductions.submitted();
+    for(std::size_t i=0;i<ranks;++i){
+      // Drain private GPU work before freeing scratch. If completion
+      // is uncertain retain allocations for owner session teardown.
+      if(!reductions.close(i)){
+        clean=false;
+        if(!exec.result.failed_ranks){exec.result.phase=CollectivePhase::cleanup;exec.result.failed_rank=i;exec.result.io=IoStatus::error;exec.result.status=MemoryStatus::driver_error;}
+        exec.result.failed_ranks|=rank_bit(i);continue;
+      }
+      for(auto id:{acc[i],tmp[i]})if(id){
       bool freed=false;try{auto r=in[i].session->free(id,deadline);freed=r.io==IoStatus::ok&&r.status==MemoryStatus::ok;}catch(...){}
       if(!freed){
         clean=false;
         if(!exec.result.failed_ranks){exec.result.phase=CollectivePhase::cleanup;exec.result.failed_rank=i;
           exec.result.io=IoStatus::error;exec.result.status=MemoryStatus::driver_error;}
         exec.result.failed_ranks|=rank_bit(i);
+      }
       }
     }
     acc={};tmp={};return clean;
@@ -928,7 +1012,7 @@ std::optional<CollectiveResult> ring_reduce(std::span<const TensorView> in,std::
       auto exchange=[&](bool reduce){
         auto accumulate=[&](std::size_t i){
           const auto k=token[prev_rank[i]],n=length[k];
-          return rpc_result(in[i].session->reduce_add_f32(tmp[i],0,in[i].handle,in[i].offset+source[k],n,deadline));
+          return reductions.submit(i,tmp[i],0,in[i].handle,in[i].offset+source[k],n);
         };
         std::array<DirectEdge,collective_rank_limit> edges{};
         std::size_t count=0;
@@ -983,8 +1067,9 @@ std::optional<CollectiveResult> ring_reduce(std::span<const TensorView> in,std::
           }
           if(!ok)return false;
         }
-        // Every admitted edge has joined, including its reduction.
-        // Only now can we recycle the old outgoing storage.
+        // All peer RPCs have joined. Fence only the compute streams
+        // with pending reductions before exchanging accumulator roles.
+        if(reduce&&!reductions.finish_round(team,exec))return false;
         std::swap(acc,tmp);rotate(token);
         return true;
       };
