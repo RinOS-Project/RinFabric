@@ -76,6 +76,13 @@ class Proof {
   std::string_view take(){return bounded_detail::token(text_);}
   std::string_view peek()const{auto t=text_;return bounded_detail::token(t);}
   bool expect(std::string_view t){return take()==t;}
+  static bool label_name(std::string_view s){
+    // NVCC-generated basic-block names such as $L__BB0_1. Do not
+    // widen register or entry/parameter naming rules.
+    if(s.size()>63)return false;
+    if(s.starts_with("$L__"))return name(s.substr(1));
+    return name(s);
+  }
   static bool name(std::string_view s,bool reg=false){
     if(reg){if(!s.starts_with("%"))return false;s.remove_prefix(1);}
     if(s.empty()||s.size()>63)return false;
@@ -232,7 +239,7 @@ class Proof {
       }
       if(branch!="bra")return false;
       auto label=take();
-      if(!name(label)||label==entry_)return false;
+      if(!label_name(label)||label==entry_)return false;
       for(auto n:params_)if(n==label)return false;
       if(!finish())return false;
       if(exits){exit_=label;guarded_=true;return true;}
@@ -388,6 +395,17 @@ class Proof {
       if(!guarded_)return false;
       const bool load=op.starts_with("ld.");
       auto suffix=op.substr(10);
+      // PTX cache operators are performance hints, not new address
+      // spaces or memory-ordering operations. Admit one exact hint,
+      // with the load/store-specific grammar, before vector/type.
+      // Noncoherent, volatile, acquire/release and policy operands
+      // are deliberately not covered by this proof.
+      constexpr std::array<std::string_view,5> load_cache{"ca.","cg.","cs.","lu.","cv."};
+      constexpr std::array<std::string_view,4> store_cache{"wb.","cg.","cs.","wt."};
+      auto strip_cache=[&](const auto& allowed){
+        for(auto hint:allowed)if(suffix.starts_with(hint)){suffix.remove_prefix(hint.size());break;}
+      };
+      if(load)strip_cache(load_cache);else strip_cache(store_cache);
       unsigned lanes=1;
       if(suffix.starts_with("v2.")){lanes=2;suffix.remove_prefix(3);}
       else if(suffix.starts_with("v4.")){lanes=4;suffix.remove_prefix(3);}
@@ -488,7 +506,7 @@ class Proof {
     while(peek()!="}"){
       auto start=text_;auto first=take();if(first.empty())return false;
       if(peek()==":"){
-        if(!name(first)||first==entry_||label_count==labels.size())return false;
+        if(!label_name(first)||first==entry_||label_count==labels.size())return false;
         for(auto p:params_)if(first==p)return false;
         for(std::size_t j=0;j<label_count;++j)if(labels[j].name==first)return false;
         take();labels[label_count++]={first,count};continue;

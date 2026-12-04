@@ -927,7 +927,13 @@ ret;
       "setp.ge.u32 %p2,%r4,%r5;\n@%p2 bra done;\nbra loop;\ndone:\nret;");
     const auto exit_ret=changed("setp.lt.u32 %p2,%r4,%r5;\n@%p2 bra loop;\nret;",
       "setp.ge.u32 %p2,%r4,%r5;\n@%p2 ret;\nbra loop;");
-    for(const auto& variant:{inverted,exit_branch,exit_ret}){
+    auto compiler_labels=exit_branch;
+    for(const auto& names:std::array<std::pair<std::string_view,std::string_view>,2>{{{"loop","$L__BB0_1"},{"done","$L__BB0_2"}}}){
+      std::size_t pos=0;while((pos=compiler_labels.find(names.first,pos))!=std::string::npos){
+        compiler_labels.replace(pos,names.first.size(),names.second);pos+=names.second.size();
+      }
+    }
+    for(const auto& variant:{inverted,exit_branch,exit_ret,compiler_labels}){
       bool stride=false;
       if(!prove_bounded_elementwise_ptx(variant,nullptr,&stride)||!stride)return 193;
     }
@@ -1009,6 +1015,26 @@ ret;
       substitute(text,"LOAD",test.load);substitute(text,"STORE",test.store);
       unsigned width=0;
       if(prove_bounded_elementwise_ptx(text,nullptr,nullptr,&width)!=std::optional<std::string_view>{"width_elementwise"}||width!=test.width)return 159;
+      // Cache hints must not alter the proved footprint, including
+      // vector and mixed-width sub-accesses.
+      for(auto hint:{"ca.","cg.","cs.","lu.","cv."}){
+        auto cached=text;substitute(cached,"ld.global.",std::string("ld.global.")+hint);
+        unsigned dw=0,sw=0;
+        if(!prove_bounded_elementwise_ptx(cached,nullptr,nullptr,&dw,nullptr,&sw)||
+           dw!=test.width||sw!=test.width)return 202;
+      }
+      for(auto hint:{"wb.","cg.","cs.","wt."}){
+        auto cached=text;substitute(cached,"st.global.",std::string("st.global.")+hint);
+        if(!prove_bounded_elementwise_ptx(cached))return 203;
+      }
+      for(auto hint:{"nc.","volatile.","acquire.gpu.","wb.","cg.ca.","L2::128B."}){
+        auto rejected=text;substitute(rejected,"ld.global.",std::string("ld.global.")+hint);
+        if(prove_bounded_elementwise_ptx(rejected))return 204;
+      }
+      for(auto hint:{"ca.","lu.","cv.","release.gpu.","cg.wt."}){
+        auto rejected=text;substitute(rejected,"st.global.",std::string("st.global.")+hint);
+        if(prove_bounded_elementwise_ptx(rejected))return 205;
+      }
       auto bad=text;substitute(bad,"mad.wide.u32 %rd4,%r4,"+std::to_string(test.width),"mad.wide.u32 %rd4,%r4,3");
       unsigned src_width=0;
       if(prove_bounded_elementwise_ptx(bad,nullptr,nullptr,&width,nullptr,&src_width))return 160;
@@ -1140,6 +1166,14 @@ ret;)ptx");
     if(!edit_shifted("mov.b64 %rd6,%rd5;",
        "setp.ne.u32 %p1,%r4,0;\n@%p1 bra merge_offset;\nadd.u64 %rd5,%rd3,0;\nmerge_offset:\nmov.b64 %rd6,%rd5;")||
        prove_bounded_elementwise_ptx(shifted))return 201;
+    auto cached_tail=alter("@%p2 ld.global.b32","@%p2 ld.global.cg.b32");
+    auto cache_pos=cached_tail.find("@%p2 st.global.b32");
+    if(cache_pos==std::string::npos)return 206;
+    cached_tail.replace(cache_pos,std::string_view("@%p2 st.global.b32").size(),"@%p2 st.global.wb.b32");
+    if(!prove_bounded_elementwise_ptx(cached_tail))return 206;
+    auto unsafe_cached=cached_tail;
+    unsafe_cached.replace(unsafe_cached.find("@%p2 ld.global.cg"),std::string_view("@%p2 ld.global.cg").size(),"ld.global.cg");
+    if(prove_bounded_elementwise_ptx(unsafe_cached))return 207;
     auto negated=alter("setp.lt.u32 %p2","setp.ge.u32 %p2");
     for(std::size_t pos=0;(pos=negated.find("@%p2",pos))!=std::string::npos;pos+=5)negated.replace(pos,4,"@!%p2");
     if(!prove_bounded_elementwise_ptx(negated)||
@@ -1210,7 +1244,7 @@ ret;)ptx");
     if(prove_bounded_elementwise_ptx(annotated))return 181;
     auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->scoped=true;raw->next=16;
     auto owner=std::make_unique<MemorySession>(std::move(f),8192,24,true,true);auto& m=*owner;
-    auto mod=m.load_ptx(good_shifted),fn=m.get_function(mod.handle,"tail_copy");
+    auto mod=m.load_ptx(cached_tail),fn=m.get_function(mod.handle,"tail_copy");
     auto a=m.allocate(16),b=m.allocate(16),c=m.allocate(8),e=m.allocate(8),st=m.create_sync(SyncKind::stream);
     std::array<KernelArg,3> args{{{ArgKind::buffer,a.handle,0},{ArgKind::buffer,b.handle,0},{ArgKind::u32,3,0}}};
     const LaunchShape shape{{1,1,1},{2,1,1},0};
