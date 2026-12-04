@@ -224,7 +224,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
         std::uint32_t status=submission_skipped;
         if(!stopped){
           auto rc=session_->collect_download(req.id,part);
-          if(rc>MemoryStatus::limit)rc=MemoryStatus::driver_error;
+          if(rc>MemoryStatus::not_ready)rc=MemoryStatus::driver_error;
           status=static_cast<std::uint32_t>(rc);stopped=rc!=MemoryStatus::ok;
           if(stopped)std::fill(part.begin(),part.end(),0);
         }

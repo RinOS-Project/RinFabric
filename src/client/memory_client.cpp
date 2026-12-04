@@ -205,7 +205,7 @@ TransferResult RemoteMemory::collect_download_batch(std::span<const DownloadRequ
   for(auto req:requests){
     auto status=get(r.data,pos,4);auto n=static_cast<std::size_t>(req.bytes);
     auto part=std::span(r.data).subspan(pos+4,n);
-    if(stopped?status!=submission_skipped:status>static_cast<unsigned>(MemoryStatus::limit)){
+    if(stopped?status!=submission_skipped:status>static_cast<unsigned>(MemoryStatus::not_ready)){
       stream_.reset();return {IoStatus::invalid_frame,MemoryStatus::driver_error,0};
     }
     if(status!=static_cast<unsigned>(MemoryStatus::ok)){
