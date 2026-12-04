@@ -36,7 +36,18 @@ using P2PAttribute=int(RF_CUDA_CALL*)(int*,int,int,int);
 using MemInfo=int(RF_CUDA_CALL*)(std::size_t*,std::size_t*);
 using Alloc=int(RF_CUDA_CALL*)(DeviceAddress*,std::size_t);
 using Free=int(RF_CUDA_CALL*)(DeviceAddress);
-using AllocAsync=int(RF_CUDA_CALL*)(DeviceAddress*,std::size_t,void*);
+// CUDA public CUmemPoolProps v1 ABI (64 bit). Older drivers use the
+// final 64 bytes as reserved; newer headers consume some of that tail.
+// Zero all of it for a non-exportable device-local pinned pool.
+struct PoolLocation {int type=1,id=0;};
+struct PoolProps {int allocation_type=1,handle_types=0;PoolLocation location{};void* security=nullptr;unsigned char reserved[64]{};};
+struct PoolAccess {PoolLocation location;int flags=3;};
+static_assert(sizeof(PoolProps)==88&&sizeof(PoolLocation)==8&&sizeof(PoolAccess)==12);
+using PoolCreate=int(RF_CUDA_CALL*)(void**,const PoolProps*);
+using PoolDestroy=int(RF_CUDA_CALL*)(void*);
+using PoolSetAccess=int(RF_CUDA_CALL*)(void*,const PoolAccess*,std::size_t);
+using PoolGetAccess=int(RF_CUDA_CALL*)(int*,void*,PoolLocation*);
+using AllocFromPoolAsync=int(RF_CUDA_CALL*)(DeviceAddress*,std::size_t,void*,void*);
 using FreeAsync=int(RF_CUDA_CALL*)(DeviceAddress,void*);
 using DeviceAttribute=int(RF_CUDA_CALL*)(int*,int,int);
 using HtoD=int(RF_CUDA_CALL*)(DeviceAddress,const void*,std::size_t);
@@ -87,7 +98,10 @@ public:
   CanAccessPeer can_access_peer=nullptr;P2PAttribute p2p_attribute=nullptr;
   MemInfo mem_info=nullptr;
   Alloc alloc=nullptr; Free release=nullptr; HtoD htd=nullptr; DtoH dth=nullptr; DtoD dtd=nullptr;
-  AllocAsync alloc_async=nullptr;FreeAsync free_async=nullptr;
+  AllocFromPoolAsync alloc_from_pool=nullptr;FreeAsync free_async=nullptr;
+  PoolCreate pool_create=nullptr;PoolDestroy pool_destroy=nullptr;
+  PoolSetAccess pool_set_access=nullptr;PoolGetAccess pool_get_access=nullptr;
+  void* scratch_pool=nullptr;
   bool memory_pools_supported=false;
   PeerCopy peer_copy=nullptr;
   PeerCopyAsync peer_copy_async=nullptr;
@@ -168,7 +182,7 @@ public:
   ~CudaMemory() override {
     session_budget.cancel_wait();
     if(ctx&&destroy){
-      if(synchronize_context()==MemoryStatus::ok){release_peer_stream();release_copies();if(use_staging){release_downloads();release_uploads();release_staging();}}
+      if(synchronize_context()==MemoryStatus::ok){release_scratch_pool();release_peer_stream();release_copies();if(use_staging){release_downloads();release_uploads();release_staging();}}
       destroy(ctx);
     }
     const auto* report=std::getenv("RINFABRIC_RPC_METRICS");
@@ -459,7 +473,7 @@ DONE:
     // Synchronize before destroying the private server context. Do not create
     // another context if teardown failed; caller must terminate this session.
     if(synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
-    if(!release_peer_stream()||!release_copies())return MemoryStatus::driver_error;
+    if(!release_scratch_pool()||!release_peer_stream()||!release_copies())return MemoryStatus::driver_error;
     if(use_staging&&(!release_downloads()||!release_uploads()||!release_staging()))return MemoryStatus::driver_error;
     if(destroy(ctx)!=0){poisoned=true;return MemoryStatus::driver_error;}
     ctx=nullptr;reduction_module=nullptr;reduction_fn=nullptr;
@@ -479,16 +493,34 @@ DONE:
   MemoryStatus allocate(std::size_t n,DeviceAddress& out) override{return invoke([&]{return alloc(&out,n);});}
   MemoryStatus free(DeviceAddress p) override{return invoke([&]{return release(p);});}
   bool ordered_allocator_supported()const noexcept override{
-    return memory_pools_supported&&alloc_async&&free_async&&scoped_peer_supported();
+    return memory_pools_supported&&alloc_from_pool&&free_async&&pool_create&&pool_destroy&&scoped_peer_supported();
+  }
+  MemoryStatus prepare_scratch_pool(){
+    if(scratch_pool)return MemoryStatus::ok;
+    PoolProps props{};props.location.id=device;
+    int raw=-1;
+    auto rc=invoke([&]{raw=pool_create(&scratch_pool,&props);return 0;});
+    if(rc==MemoryStatus::ok&&!scratch_pool){
+      if(raw==801){memory_pools_supported=false;return MemoryStatus::unavailable;}
+      if(raw==2)return MemoryStatus::limit;
+    }
+    if(rc!=MemoryStatus::ok||raw!=0||!scratch_pool){poisoned=true;return MemoryStatus::driver_error;}
+    return MemoryStatus::ok;
+  }
+  bool release_scratch_pool(){
+    if(!scratch_pool)return true;
+    if(invoke([&]{return pool_destroy(scratch_pool);})!=MemoryStatus::ok){poisoned=true;return false;}
+    scratch_pool=nullptr;return true;
   }
   MemoryStatus allocate_ordered(std::size_t n,DeviceAddress& out)override{
     out=0;
     if(poisoned)return MemoryStatus::driver_error;
     if(!ordered_allocator_supported())return MemoryStatus::unavailable;
-    auto rc=prepare_peer_stream();if(rc!=MemoryStatus::ok)return rc;
+    auto rc=prepare_scratch_pool();if(rc!=MemoryStatus::ok)return rc;
+    rc=prepare_peer_stream();if(rc!=MemoryStatus::ok)return rc;
     int raw=-1;
     // Preserve the CUDA result separately from context push/pop success.
-    rc=invoke([&]{raw=alloc_async(&out,n,peer_stream);return 0;});
+    rc=invoke([&]{raw=alloc_from_pool(&out,n,scratch_pool,peer_stream);return 0;});
     if(rc==MemoryStatus::ok&&!out){
       if(raw==2)return MemoryStatus::limit; // CUDA_ERROR_OUT_OF_MEMORY
       if(raw==801){memory_pools_supported=false;return MemoryStatus::unavailable;} // CUDA_ERROR_NOT_SUPPORTED
@@ -818,6 +850,44 @@ DONE:
       if(rc!=0||access<0||access>1)return MemoryStatus::driver_error;
       if(!access)return MemoryStatus::unavailable;
     }
+    return MemoryStatus::ok;
+  }
+  // Both pools belong to dedicated session contexts, not the device's
+  // default/current pool. Only the authenticated local broker calls
+  // this with a live, blocked source. Grant read/write solely to the
+  // actual participating peer device; never enumerate/grant all GPUs.
+  MemoryStatus authorize_ordered_peer(const MemoryBackend& source,bool dst_ordered,bool src_ordered)override{
+    auto* other=dynamic_cast<const CudaMemory*>(&source);
+    auto rc=check_peer_access(other);if(rc!=MemoryStatus::ok)return rc;
+    if((dst_ordered&&!scratch_pool)||(src_ordered&&!other->scratch_pool))return MemoryStatus::driver_error;
+    if(device==other->device)return MemoryStatus::ok;
+    if(!pool_get_access||!pool_set_access)return MemoryStatus::unavailable;
+    auto prove=[&](void* pool,int peer,int owner_device)->MemoryStatus{
+      int supported=0;
+      auto raw=can_access_peer(&supported,peer,owner_device);
+      if(raw==801||raw==217||(!raw&&!supported))return MemoryStatus::unavailable;
+      if(raw||supported!=1)return MemoryStatus::driver_error;
+      PoolLocation location{1,peer};
+      int flags=0;
+      rc=invoke([&]{raw=pool_get_access(&flags,pool,&location);return 0;});
+      if(rc!=MemoryStatus::ok)return rc;
+      if(raw==801||raw==217||raw==1)return MemoryStatus::unavailable;
+      if(raw)return MemoryStatus::driver_error;
+      if(flags==3)return MemoryStatus::ok;
+      PoolAccess permission{location,3};
+      rc=invoke([&]{raw=pool_set_access(pool,&permission,1);return 0;});
+      if(rc!=MemoryStatus::ok)return rc;
+      if(raw==801||raw==217||raw==1)return MemoryStatus::unavailable;
+      if(raw)return MemoryStatus::driver_error;
+      flags=0;
+      rc=invoke([&]{raw=pool_get_access(&flags,pool,&location);return 0;});
+      if(rc!=MemoryStatus::ok)return rc;
+      if(raw==801||raw==217||raw==1)return MemoryStatus::unavailable;
+      if(raw)return MemoryStatus::driver_error;
+      return flags==3?MemoryStatus::ok:MemoryStatus::unavailable;
+    };
+    if(src_ordered){rc=prove(other->scratch_pool,device,other->device);if(rc!=MemoryStatus::ok)return rc;}
+    if(dst_ordered){rc=prove(scratch_pool,other->device,device);if(rc!=MemoryStatus::ok)return rc;}
     return MemoryStatus::ok;
   }
   MemoryStatus copy_peer_completed(const MemoryBackend& source,DeviceAddress dst,DeviceAddress src,std::size_t n)override{
@@ -1154,7 +1224,9 @@ std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStat
   b->p2p_attribute=b->lib.symbol<P2PAttribute>("cuDeviceGetP2PAttribute");
   b->mem_info=b->lib.symbol<MemInfo>("cuMemGetInfo_v2");
   b->alloc=b->lib.symbol<Alloc>("cuMemAlloc_v2");b->release=b->lib.symbol<Free>("cuMemFree_v2");
-  b->alloc_async=b->lib.symbol<AllocAsync>("cuMemAllocAsync");b->free_async=b->lib.symbol<FreeAsync>("cuMemFreeAsync");
+  b->alloc_from_pool=b->lib.symbol<AllocFromPoolAsync>("cuMemAllocFromPoolAsync");b->free_async=b->lib.symbol<FreeAsync>("cuMemFreeAsync");
+  b->pool_create=b->lib.symbol<PoolCreate>("cuMemPoolCreate");b->pool_destroy=b->lib.symbol<PoolDestroy>("cuMemPoolDestroy");
+  b->pool_set_access=b->lib.symbol<PoolSetAccess>("cuMemPoolSetAccess");b->pool_get_access=b->lib.symbol<PoolGetAccess>("cuMemPoolGetAccess");
   b->htd=b->lib.symbol<HtoD>("cuMemcpyHtoD_v2");b->dth=b->lib.symbol<DtoH>("cuMemcpyDtoH_v2");b->dtd=b->lib.symbol<DtoD>("cuMemcpyDtoD_v2");
   b->dtd_async=b->lib.symbol<DtoDAsync>("cuMemcpyDtoDAsync_v2");
   b->clear_async=b->lib.symbol<CudaMemory::ClearAsync>("cuMemsetD8Async");
@@ -1183,7 +1255,7 @@ std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStat
   if(init(0)!=0||get(&dev,static_cast<int>(ordinal))!=0||create(&b->ctx,0,dev)!=0)return {};
   // CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED = 115, CUDA 11.2+.
   auto pool_attribute=b->lib.symbol<DeviceAttribute>("cuDeviceGetAttribute");int pools=0;
-  b->memory_pools_supported=b->alloc_async&&b->free_async&&pool_attribute&&pool_attribute(&pools,115,dev)==0&&pools==1;
+  b->memory_pools_supported=b->alloc_from_pool&&b->free_async&&b->pool_create&&b->pool_destroy&&pool_attribute&&pool_attribute(&pools,115,dev)==0&&pools==1;
 #ifdef __linux__
   // A driver exposing VMM symbols does not imply support on this GPU.
   // Probe while the new context is current, before admitting any peer IPC.

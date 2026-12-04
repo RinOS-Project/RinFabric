@@ -179,9 +179,9 @@ AllocationResult MemorySession::collective_acquire(std::uint64_t n,bool allow_or
       return {MemoryStatus::ok,*id};
     }
   }
-  // Pool visibility differs from ordinary allocations. Only a dispatcher
-  // with no direct-peer transport can admit these scratch allocations.
-  // Keep the existing charged cache for module-free sessions.
+  // Keep the existing charged cache for module-free sessions. A local
+  // native peer must prove private-pool visibility before borrowing
+  // this address; external transports use their own registered scratch.
   auto r=allocate_impl(n,allow_ordered&&dependency_retire_&&!ordering_uncertain_&&!modules_.empty());
   if(r.status==MemoryStatus::ok)allocations_.at(r.handle).collective=true;
   return r;
@@ -621,6 +621,14 @@ MemoryStatus MemorySession::copy_peer_from(MemorySession& source,std::uint64_t d
   auto a=resolve(dst,doff,bytes),b=source.resolve(src,soff,bytes);
   if(!a||!b)return MemoryStatus::invalid;
   if(native_peer_quarantined.load(std::memory_order_acquire))return MemoryStatus::unavailable;
+  const bool dst_ordered=allocations_.at(dst).ordered,src_ordered=source.allocations_.at(src).ordered;
+  if(dst_ordered||src_ordered){
+    // Never send a pool pointer through the unchecked legacy native
+    // path. Both contexts remain pinned by the local ticket mutex.
+    if(!backend_->native_peer_stream_supported()||!source.backend_->native_peer_stream_supported())return MemoryStatus::unavailable;
+    auto access=backend_->authorize_ordered_peer(*source.backend_,dst_ordered,src_ordered);
+    if(access!=MemoryStatus::ok)return access;
+  }
   if(backend_->native_peer_stream_supported()&&source.backend_->native_peer_stream_supported()){
     auto rc=peer_preflight(dst);if(rc!=MemoryStatus::ok)return MemoryStatus::driver_error;
     MemoryStatus status;

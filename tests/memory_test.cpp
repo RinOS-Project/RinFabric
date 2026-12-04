@@ -8,7 +8,13 @@ using namespace rinfabric;
 struct Fake final:MemoryBackend{
   std::array<std::uint8_t,128> data{};unsigned& frees;bool fail=false;DeviceAddress next=1;
   explicit Fake(unsigned& f):frees(f){}
-  bool ordered_supported=false,ordered_free_fail=false;
+  bool ordered_supported=false,ordered_free_fail=false,ordered_peer_allowed=false;
+  unsigned pool_probes=0;
+  bool saw_ordered_dst=false,saw_ordered_src=false;
+  MemoryStatus authorize_ordered_peer(const MemoryBackend&,bool dst,bool src)override{
+    ++pool_probes;saw_ordered_dst=dst;saw_ordered_src=src;
+    return ordered_peer_allowed?MemoryStatus::ok:MemoryStatus::unavailable;
+  }
   MemoryStatus ordered_alloc_status=MemoryStatus::ok;
   unsigned ordered_allocs=0,ordered_frees=0;
   bool ordered_allocator_supported()const noexcept override{return ordered_supported;}
@@ -71,6 +77,25 @@ int main(){
     if(m.free(a.handle)!=MemoryStatus::ok||m.free(a.handle)!=MemoryStatus::invalid||m.used_bytes()!=16)return 5;
   }
   if(frees!=2)return 6;
+  {
+    // Run before the process-wide native DMA quarantine test.
+    auto f=std::make_unique<Fake>(frees),g=std::make_unique<Fake>(frees);
+    auto* src=f.get();auto* dst=g.get();src->ordered_supported=dst->ordered_supported=true;src->scoped=dst->scoped=true;
+    MemorySession a(std::move(f),64,8,false,true),b(std::move(g),64,8,false,true);
+    if(a.load_ptx("test").status!=MemoryStatus::ok||b.load_ptx("test").status!=MemoryStatus::ok)return 89;
+    auto x=a.collective_acquire(8,true),y=b.collective_acquire(8,true),z=b.allocate(8);
+    if(x.status!=MemoryStatus::ok||y.status!=MemoryStatus::ok||z.status!=MemoryStatus::ok||src->ordered_allocs!=1||dst->ordered_allocs!=1)return 90;
+    std::array<std::uint8_t,4> in{1,2,3,4},out{};
+    if(a.upload(x.handle,0,in)!=MemoryStatus::ok||a.prepare_peer_source(x.handle)!=MemoryStatus::ok)return 91;
+    bool scoped=false;
+    if(b.copy_peer_from(a,y.handle,0,x.handle,0,4,&scoped)!=MemoryStatus::unavailable||scoped||dst->native_copies||dst->pool_probes!=1||!dst->saw_ordered_dst||!dst->saw_ordered_src)return 92;
+    dst->ordered_peer_allowed=true;
+    if(b.copy_peer_from(a,y.handle,0,x.handle,0,4,&scoped)!=MemoryStatus::ok||!scoped||dst->native_copies!=1||dst->pool_probes!=2||b.download(y.handle,0,out)!=MemoryStatus::ok||out!=in)return 93;
+    if(b.copy_peer_from(a,z.handle,0,x.handle,0,4)!=MemoryStatus::ok||dst->pool_probes!=3||dst->saw_ordered_dst||!dst->saw_ordered_src||dst->native_copies!=2)return 94;
+    dst->scoped=false;
+    if(b.copy_peer_from(a,y.handle,0,x.handle,0,4)!=MemoryStatus::unavailable||dst->pool_probes!=3||dst->native_copies!=2)return 95;
+    if(a.collective_release(x.handle)!=MemoryStatus::ok||b.collective_release(y.handle)!=MemoryStatus::ok)return 96;
+  }
   {
     auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->ipc_enabled=true;
     auto m_owner=std::make_unique<MemorySession>(std::move(f),ipc_scratch_bytes+16,2);auto& m=*m_owner;

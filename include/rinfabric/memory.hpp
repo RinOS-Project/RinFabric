@@ -68,6 +68,10 @@ public:
   virtual bool ordered_allocator_supported()const noexcept{return false;}
   virtual MemoryStatus allocate_ordered(std::size_t,DeviceAddress&){return MemoryStatus::unavailable;}
   virtual MemoryStatus free_ordered(DeviceAddress){return MemoryStatus::unavailable;}
+  // Called only by an authenticated local receiver while the source owner
+  // is blocked. Prove device access to any private pool before native DMA.
+  // No copy is submitted by this method. Unavailable permits staging.
+  virtual MemoryStatus authorize_ordered_peer(const MemoryBackend&,bool,bool){return MemoryStatus::unavailable;}
   virtual MemoryStatus upload(DeviceAddress,std::span<const std::uint8_t>)=0;
   virtual MemoryStatus download(DeviceAddress,std::span<std::uint8_t>)=0;
   virtual MemoryStatus copy(DeviceAddress dst,DeviceAddress src,std::size_t)=0;
