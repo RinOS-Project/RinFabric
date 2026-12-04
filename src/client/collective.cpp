@@ -735,6 +735,95 @@ CollectivePlan plan_reduction(std::span<const TensorView> in,std::size_t chunk,s
   else p.preferred=ReductionPath::tree;
   return p;
 }
+// One optional private next-stripe accumulator per participating rank.
+// Rank lanes exclusively own their slots; only coordinator allocates and
+// tears them down after workers join. Never retry an uncertain peer start.
+class PeerPrefetch {
+  struct Slot {
+    std::uint64_t buffer=0,peer_stream=0,event=0,copy_stream=0,submitted=0,prepared=0,offset=0;
+    bool enabled=false,unsafe=false;
+  };
+  std::array<Slot,collective_rank_limit> slots_{};
+  std::span<const TensorView> ranks_;
+  TcpDeadline deadline_;
+  static bool good(const MemoryReply& r){return r.io==IoStatus::ok&&r.status==MemoryStatus::ok;}
+public:
+  PeerPrefetch(std::span<const TensorView> ranks,TcpDeadline d):ranks_(ranks),deadline_(d){}
+  bool reserve(std::size_t i,std::size_t bytes,Execution& exec){
+    auto& p=slots_[i];auto& remote=*ranks_[i].session;
+    if(!remote.supports_peer_side_work())return true;
+    auto acquire=[&](MemoryReply r,std::uint64_t& h){
+      if(good(r)&&r.handle){h=r.handle;return true;}
+      if(r.io==IoStatus::ok&&(r.status==MemoryStatus::limit||r.status==MemoryStatus::unavailable))return false;
+      exec.result.failed_rank=i;exec.result.failed_ranks|=rank_bit(i);exec.result.io=r.io;
+      exec.result.status=r.status==MemoryStatus::ok?MemoryStatus::driver_error:r.status;return false;
+    };
+    p.enabled=acquire(remote.allocate(bytes,deadline_),p.buffer)&&acquire(remote.stream_create(deadline_),p.peer_stream)&&
+      acquire(remote.event_create(deadline_),p.event)&&acquire(remote.stream_create(deadline_),p.copy_stream);
+    // Do not hold a partially reserved optional slot for the operation.
+    if(!p.enabled&&!exec.result.failed_ranks&&!close(i)){
+      exec.result.failed_rank=i;exec.result.failed_ranks|=rank_bit(i);exec.result.io=IoStatus::error;exec.result.status=MemoryStatus::driver_error;
+    }
+    return !exec.result.failed_ranks;
+  }
+  TransferResult receive(std::size_t i,std::uint64_t offset,std::uint64_t bytes){
+    auto& p=slots_[i];auto& remote=*ranks_[i].session;
+    if(!p.enabled||p.prepared||!bytes)return rpc_result(remote.peer_receive(deadline_));
+    p.unsafe=true; // set before any possibly submitted RPC
+    auto start=remote.peer_receive_ordered(p.peer_stream,p.event,deadline_);
+    if(!good(start)||!start.handle){
+      if(good(start))return {IoStatus::invalid_frame,MemoryStatus::driver_error,0};
+      return rpc_result(start);
+    }
+    p.offset=offset;
+    while(p.prepared<bytes){
+      auto off=p.prepared,n=std::min<std::uint64_t>(peer_transfer_limit,bytes-off);
+      auto side=remote.peer_side_work(start.handle,MemoryOp::copy_async,p.buffer,off,ranks_[i].handle,ranks_[i].offset+offset+off,n,p.copy_stream,deadline_);
+      if(good(side)&&side.handle){p.prepared+=n;++p.submitted;continue;}
+      if(side.io==IoStatus::ok&&(side.status==MemoryStatus::limit||side.status==MemoryStatus::unavailable||side.status==MemoryStatus::invalid))break;
+      return {side.io==IoStatus::ok?IoStatus::error:side.io,MemoryStatus::driver_error,0};
+    }
+    for(;;){
+      auto done=remote.peer_completion(start.handle,deadline_);
+      if(done.io!=IoStatus::ok||done.status!=MemoryStatus::not_ready){
+        if(good(done))p.unsafe=false;
+        return rpc_result(done);
+      }
+      if(std::chrono::steady_clock::now()>=deadline_)return {IoStatus::timeout,MemoryStatus::driver_error,0};
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+  TransferResult initialize(std::size_t i,std::uint64_t& acc,std::uint64_t offset,std::uint64_t bytes){
+    auto& p=slots_[i];auto& remote=*ranks_[i].session;
+    if(p.unsafe)return {IoStatus::error,MemoryStatus::driver_error,0};
+    if(p.prepared){
+      if(p.offset!=offset||p.prepared>bytes)return {IoStatus::invalid_frame,MemoryStatus::driver_error,0};
+      auto r=remote.stream_sync(p.copy_stream,deadline_);if(!good(r))return rpc_result(r);
+      auto prepared=std::exchange(p.prepared,0);
+      if(prepared<bytes){
+        r=remote.copy(p.buffer,prepared,ranks_[i].handle,ranks_[i].offset+offset+prepared,bytes-prepared,deadline_);
+        if(!good(r))return rpc_result(r);
+      }
+      std::swap(acc,p.buffer);
+      return {IoStatus::ok,MemoryStatus::ok,0};
+    }
+    if(!bytes)return {IoStatus::ok,MemoryStatus::ok,0};
+    return rpc_result(remote.copy(acc,0,ranks_[i].handle,ranks_[i].offset+offset,bytes,deadline_));
+  }
+  bool safe(std::size_t i)const noexcept{return !slots_[i].unsafe;}
+  std::uint64_t submitted()const noexcept{std::uint64_t n=0;for(const auto& p:slots_)n+=p.submitted;return n;}
+  bool close(std::size_t i)noexcept{
+    auto& p=slots_[i];auto& remote=*ranks_[i].session;
+    if(p.unsafe)return false;
+    try{
+      if(p.prepared){if(!good(remote.stream_sync(p.copy_stream,deadline_)))return false;p.prepared=0;}
+      if(p.event){if(!good(remote.event_destroy(p.event,deadline_)))return false;p.event=0;}
+      for(auto* h:{&p.peer_stream,&p.copy_stream})if(*h){if(!good(remote.stream_destroy(*h,deadline_)))return false;*h=0;}
+      if(p.buffer){if(!good(remote.free(p.buffer,deadline_)))return false;p.buffer=0;}
+      p.enabled=false;return true;
+    }catch(...){return false;}
+  }
+};
 std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::span<const TensorView> out,
     std::size_t chunk,std::size_t parallel,const CollectivePlan& plan,TcpDeadline deadline){
   const auto ranks=in.size();
@@ -744,30 +833,18 @@ std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::
   exec.result.phase=CollectivePhase::prepare;
   std::array<std::uint64_t,collective_rank_limit> acc{},tmp{};
   ReductionStreams reductions(in,deadline);
-  struct Prefetch {std::uint64_t buffer=0,peer_stream=0,event=0,copy_stream=0;bool enabled=false,pending=false,unsafe=false;std::uint64_t submitted=0,prepared_bytes=0;};
-  std::array<Prefetch,collective_rank_limit> prefetch{};
+  PeerPrefetch prefetch(in,deadline);
   auto cleanup=[&]()noexcept{
     bool clean=true;
     exec.result.async_reductions=reductions.submitted();
+    exec.result.peer_prefetches=prefetch.submitted();
     for(std::size_t i=0;i<ranks;++i){
-      // Drain private GPU work before freeing scratch. If completion
-      // is uncertain retain allocations for owner session teardown.
-      if(!reductions.close(i)){
+      if(!prefetch.safe(i)||!reductions.close(i)||!prefetch.close(i)){
         clean=false;
         if(!exec.result.failed_ranks){exec.result.phase=CollectivePhase::cleanup;exec.result.failed_rank=i;exec.result.io=IoStatus::error;exec.result.status=MemoryStatus::driver_error;}
         exec.result.failed_ranks|=rank_bit(i);continue;
       }
-      auto& p=prefetch[i];auto& remote=*in[i].session;
-      exec.result.peer_prefetches+=p.submitted;
-      // Never destroy resources behind an unresolved peer receipt.
-      bool ready=!p.unsafe;
-      try{
-        if(ready&&p.pending){auto r=remote.stream_sync(p.copy_stream,deadline);ready=r.io==IoStatus::ok&&r.status==MemoryStatus::ok;}
-        if(ready&&p.event){auto r=remote.event_destroy(p.event,deadline);ready=r.io==IoStatus::ok&&r.status==MemoryStatus::ok;}
-        for(auto stream:{p.peer_stream,p.copy_stream})if(ready&&stream){auto r=remote.stream_destroy(stream,deadline);ready=r.io==IoStatus::ok&&r.status==MemoryStatus::ok;}
-      }catch(...){ready=false;}
-      if(!ready){clean=false;if(!exec.result.failed_ranks){exec.result.phase=CollectivePhase::cleanup;exec.result.failed_rank=i;exec.result.io=IoStatus::error;exec.result.status=MemoryStatus::driver_error;}exec.result.failed_ranks|=rank_bit(i);continue;}
-      for(auto id:{acc[i],tmp[i],p.buffer})if(id){
+      for(auto id:{acc[i],tmp[i]})if(id){
       bool freed=false;
       try{auto r=in[i].session->free(id,deadline);freed=r.io==IoStatus::ok&&r.status==MemoryStatus::ok;}catch(...){}
       if(!freed){
@@ -809,42 +886,17 @@ std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::
       if(cleanup()&&fallback)return {};
       return exec.result;
     }
-    // Extra scratch is optional and bounded to one tile on ranks with
-    // a direct incoming edge and negotiated tracked side work.
     if(in[0].bytes>chunk&&edge_team){
       for(std::size_t i=0;i<ranks;++i){
-        auto& p=prefetch[i];auto& remote=*in[i].session;
         bool incoming=false;
         for(std::size_t j=0;j<schedule.count;++j){auto a=schedule.steps[j].parent,b=schedule.steps[j].child;incoming=incoming||(a==i&&topology.linked(b,a))||(b==i&&topology.linked(a,b));}
-        if(!incoming||!remote.supports_peer_side_work())continue;
-        auto acquire=[&](MemoryReply r,std::uint64_t& handle){
-          if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.handle){handle=r.handle;return true;}
-          if(r.io==IoStatus::ok&&(r.status==MemoryStatus::limit||r.status==MemoryStatus::unavailable))return false;
-          exec.result.failed_rank=i;exec.result.failed_ranks|=rank_bit(i);exec.result.io=r.io;exec.result.status=r.status==MemoryStatus::ok?MemoryStatus::driver_error:r.status;return false;
-        };
-        p.enabled=acquire(remote.allocate(chunk,deadline),p.buffer)&&acquire(remote.stream_create(deadline),p.peer_stream)&&
-          acquire(remote.event_create(deadline),p.event)&&acquire(remote.stream_create(deadline),p.copy_stream);
-        if(exec.result.failed_ranks){cleanup();return exec.result;}
+        if(incoming&&!prefetch.reserve(i,chunk,exec)){cleanup();return exec.result;}
       }
     }
     for(std::uint64_t at=0;at<in[0].bytes;){
       auto n=static_cast<std::size_t>(std::min<std::uint64_t>(chunk,in[0].bytes-at));
       if(!rank_phase(team,exec,ranks,CollectivePhase::reduce,[&](std::size_t i){
-        auto& p=prefetch[i];auto& remote=*in[i].session;
-        if(p.pending){
-          auto r=remote.stream_sync(p.copy_stream,deadline);
-          if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok)return rpc_result(r);
-          p.pending=false;
-          const auto prepared=std::exchange(p.prepared_bytes,0);
-          if(prepared==n){std::swap(acc[i],p.buffer);return TransferResult{IoStatus::ok,MemoryStatus::ok,0};}
-          // A definite refusal after a positive prefix leaves private
-          // scratch only; complete the missing suffix after its fence.
-          if(prepared>n)return TransferResult{IoStatus::invalid_frame,MemoryStatus::driver_error,0};
-          r=remote.copy(p.buffer,prepared,in[i].handle,in[i].offset+at+prepared,n-prepared,deadline);
-          if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok)return rpc_result(r);
-          std::swap(acc[i],p.buffer);return TransferResult{IoStatus::ok,MemoryStatus::ok,0};
-        }
-        return rpc_result(remote.copy(acc[i],0,in[i].handle,in[i].offset+at,n,deadline));
+        return prefetch.initialize(i,acc[i],at,n);
       }))break;
       auto level=[&](std::size_t round,bool reducing){
         std::array<std::size_t,collective_rank_limit> from{};
@@ -870,33 +922,8 @@ std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::
         exec.result.phase=CollectivePhase::reduce;
         EdgeReceive receive;
         if(at+n<in[0].bytes)receive=[&](const DirectEdge& e){
-          const auto i=e.destination;auto& p=prefetch[i];auto& remote=*in[i].session;
-          if(!p.enabled||p.pending)return rpc_result(remote.peer_receive(deadline));
-          auto start=remote.peer_receive_ordered(p.peer_stream,p.event,deadline);
-          if(start.io!=IoStatus::ok||start.status!=MemoryStatus::ok||!start.handle){
-            if(start.io==IoStatus::ok&&start.status==MemoryStatus::ok)return TransferResult{IoStatus::invalid_frame,MemoryStatus::driver_error,0};
-            return rpc_result(start);
-          }
-          p.unsafe=true;
-          const auto next=at+n,next_bytes=std::min<std::uint64_t>(chunk,in[i].bytes-next);
-          // Distinct allocation and explicit stream; next input is not
-          // published until its own tile, even for exact in-place output.
-          while(p.prepared_bytes<next_bytes){
-            const auto off=p.prepared_bytes,bytes=std::min<std::uint64_t>(peer_transfer_limit,next_bytes-off);
-            auto side=remote.peer_side_work(start.handle,MemoryOp::copy_async,p.buffer,off,in[i].handle,in[i].offset+next+off,bytes,p.copy_stream,deadline);
-            if(side.io==IoStatus::ok&&side.status==MemoryStatus::ok&&side.handle){p.pending=true;p.prepared_bytes+=bytes;++p.submitted;continue;}
-            if(side.io==IoStatus::ok&&(side.status==MemoryStatus::limit||side.status==MemoryStatus::unavailable||side.status==MemoryStatus::invalid))break;
-            return TransferResult{side.io==IoStatus::ok?IoStatus::error:side.io,MemoryStatus::driver_error,0};
-          }
-          for(;;){
-            auto done=remote.peer_completion(start.handle,deadline);
-            if(done.io!=IoStatus::ok||done.status!=MemoryStatus::not_ready){
-              if(done.io==IoStatus::ok&&done.status==MemoryStatus::ok)p.unsafe=false;
-              return rpc_result(done);
-            }
-            if(std::chrono::steady_clock::now()>=deadline)return TransferResult{IoStatus::timeout,MemoryStatus::driver_error,0};
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-          }
+          const auto next=at+n;
+          return prefetch.receive(e.destination,next,std::min<std::uint64_t>(chunk,in[0].bytes-next));
         };
         if(edge_count&&!direct_edges(*edge_team,std::span(edges).first(edge_count),topology,exec,continuation,receive))return false;
         // Relay pairs are likewise disjoint: one lane owns BOTH sessions
@@ -978,13 +1005,15 @@ std::optional<CollectiveResult> ring_reduce(std::span<const TensorView> in,std::
   exec.result.phase=CollectivePhase::prepare;
   std::array<std::uint64_t,collective_rank_limit> acc{},tmp{};
   ReductionStreams reductions(in,deadline);
+  PeerPrefetch prefetch(in,deadline);
   auto cleanup=[&]()noexcept{
     bool clean=true;
     exec.result.async_reductions=reductions.submitted();
+    exec.result.peer_prefetches=prefetch.submitted();
     for(std::size_t i=0;i<ranks;++i){
       // Drain private GPU work before freeing scratch. If completion
       // is uncertain retain allocations for owner session teardown.
-      if(!reductions.close(i)){
+      if(!prefetch.safe(i)||!reductions.close(i)||!prefetch.close(i)){
         clean=false;
         if(!exec.result.failed_ranks){exec.result.phase=CollectivePhase::cleanup;exec.result.failed_rank=i;exec.result.io=IoStatus::error;exec.result.status=MemoryStatus::driver_error;}
         exec.result.failed_ranks|=rank_bit(i);continue;
@@ -1044,6 +1073,9 @@ std::optional<CollectiveResult> ring_reduce(std::span<const TensorView> in,std::
     auto rotate=[&](auto& token){auto old=token;for(std::size_t i=0;i<ranks;++i)token[i]=old[prev_rank[i]];};
     std::unique_ptr<RankTeam> edge_team;
     if(topology.any())edge_team=std::make_unique<RankTeam>(std::max<std::size_t>(2,team.width()));
+    if(edge_team&&total>(scatter?chunk:chunk*ranks)){
+      for(std::size_t i=0;i<ranks;++i)if(topology.linked(prev_rank[i],i)&&!prefetch.reserve(i,chunk,exec)){cleanup();return exec.result;}
+    }
     std::array<std::size_t,collective_rank_limit> length{};
     std::array<std::uint64_t,collective_rank_limit> source{},destination{},published{};
     std::array<std::size_t,collective_rank_limit> token{};
@@ -1080,8 +1112,7 @@ std::optional<CollectiveResult> ring_reduce(std::span<const TensorView> in,std::
         exec.prefix();
       };
       auto initialize=[&](std::size_t i){
-        auto k=token[i];if(!length[k])return TransferResult{IoStatus::ok,MemoryStatus::ok,0};
-        return rpc_result(in[i].session->copy(acc[i],0,in[i].handle,in[i].offset+source[k],length[k],deadline));
+        auto k=token[i];return prefetch.initialize(i,acc[i],source[k],length[k]);
       };
       if(!rank_phase(team,exec,ranks,CollectivePhase::reduce,initialize))break;
       // Keep the outgoing accumulator immutable for the entire step.
@@ -1106,7 +1137,17 @@ std::optional<CollectiveResult> ring_reduce(std::span<const TensorView> in,std::
         EdgeContinuation continuation;
         if(reduce)continuation=[&](const DirectEdge& edge){return accumulate(edge.destination);};
         exec.result.phase=CollectivePhase::reduce;
-        if(count&&!direct_edges(*edge_team,std::span(edges).first(count),topology,exec,continuation))return false;
+        EdgeReceive receive;
+        const auto next_at=at+(scatter?length[0]:stripe);
+        if(next_at<total)receive=[&](const DirectEdge& edge){
+          const auto i=edge.destination,k=prev_rank[i]; // next stripe resets token
+          const auto remain=total-next_at;
+          const auto delta=scatter?std::uint64_t{0}:std::min<std::uint64_t>(remain,k*chunk);
+          const auto next_source=scatter?k*total+next_at:next_at+delta;
+          const auto next_bytes=std::min<std::uint64_t>(chunk,remain-delta);
+          return prefetch.receive(i,next_source,next_bytes);
+        };
+        if(count&&!direct_edges(*edge_team,std::span(edges).first(count),topology,exec,continuation,receive))return false;
         // Relay pairs may share endpoints around the cycle. Choose a
         // matching, so a lane exclusively owns both sessions for its
         // download, upload and optional local addition. Outgoing acc

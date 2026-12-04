@@ -46,7 +46,7 @@ struct CollectiveResult {
   std::uint64_t pipelined_reductions=0;
   // Positively acknowledged fixed reductions on private explicit streams.
   std::uint64_t async_reductions=0;
-  // Next tree tile copies admitted during a pending ordered receive.
+  // Next tree tile / ring stripe copies admitted during a pending ordered receive.
   std::uint64_t peer_prefetches=0;
   std::size_t peer_channel_probes=0,peer_channel_resets=0;
   bool hierarchical=false;
