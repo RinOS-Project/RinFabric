@@ -2651,6 +2651,50 @@ bool distributed_integer_roundtrip(const TlsConfig& client,const TlsConfig& serv
   auto r0=rank(0);auto b=r1.get(),c=r2.get();auto status=service.get();
   return r0&&b&&c&&status==IoStatus::ok;
 }
+bool distributed_fp8_roundtrip(const TlsConfig& client,const TlsConfig& server,bool mismatch){
+  auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
+  std::array<DistributedTicket,2> tickets{};tickets[0].fill(61);tickets[1].fill(62);
+  auto deadline=std::chrono::steady_clock::now()+10s;
+  auto service=std::async(std::launch::async,[&]{return serve_distributed_group(*listener,server,tickets,deadline,5s);});
+  auto rank=[&](std::size_t i){
+    IoStatus io;auto r=DistributedRank::connect("127.0.0.1",listener->port(),client,i,2,tickets[i],deadline,io);
+    if(!r)return false;
+    using T=DistributedType;using R=DistributedReduction;
+    if(mismatch){
+      std::array<std::uint8_t,1> in{0x40},out{91};
+      auto result=r->submit_progress({2,1,0,i?T::e4m3:T::e5m2},in,out,deadline);
+      return result.io!=IoStatus::ok&&!result.completed&&!result.write_uncertain&&out[0]==91;
+    }
+    for(auto type:{T::e4m3,T::e5m2}){
+      const bool e4=type==T::e4m3;
+      const std::uint8_t two=0x40,four=static_cast<std::uint8_t>(e4?0x48:0x44),
+        six=static_cast<std::uint8_t>(e4?0x4c:0x46),eight=static_cast<std::uint8_t>(e4?0x50:0x48),
+        three=static_cast<std::uint8_t>(e4?0x44:0x42);
+      const std::array<R,5> ops{R::sum,R::prod,R::max,R::min,R::avg};
+      const std::array<std::uint8_t,5> answers{six,eight,four,two,three};
+      for(std::size_t j=0;j<ops.size();++j){
+        std::array<std::uint8_t,1> in{i?four:two},out{};
+        auto result=r->submit_progress({2,1,0,type,ops[j]},in,out,deadline);
+        if(result.io!=IoStatus::ok||result.completed!=1||result.write_uncertain||out[0]!=answers[j])return false;
+        std::array<std::uint8_t,2> shards{i?four:two,i?two:four};
+        auto own=std::span(shards).subspan(i,1);
+        result=r->submit_progress({3,1,0,type,ops[j]},shards,own,deadline);
+        if(result.io!=IoStatus::ok||result.completed!=1||own[0]!=answers[j])return false;
+      }
+      // AllGather and Broadcast are bit-preserving, even for NaNs.
+      std::array<std::uint8_t,1> in{static_cast<std::uint8_t>(i?0xff:0x80)},out{};
+      std::array<std::uint8_t,2> all{};
+      if(r->submit({1,1,0,type},in,all,deadline)!=IoStatus::ok||all[0]!=0x80||all[1]!=0xff)return false;
+      if(r->submit({0,1,1,type},i?std::span<const std::uint8_t>(in):std::span<const std::uint8_t>{},out,deadline)!=IoStatus::ok||out[0]!=0xff)return false;
+      in[0]=static_cast<std::uint8_t>(e4?0x7e:0x7b);
+      if(r->submit({2,1,0,type,R::sum},in,out,deadline)!=IoStatus::ok||out[0]!=(e4?0x7f:0x7c))return false;
+    }
+    return r->close(deadline)==IoStatus::ok;
+  };
+  auto r1=std::async(std::launch::async,rank,1);
+  const bool r0=rank(0),other=r1.get();auto status=service.get();
+  return r0&&other&&status==(mismatch?IoStatus::invalid_frame:IoStatus::ok);
+}
 int main(int argc,char** argv){
   if(argc!=7&&argc!=8)return 1;
   TlsConfig client{TlsRole::client,argv[1],argv[2],argv[3],"server.rinfabric.test"};
@@ -2667,6 +2711,8 @@ int main(int argc,char** argv){
     if(mode=="--distributed-reductions")return distributed_reduction_roundtrip(client,server,false)&&
       distributed_reduction_roundtrip(client,server,true)?0:97;
     if(mode=="--distributed-integers")return distributed_integer_roundtrip(client,server)?0:98;
+    if(mode=="--distributed-fp8")return distributed_fp8_roundtrip(client,server,false)&&
+      distributed_fp8_roundtrip(client,server,true)?0:99;
     if(mode=="--rpc-benchmark")return rpc_batch_benchmark(client,server)?0:11;
     if(mode=="--tls-duplex"){
       if(!handshake_progress_roundtrip(client,server))return 78;

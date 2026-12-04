@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/distributed_collective.hpp>
+#include <rinfabric/fp8.hpp>
 #include <openssl/crypto.h>
 #include <bit>
 #include <cmath>
@@ -9,9 +10,9 @@ namespace rinfabric {
 namespace {
 using Bytes=std::span<std::uint8_t>;
 using ConstBytes=std::span<const std::uint8_t>;
-// V6 adds integer reductions and rejects older peers before payload.
+// V7 adds FP8 and rejects older peers before payload.
 // Receipt -> permission to write -> applied -> global confirmation.
-constexpr std::string_view join_tag="RFJOIN06",joined_tag="RFJACK06",round_tag="RFROUND6",receipt_tag="RFRECV06",commit_tag="RFCOMM06",ready_tag="RFREADY6",applied_tag="RFAPPL06",confirmed_tag="RFCONF06";
+constexpr std::string_view join_tag="RFJOIN07",joined_tag="RFJACK07",round_tag="RFROUND7",receipt_tag="RFRECV07",commit_tag="RFCOMM07",ready_tag="RFREADY7",applied_tag="RFAPPL07",confirmed_tag="RFCONF07";
 constexpr std::uint32_t close_op=4;
 void put(Bytes b,std::size_t off,std::uint64_t v,unsigned n){
   for(unsigned i=0;i<n;++i)b[off+i]=static_cast<std::uint8_t>(v>>(8*(n-1-i)));
@@ -200,11 +201,16 @@ std::uint16_t encode_half(float f){
   return static_cast<std::uint16_t>(sign|((std::uint32_t(e+15)<<10)+round_shift(frac,13)));
 }
 float load_sum(ConstBytes b,std::size_t at,DistributedType type){
+  if(type==DistributedType::e4m3||type==DistributedType::e5m2)
+    return decode_fp8(b[at],type==DistributedType::e4m3?Fp8Format::e4m3:Fp8Format::e5m2);
   if(type==DistributedType::f16)return decode_half(load16(b,at));
   if(type==DistributedType::bf16)return std::bit_cast<float>(std::uint32_t(load16(b,at))<<16);
   return load_f32(b,at);
 }
 void store_sum(Bytes b,std::size_t at,float value,DistributedType type){
+  if(type==DistributedType::e4m3||type==DistributedType::e5m2){
+    b[at]=encode_fp8(value,type==DistributedType::e4m3?Fp8Format::e4m3:Fp8Format::e5m2);return;
+  }
   if(type==DistributedType::f16){store16(b,at,encode_half(value));return;}
   if(type==DistributedType::bf16){
     const auto bits=std::bit_cast<std::uint32_t>(value);

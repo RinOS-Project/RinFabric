@@ -17,17 +17,18 @@ inline constexpr std::size_t distributed_round_budget=8*1024*1024;
 // Integer SUM/PROD wrap modulo the element width, signed MAX/MIN
 // compare two's-complement values and AVG truncates the exact mean
 // toward zero without intermediate overflow.
-// Half formats accumulate rank-ordered in FP32 and round once to
+// FP8 and half formats accumulate rank-ordered in FP32 and round once to
 // nearest-even; FP64 is computed in binary64.
 // Stable distributed wire type IDs (not NCCL enum values).
 // Legacy preserves byte-copy and FP32 SUM for untyped V1 callers.
 enum class DistributedType:std::uint32_t {
-  legacy=0,i8=1,u8=2,i32=3,u32=4,i64=5,u64=6,f16=7,f32=8,f64=9,bf16=10
+  legacy=0,i8=1,u8=2,i32=3,u32=4,i64=5,u64=6,f16=7,f32=8,f64=9,bf16=10,e4m3=11,e5m2=12
 };
 constexpr unsigned distributed_width(DistributedType type,std::uint32_t op)noexcept{
   switch(type){
     case DistributedType::legacy:return op>=2?4:1;
-    case DistributedType::i8:case DistributedType::u8:return 1;
+    case DistributedType::i8:case DistributedType::u8:
+    case DistributedType::e4m3:case DistributedType::e5m2:return 1;
     case DistributedType::f16:case DistributedType::bf16:return 2;
     case DistributedType::i32:case DistributedType::u32:case DistributedType::f32:return 4;
     case DistributedType::i64:case DistributedType::u64:case DistributedType::f64:return 8;

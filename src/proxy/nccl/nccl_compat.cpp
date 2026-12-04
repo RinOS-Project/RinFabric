@@ -115,7 +115,7 @@ ncclResult_t reap(Comm& c,bool wait){
 }
 unsigned width(ncclDataType_t t){
   switch(t){
-    case ncclInt8:case ncclUint8:return 1;
+    case ncclInt8:case ncclUint8:case ncclFloat8e4m3:case ncclFloat8e5m2:return 1;
     case ncclFloat16:case ncclBfloat16:return 2;
     case ncclInt32:case ncclUint32:case ncclFloat32:return 4;
     case ncclInt64:case ncclUint64:case ncclFloat64:return 8;
@@ -134,6 +134,8 @@ RinFabricDistributedTypeV2 wire_type(ncclDataType_t t){
     case ncclFloat32:return RINFABRIC_DIST_F32_V2;
     case ncclFloat64:return RINFABRIC_DIST_F64_V2;
     case ncclBfloat16:return RINFABRIC_DIST_BF16_V2;
+    case ncclFloat8e4m3:return RINFABRIC_DIST_E4M3_V2;
+    case ncclFloat8e5m2:return RINFABRIC_DIST_E5M2_V2;
     default:return RINFABRIC_DIST_LEGACY_V2;
   }
 }
