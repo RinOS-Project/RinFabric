@@ -186,7 +186,8 @@ public:
     out={listener_->port(),token_};active_=true;
     return MemoryStatus::ok;
   }
-  MemoryStatus receive(MemorySession& s)override{
+  MemoryStatus receive(MemorySession& s)override{return receive_with_progress(s,{});}
+  MemoryStatus receive_with_progress(MemorySession& s,const ReceiveWaitHook& progress)override{
     if(!pending())return MemoryStatus::invalid;
     // Consume the rendezvous before accepting any connection. No replay,
     // including failed authentication or a mismatched token.
@@ -201,7 +202,15 @@ public:
     if(!peer)cached_rdma.reset();
     if(peer){++stats_.reuses;peer->set_deadline(deadline);}
     else{
-      auto tcp=listener_->accept_until(deadline);
+      // Only the pre-authentication accept wait is cooperative here. No
+      // imported allocation, posted RDMA record, or borrowed CUDA context
+      // exists; the original destination handle remains protected.
+      auto tcp=listener_->accept_until(progress?std::min(deadline,Clock::now()+2ms):deadline);
+      while(progress&&tcp.status==IoStatus::timeout&&Clock::now()<deadline){
+        bool ok=false;try{ok=progress(h);}catch(...){}
+        if(!ok||Clock::now()>=deadline)return MemoryStatus::driver_error;
+        tcp=listener_->accept_until(std::min(deadline,Clock::now()+2ms));
+      }
       if(tcp.status!=IoStatus::ok)return MemoryStatus::driver_error;
       auto cfg=cfg_.tls;cfg.role=TlsRole::server;
       if(auto p=endpoint(source))cfg.peer_dns_name=p->dns;
