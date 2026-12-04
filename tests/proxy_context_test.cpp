@@ -98,6 +98,22 @@ int main(){
  if(rinfabricGroupStartMultiV1(1000)!=CUDA_SUCCESS||
     rinfabricDistributedEnqueueV1(0,RINFABRIC_ALLREDUCE_SUM_F32_V1,1,2,4,0,nullptr,1000,&job)!=CUDA_ERROR_INVALID_VALUE||job||
     rinfabricGroupEndV1(&completed)!=CUDA_ERROR_INVALID_VALUE)return 44;
+ RinFabricDistributedPeerMessageV1 messages[2]={{RINFABRIC_SEND_V3,RINFABRIC_DIST_F32_V2,4,4,1},
+   {RINFABRIC_RECV_V3,RINFABRIC_DIST_F32_V2,8,4,1}};
+ CUstream streams[2]={nullptr,reinterpret_cast<CUstream>(3)};
+ progress={123,1};
+ if(rinfabricDistributedPeerBatchV2(0,messages,2,streams,1000,&progress)!=CUDA_ERROR_INVALID_HANDLE||
+    progress.completed_shard_bytes||progress.write_uncertain)return 45;
+ job=123;
+ if(rinfabricDistributedPeerBatchEnqueueV2(0,messages,2,streams,1000,&job)!=CUDA_ERROR_INVALID_HANDLE||job)return 46;
+ job=123;
+ if(rinfabricDistributedPeerBatchEnqueueV2(0,messages,2,nullptr,1000,&job)!=CUDA_ERROR_INVALID_VALUE||job)return 47;
+ progress={123,1};
+ if(rinfabricDistributedPeerBatchV2(0,messages,17,streams,1000,&progress)!=CUDA_ERROR_INVALID_VALUE||
+    progress.completed_shard_bytes||progress.write_uncertain)return 48;
+ if(rinfabricGroupStartMultiV1(1000)!=CUDA_SUCCESS||
+    rinfabricDistributedPeerBatchEnqueueV2(0,messages,2,streams,1000,&job)!=CUDA_ERROR_INVALID_VALUE||job||
+    rinfabricGroupEndV1(&completed)!=CUDA_ERROR_INVALID_VALUE)return 49;
  std::atomic<int> failures{0};
  auto test=[&]{CUcontext local=nullptr;if(cuCtxGetCurrent(&local)!=CUDA_ERROR_NOT_INITIALIZED)++failures;if(cuCtxSetCurrent(nullptr)!=CUDA_ERROR_NOT_INITIALIZED)++failures;};
  std::thread a(test),b(test);a.join();b.join();

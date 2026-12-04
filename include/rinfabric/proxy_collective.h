@@ -221,6 +221,18 @@ CUresult CUDAAPI rinfabricDistributedPeerBatchV1(uint64_t comm,
 CUresult CUDAAPI rinfabricDistributedPeerBatchEnqueueV1(uint64_t comm,
   const RinFabricDistributedPeerMessageV1* messages,size_t count,CUstream stream,
   uint32_t timeout_ms,uint64_t* job);
+// V2 takes one stream token per message (count entries). All explicit
+// tokens must belong to the rank context. Repeated tokens are deduped.
+// Implicit/legacy/per-thread tokens conservatively fence the full
+// context; all involved stream dependencies complete before payload.
+// Async V2 copies both descriptor and stream arrays before admission;
+// later calls on this context may block until the entire batch ends.
+CUresult CUDAAPI rinfabricDistributedPeerBatchV2(uint64_t comm,
+  const RinFabricDistributedPeerMessageV1* messages,size_t count,const CUstream* streams,
+  uint32_t timeout_ms,RinFabricDistributedProgressV1* progress);
+CUresult CUDAAPI rinfabricDistributedPeerBatchEnqueueV2(uint64_t comm,
+  const RinFabricDistributedPeerMessageV1* messages,size_t count,const CUstream* streams,
+  uint32_t timeout_ms,uint64_t* job);
 CUresult CUDAAPI rinfabricDistributedCloseV1(uint64_t comm,uint32_t timeout_ms);
 CUresult CUDAAPI rinfabricDistributedAbortV1(uint64_t comm);
 #ifdef __cplusplus

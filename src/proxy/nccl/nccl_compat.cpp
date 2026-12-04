@@ -402,20 +402,23 @@ ncclResult_t ncclGroupEnd(){
       // whether remote ranks have larger batches.
       if(c->closed||c->finalized)return ncclInvalidUsage;
       std::array<RinFabricDistributedPeerMessageV1,group_limit> messages{};
-      const auto stream=batch.ops[0].stream;
+      std::array<CUstream,group_limit> streams{};
+      bool explicit_stream=false;
       for(std::size_t i=0;i<batch.size;++i){
         const auto& op=batch.ops[i];
-        if(!is_peer(op.op)||op.stream!=stream)return ncclInvalidUsage;
+        if(!is_peer(op.op))return ncclInvalidUsage;
         messages[i]={op.op,op.type,op.op==RINFABRIC_SEND_V3?op.send:op.recv,op.bytes,op.root};
+        streams[i]=reinterpret_cast<CUstream>(op.stream);
+        explicit_stream|=reinterpret_cast<std::uintptr_t>(streams[i])>2;
       }
       auto prior=reap(*c,true);if(prior!=ncclSuccess)return prior;
       CUresult rc;
-      if(reinterpret_cast<std::uintptr_t>(stream)>2){
-        rc=rinfabricDistributedPeerBatchEnqueueV1(c->bridge,messages.data(),batch.size,
-          reinterpret_cast<CUstream>(stream),c->timeout,&c->job);
+      if(explicit_stream){
+        rc=rinfabricDistributedPeerBatchEnqueueV2(c->bridge,messages.data(),batch.size,
+          streams.data(),c->timeout,&c->job);
       }else{
         RinFabricDistributedProgressV1 progress{};
-        rc=rinfabricDistributedPeerBatchV1(c->bridge,messages.data(),batch.size,c->timeout,&progress);
+        rc=rinfabricDistributedPeerBatchV2(c->bridge,messages.data(),batch.size,streams.data(),c->timeout,&progress);
       }
       if(rc!=CUDA_SUCCESS)c->error=rc==CUDA_ERROR_NOT_READY?ncclTimeout:convert(rc);
       return c->error;
