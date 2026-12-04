@@ -41,10 +41,12 @@ EXPORTS
     rinfabricCollectiveJobQueryV1
     rinfabricCollectiveJobWaitV1
     rinfabricCollectiveJobReleaseV1
+    rinfabricCollectiveJobResultV1
     rinfabricGroupStartV1
     rinfabricGroupStartMultiV1
     rinfabricCommStageStreamV1
     rinfabricGroupEndV1
+    rinfabricGroupEndAsyncV1
     rinfabricGroupAbortV1
     rinfabricCommDestroyV1
     cuMemcpyDtoD_v2

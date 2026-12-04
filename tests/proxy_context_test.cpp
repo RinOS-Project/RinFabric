@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <cuda.h>
+#include <rinfabric/proxy_collective.h>
 #include <thread>
 #include <atomic>
 // No server required: verify uninitialized calls fail without modifying outputs.
@@ -25,6 +26,17 @@ int main(){
  if(cuMemcpyDtoDAsync(0,0,1,nullptr)!=CUDA_ERROR_INVALID_CONTEXT)return 17;
  if(cuStreamQuery(nullptr)!=CUDA_ERROR_INVALID_CONTEXT)return 18;
  if(cuEventQuery(nullptr)!=CUDA_ERROR_INVALID_CONTEXT)return 19;
+ uint64_t job=123;
+ if(rinfabricGroupEndAsyncV1(&job)!=CUDA_ERROR_INVALID_VALUE||job)return 20;
+ if(rinfabricGroupStartMultiV1(1000)!=CUDA_SUCCESS)return 21;
+ job=123;
+ if(rinfabricGroupEndAsyncV1(&job)!=CUDA_ERROR_INVALID_VALUE||job||
+    rinfabricGroupAbortV1()!=CUDA_ERROR_INVALID_VALUE)return 22;
+ size_t completed=123;CUresult completion=CUDA_SUCCESS;
+ if(rinfabricCollectiveJobResultV1(0,&completion,&completed)!=CUDA_ERROR_INVALID_HANDLE||
+    completed!=123||completion!=CUDA_SUCCESS)return 23;
+ if(rinfabricGroupStartMultiV1(1000)!=CUDA_SUCCESS||
+    rinfabricGroupEndV1(&completed)!=CUDA_SUCCESS||completed)return 24;
  std::atomic<int> failures{0};
  auto test=[&]{CUcontext local=nullptr;if(cuCtxGetCurrent(&local)!=CUDA_ERROR_NOT_INITIALIZED)++failures;if(cuCtxSetCurrent(nullptr)!=CUDA_ERROR_NOT_INITIALIZED)++failures;};
  std::thread a(test),b(test);a.join();b.join();

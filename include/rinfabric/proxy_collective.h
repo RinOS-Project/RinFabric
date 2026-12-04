@@ -66,6 +66,10 @@ CUresult CUDAAPI rinfabricCommEnqueueGroupV1(uint64_t comm,RinFabricCollectiveOp
 CUresult CUDAAPI rinfabricCollectiveJobQueryV1(uint64_t job,CUresult* completion);
 CUresult CUDAAPI rinfabricCollectiveJobWaitV1(uint64_t job,uint32_t timeout_ms,CUresult* completion);
 CUresult CUDAAPI rinfabricCollectiveJobReleaseV1(uint64_t job);
+// Terminal status and positively completed operation count. Outputs
+// remain unchanged on pending/invalid jobs. Single-operation jobs
+// report 0 or 1; batch jobs report the completed prefix.
+CUresult CUDAAPI rinfabricCollectiveJobResultV1(uint64_t job,CUresult* completion,size_t* completed);
 // Thread-local, synchronous multi-operation staging for ONE communicator.
 // Inside Start/End, CommSubmitV1 copies rank descriptors without GPU
 // execution. Per-rank call order must match across ranks. End validates
@@ -80,7 +84,7 @@ CUresult CUDAAPI rinfabricGroupStartV1(uint64_t comm,uint32_t timeout_ms);
 // per communicator. Execute in first-appearance order of collective
 // ordinals; conflicting order on a shared context rejects staging.
 // All communicator admissions must succeed before any execution.
-// No asynchronous enqueue or nesting; GroupEnd/Abort are shared with V1.
+// No nesting; synchronous and asynchronous GroupEnd/Abort are shared with V1.
 CUresult CUDAAPI rinfabricGroupStartMultiV1(uint32_t timeout_ms);
 // Valid only inside an active Start/End on this thread. Every rank of
 // a given operation must use explicit streams or every rank must use
@@ -92,6 +96,12 @@ CUresult CUDAAPI rinfabricGroupStartMultiV1(uint32_t timeout_ms);
 CUresult CUDAAPI rinfabricCommStageStreamV1(uint64_t comm,size_t rank,RinFabricCollectiveOpV1 op,
   CUdeviceptr send,CUdeviceptr recv,uint64_t shard_bytes,size_t root,CUstream stream,uint32_t timeout_ms);
 CUresult CUDAAPI rinfabricGroupEndV1(size_t* completed);
+// Consume nonempty staging and admit a bounded asynchronous job.
+// Before success, the worker preflights all descriptors, reserves all
+// communicators and holds the union of participating context locks.
+// Later CUDA calls serialize behind the job; no same-context overlap.
+// Query/Wait/Result/Release use the existing job registry.
+CUresult CUDAAPI rinfabricGroupEndAsyncV1(uint64_t* job);
 CUresult CUDAAPI rinfabricGroupAbortV1(void);
 CUresult CUDAAPI rinfabricCommDestroyV1(uint64_t comm);
 #ifdef __cplusplus
