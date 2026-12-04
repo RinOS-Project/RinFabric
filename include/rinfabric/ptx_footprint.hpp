@@ -7,7 +7,8 @@ namespace rinfabric {
 namespace ptx_proof_detail {
 enum class Type {none,u16,u32,u64,f32,f64,pred};
 enum class Value {none,block,width,thread,grid_width,grid_stride,block_base,index,next_index,count,dst,src,
-                  wide_index,offset,dst_address,src_address,guard,in_bounds,next_in_bounds,data_pred,float_data,bit_data};
+                  wide_index,offset,dst_address,src_address,guard,in_bounds,next_in_bounds,data_pred,float_data,bit_data,
+                  tail_index,lane1,lane2,lane3,tail_lt1,tail_lt2,tail_lt3,tail_ge1,tail_ge2,tail_ge3};
 struct Register {std::string_view name;Type type=Type::none;Value value=Value::none;};
 // Bounded abstract interpreter: a verified initial bounds guard,
 // followed by a bounded control-flow graph and loop fixed point.
@@ -20,7 +21,14 @@ class Proof {
   std::string_view entry_,exit_;
   bool guarded_=false,early_return_=false,read_src_=false,wrote_dst_=false;
   bool signed_bounds_=false,grid_stride_bounds_=false;
-  unsigned element_bytes_=0;
+  unsigned element_bytes_=0,tail_lanes_=1,tail_available_=1;
+  bool bounded_index(Value v)const{return v==(tail_lanes_>1?Value::tail_index:Value::index);}
+  static unsigned lane(Value v){return v==Value::lane1?1:v==Value::lane2?2:v==Value::lane3?3:0;}
+  static unsigned tail_predicate(Value v){
+    if(v>=Value::tail_lt1&&v<=Value::tail_lt3)return 1+unsigned(v)-unsigned(Value::tail_lt1);
+    if(v>=Value::tail_ge1&&v<=Value::tail_ge3)return 1+unsigned(v)-unsigned(Value::tail_ge1);
+    return 0;
+  }
   std::string_view take(){return bounded_detail::token(text_);}
   std::string_view peek()const{auto t=text_;return bounded_detail::token(t);}
   bool expect(std::string_view t){return take()==t;}
@@ -183,7 +191,7 @@ class Proof {
     if(op=="cvt.u64.u32"||op=="cvt.s64.s32"||op=="cvt.u64.s32"){
       if(op!="cvt.u64.u32")signed_bounds_=true;
       auto d=take();if(!expect(","))return false;
-      return value(take(),Type::u32)==Value::index&&finish()&&put(d,Type::u64,Value::wide_index);
+      return bounded_index(value(take(),Type::u32))&&finish()&&put(d,Type::u64,Value::wide_index);
     }
     if(op=="shl.b64"){
       auto d=take();if(!expect(","))return false;
@@ -192,7 +200,7 @@ class Proof {
     if(op=="mad.wide.u32"||op=="mad.wide.s32"){
       if(op=="mad.wide.s32")signed_bounds_=true;
       auto d=take();if(!expect(","))return false;
-      if(value(take(),Type::u32)!=Value::index||!expect(",")||!stride_literal()||!expect(","))return false;
+      if(!bounded_index(value(take(),Type::u32))||!expect(",")||!stride_literal()||!expect(","))return false;
       auto b=value(take(),Type::u64);
       return finish()&&put(d,Type::u64,b==Value::dst?Value::dst_address:b==Value::src?Value::src_address:Value::none);
     }
@@ -201,8 +209,25 @@ class Proof {
       if(op.ends_with(".s32"))signed_bounds_=true;
       auto d=take();if(!expect(","))return false;
       auto a=scalar_operand(take());if(!expect(","))return false;
-      auto b=scalar_operand(take());
+      auto operand=take();auto b=scalar_operand(operand);
       Value v=Value::none;
+      // One unique scaled thread index, established before the initial
+      // bounds guard. No preexisting derived addresses or stale guards.
+      if(!guarded_&&op=="mul.lo.u32"&&a==Value::index&&(operand=="2"||operand=="4")){
+        const unsigned lanes=operand=="2"?2:4;
+        if(element_bytes_||grid_stride_bounds_||(tail_lanes_!=1&&tail_lanes_!=lanes))return false;
+        for(std::size_t j=0;j<used_;++j){
+          auto& old=regs_[j].value;
+          if(old==Value::wide_index||old==Value::offset||old==Value::dst_address||old==Value::src_address)return false;
+          if(old==Value::guard||old==Value::in_bounds)old=Value::none;
+        }
+        tail_lanes_=lanes;return finish()&&put(d,Type::u32,Value::tail_index);
+      }
+      if(guarded_&&tail_lanes_>1&&op=="add.u32"&&a==Value::tail_index&&
+         (operand=="1"||operand=="2"||operand=="3")){
+        unsigned n=unsigned(operand.front()-'0');if(n>=tail_lanes_)return false;
+        return finish()&&put(d,Type::u32,static_cast<Value>(unsigned(Value::lane1)+n-1));
+      }
       if(op=="mad.lo.u32"||op=="mad.lo.s32"){
         if(!expect(","))return false;
         auto c=value(take(),Type::u32);
@@ -210,7 +235,7 @@ class Proof {
       }else if((op=="mul.lo.u32"||op=="mul.lo.s32")&&pair(a,b,Value::block,Value::width))v=Value::block_base;
       else if((op=="mul.lo.u32"||op=="mul.lo.s32")&&pair(a,b,Value::grid_width,Value::width))v=Value::grid_stride;
       else if((op=="add.u32"||op=="add.s32")&&pair(a,b,Value::block_base,Value::thread))v=Value::index;
-      else if(guarded_&&(op=="add.u32"||op=="add.s32")&&pair(a,b,Value::index,Value::grid_stride)){
+      else if(guarded_&&tail_lanes_==1&&(op=="add.u32"||op=="add.s32")&&pair(a,b,Value::index,Value::grid_stride)){
         // An incremented index is NOT a valid address operand until
         // the exact comparison and taken edge prove it below count.
         v=Value::next_index;grid_stride_bounds_=true;
@@ -224,8 +249,12 @@ class Proof {
       auto a=value(take(),Type::u32);if(!expect(","))return false;
       auto b=scalar_operand(take());
       if(!finish())return false;
-      if(a==Value::index&&b==Value::count)
+      if(bounded_index(a)&&b==Value::count)
         return put(d,Type::pred,op.starts_with("setp.ge.")?Value::guard:Value::in_bounds);
+      if(guarded_&&tail_lanes_>1&&lane(a)&&b==Value::count){
+        auto first=op.starts_with("setp.ge.")?Value::tail_ge1:Value::tail_lt1;
+        return put(d,Type::pred,static_cast<Value>(unsigned(first)+lane(a)-1));
+      }
       if(guarded_&&a==Value::next_index&&b==Value::count&&op.starts_with("setp.lt."))
         return put(d,Type::pred,Value::next_in_bounds);
       if(guarded_&&a==Value::bit_data&&(b==Value::bit_data||b==Value::count))
@@ -244,7 +273,7 @@ class Proof {
       if(op=="mul.wide.s32")signed_bounds_=true;
       auto d=take();if(!expect(","))return false;
       auto a=value(take(),Type::u32);if(!expect(",")||!stride_literal()||!finish())return false;
-      return a==Value::index&&put(d,Type::u64,Value::offset);
+      return bounded_index(a)&&put(d,Type::u64,Value::offset);
     }
     if(op=="add.u64"||op=="add.s64"){
       auto d=take();if(!expect(","))return false;
@@ -272,8 +301,9 @@ class Proof {
       // may be narrower, but must fit entirely inside that interval.
       // Only the already-proven index scale can establish its size.
       const unsigned access_bytes=scalar_bytes*lanes;
-      if(!element_bytes_||access_bytes>element_bytes_||
-         element_bytes_%access_bytes!=0)return false;
+      if(!element_bytes_)return false;
+      const unsigned span=element_bytes_*tail_lanes_;
+      if(span>16||access_bytes>span||span%access_bytes!=0)return false;
       std::array<std::string_view,4> operands{};
       auto registers=[&](){
         if(lanes>1&&!expect("{"))return false;
@@ -299,7 +329,8 @@ class Proof {
       }
       // Base and stride are aligned to the complete element at launch.
       // Reject misaligned, negative, dynamic or cross-element offsets.
-      if(offset>element_bytes_-access_bytes||offset%access_bytes||
+      const unsigned proven_bytes=element_bytes_*tail_available_;
+      if(access_bytes>proven_bytes||offset>proven_bytes-access_bytes||offset%access_bytes||
          !expect("]"))return false;
       if(!load&&(address!=Value::dst_address||!expect(",")||!registers()))return false;
       if(!finish())return false;
@@ -328,14 +359,16 @@ class Proof {
   struct State {
     std::array<Value,64> values{};
     bool reachable=false;
+    unsigned available=1;
   };
   bool merge(State& dst)const{
     if(!dst.reachable){
-      dst.reachable=true;
+      dst.reachable=true;dst.available=tail_available_;
       for(std::size_t i=0;i<used_;++i)dst.values[i]=regs_[i].value;
       return true;
     }
     bool changed=false;
+    if(tail_available_<dst.available){dst.available=tail_available_;changed=true;}
     for(std::size_t i=0;i<used_;++i)
       if(dst.values[i]!=Value::none&&dst.values[i]!=regs_[i].value){
         dst.values[i]=Value::none;changed=true;
@@ -395,9 +428,10 @@ class Proof {
     for(;;){
       std::size_t i=0;while(i<count&&!dirty[i])++i;
       if(i==count)break;
-      if(++steps>count*(used_+1))return false;
+      if(++steps>count*(used_+tail_lanes_+1))return false;
       dirty[i]=false;
       for(std::size_t j=0;j<used_;++j)regs_[j].value=states[i].values[j];
+      tail_available_=states[i].available;
       text_=nodes[i].text;auto op=peek();
       if(op=="ret"){
         if(!expect("ret")||!finish()||!take().empty())return false;
@@ -411,7 +445,7 @@ class Proof {
         if(conditional){
           take();if(peek()=="!"){take();inverted=true;}
           predicate_name=take();predicate=value(predicate_name,Type::pred);
-          if(predicate!=Value::guard&&predicate!=Value::in_bounds&&predicate!=Value::data_pred&&predicate!=Value::next_in_bounds)return false;
+          if(predicate!=Value::guard&&predicate!=Value::in_bounds&&predicate!=Value::data_pred&&predicate!=Value::next_in_bounds&&!tail_predicate(predicate))return false;
         }
         if(!expect("bra"))return false;
         auto next=target(take());
@@ -435,6 +469,17 @@ class Proof {
              value(tested,Type::u32)!=Value::next_index)return false;
           auto* index=lookup(tested);
           index->value=Value::index;propagate(*next);index->value=Value::next_index;
+        }else if(auto n=tail_predicate(predicate)){
+          // All lane predicates refer to the same immutable scaled
+          // thread index and original count; only the true in-bounds
+          // edge gains bytes. Joins retain the weaker lane guarantee.
+          if(*next<=i||i+1>=count)return false;
+          const bool taken_in_bounds=(predicate>=Value::tail_lt1&&predicate<=Value::tail_lt3)!=inverted;
+          const auto before=tail_available_;
+          auto refine=[&](){if(tail_available_<n+1)tail_available_=n+1;};
+          if(taken_in_bounds)refine();
+          propagate(*next);tail_available_=before;
+          if(!taken_in_bounds)refine();
         }else{
           // Scalar-predicate backedges carry no new bounds facts.
           if(*next<=i&&(!conditional||predicate!=Value::data_pred||i+1>=count))return false;
@@ -450,13 +495,14 @@ class Proof {
       if(outside&&i==*outside){returned=true;continue;}
       return false;
     }
-    return returned&&read_src_&&wrote_dst_&&element_bytes_;
+    return returned&&read_src_&&wrote_dst_&&element_bytes_&&element_bytes_*tail_lanes_<=16;
   }
 public:
   explicit Proof(std::string_view text):text_(text){}
   bool requires_signed_bounds()const noexcept{return signed_bounds_;}
   bool requires_grid_stride_bounds()const noexcept{return grid_stride_bounds_;}
   unsigned element_bytes()const noexcept{return element_bytes_;}
+  unsigned tail_lanes()const noexcept{return tail_lanes_;}
   std::optional<std::string_view> run(){
     if(text_.size()>8192||!expect(".version"))return {};
     // Explicit ISA/target allowlists; the driver still validates actual
@@ -486,12 +532,13 @@ public:
 }
 // Returns the single proved entry name, borrowed from the supplied source.
 // The proof assumes the same launch/interval checks as the fixed profiles.
-inline std::optional<std::string_view> prove_bounded_elementwise_ptx(std::string_view text,bool* signed_bounds=nullptr,bool* grid_stride_bounds=nullptr,unsigned* element_bytes=nullptr){
+inline std::optional<std::string_view> prove_bounded_elementwise_ptx(std::string_view text,bool* signed_bounds=nullptr,bool* grid_stride_bounds=nullptr,unsigned* element_bytes=nullptr,unsigned* tail_lanes=nullptr){
   ptx_proof_detail::Proof proof(text);
   auto entry=proof.run();
   if(signed_bounds)*signed_bounds=entry.has_value()&&proof.requires_signed_bounds();
   if(grid_stride_bounds)*grid_stride_bounds=entry.has_value()&&proof.requires_grid_stride_bounds();
   if(element_bytes)*element_bytes=entry?proof.element_bytes():0;
+  if(tail_lanes)*tail_lanes=entry?proof.tail_lanes():1;
   return entry;
 }
 }

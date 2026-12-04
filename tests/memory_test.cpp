@@ -1005,6 +1005,66 @@ ret;
          raw->scoped_copies!=1||raw->context_fences!=base+4)return 163;
     }
   }
+  {
+    // Two scalar elements per thread, with a vector fast path and an
+    // independently guarded final scalar. Count is in scalar elements.
+    const std::string text=R"ptx(
+.version 8.4
+.target sm_80
+.address_size 64
+.visible .entry tail_copy(.param .u64 output,.param .u64 input,.param .u32 length){
+.reg .b32 %r<10>;
+.reg .b64 %rd<5>;
+.reg .pred %p<3>;
+mov.u32 %r1,%ctaid.x;
+mov.u32 %r2,%ntid.x;
+mov.u32 %r3,%tid.x;
+mad.lo.u32 %r4,%r1,%r2,%r3;
+mul.lo.u32 %r4,%r4,2;
+ld.param.u32 %r5,[length];
+setp.ge.u32 %p1,%r4,%r5;
+@%p1 ret;
+ld.param.u64 %rd1,[input];
+ld.param.u64 %rd2,[output];
+mad.wide.u32 %rd3,%r4,4,%rd1;
+mad.wide.u32 %rd4,%r4,4,%rd2;
+add.u32 %r6,%r4,1;
+setp.lt.u32 %p2,%r6,%r5;
+@!%p2 bra tail;
+ld.global.v2.b32 {%r7,%r8},[%rd3];
+st.global.v2.b32 [%rd4],{%r7,%r8};
+ret;
+tail:
+ld.global.b32 %r7,[%rd3];
+st.global.b32 [%rd4],%r7;
+ret;
+}
+)ptx";
+    unsigned width=0,lanes=0;
+    if(prove_bounded_elementwise_ptx(text,nullptr,nullptr,&width,&lanes)!=std::optional<std::string_view>{"tail_copy"}||
+       width!=4||lanes!=2)return 166;
+    auto changed=[&](std::string_view from,std::string_view to){
+      auto bad=text;auto at=bad.find(from);if(at!=std::string::npos)bad.replace(at,from.size(),to);return bad;
+    };
+    if(prove_bounded_elementwise_ptx(changed("@!%p2 bra tail","@%p2 bra tail"))||
+       prove_bounded_elementwise_ptx(changed("setp.lt.u32 %p2,%r6,%r5","setp.lt.u32 %p2,%r4,%r5"))||
+       prove_bounded_elementwise_ptx(changed("st.global.b32 [%rd4],%r7","st.global.b32 [%rd4+4],%r7"))||
+       prove_bounded_elementwise_ptx(changed("add.u32 %r6,%r4,1","add.u32 %r6,%r4,2")))return 167;
+    auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->scoped=true;raw->next=16;
+    auto owner=std::make_unique<MemorySession>(std::move(f),8192,24,true,true);auto& m=*owner;
+    auto mod=m.load_ptx(text),fn=m.get_function(mod.handle,"tail_copy");
+    auto a=m.allocate(16),b=m.allocate(16),c=m.allocate(8),e=m.allocate(8),st=m.create_sync(SyncKind::stream);
+    std::array<KernelArg,3> args{{{ArgKind::buffer,a.handle,0},{ArgKind::buffer,b.handle,0},{ArgKind::u32,3,0}}};
+    const LaunchShape shape{{1,1,1},{2,1,1},0};
+    auto base=raw->context_fences;
+    if(fn.status!=MemoryStatus::ok||m.launch(fn.handle,st.handle,shape,args)!=MemoryStatus::ok||
+       m.collective_copy(c.handle,0,e.handle,0,8)!=MemoryStatus::ok||raw->scoped_copies!=1||
+       raw->context_fences!=base||m.synchronize(SyncKind::stream,st.handle)!=MemoryStatus::ok)return 168;
+    args[0].offset=4;
+    if(m.launch(fn.handle,st.handle,shape,args)!=MemoryStatus::ok||
+       m.collective_copy(c.handle,0,e.handle,0,8)!=MemoryStatus::ok||raw->scoped_copies!=1||
+       raw->context_fences!=base+2)return 169;
+  }
   auto usage=ipc_scratch_usage();
   if(usage.charged_bytes!=2*ipc_scratch_bytes||usage.quarantined_bytes!=usage.charged_bytes)return 25;
   return 0;
