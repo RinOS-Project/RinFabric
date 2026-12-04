@@ -18,9 +18,9 @@ namespace rinfabric {
 namespace {
 using Bytes=std::span<std::uint8_t>;
 using ConstBytes=std::span<const std::uint8_t>;
-// V9 adds paired duplex exchanges and bounded disjoint pair waves.
+// V10 adds directed closed-cycle exchanges with explicit source rank.
 // Receipt -> permission to write -> applied -> global confirmation.
-constexpr std::string_view join_tag="RFJOIN09",joined_tag="RFJACK09",round_tag="RFROUND9",receipt_tag="RFRECV09",commit_tag="RFCOMM09",ready_tag="RFREADY9",applied_tag="RFAPPL09",confirmed_tag="RFCONF09";
+constexpr std::string_view join_tag="RFJOIN10",joined_tag="RFJACK10",round_tag="RFRND010",receipt_tag="RFRECV10",commit_tag="RFCOMM10",ready_tag="RFRDY010",applied_tag="RFAPPL10",confirmed_tag="RFCONF10";
 constexpr std::uint32_t close_op=4;
 constexpr std::string_view bootstrap_tag="RFBOOT01";
 void put(Bytes b,std::size_t off,std::uint64_t v,unsigned n){
@@ -75,11 +75,12 @@ std::optional<Shape> shape(DistributedRequest req,std::size_t ranks,std::size_t 
   const bool peer=distributed_peer_op(req.op);
   if(!ranks||ranks>collective_rank_limit||rank>=ranks||!req.bytes||req.root>=ranks||
      (peer?req.root==rank:(req.op&&req.root))||
+     (req.op==distributed_cycle_op?(req.source>=ranks||req.source==rank||req.source==req.root):req.source!=0)||
      !distributed_request_supported(req.type,req.op,req.reduction))return {};
   const auto element=distributed_width(req.type,req.op);
   if(req.bytes%element)return {};
   if((req.op==1||req.op==3)&&req.bytes>std::numeric_limits<std::uint64_t>::max()/ranks)return {};
-  const auto factor=req.op==distributed_exchange_op?std::size_t{2}:
+  const auto factor=req.op==distributed_cycle_op?ranks:req.op==distributed_exchange_op?std::size_t{2}:
     peer||req.op==0?std::size_t{1}:req.op==3?ranks*ranks:ranks;
   auto tile=distributed_round_budget/factor;
   tile-=tile%element;
@@ -93,11 +94,12 @@ IoStatus expect_tile(TlsStream& s,std::string_view t,std::uint64_t seq,std::uint
   std::array<std::uint8_t,24> b{};auto io=s.read_exact(b);
   return io!=IoStatus::ok?io:b==tile_marker(t,seq,offset)?IoStatus::ok:IoStatus::invalid_frame;
 }
-std::array<std::uint8_t,40> request_wire(DistributedRequest req,std::uint64_t seq){
-  std::array<std::uint8_t,40> b{};tag(b,round_tag);put(b,8,seq,8);
+std::array<std::uint8_t,48> request_wire(DistributedRequest req,std::uint64_t seq){
+  std::array<std::uint8_t,48> b{};tag(b,round_tag);put(b,8,seq,8);
   put(b,16,req.op,4);put(b,20,req.root,4);put(b,24,req.bytes,8);
   put(b,32,static_cast<std::uint32_t>(req.type),4);
-  put(b,36,static_cast<std::uint32_t>(req.reduction),4);return b;
+  put(b,36,static_cast<std::uint32_t>(req.reduction),4);
+  put(b,40,req.source,4);return b;
 }
 float load_f32(ConstBytes b,std::size_t at){
   std::uint32_t bits=0;for(unsigned i=0;i<4;++i)bits|=std::uint32_t(b[at+i])<<(8*i);
@@ -292,8 +294,7 @@ DistributedProgress DistributedRank::submit_progress(DistributedRequest req,Cons
   const auto a=reinterpret_cast<std::uintptr_t>(input.data()),b=reinterpret_cast<std::uintptr_t>(output.data());
   const bool overlap=!input.empty()&&!output.empty()&&(a<=b?b-a<input.size():a-b<output.size());
   const auto shard=rank_*req.bytes; // used only for validated gather/scatter
-  if(overlap&&(((req.op<=2&&req.op!=1)||req.op==distributed_exchange_op)&&a!=b||
-
+  if(overlap&&(((req.op<=2&&req.op!=1)||req.op==distributed_exchange_op||req.op==distributed_cycle_op)&&a!=b||
       (req.op==1&&(a<b||a-b!=shard))||
       (req.op==3&&(b<a||b-a!=shard)))){
     stream_.reset();return {IoStatus::invalid_frame};
@@ -453,7 +454,7 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
       }
     } stop_readers{mutex,changed,*stopped};
     auto same=[](DistributedRequest a,DistributedRequest b){
-      return a.op==b.op&&a.bytes==b.bytes&&a.root==b.root&&a.type==b.type&&a.reduction==b.reduction;
+      return a.op==b.op&&a.bytes==b.bytes&&a.root==b.root&&a.type==b.type&&a.reduction==b.reduction&&a.source==b.source;
     };
     for(std::size_t rank=0;rank<n;++rank){
       readers[rank]=std::jthread([&,rank]{
@@ -464,17 +465,17 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
             if(stopped->load())return;
             const auto end=std::chrono::steady_clock::now()+round_timeout;
             peer.set_deadline(end);
-            std::array<std::uint8_t,40> wire{};
+            std::array<std::uint8_t,48> wire{};
             auto io=peer.read_exact(wire);
             DistributedRequest req{static_cast<std::uint32_t>(get(wire,16,4)),get(wire,24,8),
               static_cast<std::size_t>(get(wire,20,4)),static_cast<DistributedType>(get(wire,32,4)),
-              static_cast<DistributedReduction>(get(wire,36,4))};
+              static_cast<DistributedReduction>(get(wire,36,4)),static_cast<std::size_t>(get(wire,40,4))};
             std::unique_lock lock(mutex);
             if(stopped->load())return;
             if(io!=IoStatus::ok){fail_locked(io);return;}
             const bool closing=req.op==close_op;
-            if(!tagged(wire,round_tag)||get(wire,8,8)!=seq||
-               (closing?(req.bytes||req.root||req.type!=DistributedType::legacy||req.reduction!=DistributedReduction::sum):
+            if(!tagged(wire,round_tag)||get(wire,8,8)!=seq||get(wire,44,4)||
+               (closing?(req.bytes||req.root||req.source||req.type!=DistributedType::legacy||req.reduction!=DistributedReduction::sum):
                 (seq==std::numeric_limits<std::uint64_t>::max()||!shape(req,n,rank)))){
               fail_locked(IoStatus::invalid_frame);return;
             }
@@ -584,6 +585,36 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
       }
       return IoStatus::ok;
     };
+    // Directed cycle members are listed in outgoing-edge order. All
+    // inputs for a tile must be drained before any output is sent.
+    // A rank receives the immediately preceding member's payload.
+    auto transfer_cycle=[&](std::span<const std::size_t> cycle,DistributedRequest req)->IoStatus{
+      const auto sh=shape(req,n,cycle.front());
+      if(!sh||cycle.size()<3)return IoStatus::invalid_frame;
+      const auto tile=static_cast<std::size_t>(std::min<std::uint64_t>(req.bytes,sh->tile));
+      std::vector<std::uint8_t> data(tile*cycle.size());
+      for(auto rank:cycle){
+        auto io=peers[rank]->write_exact(marker(ready_tag,sequences[rank]));
+        if(io!=IoStatus::ok)return io;
+      }
+      for(std::uint64_t off=0;off<req.bytes;){
+        const auto bytes=static_cast<std::size_t>(std::min<std::uint64_t>(tile,req.bytes-off));
+        for(std::size_t j=0;j<cycle.size();++j){
+          auto io=peers[cycle[j]]->read_exact(std::span(data).subspan(j*tile,bytes));
+          if(io!=IoStatus::ok)return io;
+        }
+        for(std::size_t j=0;j<cycle.size();++j){
+          auto io=peers[cycle[(j+1)%cycle.size()]]->write_exact(std::span<const std::uint8_t>(data).subspan(j*tile,bytes));
+          if(io!=IoStatus::ok)return io;
+        }
+        for(auto rank:cycle){auto io=expect_tile(*peers[rank],receipt_tag,sequences[rank],off);if(io!=IoStatus::ok)return io;}
+        for(auto rank:cycle){auto io=peers[rank]->write_exact(tile_marker(commit_tag,sequences[rank],off));if(io!=IoStatus::ok)return io;}
+        for(auto rank:cycle){auto io=expect_tile(*peers[rank],applied_tag,sequences[rank],off);if(io!=IoStatus::ok)return io;}
+        for(auto rank:cycle){auto io=peers[rank]->write_exact(tile_marker(confirmed_tag,sequences[rank],off));if(io!=IoStatus::ok)return io;}
+        off+=bytes;
+      }
+      return IoStatus::ok;
+    };
     struct Pair {std::size_t a=0,b=0;DistributedRequest req{};TcpDeadline deadline{};};
     struct ActivePair {
       Pair pair{};
@@ -617,6 +648,46 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
           reserved[slot.pair.a]=reserved[slot.pair.b]=true;++running;
         }
       }
+      // Admit a closed subset independently of unrelated ranks. A
+      // cycle is executed only with no active pair workers, preserving
+      // the existing aggregate staging bound and exclusive TLS owner.
+      bool cycle_executed=false;
+      if(!running){
+        for(std::size_t start=0;start<n;++start){
+          if(!pending[start].ready||pending[start].req.op!=distributed_cycle_op)continue;
+          std::array<std::size_t,collective_rank_limit> members{};
+          std::array<bool,collective_rank_limit> seen{};
+          const auto req=pending[start].req;
+          auto end=TcpDeadline::max();
+          std::size_t count=0,rank=start;
+          bool closed=false;
+          while(count<n){
+            if(seen[rank]){closed=rank==start;break;}
+            if(!pending[rank].ready||pending[rank].req.op!=distributed_cycle_op)break;
+            const auto current=pending[rank].req;
+            if(current.bytes!=req.bytes||current.type!=req.type||current.reduction!=req.reduction)
+              return IoStatus::invalid_frame;
+            if(count&&current.source!=members[count-1])return IoStatus::invalid_frame;
+            members[count++]=rank;seen[rank]=true;
+            end=std::min(end,pending[rank].deadline);
+            rank=current.root;
+            if(rank==start){closed=true;break;}
+          }
+          if(!closed)continue;
+          if(count<3||req.source!=members[count-1])return IoStatus::invalid_frame;
+          auto cycle=std::span(members).first(count);
+          for(auto member:cycle)sequences[member]=pending[member].seq;
+          lock.unlock();
+          for(auto member:cycle)peers[member]->set_deadline(end);
+          auto io=transfer_cycle(cycle,req);
+          lock.lock();
+          if(stopped->load())return failure;
+          if(io!=IoStatus::ok)return io;
+          for(auto member:cycle)pending[member].ready=false;
+          changed.notify_all();cycle_executed=true;break;
+        }
+      }
+      if(cycle_executed)continue;
       std::size_t ready=0;
       bool all_collective=true,launched=false;
       auto earliest=TcpDeadline::max();

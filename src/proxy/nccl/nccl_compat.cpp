@@ -152,6 +152,7 @@ struct Operation {
   uint64_t bytes=0;
   size_t root=0;
   cudaStream_t stream=nullptr;
+  size_t source=0;
 };
 struct Group {
   unsigned depth=0;
@@ -209,11 +210,11 @@ ncclResult_t submit_locked(Comm& c,const Operation& op){
   const auto token=reinterpret_cast<std::uintptr_t>(op.stream);
   CUresult rc;
   if(token>2){
-    rc=rinfabricDistributedEnqueueV3(c.bridge,op.op,op.type,op.reduction,op.send,op.recv,op.bytes,op.root,
+    rc=rinfabricDistributedEnqueueV4(c.bridge,op.op,op.type,op.reduction,op.send,op.recv,op.bytes,op.root,op.source,
       reinterpret_cast<CUstream>(op.stream),c.timeout,&c.job);
   }else{
     RinFabricDistributedProgressV1 progress{};
-    rc=rinfabricDistributedSubmitV3(c.bridge,op.op,op.type,op.reduction,op.send,op.recv,op.bytes,op.root,c.timeout,&progress);
+    rc=rinfabricDistributedSubmitV4(c.bridge,op.op,op.type,op.reduction,op.send,op.recv,op.bytes,op.root,op.source,c.timeout,&progress);
   }
   if(rc!=CUDA_SUCCESS)c.error=rc==CUDA_ERROR_NOT_READY?ncclTimeout:convert(rc);
   return c.error;
@@ -396,18 +397,20 @@ ncclResult_t ncclGroupEnd(){
     const bool p2p=std::any_of(batch.ops.begin(),batch.ops.begin()+batch.size,
       [&](const auto& op){return is_peer(op.op);});
     if(p2p){
-      // One unidirectional op, or exactly one reciprocal same-peer
-      // Send+Recv of identical count/type/stream. Both directions are
-      // admitted as one transport operation, irrespective of call order.
+      // One unidirectional op, or one Send+Recv of identical local
+      // count/type/stream. Same-peer duplex retains its fast path;
+      // distinct peers use directed cycle matching on the coordinator.
       if(batch.size==1)return submit_locked(*c,batch.ops[0]);
       if(batch.size!=2)return ncclInvalidUsage;
       const auto& a=batch.ops[0];const auto& b=batch.ops[1];
-      if(!is_peer(a.op)||!is_peer(b.op)||a.op==b.op||a.root!=b.root||
+      if(!is_peer(a.op)||!is_peer(b.op)||a.op==b.op||
          a.type!=b.type||a.bytes!=b.bytes||a.stream!=b.stream)return ncclInvalidUsage;
-      auto exchange=a;
-      exchange.op=RINFABRIC_EXCHANGE_V3;
-      exchange.send=a.op==RINFABRIC_SEND_V3?a.send:b.send;
-      exchange.recv=a.op==RINFABRIC_RECV_V3?a.recv:b.recv;
+      const auto& send=a.op==RINFABRIC_SEND_V3?a:b;
+      const auto& recv=a.op==RINFABRIC_RECV_V3?a:b;
+      auto exchange=send;
+      exchange.recv=recv.recv;
+      if(send.root==recv.root)exchange.op=RINFABRIC_EXCHANGE_V3;
+      else{exchange.op=RINFABRIC_CYCLE_V4;exchange.source=recv.root;}
       return submit_locked(*c,exchange);
     }
     for(std::size_t i=0;i<batch.size;++i){

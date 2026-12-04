@@ -566,3 +566,5 @@
 - [ ] Add batched bidirectional/grouped P2P admission (cannot safely replay cyclic sends serially), concurrent disjoint pair execution and GPU-direct transport.
 
 - [x] Add distributed V9 bounded paired duplex and up to four concurrently active disjoint P2P pairs; fuse same-peer same-shape Send+Recv inside NCCL GroupEnd, preserve device fences and no replay. TLS overlap/fault regression added; CI/hardware pending. General multi-peer/unequal-size/grouped P2P and multi-communicator admission remain pending.
+
+- [x] Add distributed V10 directed-cycle exchange and typed SubmitV4/EnqueueV4; NCCL GroupEnd fuses same-shape different-peer Send+Recv, closed subset validation, bounded tiled all-member completion, exact aliases and regression for a 3-of-4 ring and faults. CI/hardware pending. General arbitrary batches, unequal shapes and open chains remain pending.

@@ -45,10 +45,10 @@ constexpr bool distributed_reduction_supported(DistributedType type,std::uint32_
     ((op>=2&&type!=DistributedType::legacy)||red==DistributedReduction::sum);
 }
 // Distributed-only operation codes. P2P root is the remote peer rank.
-inline constexpr std::uint32_t distributed_send_op=5,distributed_recv_op=6,distributed_exchange_op=7;
+inline constexpr std::uint32_t distributed_send_op=5,distributed_recv_op=6,distributed_exchange_op=7,distributed_cycle_op=8;
 inline constexpr std::size_t distributed_pair_parallelism=4;
 constexpr bool distributed_peer_op(std::uint32_t op)noexcept{
-  return op==distributed_send_op||op==distributed_recv_op||op==distributed_exchange_op;
+  return op==distributed_send_op||op==distributed_recv_op||op==distributed_exchange_op||op==distributed_cycle_op;
 }
 constexpr bool distributed_request_supported(DistributedType type,std::uint32_t op,DistributedReduction red)noexcept{
   if(distributed_peer_op(op))
@@ -61,9 +61,11 @@ struct DistributedRequest {
   std::size_t root=0;
   DistributedType type=DistributedType::legacy;
   DistributedReduction reduction=DistributedReduction::sum;
+  // Only cycle exchange uses a distinct source rank; root is destination.
+  std::size_t source=0;
   constexpr DistributedRequest(std::uint32_t o=0,std::uint64_t b=0,std::size_t r=0,
-      DistributedType t=DistributedType::legacy,DistributedReduction red=DistributedReduction::sum)
-      :op(o),bytes(b),root(r),type(t),reduction(red){}
+      DistributedType t=DistributedType::legacy,DistributedReduction red=DistributedReduction::sum,std::size_t src=0)
+      :op(o),bytes(b),root(r),type(t),reduction(red),source(src){}
   constexpr DistributedRequest(RendezvousRequest r):DistributedRequest(r.op,r.bytes,r.root){}
 };
 struct DistributedProgress {

@@ -15,7 +15,7 @@ typedef enum RinFabricCollectiveOpV1 {
   RINFABRIC_ALLREDUCE_SUM_F32_V1=2,
   RINFABRIC_REDUCE_SCATTER_SUM_F32_V1=3,
   // Distributed SubmitV3/EnqueueV3 only; root is peer rank.
-  RINFABRIC_SEND_V3=5,RINFABRIC_RECV_V3=6,RINFABRIC_EXCHANGE_V3=7
+  RINFABRIC_SEND_V3=5,RINFABRIC_RECV_V3=6,RINFABRIC_EXCHANGE_V3=7,RINFABRIC_CYCLE_V4=8
 } RinFabricCollectiveOpV1;
 typedef struct RinFabricCollectiveRankV1 {
   CUcontext context;
@@ -194,6 +194,17 @@ CUresult CUDAAPI rinfabricDistributedEnqueueV3(uint64_t comm,RinFabricCollective
   RinFabricDistributedTypeV2 type,RinFabricDistributedReductionV3 reduction,
   CUdeviceptr send,CUdeviceptr recv,uint64_t shard_bytes,size_t root,CUstream stream,
   uint32_t timeout_ms,uint64_t* job);
+// V4 adds a distinct source rank for a closed directed cycle exchange.
+// Each rank sends/receives the same typed byte count. Other operations
+// require source=0. Cycle source and destination must differ.
+CUresult CUDAAPI rinfabricDistributedSubmitV4(uint64_t comm,RinFabricCollectiveOpV1 op,
+  RinFabricDistributedTypeV2 type,RinFabricDistributedReductionV3 reduction,
+  CUdeviceptr send,CUdeviceptr recv,uint64_t shard_bytes,size_t root,size_t source,
+  uint32_t timeout_ms,RinFabricDistributedProgressV1* progress);
+CUresult CUDAAPI rinfabricDistributedEnqueueV4(uint64_t comm,RinFabricCollectiveOpV1 op,
+  RinFabricDistributedTypeV2 type,RinFabricDistributedReductionV3 reduction,
+  CUdeviceptr send,CUdeviceptr recv,uint64_t shard_bytes,size_t root,size_t source,
+  CUstream stream,uint32_t timeout_ms,uint64_t* job);
 CUresult CUDAAPI rinfabricDistributedCloseV1(uint64_t comm,uint32_t timeout_ms);
 CUresult CUDAAPI rinfabricDistributedAbortV1(uint64_t comm);
 #ifdef __cplusplus

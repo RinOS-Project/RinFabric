@@ -2850,6 +2850,49 @@ bool distributed_duplex_roundtrip(const TlsConfig& client,const TlsConfig& serve
   auto r0=rank(0),r1=a.get(),r2=b.get(),r3=c.get();auto status=service.get();
   return r0&&r1&&r2&&r3&&(fault?status!=IoStatus::ok:status==IoStatus::ok);
 }
+bool distributed_cycle_roundtrip(const TlsConfig& client,const TlsConfig& server,unsigned fault){
+  auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
+  std::array<DistributedTicket,4> tickets{};for(std::size_t i=0;i<4;++i)tickets[i].fill(static_cast<std::uint8_t>(91+i));
+  auto deadline=std::chrono::steady_clock::now()+15s;
+  auto service=std::async(std::launch::async,[&]{return serve_distributed_group(*listener,server,tickets,deadline,10s);});
+  std::promise<void> cycle_done;auto done=cycle_done.get_future().share();
+  auto rank=[&](std::size_t i){
+    IoStatus io;auto r=DistributedRank::connect("127.0.0.1",listener->port(),client,i,4,tickets[i],deadline,io);
+    if(!r){if(i==0)cycle_done.set_value();return false;}
+    using T=DistributedType;using R=DistributedReduction;
+    if(i<3){
+      const auto dst=(i+1)%3,src=(i+2)%3;
+      const std::size_t bytes=fault?1:distributed_round_budget/4+13;
+      std::vector<std::uint8_t> buf(bytes,static_cast<std::uint8_t>(i+1));
+      DistributedRequest req{distributed_cycle_op,bytes,dst,T::u8,R::sum,src};
+      if(fault==1&&i==1)req.type=T::i8;
+      auto result=r->submit_tiles(req,[&](std::uint64_t off,std::span<std::uint8_t> b){
+        std::copy_n(buf.begin()+static_cast<std::size_t>(off),b.size(),b.begin());return true;
+      },[&](std::uint64_t off,std::span<const std::uint8_t> b){
+        std::copy(b.begin(),b.end(),buf.begin()+static_cast<std::size_t>(off));return true;
+      },deadline,[&]{return fault!=2||i!=2;});
+      if(i==0)cycle_done.set_value();
+      if(fault)return result.io!=IoStatus::ok&&!result.completed&&
+        (fault==1?!result.write_uncertain&&buf[0]==i+1:result.write_uncertain&&buf[0]==src+1);
+      if(result.io!=IoStatus::ok||result.completed!=bytes||result.write_uncertain||
+         !std::all_of(buf.begin(),buf.end(),[&](auto b){return b==src+1;}))return false;
+      // Reverse ring orientation and exercise span alias validation.
+      std::array<std::uint8_t,1> one{static_cast<std::uint8_t>(i+20)};
+      if(r->submit({distributed_cycle_op,1,src,T::u8,R::sum,dst},one,one,deadline)!=IoStatus::ok||
+         one[0]!=dst+20)return false;
+    }else{
+      if(done.wait_until(deadline)!=std::future_status::ready)return false;
+      if(fault)return true;
+    }
+    std::array<std::uint8_t,1> one{static_cast<std::uint8_t>(i)};
+    std::array<std::uint8_t,4> all{};
+    return r->submit({1,1,0,T::u8},one,all,deadline)==IoStatus::ok&&
+      all==std::array<std::uint8_t,4>{0,1,2,3}&&r->close(deadline)==IoStatus::ok;
+  };
+  auto a=std::async(std::launch::async,rank,1),b=std::async(std::launch::async,rank,2),c=std::async(std::launch::async,rank,3);
+  auto r0=rank(0),r1=a.get(),r2=b.get(),r3=c.get();auto status=service.get();
+  return r0&&r1&&r2&&r3&&(fault==1?status==IoStatus::invalid_frame:fault==2?status!=IoStatus::ok:status==IoStatus::ok);
+}
 int main(int argc,char** argv){
   if(argc!=7&&argc!=8)return 1;
   TlsConfig client{TlsRole::client,argv[1],argv[2],argv[3],"server.rinfabric.test"};
@@ -2872,6 +2915,8 @@ int main(int argc,char** argv){
       distributed_peer_roundtrip(client,server,true)&&distributed_peer_roundtrip(client,server,false,true)?0:101;
     if(mode=="--distributed-duplex")return distributed_duplex_roundtrip(client,server,false)&&
       distributed_duplex_roundtrip(client,server,true)?0:102;
+    if(mode=="--distributed-cycle")return distributed_cycle_roundtrip(client,server,0)&&
+      distributed_cycle_roundtrip(client,server,1)&&distributed_cycle_roundtrip(client,server,2)?0:103;
     if(mode=="--distributed-fp8")return distributed_fp8_roundtrip(client,server,false)&&
       distributed_fp8_roundtrip(client,server,true)?0:99;
     if(mode=="--rpc-benchmark")return rpc_batch_benchmark(client,server)?0:11;
