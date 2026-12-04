@@ -301,6 +301,11 @@ bool full_views(std::span<const TensorView> in,std::span<const TensorView> out)n
 }
 struct DirectTopology {
   std::array<PeerDirectory,collective_rank_limit> nodes{};
+  std::array<std::uint64_t,collective_rank_limit> locality{};
+  bool same_group(std::size_t a,std::size_t b)const noexcept{
+    return a!=b&&locality[a]&&locality[a]==locality[b]&&linked(a,b)&&
+      (locality[a]&peer_bit(nodes[a].id))&&(locality[a]&peer_bit(nodes[b].id));
+  }
   std::array<PeerLinkTable,collective_rank_limit> samples{};
   bool linked(std::size_t a,std::size_t b)const noexcept{
     const auto x=nodes[a],y=nodes[b];
@@ -321,6 +326,14 @@ bool discover_direct(std::span<const TensorView> in,DirectTopology& topology,Exe
       exec.result.status=r.status==MemoryStatus::ok?MemoryStatus::invalid:r.status;return false;
     }
     seen|=bit;
+    if(bit&&in[i].session->supports_peer_locality()){
+      auto r=in[i].session->peer_locality(topology.locality[i],exec.deadline);
+      auto mask=topology.locality[i];
+      if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok||(mask&&(!(mask&bit)||(mask&~(bit|topology.nodes[i].allowed))))){
+        exec.result.failed_rank=i;exec.result.failed_ranks=rank_bit(i);exec.result.io=r.io;
+        exec.result.status=r.status==MemoryStatus::ok?MemoryStatus::invalid:r.status;return false;
+      }
+    }
     if(measure&&bit&&in[i].session->supports_peer_link_samples()){
       auto r=in[i].session->peer_link_samples(topology.samples[i],exec.deadline);
       if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok){exec.result.failed_rank=i;exec.result.failed_ranks=rank_bit(i);exec.result.io=r.io;exec.result.status=r.status;return false;}
@@ -407,6 +420,50 @@ bool direct_edges(RankTeam& team,std::span<const DirectEdge> edges,const DirectT
   }
   return true;
 }
+// Disjoint pair rounds: local reductions first, then group leaders.
+// Reverse the same rounds for distribution. All rank indices are original
+// view indices. Only mutually confirmed clique members may share a group.
+struct TreeStep {std::size_t parent=0,child=0,round=0;};
+struct TreeSchedule {
+  std::array<TreeStep,collective_rank_limit-1> steps{};
+  std::size_t count=0,rounds=0,groups=0,intergroup=0;
+  bool hierarchical=false;
+};
+TreeSchedule make_tree_schedule(std::size_t n,const std::array<std::size_t,collective_rank_limit>& order,const DirectTopology* topology)noexcept{
+  TreeSchedule result{};
+  if(!n||n>collective_rank_limit)return result;
+  std::array<std::array<std::size_t,collective_rank_limit>,collective_rank_limit> groups{};
+  std::array<std::size_t,collective_rank_limit> sizes{},leaders{};
+  for(std::size_t pos=0;pos<n;++pos){
+    auto rank=order[pos];std::size_t group=0;
+    for(;group<result.groups;++group){
+      bool same=topology!=nullptr;
+      for(std::size_t j=0;same&&j<sizes[group];++j)same=topology->same_group(rank,groups[group][j]);
+      if(same)break;
+    }
+    if(group==result.groups)++result.groups;
+    groups[group][sizes[group]++]=rank;
+  }
+  result.hierarchical=result.groups>1&&result.groups<n;
+  if(!result.hierarchical){
+    for(std::size_t stride=1;stride<n;stride*=2,++result.rounds)
+      for(std::size_t j=0;j+stride<n;j+=2*stride)result.steps[result.count++]={order[j],order[j+stride],result.rounds};
+    result.intergroup=result.groups==1?0:result.count;
+    return result;
+  }
+  for(std::size_t stride=1;stride<n;stride*=2){
+    const auto before=result.count;
+    for(std::size_t g=0;g<result.groups;++g)
+      for(std::size_t j=0;j+stride<sizes[g];j+=2*stride)result.steps[result.count++]={groups[g][j],groups[g][j+stride],result.rounds};
+    if(result.count!=before)++result.rounds;
+  }
+  for(std::size_t g=0;g<result.groups;++g)leaders[g]=groups[g][0];
+  for(std::size_t stride=1;stride<result.groups;stride*=2,++result.rounds)
+    for(std::size_t j=0;j+stride<result.groups;j+=2*stride){
+      result.steps[result.count++]={leaders[j],leaders[j+stride],result.rounds};++result.intergroup;
+    }
+  return result;
+}
 inline constexpr std::size_t ring_host_budget=8*1024*1024;
 // Metrics include framing, GPU work and transport. Use them only as
 // coarse service-cost hints, never as measured peer-to-peer bandwidth.
@@ -485,12 +542,13 @@ CollectivePlan plan_reduction(std::span<const TensorView> in,std::size_t chunk,s
     double tree=0,ring=0;
     // Conservative serial per-level sums: matching-wave concurrency is
     // not treated as a guaranteed speedup on shared NICs.
-    for(std::size_t stride=1;stride<n;stride*=2)
-      for(std::size_t j=0;j+stride<n;j+=2*stride){
-        auto a=p.tree_order[j],b=p.tree_order[j+stride];
-        tree+=edge_cost(a,b,tile)+edge_cost(b,a,tile)+3*service;
-        if(topology->linked(a,b))++p.tree_direct_edges;
-      }
+    auto schedule=make_tree_schedule(n,p.tree_order,topology);
+    p.local_groups=schedule.groups;p.intergroup_tree_edges=schedule.intergroup;p.hierarchical=schedule.hierarchical;p.levels=schedule.rounds;
+    for(std::size_t i=0;i<schedule.count;++i){
+      auto a=schedule.steps[i].parent,b=schedule.steps[i].child;
+      tree+=edge_cost(a,b,tile)+edge_cost(b,a,tile)+3*service;
+      if(topology->linked(a,b))++p.tree_direct_edges;
+    }
     // Optimize the directed cycle without changing logical rank IDs.
     // Fixed rank zero; nearest-neighbor candidate, then bounded swaps.
     // Never replace original order with a more expensive estimated cycle.
@@ -525,7 +583,7 @@ CollectivePlan plan_reduction(std::span<const TensorView> in,std::size_t chunk,s
     p.tree_estimated_ns=tree*tree_tiles;
     p.ring_estimated_ns=ring*ring_tiles*(n-1);
   }
-  if(in[0].bytes>=256*1024&&p.ring_estimated_ns<=p.tree_estimated_ns)p.preferred=ReductionPath::ring;
+  if(!p.hierarchical&&in[0].bytes>=256*1024&&p.ring_estimated_ns<=p.tree_estimated_ns)p.preferred=ReductionPath::ring;
   else p.preferred=ReductionPath::tree;
   return p;
 }
@@ -565,10 +623,11 @@ std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::
     DirectTopology topology{};if(!discover_direct(in,topology,exec))return exec.result;
     std::unique_ptr<RankTeam> edge_team;
     if(topology.any())edge_team=std::make_unique<RankTeam>(std::max<std::size_t>(2,team.width()));
+    auto schedule=make_tree_schedule(ranks,plan.tree_order,&topology);
+    exec.result.hierarchical=schedule.hierarchical;exec.result.local_groups=schedule.groups;exec.result.intergroup_tree_edges=schedule.intergroup;
     // Only internal receivers need a second scratch allocation.
     std::array<bool,collective_rank_limit> internal{};
-    for(std::size_t stride=1;stride<ranks;stride*=2)
-      for(std::size_t j=0;j+stride<ranks;j+=2*stride)internal[plan.tree_order[j]]=true;
+    for(std::size_t j=0;j<schedule.count;++j)internal[schedule.steps[j].parent]=true;
     for(std::size_t i=0;i<ranks;++i)for(auto* slot:{&acc[i],&tmp[i]}){
       if(slot==&tmp[i]&&!internal[i])continue;
       auto r=in[i].session->allocate(chunk,deadline);
@@ -584,13 +643,14 @@ std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::
       if(!rank_phase(team,exec,ranks,CollectivePhase::reduce,[&](std::size_t i){
         return rpc_result(in[i].session->copy(acc[i],0,in[i].handle,in[i].offset+at,n,deadline));
       }))break;
-      auto level=[&](std::size_t stride,bool reducing){
+      auto level=[&](std::size_t round,bool reducing){
         std::array<std::size_t,collective_rank_limit> from{};
         from.fill(collective_rank_limit);
         std::uint64_t senders=0;
         std::array<DirectEdge,collective_rank_limit> edges{};std::size_t edge_count=0;
-        for(std::size_t j=0;j+stride<ranks;j+=2*stride){
-          auto parent=plan.tree_order[j],child=plan.tree_order[j+stride];
+        for(std::size_t j=0;j<schedule.count;++j){
+          const auto& step=schedule.steps[j];if(step.round!=round)continue;
+          auto parent=step.parent,child=step.child;
           auto sender=reducing?child:parent,receiver=reducing?parent:child;
           from[receiver]=sender;
           if(topology.linked(sender,receiver)){
@@ -610,12 +670,12 @@ std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::
           return rpc_result(remote.reduce_add_f32(acc[i],0,tmp[i],0,n,deadline));
         });
       };
-      std::size_t stride=1;bool ok=true;
-      for(;stride<ranks;stride*=2)if(!level(stride,true)){ok=false;break;}
+      bool ok=true;
+      for(std::size_t round=0;round<schedule.rounds;++round)if(!level(round,true)){ok=false;break;}
       if(!ok)break;
       // Reverse the exact same tree, including unpaired ranks. Each
       // receiver gets a completed reduction, never a partial subtree.
-      for(stride/=2;stride;stride/=2)if(!level(stride,false)){ok=false;break;}
+      for(std::size_t round=schedule.rounds;round>0;--round)if(!level(round-1,false)){ok=false;break;}
       if(!ok)break;
       // All input and private result work completes before publication.
       ok=rank_phase(team,exec,ranks,CollectivePhase::write,[&](std::size_t i){

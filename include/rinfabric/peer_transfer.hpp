@@ -21,6 +21,7 @@ class PeerTransfer {
 public:
   virtual ~PeerTransfer()=default;
   virtual PeerDirectory directory()const noexcept{return {};}
+  virtual std::uint64_t local_members()const noexcept{return 0;}
   virtual PeerTransportStats stats()const noexcept{return {};}
   virtual PeerLinkTable link_samples()const noexcept{return {};}
   virtual bool pending()noexcept=0;
@@ -41,6 +42,7 @@ std::unique_ptr<PeerTransfer> make_peer_transfer(PeerConfig);
 // One dedicated trust domain, one control session per member. Group
 // identity is the shared process-local broker, not an IP or PCI address.
 class LocalPeerGroup;
-std::shared_ptr<LocalPeerGroup> make_local_peer_group(std::span<const std::uint16_t> ports);
+std::shared_ptr<LocalPeerGroup> make_local_peer_group(std::span<const std::uint16_t> ports,std::uint64_t first_id=1);
 std::unique_ptr<PeerTransfer> make_local_peer(std::shared_ptr<LocalPeerGroup>,std::uint64_t id);
+std::unique_ptr<PeerTransfer> make_hybrid_peer(std::unique_ptr<PeerTransfer> local,std::unique_ptr<PeerTransfer> external);
 }

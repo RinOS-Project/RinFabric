@@ -47,6 +47,7 @@ public:
     std::lock_guard lock(group_->mutex);group_->claimed&=~peer_bit(id_);
   }
   PeerDirectory directory()const noexcept override{return {id_,group_->members&~peer_bit(id_)};}
+  std::uint64_t local_members()const noexcept override{return group_->members;}
   PeerLinkTable link_samples()const noexcept override{return samples_;}
   bool pending()noexcept override{
     if(pending_&&Clock::now()>=pending_->expiry)cancel();
@@ -135,12 +136,12 @@ public:
   }
 };
 }
-std::shared_ptr<LocalPeerGroup> make_local_peer_group(std::span<const std::uint16_t> ports){
-  if(ports.size()<2||ports.size()>64)return {};
+std::shared_ptr<LocalPeerGroup> make_local_peer_group(std::span<const std::uint16_t> ports,std::uint64_t first_id){
+  if(ports.size()<2||ports.size()>64||!peer_bit(first_id)||ports.size()>65-first_id)return {};
   auto group=std::make_shared<LocalPeerGroup>();
   for(std::size_t i=0;i<ports.size();++i){
     if(!ports[i]||std::find(ports.begin(),ports.begin()+i,ports[i])!=ports.begin()+i)return {};
-    group->ports[i+1]=ports[i];group->members|=peer_bit(i+1);
+    group->ports[first_id+i]=ports[i];group->members|=peer_bit(first_id+i);
   }
   return group;
 }
@@ -149,5 +150,62 @@ std::unique_ptr<PeerTransfer> make_local_peer(std::shared_ptr<LocalPeerGroup> gr
   std::lock_guard lock(group->mutex);
   if(group->claimed&peer_bit(id))return {};
   auto peer=std::make_unique<LocalPeer>(group,id);group->claimed|=peer_bit(id);return peer;
+}
+
+namespace {
+// One receive reservation across both transports. Local peers never
+// traverse the data socket, even when both endpoints negotiate reuse.
+class HybridPeer final:public PeerTransfer {
+  std::unique_ptr<PeerTransfer> local_,external_;
+  PeerTransfer* prepared_=nullptr;
+  PeerTransfer* route(std::uint64_t id)const noexcept{
+    auto bit=peer_bit(id);
+    if(local_->directory().allowed&bit)return local_.get();
+    if(external_->directory().allowed&bit)return external_.get();
+    return nullptr;
+  }
+public:
+  HybridPeer(std::unique_ptr<PeerTransfer> a,std::unique_ptr<PeerTransfer> b):local_(std::move(a)),external_(std::move(b)){}
+  PeerDirectory directory()const noexcept override{
+    auto a=local_->directory();a.allowed|=external_->directory().allowed;return a;
+  }
+  std::uint64_t local_members()const noexcept override{return local_->local_members();}
+  PeerTransportStats stats()const noexcept override{return external_->stats();}
+  PeerLinkTable link_samples()const noexcept override{
+    auto result=external_->link_samples(),local=local_->link_samples();
+    for(std::size_t i=0;i<result.size();++i)if(local_members()&peer_bit(i+1))result[i]=local[i];
+    return result;
+  }
+  bool pending()noexcept override{
+    if(prepared_&&!prepared_->pending())prepared_=nullptr;
+    return prepared_!=nullptr;
+  }
+  void cancel()noexcept override{
+    if(prepared_)prepared_->cancel();
+    prepared_=nullptr;
+  }
+  MemoryStatus prepare(MemorySession& s,std::uint64_t h,std::uint64_t o,std::uint64_t n,PeerTicket& ticket,std::uint64_t from,bool reuse)override{
+    if(pending())return MemoryStatus::limit;
+    auto p=route(from);if(!p)return MemoryStatus::invalid;
+    auto result=p->prepare(s,h,o,n,ticket,from,reuse&&p==external_.get());
+    if(result==MemoryStatus::ok)prepared_=p;
+    return result;
+  }
+  MemoryStatus receive(MemorySession& s)override{
+    if(!pending())return MemoryStatus::invalid;
+    auto p=prepared_;prepared_=nullptr;return p->receive(s);
+  }
+  MemoryStatus send(MemorySession& s,std::uint64_t h,std::uint64_t o,std::uint64_t n,const PeerTicket& ticket,std::uint64_t to,bool reuse)override{
+    if(pending())return MemoryStatus::invalid;
+    auto p=route(to);if(!p)return MemoryStatus::invalid;
+    return p->send(s,h,o,n,ticket,to,reuse&&p==external_.get());
+  }
+};
+}
+std::unique_ptr<PeerTransfer> make_hybrid_peer(std::unique_ptr<PeerTransfer> local,std::unique_ptr<PeerTransfer> external){
+  if(!local||!external)return {};
+  auto a=local->directory(),b=external->directory();
+  if(!a.id||a.id!=b.id||!local->local_members()||(local->local_members()&b.allowed)||external->local_members())return {};
+  return std::make_unique<HybridPeer>(std::move(local),std::move(external));
 }
 }

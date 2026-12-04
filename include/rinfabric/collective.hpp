@@ -25,6 +25,8 @@ struct CollectivePlan {
   double tree_estimated_ns=0,ring_estimated_ns=0;
   std::size_t measured_edges=0,tree_direct_edges=0,ring_direct_edges=0;
   double ring_original_edge_ns=0,ring_selected_edge_ns=0;
+  std::size_t local_groups=0,intergroup_tree_edges=0;
+  bool hierarchical=false;
 };
 struct CollectiveResult {
   IoStatus io=IoStatus::ok;
@@ -40,6 +42,8 @@ struct CollectiveResult {
   // Ring gather may acknowledge disjoint ranges beyond written[].
   std::uint64_t nonprefix_ranks=0;
   std::uint64_t direct_bytes=0;
+  bool hierarchical=false;
+  std::size_t local_groups=0,intergroup_tree_edges=0;
   std::array<std::size_t,collective_rank_limit> ring_order{};
 };
 struct RankGraph {

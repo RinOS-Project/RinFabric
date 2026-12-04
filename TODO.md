@@ -387,3 +387,6 @@
 
 - [x] Dedicated multi-GPU server group (--local-gpu), separate authenticated owner sessions/quotas, process-local one-use peer broker and actual CUDA cross-context cuMemcpyPeer, preflight-only server-host fallback, integrate existing direct collective and proxy routing, GPU-free native hook/fallback regression (implementation only).
 - [ ] Verify queued CI, hardware native transfer and multi-node group concurrency; support mixed external/local nodes and report native vs server-host byte counters. Cross-process CUDA IPC, RDMA/GPUDirect, coordinated recovery and NCCL/PyTorch remain pending.
+
+- [x] Hybrid local broker/external TLS peer transport with per-GPU allowlist, globally configured node-ID ranges and single receive reservation. Add locality RPC (bit 18/opcode 96), mutually confirmed group partition, hierarchical Tree local reduction / leader reduction / reverse distribution with automatic selection and bounded scratch. Extend local integration regression (implementation only).
+- [ ] Verify CI backlog, mixed multi-host hierarchy with unequal groups and real native/external transfers, leader selection based on actual intergroup reachability, coordinated recovery and RDMA/GPUDirect/PyTorch. Dedicated trust domain only.
