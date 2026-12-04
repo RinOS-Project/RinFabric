@@ -7,6 +7,7 @@
 #include <mutex>
 #include <thread>
 #include <cmath>
+#include <utility>
 namespace rinfabric {
 namespace {
 bool valid_views(std::span<const TensorView> views)noexcept{
@@ -743,7 +744,7 @@ std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::
   exec.result.phase=CollectivePhase::prepare;
   std::array<std::uint64_t,collective_rank_limit> acc{},tmp{};
   ReductionStreams reductions(in,deadline);
-  struct Prefetch {std::uint64_t buffer=0,peer_stream=0,event=0,copy_stream=0;bool enabled=false,pending=false,unsafe=false;std::uint64_t submitted=0;};
+  struct Prefetch {std::uint64_t buffer=0,peer_stream=0,event=0,copy_stream=0;bool enabled=false,pending=false,unsafe=false;std::uint64_t submitted=0,prepared_bytes=0;};
   std::array<Prefetch,collective_rank_limit> prefetch{};
   auto cleanup=[&]()noexcept{
     bool clean=true;
@@ -761,7 +762,7 @@ std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::
       // Never destroy resources behind an unresolved peer receipt.
       bool ready=!p.unsafe;
       try{
-        if(ready&&p.pending)ready=remote.stream_sync(p.copy_stream,deadline).status==MemoryStatus::ok;
+        if(ready&&p.pending){auto r=remote.stream_sync(p.copy_stream,deadline);ready=r.io==IoStatus::ok&&r.status==MemoryStatus::ok;}
         if(ready&&p.event){auto r=remote.event_destroy(p.event,deadline);ready=r.io==IoStatus::ok&&r.status==MemoryStatus::ok;}
         for(auto stream:{p.peer_stream,p.copy_stream})if(ready&&stream){auto r=remote.stream_destroy(stream,deadline);ready=r.io==IoStatus::ok&&r.status==MemoryStatus::ok;}
       }catch(...){ready=false;}
@@ -833,8 +834,15 @@ std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::
         if(p.pending){
           auto r=remote.stream_sync(p.copy_stream,deadline);
           if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok)return rpc_result(r);
-          p.pending=false;std::swap(acc[i],p.buffer);
-          return TransferResult{IoStatus::ok,MemoryStatus::ok,0};
+          p.pending=false;
+          const auto prepared=std::exchange(p.prepared_bytes,0);
+          if(prepared==n){std::swap(acc[i],p.buffer);return TransferResult{IoStatus::ok,MemoryStatus::ok,0};}
+          // A definite refusal after a positive prefix leaves private
+          // scratch only; complete the missing suffix after its fence.
+          if(prepared>n)return TransferResult{IoStatus::invalid_frame,MemoryStatus::driver_error,0};
+          r=remote.copy(p.buffer,prepared,in[i].handle,in[i].offset+at+prepared,n-prepared,deadline);
+          if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok)return rpc_result(r);
+          std::swap(acc[i],p.buffer);return TransferResult{IoStatus::ok,MemoryStatus::ok,0};
         }
         return rpc_result(remote.copy(acc[i],0,in[i].handle,in[i].offset+at,n,deadline));
       }))break;
@@ -873,11 +881,13 @@ std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::
           const auto next=at+n,next_bytes=std::min<std::uint64_t>(chunk,in[i].bytes-next);
           // Distinct allocation and explicit stream; next input is not
           // published until its own tile, even for exact in-place output.
-          auto side=remote.peer_side_work(start.handle,MemoryOp::copy_async,p.buffer,0,in[i].handle,in[i].offset+next,next_bytes,p.copy_stream,deadline);
-          if(side.io==IoStatus::ok&&side.status==MemoryStatus::ok&&side.handle){p.pending=true;++p.submitted;}
-          const bool refused=side.io==IoStatus::ok&&(side.status==MemoryStatus::limit||side.status==MemoryStatus::unavailable||side.status==MemoryStatus::invalid);
-          const bool accepted=p.pending;
-          if(!refused&&!accepted)return TransferResult{side.io==IoStatus::ok?IoStatus::error:side.io,MemoryStatus::driver_error,0};
+          while(p.prepared_bytes<next_bytes){
+            const auto off=p.prepared_bytes,bytes=std::min<std::uint64_t>(peer_transfer_limit,next_bytes-off);
+            auto side=remote.peer_side_work(start.handle,MemoryOp::copy_async,p.buffer,off,in[i].handle,in[i].offset+next+off,bytes,p.copy_stream,deadline);
+            if(side.io==IoStatus::ok&&side.status==MemoryStatus::ok&&side.handle){p.pending=true;p.prepared_bytes+=bytes;++p.submitted;continue;}
+            if(side.io==IoStatus::ok&&(side.status==MemoryStatus::limit||side.status==MemoryStatus::unavailable||side.status==MemoryStatus::invalid))break;
+            return TransferResult{side.io==IoStatus::ok?IoStatus::error:side.io,MemoryStatus::driver_error,0};
+          }
           for(;;){
             auto done=remote.peer_completion(start.handle,deadline);
             if(done.io!=IoStatus::ok||done.status!=MemoryStatus::not_ready){

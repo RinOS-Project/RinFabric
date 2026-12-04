@@ -97,3 +97,5 @@ Ordered receive can now pump on TLS payload idle reads (including source callbac
 
 ### Tree AllReduce next-tile prefetch
 Multi-tile tree reductions automatically attempt next-tile DtoD initialization during an ordered direct receive when the rank negotiated side work and can reserve one extra tile, two explicit streams and an event. The current accumulator and receive scratch remain separate; exact in-place inputs are safe because the next tile is not yet published. A definite side-work refusal uses ordinary initialization on the next tile. An acknowledged copy is fenced on its own stream before accumulator swap; uncertain receipts fail closed and resources remain for session teardown. Single-tile and unsupported ranks retain their existing path. `CollectiveResult::peer_prefetches` counts admitted copies, not measured overlap. Ring, other collectives and real hardware performance remain pending.
+
+Tiles exceeding one peer-side request are split into bounded tracked copies. If only a prefix is admitted, fence it and initialize only the missing suffix before swapping the accumulator. The counter counts admitted copy requests, not entire tiles.
