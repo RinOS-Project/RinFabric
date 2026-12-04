@@ -25,11 +25,19 @@ struct GpuLocation {
   DeviceUuid uuid{};
   std::array<std::uint8_t,32> pci_bus_id{}; // NUL-terminated driver string
 };
+inline constexpr std::uint32_t topology_unknown=0xffffffffu;
+// Local PCI/NUMA properties and optional directional CUDA P2P capability
+// to a caller-supplied UUID. Unknown is distinct from zero/unsupported.
+struct GpuTopology {
+  std::uint32_t numa=topology_unknown,pcie_width=topology_unknown,pcie_mgtps=topology_unknown;
+  std::uint32_t peer_access=topology_unknown,performance_rank=topology_unknown,native_atomics=topology_unknown;
+};
 class MemoryBackend {
 public:
   virtual ~MemoryBackend()=default;
   virtual MemoryStatus context_uuid(DeviceUuid&) {return MemoryStatus::unavailable;}
   virtual MemoryStatus gpu_location(GpuLocation&){return MemoryStatus::unavailable;}
+  virtual MemoryStatus gpu_topology(const DeviceUuid&,GpuTopology&){return MemoryStatus::unavailable;}
   virtual MemoryStatus reset_context() {return MemoryStatus::unavailable;}
   virtual MemoryStatus memory_info(MemoryInfo&) {return MemoryStatus::unavailable;}
   virtual MemoryStatus allocate(std::size_t,DeviceAddress&)=0;
@@ -85,6 +93,7 @@ public:
   MemoryStatus reset_context();
   MemoryStatus context_uuid(DeviceUuid& out){return backend_?backend_->context_uuid(out):MemoryStatus::unavailable;}
   MemoryStatus gpu_location(GpuLocation& out){return backend_?backend_->gpu_location(out):MemoryStatus::unavailable;}
+  MemoryStatus gpu_topology(const DeviceUuid& peer,GpuTopology& out){return backend_?backend_->gpu_topology(peer,out):MemoryStatus::unavailable;}
   MemoryStatus memory_info(MemoryInfo&);
   AllocationResult allocate(std::uint64_t bytes);
   MemoryStatus free(std::uint64_t handle);

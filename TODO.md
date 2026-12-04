@@ -378,3 +378,6 @@
 
 - [x] Add directional successful direct-transfer timing and byte history (bit 14/opcode 92), current CUDA UUID/PCI bus identity RPC (bit 15/opcode 93), observed-cost tree placement and ring/tree selection with conservative unknown-edge estimates. Extend peer integration regression (implementation only).
 - [ ] Verify CI backlog and real CUDA measurements. Add actual host/NUMA/NVLink/PCIe peer reachability and hardware link information, ring permutation, active calibration and coordinated channel recovery. PCI bus identity and application service observations are not a full physical topology. RDMA/GPUDirect and NCCL/PyTorch pending.
+
+- [x] Add local Linux PCIe current width/speed and NUMA plus directional CUDA UUID-target P2P capability/rank/atomics RPC (bit 16/opcode 94, explicit unknowns). Optimize logical directed ring from observed costs and use predecessor/successor mapping without changing shard ownership; expose chosen order and model costs. Add metadata/permutation regression (implementation only).
+- [ ] Actual NVLink topology via optional NVML, same-host identity and NUMA distance, nonidentity multi-node ring test, native peer DMA, coordinated channel recovery, RDMA/GPUDirect and NCCL/PyTorch. CI backlog and hardware validation remain outstanding.

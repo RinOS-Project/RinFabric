@@ -422,6 +422,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
   if((op==MemoryOp::reduce_f32_prepare||op==MemoryOp::reduce_f32_add)&&!reduce_f32_enabled(caps_))return {};
   if(op==MemoryOp::peer_link_samples&&(!peer_||!peer_link_samples_enabled(caps_)))return {};
   if(op==MemoryOp::gpu_location&&!gpu_location_enabled(caps_))return {};
+  if(op==MemoryOp::gpu_topology&&!gpu_topology_enabled(caps_))return {};
   if(op==MemoryOp::context_reset && !(caps_.features&feature_context_reset))return {};
   if(op==MemoryOp::memory_info && !(caps_.features&feature_memory_info))return {};
   if(f.header.opcode>=40 && !(caps_.features&feature_sync))return {};
@@ -503,6 +504,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     }
     case MemoryOp::module_image_load:if(b.size()<=4||b.size()-4>max_module_bytes)return {};break;
     case MemoryOp::open:if(b.size()!=((caps_.features&feature_uuid_open)?20u:4u))return {};break;
+    case MemoryOp::gpu_topology:if(b.size()!=16)return {};break;
     case MemoryOp::allocate:case MemoryOp::free:if(b.size()!=8)return {};break;
     case MemoryOp::upload:if(b.size()<16)return {};break;
     case MemoryOp::download:if(b.size()!=24||get(b,16)>caps_.frame_limit-4)return {};break;
@@ -751,6 +753,13 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
       auto table=peer_->link_samples();std::vector<std::uint8_t> data;data.reserve(peer_link_table_bytes);
       for(auto s:table){put(data,s.samples);put(data,s.bytes);put(data,s.admission_ns);put(data,s.payload_ns);}
       return reply(id,MemoryStatus::ok,std::move(data));
+    }
+    case MemoryOp::gpu_topology:{
+      DeviceUuid target{};std::copy_n(b.begin(),target.size(),target.begin());GpuTopology value{};
+      auto status=session_->gpu_topology(target,value);if(status!=MemoryStatus::ok)return reply(id,status);
+      std::vector<std::uint8_t> data;data.reserve(24);
+      for(auto v:{value.numa,value.pcie_width,value.pcie_mgtps,value.peer_access,value.performance_rank,value.native_atomics})put(data,v,4);
+      return reply(id,status,std::move(data));
     }
     case MemoryOp::gpu_location:{
       GpuLocation location{};auto status=session_->gpu_location(location);

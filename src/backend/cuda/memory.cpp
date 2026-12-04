@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <fstream>
+#include <locale>
 #include <rinfabric/pinned_staging.hpp>
 namespace rinfabric {
 namespace {
@@ -21,6 +23,9 @@ struct NativeUuid {char bytes[16];};
 using Uuid=int(RF_CUDA_CALL*)(NativeUuid*,int);
 using CurrentDevice=int(RF_CUDA_CALL*)(int*);
 using PciBusId=int(RF_CUDA_CALL*)(char*,int,int);
+using DeviceCount=int(RF_CUDA_CALL*)(int*);
+using CanAccessPeer=int(RF_CUDA_CALL*)(int*,int,int);
+using P2PAttribute=int(RF_CUDA_CALL*)(int*,int,int,int);
 using MemInfo=int(RF_CUDA_CALL*)(std::size_t*,std::size_t*);
 using Alloc=int(RF_CUDA_CALL*)(DeviceAddress*,std::size_t);
 using Free=int(RF_CUDA_CALL*)(DeviceAddress);
@@ -66,6 +71,8 @@ public:
   Uuid uuid=nullptr;
   CurrentDevice current_device=nullptr;
   PciBusId pci_bus_id=nullptr;
+  DeviceCount device_count=nullptr;Get device_get=nullptr;
+  CanAccessPeer can_access_peer=nullptr;P2PAttribute p2p_attribute=nullptr;
   MemInfo mem_info=nullptr;
   Alloc alloc=nullptr; Free release=nullptr; HtoD htd=nullptr; DtoH dth=nullptr; DtoD dtd=nullptr;
   DtoDAsync dtd_async=nullptr;
@@ -311,6 +318,63 @@ DONE:
     if(status!=MemoryStatus::ok)return status;
     if(!bus[0]||std::find(bus.begin(),bus.end(),'\0')==bus.end())return MemoryStatus::driver_error;
     for(std::size_t i=0;i<bus.size();++i)value.pci_bus_id[i]=static_cast<std::uint8_t>(bus[i]);
+    out=value;return MemoryStatus::ok;
+  }
+  MemoryStatus gpu_topology(const DeviceUuid& target,GpuTopology& out)override{
+    if(poisoned||std::this_thread::get_id()!=owner)return MemoryStatus::driver_error;
+    GpuTopology value{};
+#ifdef __linux__
+    GpuLocation location{};
+    auto status=gpu_location(location);
+    if(status==MemoryStatus::driver_error)return status;
+    if(status==MemoryStatus::ok){
+      // Only a canonical BDF returned by the local driver may select sysfs.
+      std::string bus(reinterpret_cast<const char*>(location.pci_bus_id.data()));
+      bool valid=bus.size()==12;
+      for(std::size_t i=0;valid&&i<bus.size();++i){
+        const auto c=bus[i];const bool hex=(c>='0'&&c<='9')||(c>='a'&&c<='f')||(c>='A'&&c<='F');
+        valid=i==4||i==7?c==':':i==10?c=='.':hex;
+      }
+      if(valid){
+        const auto base="/sys/bus/pci/devices/"+bus+"/";
+        auto integer=[&](const char* name,std::uint32_t max){
+          std::ifstream file(base+name);file.imbue(std::locale::classic());long long n=-1;
+          if(file>>n&&n>=0&&static_cast<unsigned long long>(n)<=max)return static_cast<std::uint32_t>(n);
+          return topology_unknown;
+        };
+        value.numa=integer("numa_node",0x7fffffffu);
+        auto width=integer("current_link_width",64);
+        if(width!=0)value.pcie_width=width;
+        std::ifstream speed(base+"current_link_speed");speed.imbue(std::locale::classic());
+        double rate=0;std::string unit;
+        if(speed>>rate>>unit&&unit=="GT/s"&&rate>0&&rate<=256)
+          value.pcie_mgtps=static_cast<std::uint32_t>(rate*1000+0.5);
+      }
+    }
+#endif
+    if(valid_uuid(target)&&device_count&&device_get&&uuid&&can_access_peer){
+      int count=0;
+      // These are read-only device queries. Missing target or unsupported
+      // attribute remains unknown; no context creation or peer enabling.
+      if(device_count(&count)==0&&count>=0&&count<=static_cast<int>(max_devices)){
+        for(int ordinal=0;ordinal<count;++ordinal){
+          int candidate=0;NativeUuid native{};
+          if(device_get(&candidate,ordinal)!=0||uuid(&native,candidate)!=0||candidate==device)continue;
+          DeviceUuid id{};for(std::size_t i=0;i<id.size();++i)id[i]=static_cast<std::uint8_t>(native.bytes[i]);
+          if(id!=target)continue;
+          int access=-1;
+          if(can_access_peer(&access,device,candidate)==0&&(access==0||access==1))
+            value.peer_access=static_cast<std::uint32_t>(access);
+          if(value.peer_access==1&&p2p_attribute){
+            // CU_DEVICE_P2P_ATTRIBUTE_PERFORMANCE_RANK=1, NATIVE_ATOMIC_SUPPORTED=3.
+            int rank=-1,atomics=-1;
+            if(p2p_attribute(&rank,1,device,candidate)==0&&rank>=0)value.performance_rank=static_cast<std::uint32_t>(rank);
+            if(p2p_attribute(&atomics,3,device,candidate)==0&&(atomics==0||atomics==1))value.native_atomics=static_cast<std::uint32_t>(atomics);
+          }
+          break;
+        }
+      }
+    }
     out=value;return MemoryStatus::ok;
   }
   MemoryStatus reset_context() override{
@@ -652,6 +716,9 @@ std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStat
   if(!b->uuid)b->uuid=b->lib.symbol<Uuid>("cuDeviceGetUuid");
   b->current_device=b->lib.symbol<CurrentDevice>("cuCtxGetDevice");
   b->pci_bus_id=b->lib.symbol<PciBusId>("cuDeviceGetPCIBusId");
+  b->device_count=b->lib.symbol<DeviceCount>("cuDeviceGetCount");b->device_get=get;
+  b->can_access_peer=b->lib.symbol<CanAccessPeer>("cuDeviceCanAccessPeer");
+  b->p2p_attribute=b->lib.symbol<P2PAttribute>("cuDeviceGetP2PAttribute");
   b->mem_info=b->lib.symbol<MemInfo>("cuMemGetInfo_v2");
   b->alloc=b->lib.symbol<Alloc>("cuMemAlloc_v2");b->release=b->lib.symbol<Free>("cuMemFree_v2");
   b->htd=b->lib.symbol<HtoD>("cuMemcpyHtoD_v2");b->dth=b->lib.symbol<DtoH>("cuMemcpyDtoH_v2");b->dtd=b->lib.symbol<DtoD>("cuMemcpyDtoD_v2");

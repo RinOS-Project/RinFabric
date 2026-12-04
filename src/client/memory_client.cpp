@@ -132,7 +132,7 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
       r.handle=get(f.payload,4);
       if(op==MemoryOp::upload_async&&!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}
     }else if(op==MemoryOp::download_async||op==MemoryOp::allocate||op==MemoryOp::stream_create||op==MemoryOp::event_create||op==MemoryOp::module_load||op==MemoryOp::function_get||op==MemoryOp::module_image_load){r.handle=get(f.payload,4);if(!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}}
-    else if(op==MemoryOp::gpu_location||op==MemoryOp::peer_link_samples||op==MemoryOp::peer_stats||op==MemoryOp::peer_prepare_reuse||op==MemoryOp::peer_directory||op==MemoryOp::peer_prepare_from||op==MemoryOp::peer_prepare||op==MemoryOp::submission_graph||op==MemoryOp::copy_graph||op==MemoryOp::collection_stream||op==MemoryOp::download_collect_batch||op==MemoryOp::download_collect||op==MemoryOp::download||op==MemoryOp::function_param_info||op==MemoryOp::memory_info||op==MemoryOp::transfer_credits||op==MemoryOp::transfer_query_batch||op==MemoryOp::submission_batch||op==MemoryOp::submission_batch_v2||op==MemoryOp::submission_stream)r.data.assign(f.payload.begin()+4,f.payload.end());
+    else if(op==MemoryOp::gpu_topology||op==MemoryOp::gpu_location||op==MemoryOp::peer_link_samples||op==MemoryOp::peer_stats||op==MemoryOp::peer_prepare_reuse||op==MemoryOp::peer_directory||op==MemoryOp::peer_prepare_from||op==MemoryOp::peer_prepare||op==MemoryOp::submission_graph||op==MemoryOp::copy_graph||op==MemoryOp::collection_stream||op==MemoryOp::download_collect_batch||op==MemoryOp::download_collect||op==MemoryOp::download||op==MemoryOp::function_param_info||op==MemoryOp::memory_info||op==MemoryOp::transfer_credits||op==MemoryOp::transfer_query_batch||op==MemoryOp::submission_batch||op==MemoryOp::submission_batch_v2||op==MemoryOp::submission_stream)r.data.assign(f.payload.begin()+4,f.payload.end());
   }
   return r;
 }
@@ -1289,6 +1289,22 @@ MemoryReply RemoteMemory::event_destroy(std::uint64_t a,TcpDeadline d){return ca
 MemoryReply RemoteMemory::event_record(std::uint64_t a,std::uint64_t b,TcpDeadline d){if(!b&&!(caps_.features&feature_legacy_stream))return {IoStatus::ok,MemoryStatus::unavailable};return call(MemoryOp::event_record,words({a,b}),0,d);}
 MemoryReply RemoteMemory::event_sync(std::uint64_t a,TcpDeadline d){return call(MemoryOp::event_sync,words({a}),0,d);}
 MemoryReply RemoteMemory::stream_wait_event(std::uint64_t a,std::uint64_t b,TcpDeadline d){if(!a&&!(caps_.features&feature_legacy_stream))return {IoStatus::ok,MemoryStatus::unavailable};return call(MemoryOp::stream_wait_event,words({a,b}),0,d);}
+MemoryReply RemoteMemory::gpu_topology(const DeviceUuid& target,GpuTopology& out,TcpDeadline d){
+  out={};if(!gpu_topology_enabled(caps_))return {IoStatus::ok,MemoryStatus::unavailable};
+  auto r=call(MemoryOp::gpu_topology,std::vector<std::uint8_t>(target.begin(),target.end()),24,d);
+  if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok){
+    GpuTopology v{static_cast<std::uint32_t>(get(r.data,0,4)),static_cast<std::uint32_t>(get(r.data,4,4)),
+      static_cast<std::uint32_t>(get(r.data,8,4)),static_cast<std::uint32_t>(get(r.data,12,4)),
+      static_cast<std::uint32_t>(get(r.data,16,4)),static_cast<std::uint32_t>(get(r.data,20,4))};
+    auto bounded=[](std::uint32_t x,std::uint32_t max){return x==topology_unknown||x<=max;};
+    if(!bounded(v.numa,0x7fffffffu)||!bounded(v.pcie_width,64)||!bounded(v.pcie_mgtps,256000)||
+       !bounded(v.peer_access,1)||!bounded(v.native_atomics,1)||
+       (v.peer_access!=1&&(v.performance_rank!=topology_unknown||v.native_atomics!=topology_unknown))){
+      r.io=IoStatus::invalid_frame;stream_.reset();
+    }else out=v;
+  }
+  return r;
+}
 MemoryReply RemoteMemory::gpu_location(GpuLocation& out,TcpDeadline d){
   out={};if(!gpu_location_enabled(caps_))return {IoStatus::ok,MemoryStatus::unavailable};
   auto r=call(MemoryOp::gpu_location,{},48,d);

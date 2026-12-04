@@ -689,6 +689,7 @@ struct ReduceBackend final:MemoryBackend{
   }
   MemoryStatus synchronize_context()override{return MemoryStatus::ok;}
   MemoryStatus gpu_location(GpuLocation& out)override{out={};out.uuid[0]=1;constexpr char bus[]="0000:01:00.0";std::copy_n(bus,sizeof(bus),out.pci_bus_id.begin());return MemoryStatus::ok;}
+  MemoryStatus gpu_topology(const DeviceUuid& peer,GpuTopology& out)override{out={};out.numa=0;out.pcie_width=16;out.pcie_mgtps=16000;if(peer[0]==2){out.peer_access=1;out.performance_rank=3;out.native_atomics=0;}return MemoryStatus::ok;}
   MemoryStatus prepare_reduce_f32()override{++trace.prepares;return trace.supported?MemoryStatus::ok:MemoryStatus::unavailable;}
   MemoryStatus reduce_add_f32(DeviceAddress dst,DeviceAddress src,std::size_t n)override{
     auto a=range(dst,n),b=range(src,n);if(a.size()!=n||b.size()!=n||n%4)return MemoryStatus::invalid;
@@ -816,6 +817,9 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
       ok=ok&&ok_reply(remotes[0]->peer_link_samples(links,deadline))&&links[1].samples==6&&links[1].bytes==2*data.size()&&links[1].admission_ns>=6&&links[1].payload_ns>=6&&!links[2].samples;
       ok=ok&&ok_reply(remotes[1]->peer_link_samples(links,deadline))&&!links[0].samples;
       GpuLocation location{};ok=ok&&ok_reply(remotes[0]->gpu_location(location,deadline))&&location.uuid[0]==1&&location.pci_bus_id[5]=='0';
+      GpuTopology gpu{};DeviceUuid target{};target[0]=2;
+      ok=ok&&ok_reply(remotes[0]->gpu_topology(target,gpu,deadline))&&gpu.numa==0&&gpu.pcie_width==16&&gpu.pcie_mgtps==16000&&gpu.peer_access==1&&gpu.performance_rank==3&&gpu.native_atomics==0;
+      target[0]=9;ok=ok&&ok_reply(remotes[0]->gpu_topology(target,gpu,deadline))&&gpu.peer_access==topology_unknown&&gpu.performance_rank==topology_unknown;
     }
     auto read=remotes[1]->download_all(views[1].handle,0,out,deadline);
     ok=ok&&read.io==IoStatus::ok&&read.status==MemoryStatus::ok&&read.completed==out.size()&&out==data;
@@ -889,6 +893,8 @@ bool ring_collective_roundtrip(const TlsConfig& client,const TlsConfig& server,b
     }
     auto plan=group.plan_allreduce(tensors);
     ok=ok&&plan.ranks==ranks&&plan.levels==2&&plan.tree_estimated_ns>0&&plan.ring_estimated_ns>0;
+    auto ring_order=plan.ring_order;std::sort(ring_order.begin(),ring_order.begin()+ranks);
+    for(std::size_t i=0;i<ranks;++i)ok=ok&&ring_order[i]==i;
     auto order=plan.tree_order;std::sort(order.begin(),order.begin()+ranks);
     for(std::size_t i=0;i<ranks;++i)ok=ok&&order[i]==i;
     auto all=tree?group.allreduce_tree_sum_f32(tensors,tensors,deadline):group.allreduce_ring_sum_f32(tensors,tensors,deadline);

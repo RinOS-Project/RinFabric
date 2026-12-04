@@ -418,7 +418,7 @@ CollectivePlan plan_reduction(std::span<const TensorView> in,std::size_t chunk,s
   double service=0,slowest=0;
   bool all_gpu=true;
   for(std::size_t i=0;i<n;++i){
-    p.tree_order[i]=i;
+    p.tree_order[i]=p.ring_order[i]=i;
     auto m=in[i].session->metrics();
     auto& link=p.links[i];
     if(m.requests>=8&&m.total_ns&&m.io_errors==0){
@@ -491,9 +491,36 @@ CollectivePlan plan_reduction(std::span<const TensorView> in,std::size_t chunk,s
         tree+=edge_cost(a,b,tile)+edge_cost(b,a,tile)+3*service;
         if(topology->linked(a,b))++p.tree_direct_edges;
       }
+    // Optimize the directed cycle without changing logical rank IDs.
+    // Fixed rank zero; nearest-neighbor candidate, then bounded swaps.
+    // Never replace original order with a more expensive estimated cycle.
+    auto cycle_cost=[&](const auto& order){
+      double cost=0;for(std::size_t i=0;i<n;++i)cost+=edge_cost(order[i],order[(i+1)%n],tile);
+      return cost;
+    };
+    auto candidate=p.ring_order;
+    for(std::size_t i=1;i<n;++i){
+      std::size_t best=i;
+      for(std::size_t j=i+1;j<n;++j)
+        if(edge_cost(candidate[i-1],candidate[j],tile)<edge_cost(candidate[i-1],candidate[best],tile))best=j;
+      std::swap(candidate[i],candidate[best]);
+    }
+    p.ring_original_edge_ns=cycle_cost(p.ring_order);
+    auto cost=cycle_cost(candidate);
+    if(cost<p.ring_original_edge_ns)p.ring_order=candidate;
+    cost=cycle_cost(p.ring_order);
+    for(unsigned pass=0;pass<2;++pass){
+      bool changed=false;
+      for(std::size_t i=1;i<n;++i)for(std::size_t j=i+1;j<n;++j){
+        std::swap(p.ring_order[i],p.ring_order[j]);auto next=cycle_cost(p.ring_order);
+        if(next<cost){cost=next;changed=true;}else std::swap(p.ring_order[i],p.ring_order[j]);
+      }
+      if(!changed)break;
+    }
+    p.ring_selected_edge_ns=cost;
     for(std::size_t i=0;i<n;++i){
-      auto j=(i+1)%n;ring+=2*edge_cost(i,j,tile)+3*service;
-      if(topology->linked(i,j))++p.ring_direct_edges;
+      auto from=p.ring_order[i],to=p.ring_order[(i+1)%n];ring+=2*edge_cost(from,to,tile)+3*service;
+      if(topology->linked(from,to))++p.ring_direct_edges;
     }
     p.tree_estimated_ns=tree*tree_tiles;
     p.ring_estimated_ns=ring*ring_tiles*(n-1);
@@ -614,7 +641,7 @@ std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::
   }
 }
 std::optional<CollectiveResult> ring_reduce(std::span<const TensorView> in,std::span<const TensorView> out,
-    std::size_t chunk,std::size_t parallel,bool scatter,TcpDeadline deadline){
+    std::size_t chunk,std::size_t parallel,bool scatter,TcpDeadline deadline,const CollectivePlan* selected=nullptr){
   const auto ranks=in.size();
   if(ranks<2||!std::all_of(in.begin(),in.end(),[](const auto& v){return v.session->supports_reduce_f32();}))return {};
   chunk=std::min(chunk,(ring_host_budget/ranks)/4*4);
@@ -659,7 +686,24 @@ std::optional<CollectiveResult> ring_reduce(std::span<const TensorView> in,std::
       if(cleanup()&&fallback)return {};
       return exec.result;
     }
-    DirectTopology topology{};if(!discover_direct(in,topology,exec)){cleanup();return exec.result;}
+    DirectTopology topology{};if(!discover_direct(in,topology,exec,!selected)){cleanup();return exec.result;}
+    auto plan=selected?*selected:plan_reduction(in,chunk,parallel,&topology);
+    // Rank numbers stay physical view indices, token values stay logical
+    // shard numbers. Ring order only determines predecessor/successor.
+    std::array<std::size_t,collective_rank_limit> prev_rank{},next_rank{};
+    std::uint64_t seen=0;
+    for(std::size_t pos=0;pos<ranks;++pos){
+      auto rank=plan.ring_order[pos];
+      if(rank>=ranks||(seen&rank_bit(rank))){exec.result.status=MemoryStatus::invalid;cleanup();return exec.result;}
+      seen|=rank_bit(rank);
+    }
+    exec.result.ring_order=plan.ring_order;
+    for(std::size_t pos=0;pos<ranks;++pos){
+      auto rank=plan.ring_order[pos];
+      prev_rank[rank]=plan.ring_order[(pos+ranks-1)%ranks];
+      next_rank[rank]=plan.ring_order[(pos+1)%ranks];
+    }
+    auto rotate=[&](auto& token){auto old=token;for(std::size_t i=0;i<ranks;++i)token[i]=old[prev_rank[i]];};
     std::unique_ptr<RankTeam> edge_team;
     if(topology.any())edge_team=std::make_unique<RankTeam>(std::max<std::size_t>(2,team.width()));
     std::array<std::size_t,collective_rank_limit> length{};
@@ -678,7 +722,7 @@ std::optional<CollectiveResult> ring_reduce(std::span<const TensorView> in,std::
           length[i]=static_cast<std::size_t>(std::min<std::uint64_t>(chunk,total-at-stripe));
           source[i]=destination[i]=at+stripe;stripe+=length[i];
         }
-        token[i]=(i+ranks-1)%ranks;
+        token[i]=prev_rank[i];
       }
       published={};
       auto refresh=[&]{
@@ -711,29 +755,29 @@ std::optional<CollectiveResult> ring_reduce(std::span<const TensorView> in,std::
           // buffers remain intact until both direct and relay edges finish.
           std::array<DirectEdge,collective_rank_limit> edges{};std::size_t count=0;
           for(std::size_t i=0;i<ranks;++i){
-            auto prev=(i+ranks-1)%ranks,n=length[token[prev]];
+            auto prev=prev_rank[i],n=length[token[prev]];
             if(n&&topology.linked(prev,i))edges[count++]={prev,i,{in[prev].session,acc[prev],0,n},{in[i].session,tmp[i],0,n}};
           }
           exec.result.phase=CollectivePhase::reduce;
           if(count&&!direct_edges(*edge_team,std::span(edges).first(count),topology,exec))return false;
           if(!rank_phase(team,exec,ranks,CollectivePhase::read,[&](std::size_t i){
-            auto n=length[token[i]];if(!n||topology.linked(i,(i+1)%ranks))return TransferResult{IoStatus::ok,MemoryStatus::ok,0};
+            auto n=length[token[i]];if(!n||topology.linked(i,next_rank[i]))return TransferResult{IoStatus::ok,MemoryStatus::ok,0};
             return exact_transfer(in[i].session->download_all(acc[i],0,std::span(host).subspan(i*chunk,n),deadline),n);
           }))return false;
           if(!rank_phase(team,exec,ranks,CollectivePhase::reduce,[&](std::size_t i){
-            auto prev=(i+ranks-1)%ranks,n=length[token[prev]];
+            auto prev=prev_rank[i],n=length[token[prev]];
             if(!n||topology.linked(prev,i))return TransferResult{IoStatus::ok,MemoryStatus::ok,0};
             return exact_transfer(in[i].session->upload_all(tmp[i],0,std::span(host).subspan(prev*chunk,n),deadline),n);
           }))return false;
           if(reduce&&!rank_phase(team,exec,ranks,CollectivePhase::reduce,[&](std::size_t i){
-            auto prev=(i+ranks-1)%ranks,k=token[prev],n=length[k];if(!n)return TransferResult{IoStatus::ok,MemoryStatus::ok,0};
+            auto prev=prev_rank[i],k=token[prev],n=length[k];if(!n)return TransferResult{IoStatus::ok,MemoryStatus::ok,0};
             auto& remote=*in[i].session;
             auto copy=remote.copy(acc[i],0,in[i].handle,in[i].offset+source[k],n,deadline);
             if(copy.io!=IoStatus::ok||copy.status!=MemoryStatus::ok)return rpc_result(copy);
             return rpc_result(remote.reduce_add_f32(tmp[i],0,acc[i],0,n,deadline));
           }))return false;
           std::swap(acc,tmp);
-          auto last=token[ranks-1];for(std::size_t i=ranks-1;i;--i)token[i]=token[i-1];token[0]=last;
+          rotate(token);
           return true;
         }
         if(!rank_phase(team,exec,ranks,CollectivePhase::read,[&](std::size_t i){
@@ -741,7 +785,7 @@ std::optional<CollectiveResult> ring_reduce(std::span<const TensorView> in,std::
           return exact_transfer(in[i].session->download_all(acc[i],0,std::span(host).subspan(i*chunk,n),deadline),n);
         }))return false;
         if(!rank_phase(team,exec,ranks,CollectivePhase::reduce,[&](std::size_t i){
-          auto prev=(i+ranks-1)%ranks,k=token[prev],n=length[k];
+          auto prev=prev_rank[i],k=token[prev],n=length[k];
           if(!n)return TransferResult{IoStatus::ok,MemoryStatus::ok,0};
           auto& remote=*in[i].session;
           auto r=exact_transfer(remote.upload_all(acc[i],0,std::span(host).subspan(prev*chunk,n),deadline),n);
@@ -750,7 +794,7 @@ std::optional<CollectiveResult> ring_reduce(std::span<const TensorView> in,std::
           if(copy.io!=IoStatus::ok||copy.status!=MemoryStatus::ok)return rpc_result(copy);
           return rpc_result(remote.reduce_add_f32(acc[i],0,tmp[i],0,n,deadline));
         }))return false;
-        auto last=token[ranks-1];for(std::size_t i=ranks-1;i;--i)token[i]=token[i-1];token[0]=last;
+        rotate(token);
         return true;
       };
       for(std::size_t step=1;step<ranks;++step)if(!exchange(true)){success=false;break;}
@@ -920,11 +964,11 @@ CollectiveResult Collective::allreduce_sum_f32(std::span<const TensorView> in,st
       const bool tree=optimization_enabled("RINFABRIC_COLLECTIVE_TREE")&&in.size()>=3&&in[0].bytes>=64*1024;
       if(plan.preferred==ReductionPath::ring||plan.preferred==ReductionPath::tree){
         if(plan.preferred==ReductionPath::ring&&ring){
-          if(auto r=ring_reduce(in,out,chunk,parallel_,false,d))return *r;
+          if(auto r=ring_reduce(in,out,chunk,parallel_,false,d,&plan))return *r;
         }else if(tree){
           if(auto r=tree_reduce(in,out,chunk,parallel_,plan,d))return *r;
         }else if(ring){
-          if(auto r=ring_reduce(in,out,chunk,parallel_,false,d))return *r;
+          if(auto r=ring_reduce(in,out,chunk,parallel_,false,d,&plan))return *r;
         }
         // A null result means only pre-output unavailability or cleaned
         // quota refusal. Avoid probing another all-rank route repeatedly.
