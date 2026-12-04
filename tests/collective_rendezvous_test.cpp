@@ -139,5 +139,30 @@ int main(){
   CollectiveMultiBatch too_many;
   for(std::size_t i=0;i<collective_multi_limit;++i)if(!too_many.add(i+1,1,0,req,{10,11}))return 28;
   if(too_many.add(collective_multi_limit+1,1,0,req,{10,11})||too_many.complete())return 29;
+  // Each operation carries distinct per-rank stream tokens. Mixing
+  // legacy and explicit stream modes in one operation rejects the
+  // whole staged batch before any backend callback.
+  CollectiveMultiBatch stream_batch;
+  if(!stream_batch.add(10,2,0,req,{10,11,101})||
+     !stream_batch.add(10,2,0,second_req,{30,31,103})||
+     !stream_batch.add(10,2,1,req,{20,21,102})||
+     !stream_batch.add(10,2,1,second_req,{40,41,104})||
+     !stream_batch.add(20,1,0,req,{50,51})||!stream_batch.complete())return 30;
+  CollectiveRendezvous streams_left(2),streams_right(1);
+  std::array<CollectiveRendezvous*,2> stream_groups{&streams_left,&streams_right};
+  unsigned stream_calls=0;
+  if(!good(CollectiveRendezvous::submit_multi(stream_batch,stream_groups,deadline(),completed,
+    [&](std::size_t slot,const RendezvousRequest& r,std::span<const RendezvousBuffers> b,TcpDeadline){
+      auto i=stream_calls++;
+      if(i==0&&slot==0&&r==req&&b.size()==2&&b[0].stream==101&&b[1].stream==102)return 0;
+      if(i==1&&slot==0&&r==second_req&&b.size()==2&&b[0].stream==103&&b[1].stream==104)return 0;
+      if(i==2&&slot==1&&b.size()==1&&!b[0].stream)return 0;
+      return 94;
+    }))||completed!=3||stream_calls!=3)return 31;
+  CollectiveMultiBatch mixed;
+  if(!mixed.add(10,2,0,req,{10,11,101})||mixed.add(10,2,1,req,{20,21})||mixed.complete())return 32;
+  std::array<CollectiveRendezvous*,1> one{&streams_left};
+  if(CollectiveRendezvous::submit_multi(mixed,one,deadline(),completed,[&](auto&&...){++stream_calls;return 0;}).code!=RendezvousCode::invalid||
+     completed||stream_calls!=3)return 33;
   return 0;
 }

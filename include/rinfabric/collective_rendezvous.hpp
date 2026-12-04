@@ -15,7 +15,9 @@ struct RendezvousRequest {
   std::size_t root=0;
   bool operator==(const RendezvousRequest&)const=default;
 };
-struct RendezvousBuffers {std::uint64_t send=0,recv=0;};
+// Stream is an opaque caller-local token; zero selects the legacy
+// context-fenced operation. Never transmit this token to the server.
+struct RendezvousBuffers {std::uint64_t send=0,recv=0;std::uintptr_t stream=0;};
 enum class RendezvousCode {executed,invalid,mismatch,timeout,closed,busy,failed};
 struct RendezvousResult {RendezvousCode code=RendezvousCode::failed;int backend_status=0;};
 // Bounded rank-wise staging for one communicator. Calls may arrive
@@ -28,6 +30,7 @@ public:
     RendezvousRequest request{};
     std::array<RendezvousBuffers,collective_rank_limit> buffers{};
     std::uint64_t arrived=0;
+    bool explicit_stream=false;
   };
 private:
   std::size_t ranks_=0,count_=0;
@@ -47,8 +50,10 @@ public:
       reject();return false;
     }
     auto& op=operations_[next_[rank]];
-    if(op.arrived&&op.request!=req){reject();return false;}
-    op.request=req;op.buffers[rank]=buffers;op.arrived|=std::uint64_t{1}<<rank;
+    const bool explicit_stream=buffers.stream!=0;
+    if(op.arrived&&(op.request!=req||op.explicit_stream!=explicit_stream)){reject();return false;}
+    op.request=req;op.explicit_stream=explicit_stream;
+    op.buffers[rank]=buffers;op.arrived|=std::uint64_t{1}<<rank;
     if(ordinal)*ordinal=next_[rank];
     count_=std::max(count_,++next_[rank]);return true;
   }

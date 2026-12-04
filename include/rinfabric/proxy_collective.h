@@ -71,7 +71,8 @@ CUresult CUDAAPI rinfabricCollectiveJobReleaseV1(uint64_t job);
 // execution. Per-rank call order must match across ranks. End validates
 // all rounds before admission, reserves the communicator through the
 // batch, and returns the positively completed operation prefix.
-// Maximum 16 operations per rank; no nesting, no stream enqueue.
+// Maximum 16 operations per rank; no nesting. Explicit streams may
+// be registered with CommStageStreamV1. End remains synchronous.
 // Staged contexts and allocations remain caller-owned through End.
 // Abort discards staging without execution. End always clears staging.
 CUresult CUDAAPI rinfabricGroupStartV1(uint64_t comm,uint32_t timeout_ms);
@@ -79,8 +80,17 @@ CUresult CUDAAPI rinfabricGroupStartV1(uint64_t comm,uint32_t timeout_ms);
 // per communicator. Execute in first-appearance order of collective
 // ordinals; conflicting order on a shared context rejects staging.
 // All communicator admissions must succeed before any execution.
-// No stream enqueue or nesting; GroupEnd/Abort are shared with V1.
+// No asynchronous enqueue or nesting; GroupEnd/Abort are shared with V1.
 CUresult CUDAAPI rinfabricGroupStartMultiV1(uint32_t timeout_ms);
+// Valid only inside an active Start/End on this thread. Every rank of
+// a given operation must use explicit streams or every rank must use
+// the legacy SubmitV1. Streams are local, live proxy stream handles;
+// null, legacy/default and per-thread default streams are unsupported.
+// End validates stream ownership and fences the selected stream if
+// negotiated/known, otherwise the whole context. This is blocking
+// completion, NOT native NCCL asynchronous stream enqueue.
+CUresult CUDAAPI rinfabricCommStageStreamV1(uint64_t comm,size_t rank,RinFabricCollectiveOpV1 op,
+  CUdeviceptr send,CUdeviceptr recv,uint64_t shard_bytes,size_t root,CUstream stream,uint32_t timeout_ms);
 CUresult CUDAAPI rinfabricGroupEndV1(size_t* completed);
 CUresult CUDAAPI rinfabricGroupAbortV1(void);
 CUresult CUDAAPI rinfabricCommDestroyV1(uint64_t comm);

@@ -1083,7 +1083,7 @@ CUresult execute_collective(RinFabricCollectiveOpV1 op,const RinFabricCollective
       default:return CUDA_ERROR_INVALID_VALUE;
     }
     if(op!=RINFABRIC_BROADCAST_V1&&root)return CUDA_ERROR_INVALID_VALUE;
-    if(admitted&&streams.size()!=count)return CUDA_ERROR_INVALID_VALUE;
+    if((!streams.empty()&&streams.size()!=count)||(admitted&&streams.empty()))return CUDA_ERROR_INVALID_VALUE;
     const bool fp32=op==RINFABRIC_ALLREDUCE_SUM_F32_V1||op==RINFABRIC_REDUCE_SCATTER_SUM_F32_V1;
     if(fp32&&bytes%4)return CUDA_ERROR_INVALID_VALUE;
     auto& s=state();auto gate=s.gate.shared();
@@ -1109,7 +1109,7 @@ CUresult execute_collective(RinFabricCollectiveOpV1 op,const RinFabricCollective
       if(auto rc=take_copy_error(c);rc!=CUDA_SUCCESS)return rc;
       if(!live(&c))return CUDA_ERROR_INVALID_CONTEXT;
       if(c.native)return CUDA_ERROR_NOT_SUPPORTED;
-      if(admitted){
+      if(!streams.empty()){
         auto stream=c.objects.find(reinterpret_cast<std::uintptr_t>(streams[i]));
         if(stream==c.objects.end()||stream->second.kind!=SyncKind::stream||!stream->second.remote)return CUDA_ERROR_INVALID_HANDLE;
         stream_handles[i]=stream->second.remote;
@@ -1194,7 +1194,17 @@ std::shared_ptr<ProxyCommunicator> find_communicator(std::uint64_t id){
 }
 int execute_communicator(const ProxyCommunicator& group,const RendezvousRequest& req,std::span<const RendezvousBuffers> buffers,TcpDeadline end,std::span<const CUstream> streams={},const std::function<void()>& admitted={}){
   std::array<RinFabricCollectiveRankV1,collective_rank_limit> args{};
-  for(std::size_t i=0;i<buffers.size();++i)args[i]={group.contexts[i],buffers[i].send,buffers[i].recv};
+  std::array<CUstream,collective_rank_limit> staged_streams{};
+  const bool explicit_staged=!buffers.empty()&&buffers.front().stream!=0;
+  for(std::size_t i=0;i<buffers.size();++i){
+    args[i]={group.contexts[i],buffers[i].send,buffers[i].recv};
+    if((buffers[i].stream!=0)!=explicit_staged)return CUDA_ERROR_INVALID_VALUE;
+    if(explicit_staged)staged_streams[i]=reinterpret_cast<CUstream>(buffers[i].stream);
+  }
+  if(explicit_staged){
+    if(!streams.empty())return CUDA_ERROR_INVALID_VALUE;
+    streams=std::span(staged_streams).first(buffers.size());
+  }
   return static_cast<int>(execute_collective(static_cast<RinFabricCollectiveOpV1>(req.op),args.data(),buffers.size(),req.bytes,req.root,end,streams,admitted));
 }
 // Registry owns futures until explicit release. A std::async future
@@ -1228,6 +1238,21 @@ struct StagedCommunicatorBatch {
   }
 };
 thread_local std::optional<StagedCommunicatorBatch> staged_comm;
+CUresult stage_rank(std::uint64_t comm,std::size_t rank,RinFabricCollectiveOpV1 op,
+    CUdeviceptr send,CUdeviceptr recv,std::uint64_t bytes,std::size_t root,
+    std::uint32_t timeout_ms,std::uintptr_t stream=0){
+  if(!staged_comm)return CUDA_ERROR_INVALID_VALUE;
+  auto& stage=*staged_comm;
+  if((stage.comm&&comm!=stage.comm)||!timeout_ms||timeout_ms>600000){stage.batch.reject();return CUDA_ERROR_INVALID_VALUE;}
+  stage.deadline=std::min(stage.deadline,std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms));
+  if(std::chrono::steady_clock::now()>=stage.deadline){stage.batch.reject();return CUDA_ERROR_NOT_READY;}
+  auto group=find_communicator(comm);
+  if(!group){stage.batch.reject();return CUDA_ERROR_INVALID_HANDLE;}
+  std::size_t sequence=0;
+  if(!stage.batch.add(comm,group->ranks,rank,{static_cast<std::uint32_t>(op),bytes,root},{send,recv,stream},&sequence)||
+     !stage.record(group->contexts[rank],sequence))return CUDA_ERROR_INVALID_VALUE;
+  return CUDA_SUCCESS;
+}
 CUresult communicator_status(RendezvousResult result){
   switch(result.code){
     case RendezvousCode::executed:return static_cast<CUresult>(result.backend_status);
@@ -1309,18 +1334,7 @@ RF_EXPORT CUresult CUDAAPI rinfabricGroupEndV1(std::size_t* completed){
 }
 RF_EXPORT CUresult CUDAAPI rinfabricCommSubmitV1(std::uint64_t comm,std::size_t rank,RinFabricCollectiveOpV1 op,CUdeviceptr send,CUdeviceptr recv,std::uint64_t bytes,std::size_t root,std::uint32_t timeout_ms){
   try{
-    if(staged_comm){
-      auto& stage=*staged_comm;
-      if((stage.comm&&comm!=stage.comm)||!timeout_ms||timeout_ms>600000){stage.batch.reject();return CUDA_ERROR_INVALID_VALUE;}
-      stage.deadline=std::min(stage.deadline,std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms));
-      if(std::chrono::steady_clock::now()>=stage.deadline){stage.batch.reject();return CUDA_ERROR_NOT_READY;}
-      auto group=find_communicator(comm);
-      if(!group){stage.batch.reject();return CUDA_ERROR_INVALID_HANDLE;}
-      std::size_t sequence=0;
-      if(!stage.batch.add(comm,group->ranks,rank,{static_cast<std::uint32_t>(op),bytes,root},{send,recv},&sequence)||
-         !stage.record(group->contexts[rank],sequence))return CUDA_ERROR_INVALID_VALUE;
-      return CUDA_SUCCESS;
-    }
+    if(staged_comm)return stage_rank(comm,rank,op,send,recv,bytes,root,timeout_ms);
     if(!timeout_ms||timeout_ms>600000)return CUDA_ERROR_INVALID_VALUE;
     auto group=find_communicator(comm);if(!group)return CUDA_ERROR_INVALID_HANDLE;
     auto d=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms);
@@ -1332,6 +1346,17 @@ RF_EXPORT CUresult CUDAAPI rinfabricCommSubmitV1(std::uint64_t comm,std::size_t 
     return communicator_status(result);
   }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
   catch(...){return CUDA_ERROR_UNKNOWN;}
+}
+RF_EXPORT CUresult CUDAAPI rinfabricCommStageStreamV1(std::uint64_t comm,std::size_t rank,RinFabricCollectiveOpV1 op,
+    CUdeviceptr send,CUdeviceptr recv,std::uint64_t bytes,std::size_t root,CUstream stream,std::uint32_t timeout_ms){
+  if(!staged_comm)return CUDA_ERROR_INVALID_VALUE;
+  const auto token=reinterpret_cast<std::uintptr_t>(stream);
+  // CUDA's reserved legacy and per-thread stream sentinels are not
+  // explicit proxy objects. Reject at staging, not after a prefix.
+  if(token<=2){staged_comm->batch.reject();return CUDA_ERROR_INVALID_HANDLE;}
+  try{return stage_rank(comm,rank,op,send,recv,bytes,root,timeout_ms,token);}
+  catch(const std::bad_alloc&){staged_comm->batch.reject();return CUDA_ERROR_OUT_OF_MEMORY;}
+  catch(...){staged_comm->batch.reject();return CUDA_ERROR_UNKNOWN;}
 }
 RF_EXPORT CUresult CUDAAPI rinfabricCommSubmitGroupV1(std::uint64_t comm,RinFabricCollectiveOpV1 op,
     const RinFabricCommBuffersV1* buffers,std::size_t count,std::uint64_t bytes,std::size_t root,std::uint32_t timeout_ms){
