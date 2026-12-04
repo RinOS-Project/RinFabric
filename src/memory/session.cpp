@@ -972,17 +972,17 @@ AllocationResult MemorySession::load_ptx(std::string_view text){
   auto id=ledger_.reserve(text.size());if(!id)return {MemoryStatus::limit};
   try{
     auto profile=bounded_kernel_profile(text);
-    std::string entry;unsigned element_bytes=4,tail_lanes=1;
+    std::string entry;unsigned element_bytes=4,tail_lanes=1,source_bytes=4;
     if(profile!=BoundedKernelProfile::opaque)entry=bounded_kernel_entry(profile);
     else{
       bool signed_bounds=false,grid_stride_bounds=false;
-      if(auto proved=prove_bounded_elementwise_ptx(text,&signed_bounds,&grid_stride_bounds,&element_bytes,&tail_lanes)){
+      if(auto proved=prove_bounded_elementwise_ptx(text,&signed_bounds,&grid_stride_bounds,&element_bytes,&tail_lanes,&source_bytes)){
         if(grid_stride_bounds)profile=signed_bounds?BoundedKernelProfile::verified_signed_grid_stride:BoundedKernelProfile::verified_grid_stride;
         else profile=signed_bounds?BoundedKernelProfile::verified_signed_elementwise:BoundedKernelProfile::verified_elementwise;
         entry=*proved;
       }
     }
-    modules_.emplace(*id,Module{0,profile,std::move(entry),element_bytes,tail_lanes});
+    modules_.emplace(*id,Module{0,profile,std::move(entry),element_bytes,tail_lanes,source_bytes});
   }catch(...){ledger_.release(*id);throw;}
   auto& m=modules_.at(*id);auto s=backend_->load_ptx(text,m.native);
   if(s!=MemoryStatus::ok||!m.native){if(m.native)backend_->unload_module(m.native);modules_.erase(*id);ledger_.release(*id);return {s==MemoryStatus::ok?MemoryStatus::driver_error:s};}
@@ -1009,7 +1009,7 @@ AllocationResult MemorySession::get_function(std::uint64_t module,std::string_vi
   if(i==modules_.end()||name.empty()||name.size()>255||name.find('\0')!=std::string_view::npos)return {MemoryStatus::invalid};
   if(reclaim_receive_pressure(0)!=MemoryStatus::ok)return {MemoryStatus::driver_error};
   auto id=ledger_.reserve_object();if(!id)return {MemoryStatus::limit};
-  try{functions_.emplace(*id,Function{0,module,name==i->second.proved_entry?i->second.profile:BoundedKernelProfile::opaque,i->second.element_bytes,i->second.tail_lanes});}catch(...){ledger_.release(*id);throw;}
+  try{functions_.emplace(*id,Function{0,module,name==i->second.proved_entry?i->second.profile:BoundedKernelProfile::opaque,i->second.element_bytes,i->second.tail_lanes,i->second.source_bytes});}catch(...){ledger_.release(*id);throw;}
   auto& f=functions_.at(*id);auto s=backend_->get_function(i->second.native,name,f.native);
   if(s!=MemoryStatus::ok||!f.native){functions_.erase(*id);ledger_.release(*id);return {s==MemoryStatus::ok?MemoryStatus::driver_error:s};}
   return {MemoryStatus::ok,*id};
@@ -1061,18 +1061,20 @@ MemoryStatus MemorySession::launch(std::uint64_t fn,std::uint64_t stream,LaunchS
        args[1].kind==ArgKind::buffer&&args[2].kind==ArgKind::u32&&args[2].value&&
        shape.grid[1]==1&&shape.grid[2]==1&&shape.block[1]==1&&shape.block[2]==1&&
        bounded_launch_domain(f->second.profile,args[2].value,std::uint64_t(shape.grid[0])*shape.block[0])){
-      const auto width=f->second.element_bytes;
+      const auto dst_width=f->second.element_bytes,src_width=f->second.source_bytes;
       const auto lanes=f->second.tail_lanes;
-      const auto alignment=width*lanes;
+      const auto dst_alignment=dst_width*lanes,src_alignment=src_width*lanes;
+      auto valid_width=[](unsigned width){return width==2||width==4||width==8||width==16;};
       const auto threads=std::uint64_t(shape.grid[0])*shape.block[0];
       const bool signed_domain=f->second.profile==BoundedKernelProfile::verified_signed_elementwise||
         f->second.profile==BoundedKernelProfile::verified_signed_grid_stride;
       const std::uint64_t domain=signed_domain?0x80000000ull:0x100000000ull;
-      const auto bytes=args[2].value*width;
-      auto dst=resolve(args[0].value,args[0].offset,bytes),src=resolve(args[1].value,args[1].offset,bytes);
-      bounded=dst&&src&&(width==2||width==4||width==8||width==16)&&
-        (lanes==1||lanes==2||lanes==4)&&alignment<=16&&threads<=domain/lanes&&
-        (*dst%alignment==0)&&(*src%alignment==0)&&(*dst>*src?*dst-*src:*src-*dst)>=bytes;
+      const auto dst_bytes=args[2].value*dst_width,src_bytes=args[2].value*src_width;
+      auto dst=resolve(args[0].value,args[0].offset,dst_bytes),src=resolve(args[1].value,args[1].offset,src_bytes);
+      bounded=dst&&src&&valid_width(dst_width)&&valid_width(src_width)&&
+        (lanes==1||lanes==2||lanes==4)&&dst_alignment<=16&&src_alignment<=16&&threads<=domain/lanes&&
+        (*dst%dst_alignment==0)&&(*src%src_alignment==0)&&
+        (*dst>*src?*dst-*src>=src_bytes:*src-*dst>=dst_bytes);
       if(bounded){
         TransferCompletion::Resources resources;
         auto allocation=[](std::uint64_t id,std::uint64_t)->std::optional<std::uint64_t>{return id;};

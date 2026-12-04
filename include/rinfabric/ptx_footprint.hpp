@@ -7,7 +7,7 @@ namespace rinfabric {
 namespace ptx_proof_detail {
 enum class Type {none,u16,u32,u64,f32,f64,pred};
 enum class Value {none,block,width,thread,grid_width,grid_stride,block_base,index,next_index,count,dst,src,
-                  wide_index,offset,dst_address,src_address,guard,in_bounds,next_in_bounds,data_pred,float_data,bit_data,
+                  wide_index,offset2,offset4,offset8,offset16,dst_address,src_address,guard,in_bounds,next_in_bounds,data_pred,float_data,bit_data,
                   tail_index,lane1,lane2,lane3,tail_lt1,tail_lt2,tail_lt3,tail_ge1,tail_ge2,tail_ge3,
                   bit_data2,bit_data3,bit_data4,float_data2,float_data3,float_data4};
 struct Register {std::string_view name;Type type=Type::none;Value value=Value::none;};
@@ -22,7 +22,7 @@ class Proof {
   std::string_view entry_,exit_;
   bool guarded_=false,early_return_=false,read_src_=false,wrote_dst_=false;
   bool signed_bounds_=false,grid_stride_bounds_=false;
-  unsigned element_bytes_=0,tail_lanes_=1,tail_available_=1;
+  unsigned dst_bytes_=0,src_bytes_=0,tail_lanes_=1,tail_available_=1;
   // Nonzero only while interpreting a potentially skipped data write.
   unsigned conditional_write_lanes_=0;
   static Value conditional_data(Value data,unsigned lanes){
@@ -117,18 +117,34 @@ class Proof {
     // count, and cannot be promoted into one by any transfer rule.
     return guarded_&&u32_literal(n)?Value::bit_data:v;
   }
-  bool width(unsigned bytes){
-    if(bytes!=2&&bytes!=4&&bytes!=8&&bytes!=16)return false;
-    if(!element_bytes_)element_bytes_=bytes;
-    return element_bytes_==bytes;
+  static Value offset_value(unsigned bytes){
+    switch(bytes){
+      case 2:return Value::offset2;case 4:return Value::offset4;
+      case 8:return Value::offset8;case 16:return Value::offset16;
+      default:return Value::none;
+    }
   }
-  bool stride_literal(){
-    auto n=take();
-    return width(n=="2"?2:n=="4"?4:n=="8"?8:n=="16"?16:0);
+  static unsigned offset_bytes(Value v){
+    switch(v){
+      case Value::offset2:return 2;case Value::offset4:return 4;
+      case Value::offset8:return 8;case Value::offset16:return 16;
+      default:return 0;
+    }
   }
-  bool shift_literal(){
-    auto n=take();
-    return width(n=="1"?2:n=="2"?4:n=="3"?8:n=="4"?16:0);
+  unsigned stride_literal(){
+    auto n=take();return n=="2"?2:n=="4"?4:n=="8"?8:n=="16"?16:0;
+  }
+  unsigned shift_literal(){
+    auto n=take();return n=="1"?2:n=="2"?4:n=="3"?8:n=="4"?16:0;
+  }
+  // Each base has a single immutable stride throughout the proof.
+  // Offset registers carry their own scale until attached to a base.
+  Value address_value(Value base,unsigned bytes){
+    if(!bytes||bytes*tail_lanes_>16||(base!=Value::dst&&base!=Value::src))return Value::none;
+    auto& width=base==Value::dst?dst_bytes_:src_bytes_;
+    if(width&&width!=bytes)return Value::none;
+    width=bytes;
+    return base==Value::dst?Value::dst_address:Value::src_address;
   }
   bool finish(){return expect(";");}
   bool parameter(std::size_t i,std::string_view type){
@@ -245,14 +261,17 @@ class Proof {
     }
     if(op=="shl.b64"){
       auto d=take();if(!expect(","))return false;
-      return value(take(),Type::u64)==Value::wide_index&&expect(",")&&shift_literal()&&finish()&&put(d,Type::u64,Value::offset);
+      if(value(take(),Type::u64)!=Value::wide_index||!expect(","))return false;
+      auto bytes=shift_literal();
+      return finish()&&put(d,Type::u64,offset_value(bytes));
     }
     if(op=="mad.wide.u32"||op=="mad.wide.s32"){
       if(op=="mad.wide.s32")signed_bounds_=true;
       auto d=take();if(!expect(","))return false;
-      if(!bounded_index(value(take(),Type::u32))||!expect(",")||!stride_literal()||!expect(","))return false;
+      if(!bounded_index(value(take(),Type::u32))||!expect(","))return false;
+      auto bytes=stride_literal();if(!bytes||!expect(","))return false;
       auto b=value(take(),Type::u64);
-      return finish()&&put(d,Type::u64,b==Value::dst?Value::dst_address:b==Value::src?Value::src_address:Value::none);
+      return finish()&&put(d,Type::u64,address_value(b,bytes));
     }
     if(op=="mad.lo.u32"||op=="mul.lo.u32"||op=="add.u32"||
        op=="mad.lo.s32"||op=="mul.lo.s32"||op=="add.s32"||op=="sub.u32"){
@@ -272,10 +291,10 @@ class Proof {
       // bounds guard. No preexisting derived addresses or stale guards.
       if(!guarded_&&op=="mul.lo.u32"&&a==Value::index&&(operand=="2"||operand=="4")){
         const unsigned lanes=operand=="2"?2:4;
-        if(element_bytes_||grid_stride_bounds_||(tail_lanes_!=1&&tail_lanes_!=lanes))return false;
+        if(dst_bytes_||src_bytes_||grid_stride_bounds_||(tail_lanes_!=1&&tail_lanes_!=lanes))return false;
         for(std::size_t j=0;j<used_;++j){
           auto& old=regs_[j].value;
-          if(old==Value::wide_index||old==Value::offset||old==Value::dst_address||old==Value::src_address)return false;
+          if(old==Value::wide_index||offset_bytes(old)||old==Value::dst_address||old==Value::src_address)return false;
           if(old==Value::guard||old==Value::in_bounds)old=Value::none;
         }
         tail_lanes_=lanes;return finish()&&put(d,Type::u32,Value::tail_index);
@@ -329,15 +348,15 @@ class Proof {
     if(op=="mul.wide.u32"||op=="mul.wide.s32"){
       if(op=="mul.wide.s32")signed_bounds_=true;
       auto d=take();if(!expect(","))return false;
-      auto a=value(take(),Type::u32);if(!expect(",")||!stride_literal()||!finish())return false;
-      return bounded_index(a)&&put(d,Type::u64,Value::offset);
+      auto a=value(take(),Type::u32);if(!expect(","))return false;
+      auto bytes=stride_literal();
+      return bounded_index(a)&&finish()&&put(d,Type::u64,offset_value(bytes));
     }
     if(op=="add.u64"||op=="add.s64"){
       auto d=take();if(!expect(","))return false;
       auto a=value(take(),Type::u64);if(!expect(","))return false;
       auto b=value(take(),Type::u64);
-      auto v=pair(a,b,Value::dst,Value::offset)?Value::dst_address:
-             pair(a,b,Value::src,Value::offset)?Value::src_address:Value::none;
+      auto v=offset_bytes(a)?address_value(b,offset_bytes(a)):address_value(a,offset_bytes(b));
       return finish()&&put(d,Type::u64,v);
     }
     if(op.starts_with("ld.global.")||op.starts_with("st.global.")){
@@ -358,9 +377,7 @@ class Proof {
       // may be narrower, but must fit entirely inside that interval.
       // Only the already-proven index scale can establish its size.
       const unsigned access_bytes=scalar_bytes*lanes;
-      if(!element_bytes_)return false;
-      const unsigned span=element_bytes_*tail_lanes_;
-      if(span>16||access_bytes>span||span%access_bytes!=0)return false;
+      // Validate the access against the actual addressed base below.
       std::array<std::string_view,4> operands{};
       auto registers=[&](){
         if(lanes>1&&!expect("{"))return false;
@@ -377,6 +394,9 @@ class Proof {
       if(!expect("["))return false;
       const auto address=value(take(),Type::u64);
       if(address!=Value::dst_address&&address!=Value::src_address)return false;
+      const unsigned bytes=address==Value::dst_address?dst_bytes_:src_bytes_;
+      const unsigned span=bytes*tail_lanes_;
+      if(!span||span>16||access_bytes>span||span%access_bytes!=0)return false;
       unsigned offset=0;
       if(peek()=="+"){
         take();
@@ -386,7 +406,7 @@ class Proof {
       }
       // Base and stride are aligned to the complete element at launch.
       // Reject misaligned, negative, dynamic or cross-element offsets.
-      const unsigned proven_bytes=element_bytes_*tail_available_;
+      const unsigned proven_bytes=bytes*tail_available_;
       if(access_bytes>proven_bytes||offset>proven_bytes-access_bytes||offset%access_bytes||
          !expect("]"))return false;
       if(!load&&(address!=Value::dst_address||!expect(",")||!registers()))return false;
@@ -579,13 +599,15 @@ class Proof {
       if(outside&&i==*outside){returned=true;continue;}
       return false;
     }
-    return returned&&read_src_&&wrote_dst_&&element_bytes_&&element_bytes_*tail_lanes_<=16;
+    return returned&&read_src_&&wrote_dst_&&dst_bytes_&&src_bytes_&&
+      dst_bytes_*tail_lanes_<=16&&src_bytes_*tail_lanes_<=16;
   }
 public:
   explicit Proof(std::string_view text):text_(text){}
   bool requires_signed_bounds()const noexcept{return signed_bounds_;}
   bool requires_grid_stride_bounds()const noexcept{return grid_stride_bounds_;}
-  unsigned element_bytes()const noexcept{return element_bytes_;}
+  unsigned element_bytes()const noexcept{return dst_bytes_;}
+  unsigned source_bytes()const noexcept{return src_bytes_;}
   unsigned tail_lanes()const noexcept{return tail_lanes_;}
   std::optional<std::string_view> run(){
     if(text_.size()>8192||!bounded_detail::source_ascii(text_)||!expect(".version"))return {};
@@ -616,12 +638,16 @@ public:
 }
 // Returns the single proved entry name, borrowed from the supplied source.
 // The proof assumes the same launch/interval checks as the fixed profiles.
-inline std::optional<std::string_view> prove_bounded_elementwise_ptx(std::string_view text,bool* signed_bounds=nullptr,bool* grid_stride_bounds=nullptr,unsigned* element_bytes=nullptr,unsigned* tail_lanes=nullptr){
+inline std::optional<std::string_view> prove_bounded_elementwise_ptx(std::string_view text,bool* signed_bounds=nullptr,bool* grid_stride_bounds=nullptr,unsigned* element_bytes=nullptr,unsigned* tail_lanes=nullptr,unsigned* source_bytes=nullptr){
   ptx_proof_detail::Proof proof(text);
   auto entry=proof.run();
   if(signed_bounds)*signed_bounds=entry.has_value()&&proof.requires_signed_bounds();
   if(grid_stride_bounds)*grid_stride_bounds=entry.has_value()&&proof.requires_grid_stride_bounds();
+  // Legacy callers requesting a single width must not silently
+  // accept a proof that needs two independent launch intervals.
+  if(entry&&!source_bytes&&proof.element_bytes()!=proof.source_bytes())entry.reset();
   if(element_bytes)*element_bytes=entry?proof.element_bytes():0;
+  if(source_bytes)*source_bytes=entry?proof.source_bytes():0;
   if(tail_lanes)*tail_lanes=entry?proof.tail_lanes():1;
   return entry;
 }

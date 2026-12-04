@@ -682,9 +682,9 @@ ret;
     };
     if(!changed(".reg .b32 %r<7>;",".reg .b32 %r<7>; .reg .b32 %r1;")||
        !changed("%rd<10>","%rd<64>")||!changed("%r<7>","%r<4>")||
-       !changed("shl.b64 %rd6,%rd5,2","shl.b64 %rd6,%rd5,3")||
+       !changed("shl.b64 %rd6,%rd5,2","shl.b64 %rd6,%rd5,1")||
        !changed("cvta.to.global.u64 %rd3,%rd1","cvta.to.global.u64 %rd3,%rd5")||
-       !changed("mad.wide.u32 %rd8,%r4,4,%rd4","mad.wide.u32 %rd8,%r4,8,%rd4")||
+       !changed("mad.wide.u32 %rd8,%r4,4,%rd4","mad.wide.u32 %rd8,%r4,2,%rd4")||
        !changed("@%p1 ret;","@%p0 ret;")||!changed(".version 8.8",".version 99.0"))return 140;
     auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->scoped=true;raw->next=4;
     auto m_owner=std::make_unique<MemorySession>(std::move(f),8192,24,true,true);auto& m=*m_owner;
@@ -990,8 +990,9 @@ ret;
       substitute(text,"LOAD",test.load);substitute(text,"STORE",test.store);
       unsigned width=0;
       if(prove_bounded_elementwise_ptx(text,nullptr,nullptr,&width)!=std::optional<std::string_view>{"width_elementwise"}||width!=test.width)return 159;
-      auto bad=text;substitute(bad,"mad.wide.u32 %rd4,%r4,"+std::to_string(test.width),"mad.wide.u32 %rd4,%r4,"+std::to_string(test.width==2?4:2));
-      if(prove_bounded_elementwise_ptx(bad))return 160;
+      auto bad=text;substitute(bad,"mad.wide.u32 %rd4,%r4,"+std::to_string(test.width),"mad.wide.u32 %rd4,%r4,3");
+      unsigned src_width=0;
+      if(prove_bounded_elementwise_ptx(bad,nullptr,nullptr,&width,nullptr,&src_width))return 160;
       if(std::string_view(test.load).find("[%rd3+4]")!=std::string_view::npos){
         for(auto invalid:{"[%rd3+1]","[%rd3+16]","[%rd3-4]","[%rd3+%r4]","[%rd3+4294967295]"}){
           auto rejected=text;substitute(rejected,"[%rd3+4]",invalid);
@@ -1170,6 +1171,69 @@ ret;)ptx");
     if(m.launch(fn.handle,st.handle,shape,args)!=MemoryStatus::ok||
        m.collective_copy(c.handle,0,e.handle,0,8)!=MemoryStatus::ok||raw->scoped_copies!=1||
        raw->context_fences!=base+2)return 169;
+  }
+  {
+    // FP32 input and packed FP16 output. Each base has a distinct
+    // stride, and its full scalar-count interval is leased at launch.
+    const std::string text=R"ptx(
+.version 8.4
+.target sm_80
+.address_size 64
+.visible .entry narrow_copy(.param .u64 output,.param .u64 input,.param .u32 length){
+.reg .b32 %r<6>;
+.reg .b64 %rd<8>;
+.reg .pred %p<2>;
+.reg .f32 %f<2>;
+.reg .b16 %rs<2>;
+mov.u32 %r1,%ctaid.x;
+mov.u32 %r2,%ntid.x;
+mov.u32 %r3,%tid.x;
+mad.lo.u32 %r4,%r1,%r2,%r3;
+ld.param.u32 %r5,[length];
+setp.ge.u32 %p1,%r4,%r5;
+@%p1 ret;
+ld.param.u64 %rd1,[input];
+ld.param.u64 %rd2,[output];
+mul.wide.u32 %rd3,%r4,4;
+add.u64 %rd4,%rd1,%rd3;
+mad.wide.u32 %rd5,%r4,2,%rd2;
+ld.global.f32 %f1,[%rd4];
+cvt.rn.f16.f32 %rs1,%f1;
+st.global.b16 [%rd5],%rs1;
+ret;
+}
+)ptx";
+    unsigned dst_width=0,src_width=0,lanes=0;
+    auto prove=[&](std::string_view p){return prove_bounded_elementwise_ptx(p,nullptr,nullptr,&dst_width,&lanes,&src_width);};
+    if(prove(text)!=std::optional<std::string_view>{"narrow_copy"}||dst_width!=2||src_width!=4||lanes!=1||
+       prove_bounded_elementwise_ptx(text))return 188;
+    auto changed=[&](std::string_view from,std::string_view to){
+      auto bad=text;auto pos=bad.find(from);if(pos!=std::string::npos)bad.replace(pos,from.size(),to);return bad;
+    };
+    if(prove(changed("mul.wide.u32 %rd3,%r4,4","mul.wide.u32 %rd3,%r4,2"))||
+       prove(changed("st.global.b16 [%rd5]","st.global.b16 [%rd5+2]"))||
+       prove(changed("st.global.b16 [%rd5]","st.global.b16 [%rd4]"))||
+       prove(changed("ld.global.f32 %f1,[%rd4];","mad.wide.u32 %rd6,%r4,8,%rd1;\nld.global.f32 %f1,[%rd6];")))return 189;
+    auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->scoped=true;raw->next=16;
+    auto owner=std::make_unique<MemorySession>(std::move(f),8192,24,true,true);auto& m=*owner;
+    auto mod=m.load_ptx(text),fn=m.get_function(mod.handle,"narrow_copy");
+    // Adjacent, asymmetric buffers are safe. Eight bytes for output
+    // and sixteen for input must not be replaced by a common length.
+    auto dst=m.allocate(8),src=m.allocate(16),a=m.allocate(8),b=m.allocate(8),st=m.create_sync(SyncKind::stream);
+    std::array<KernelArg,3> args{{{ArgKind::buffer,dst.handle,0},{ArgKind::buffer,src.handle,0},{ArgKind::u32,4,0}}};
+    const LaunchShape shape{{1,1,1},{4,1,1},0};
+    auto base=raw->context_fences;
+    if(fn.status!=MemoryStatus::ok||m.launch(fn.handle,st.handle,shape,args)!=MemoryStatus::ok||
+       m.collective_copy(a.handle,0,b.handle,0,8)!=MemoryStatus::ok||
+       raw->scoped_copies!=1||raw->context_fences!=base||m.synchronize(SyncKind::stream,st.handle)!=MemoryStatus::ok)return 190;
+    args[1].value=a.handle; // Source now too short, destination still fits.
+    if(m.launch(fn.handle,st.handle,shape,args)!=MemoryStatus::ok||
+       m.collective_copy(a.handle,0,b.handle,0,8)!=MemoryStatus::ok||
+       raw->scoped_copies!=1||raw->context_fences!=base+2)return 191;
+    args[0].value=src.handle;args[0].offset=8;args[1].value=src.handle;
+    if(m.launch(fn.handle,st.handle,shape,args)!=MemoryStatus::ok||
+       m.collective_copy(a.handle,0,b.handle,0,8)!=MemoryStatus::ok||
+       raw->scoped_copies!=1||raw->context_fences!=base+4)return 192;
   }
   auto usage=ipc_scratch_usage();
   if(usage.charged_bytes!=2*ipc_scratch_bytes||usage.quarantined_bytes!=usage.charged_bytes)return 25;
