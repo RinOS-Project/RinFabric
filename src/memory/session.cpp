@@ -12,6 +12,9 @@ std::atomic<std::uint64_t> ipc_slots{0};
 // Separate bounded direct-NIC scratch pool (32 MiB). An uncertain slot
 // remains charged for the process lifetime.
 std::atomic<unsigned> gdr_slots{0};
+// At most the already admitted native peer calls can become uncertain
+// after the first failure. Never admit new cross-context DMA afterwards.
+std::atomic<bool> native_peer_quarantined{false};
 bool acquire_gdr_slot()noexcept{
   auto n=gdr_slots.load();while(n<16){if(gdr_slots.compare_exchange_weak(n,n+1))return true;}return false;
 }
@@ -32,13 +35,18 @@ IpcScratchUsage ipc_scratch_usage() noexcept{
 }
 MemorySession::MemorySession(std::unique_ptr<MemoryBackend> b,std::uint64_t bytes,std::size_t objects,bool legacy_stream,bool dependency_retire):legacy_stream_(legacy_stream),dependency_retire_(dependency_retire),backend_(std::move(b)),ledger_(bytes,objects){}
 MemorySession::~MemorySession(){
-  // Idle GDR memory has no NIC registration; return it on owner teardown.
-  (void)reclaim_gdr_idle();
+  // Do not issue CUDA cleanup at all if cross-context DMA is uncertain.
+  if(!peer_quarantined_)(void)reclaim_gdr_idle();
   // No positive peer ACK can arrive after this session is destroyed.
   if(ipc_export_charge_)quarantine_ipc_slot();
   if(ipc_import_charge_){
     if(ipc_import_started_)quarantine_ipc_slot();
     else cancel_ipc_import();
+  }
+  if(peer_quarantined_){
+    // A potentially live cross-context DMA owns both allocations and
+    // contexts. Do not call cuMemFree/cuCtxDestroy on either endpoint.
+    (void)backend_.release();return;
   }
   if(backend_){
     if(ordering_uncertain_||!async_transfers_.empty()||!async_leases_.empty()||!sync_.empty()||!modules_.empty()){
@@ -52,6 +60,7 @@ MemorySession::~MemorySession(){
   }
 }
 MemoryStatus MemorySession::reset_context(){
+  if(peer_quarantined_)return MemoryStatus::driver_error;
   if(!backend_)return MemoryStatus::unavailable;
   if(ipc_export_charge_||ipc_import_charge_||(gdr_charge_&&!gdr_idle_.address))return MemoryStatus::not_ready;
   if(reclaim_gdr_idle()!=MemoryStatus::ok)return MemoryStatus::driver_error;
@@ -92,6 +101,7 @@ AllocationResult MemorySession::allocate(std::uint64_t n){
   return {MemoryStatus::ok,*id};
 }
 MemoryStatus MemorySession::free(std::uint64_t id){
+  if(peer_quarantined_)return MemoryStatus::driver_error;
   auto i=allocations_.find(id);if(i==allocations_.end())return MemoryStatus::invalid;
   if(async_leases_.busy(id))return MemoryStatus::not_ready;
   if(!modules_.empty() && synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
@@ -245,6 +255,7 @@ MemoryStatus MemorySession::gdr_commit(std::uint64_t h,std::uint64_t o,std::uint
   return rc;
 }
 MemoryStatus MemorySession::gdr_release(GdrRegion& r){
+  if(peer_quarantined_){r.uncertain=true;return MemoryStatus::driver_error;}
   if(!gdr_charge_)return r.uncertain?MemoryStatus::driver_error:MemoryStatus::ok;
   if(r.uncertain||!r.address){ordering_uncertain_=true;return MemoryStatus::driver_error;}
   if(r.address!=gdr_active_address_||r.fd!=gdr_active_fd_)return MemoryStatus::invalid;
@@ -322,15 +333,46 @@ MemoryStatus MemorySession::ipc_import(std::uint64_t h,std::uint64_t o,std::uint
   }
   return rc;
 }
-MemoryStatus MemorySession::copy_peer_from(const MemorySession& source,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes){
+MemoryStatus MemorySession::prepare_peer_source(std::uint64_t handle){
+  if(peer_quarantined_||!backend_)return MemoryStatus::driver_error;
+  if(!allocations_.contains(handle))return MemoryStatus::invalid;
+  if(!backend_->native_peer_stream_supported()||native_peer_quarantined.load(std::memory_order_acquire))
+    return synchronize_context();
+  return peer_preflight(handle);
+}
+void MemorySession::quarantine_native_peer(MemorySession& source)noexcept{
+  // Source is blocked under the local ticket mutex. Its owner reads
+  // these flags only after reacquiring that mutex and observing done.
+  native_peer_quarantined.store(true,std::memory_order_release);
+  peer_quarantined_=source.peer_quarantined_=true;
+  ordering_uncertain_=source.ordering_uncertain_=true;
+}
+MemoryStatus MemorySession::copy_peer_from(MemorySession& source,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes,bool* scoped){
+  if(scoped)*scoped=false;
+  if(peer_quarantined_||source.peer_quarantined_)return MemoryStatus::driver_error;
   if(this==&source||!backend_||!source.backend_||!bytes||bytes>std::numeric_limits<std::size_t>::max())return MemoryStatus::invalid;
   auto a=resolve(dst,doff,bytes),b=source.resolve(src,soff,bytes);
   if(!a||!b)return MemoryStatus::invalid;
+  if(native_peer_quarantined.load(std::memory_order_acquire))return MemoryStatus::unavailable;
+  if(backend_->native_peer_stream_supported()&&source.backend_->native_peer_stream_supported()){
+    auto rc=peer_preflight(dst);if(rc!=MemoryStatus::ok)return MemoryStatus::driver_error;
+    MemoryStatus status;
+    try{status=backend_->copy_peer_completed(*source.backend_,*a,*b,static_cast<std::size_t>(bytes));}
+    catch(...){quarantine_native_peer(source);return MemoryStatus::driver_error;}
+    if(status==MemoryStatus::ok){if(scoped)*scoped=true;return status;}
+    if(status!=MemoryStatus::unavailable){quarantine_native_peer(source);return MemoryStatus::driver_error;}
+    // A definite unsupported reply may use host staging. Do not
+    // issue a second native copy after an ambiguous submission.
+    return status;
+  }
   auto status=synchronize_context();if(status!=MemoryStatus::ok)return MemoryStatus::driver_error;
-  status=backend_->copy_peer_from(*source.backend_,*a,*b,static_cast<std::size_t>(bytes));
+  try{status=backend_->copy_peer_from(*source.backend_,*a,*b,static_cast<std::size_t>(bytes));}
+  catch(...){quarantine_native_peer(source);return MemoryStatus::driver_error;}
   if(status==MemoryStatus::unavailable)return status;
-  if(status!=MemoryStatus::ok){ordering_uncertain_=true;return MemoryStatus::driver_error;}
-  return synchronize_context()==MemoryStatus::ok?MemoryStatus::ok:MemoryStatus::driver_error;
+  if(status!=MemoryStatus::ok||synchronize_context()!=MemoryStatus::ok){
+    quarantine_native_peer(source);return MemoryStatus::driver_error;
+  }
+  return MemoryStatus::ok;
 }
 MemoryStatus MemorySession::copy(std::uint64_t dst,std::uint64_t d,std::uint64_t src,std::uint64_t s,std::uint64_t n){
   auto a=resolve(dst,d,n),b=resolve(src,s,n);

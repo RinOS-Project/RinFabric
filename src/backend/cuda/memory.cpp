@@ -39,6 +39,7 @@ using HtoD=int(RF_CUDA_CALL*)(DeviceAddress,const void*,std::size_t);
 using DtoH=int(RF_CUDA_CALL*)(void*,DeviceAddress,std::size_t);
 using DtoD=int(RF_CUDA_CALL*)(DeviceAddress,DeviceAddress,std::size_t);
 using PeerCopy=int(RF_CUDA_CALL*)(DeviceAddress,Context,DeviceAddress,Context,std::size_t);
+using PeerCopyAsync=int(RF_CUDA_CALL*)(DeviceAddress,Context,DeviceAddress,Context,std::size_t,void*);
 using DtoHAsync=int(RF_CUDA_CALL*)(void*,DeviceAddress,std::size_t,void*);
 using HtoDAsync=int(RF_CUDA_CALL*)(DeviceAddress,const void*,std::size_t,void*);
 using DtoDAsync=int(RF_CUDA_CALL*)(DeviceAddress,DeviceAddress,std::size_t,void*);
@@ -83,6 +84,7 @@ public:
   MemInfo mem_info=nullptr;
   Alloc alloc=nullptr; Free release=nullptr; HtoD htd=nullptr; DtoH dth=nullptr; DtoD dtd=nullptr;
   PeerCopy peer_copy=nullptr;
+  PeerCopyAsync peer_copy_async=nullptr;
 #ifdef __linux__
   cuda_detail::VmmIpc ipc;
   bool ipc_device_supported=false,gdr_device_supported=false;
@@ -707,6 +709,30 @@ DONE:
     return MemoryStatus::unavailable;
 #endif
   }
+  bool native_peer_stream_supported()const noexcept override{return peer_copy_async&&can_access_peer&&scoped_peer_supported();}
+  MemoryStatus check_peer_access(const CudaMemory* other){
+    if(!other||other==this||!can_access_peer)return MemoryStatus::unavailable;
+    if(poisoned||other->poisoned||!ctx||!other->ctx||std::this_thread::get_id()!=owner)return MemoryStatus::driver_error;
+    if(device!=other->device){
+      int access=0;auto rc=can_access_peer(&access,device,other->device);
+      if(rc==801||rc==217)return MemoryStatus::unavailable;
+      if(rc!=0||access<0||access>1)return MemoryStatus::driver_error;
+      if(!access)return MemoryStatus::unavailable;
+    }
+    return MemoryStatus::ok;
+  }
+  MemoryStatus copy_peer_completed(const MemoryBackend& source,DeviceAddress dst,DeviceAddress src,std::size_t n)override{
+    if(!native_peer_stream_supported())return MemoryStatus::unavailable;
+    auto* other=dynamic_cast<const CudaMemory*>(&source);
+    auto rc=check_peer_access(other);if(rc!=MemoryStatus::ok)return rc;
+    rc=prepare_peer_stream();if(rc!=MemoryStatus::ok)return rc;
+    rc=invoke([&]{
+      auto result=peer_copy_async(dst,ctx,src,other->ctx,n,peer_stream);
+      return result?result:stream_sync(peer_stream);
+    });
+    if(rc!=MemoryStatus::ok)poisoned=true;
+    return rc;
+  }
   MemoryStatus copy_peer_from(const MemoryBackend& source,DeviceAddress dst,DeviceAddress src,std::size_t n)override{
     auto* other=dynamic_cast<const CudaMemory*>(&source);
     if(!other||other==this||!peer_copy||!can_access_peer)return MemoryStatus::unavailable;
@@ -1019,6 +1045,7 @@ std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStat
   b->device_count=b->lib.symbol<DeviceCount>("cuDeviceGetCount");b->device_get=get;
   b->can_access_peer=b->lib.symbol<CanAccessPeer>("cuDeviceCanAccessPeer");
   b->peer_copy=b->lib.symbol<PeerCopy>("cuMemcpyPeer");
+  b->peer_copy_async=b->lib.symbol<PeerCopyAsync>("cuMemcpyPeerAsync");
 #ifdef __linux__
   b->ipc.load(b->lib);
   b->range_handle=b->lib.symbol<CudaMemory::RangeHandle>("cuMemGetHandleForAddressRange");

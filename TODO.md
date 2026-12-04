@@ -450,3 +450,6 @@
 
 - [x] Use owner-private nonblocking CUDA stream for GPUDirect scratch DtoD/AEAD and VMM IPC zero/copy, with scoped completion before NIC submission/publication/unmap. Skip prior global fence only for tracked unleased allocations and no unknown module/ordering; preserve legacy fallback and busy-target fence. Add pending-unrelated-receipt regression. GPU/NIC execution not verified.
 - [ ] Native cross-context P2P async lifetime/quarantine, explicit stream-scoped host staging and status readback, peer rendezvous completion API, actual same-GPU overlap validation.
+
+- [x] Use `cuMemcpyPeerAsync` on destination nonblocking stream with source owner blocked until positive completion; retain conservative busy/unknown dependency fences and old native/host fallback. Quarantine both contexts and stop new native admission on uncertain cross-context DMA; test unrelated receipts, retention and broker path. Hardware validation pending.
+- [ ] Recover quarantined cross-context DMA only with independent positive device completion proof; scoped host staging, asynchronous peer rendezvous/collective completion APIs and hardware overlap tests.

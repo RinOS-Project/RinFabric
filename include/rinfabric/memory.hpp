@@ -65,6 +65,10 @@ public:
   // Source owner must be fenced and blocked for this entire call. Only
   // unavailable before submission permits fallback. Do not invoke source.
   virtual MemoryStatus copy_peer_from(const MemoryBackend&,DeviceAddress,DeviceAddress,std::size_t){return MemoryStatus::unavailable;}
+  virtual bool native_peer_stream_supported()const noexcept{return false;}
+  // Positive return guarantees the cross-context copy has completed.
+  // unavailable means no submission; other errors may be uncertain.
+  virtual MemoryStatus copy_peer_completed(const MemoryBackend&,DeviceAddress,DeviceAddress,std::size_t){return MemoryStatus::unavailable;}
   // Internal device-address API, not exposed as a remote operation.
   // Region must have at least payload + tag and a disjoint 4-byte status
   // word at the end of the dedicated scratch. One key per record.
@@ -145,7 +149,9 @@ public:
   bool valid_graph_function(std::uint64_t fn)const{return functions_.contains(fn);}
   MemoryStatus download(std::uint64_t handle,std::uint64_t offset,std::span<std::uint8_t>);
   MemoryStatus copy(std::uint64_t dst,std::uint64_t dst_offset,std::uint64_t src,std::uint64_t src_offset,std::uint64_t bytes);
-  MemoryStatus copy_peer_from(const MemorySession& source,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes);
+  MemoryStatus prepare_peer_source(std::uint64_t handle);
+  MemoryStatus copy_peer_from(MemorySession& source,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes,bool* scoped=nullptr);
+  bool peer_quarantined()const noexcept{return peer_quarantined_;}
   void mark_peer_uncertain()noexcept{ordering_uncertain_=true;}
   bool gdr_supported()const noexcept{return backend_&&backend_->gdr_supported();}
   MemoryStatus gdr_prepare(std::uint64_t,std::uint64_t,std::uint64_t,bool receive,GdrRegion&,bool authenticated=false);
@@ -172,6 +178,7 @@ public:
   MemoryStatus begin_staging_wave(bool download,std::uint64_t count);
   void end_staging_wave() noexcept{if(backend_)backend_->end_staging_wave();}
   MemoryStatus maintain_idle_staging(){
+    if(peer_quarantined_)return MemoryStatus::driver_error;
     if(!backend_)return MemoryStatus::unavailable;
     if(gdr_idle_.address&&std::chrono::steady_clock::now()-gdr_idle_since_>=std::chrono::seconds(30)){
       auto rc=reclaim_gdr_idle();if(rc!=MemoryStatus::ok)return rc;
@@ -226,7 +233,8 @@ private:
   void confirm_sync(SyncKind,std::uint64_t);
   static CompletionStream stream_identity(std::uint64_t id){return id?CompletionStream::object(id):CompletionStream::legacy();}
   std::optional<NativeObject> sync_object(SyncKind,std::uint64_t) const;
-  bool legacy_stream_=false,dependency_retire_=false,ordering_uncertain_=false;
+  bool legacy_stream_=false,dependency_retire_=false,ordering_uncertain_=false,peer_quarantined_=false;
+  void quarantine_native_peer(MemorySession& source)noexcept;
   std::optional<NativeObject> operation_stream(std::uint64_t) const;
   std::unique_ptr<MemoryBackend> backend_;
   ResourceLedger ledger_;

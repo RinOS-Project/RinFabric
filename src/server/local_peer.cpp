@@ -16,6 +16,7 @@ struct LocalTicket {
   TcpDeadline expiry{},admitted{};
   std::uint64_t from=0,to=0,handle=0,offset=0,bytes=0,src_handle=0,src_offset=0;
   MemorySession* source=nullptr; // borrowed only while sender is blocked
+  bool scoped_completed=false;
   Phase phase=Phase::prepared;
   MemoryStatus result=MemoryStatus::driver_error;
   std::vector<std::uint8_t> data;
@@ -83,7 +84,7 @@ public:
     try{
       // The sender cannot time out or destroy its session during this
       // call: it needs this same mutex before returning.
-      auto status=session.copy_peer_from(*p->source,p->handle,p->offset,p->src_handle,p->src_offset,p->bytes);
+      auto status=session.copy_peer_from(*p->source,p->handle,p->offset,p->src_handle,p->src_offset,p->bytes,&p->scoped_completed);
       if(status!=MemoryStatus::unavailable)return finish(status==MemoryStatus::ok?status:MemoryStatus::driver_error);
       // Definite pre-submission unsupported: bounded fallback on the
       // respective context owners, not across the control sockets.
@@ -102,7 +103,7 @@ public:
     {std::lock_guard lock(group_->mutex);p=group_->tickets[destination];}
     if(!p)return MemoryStatus::invalid;
     // Fence source before publishing its borrowed context/address.
-    if(session.synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
+    if(session.prepare_peer_source(h)!=MemoryStatus::ok)return MemoryStatus::driver_error;
     std::unique_lock lock(p->mutex);
     if(p->phase!=Phase::prepared||Clock::now()>=p->expiry||p->from!=id_||p->to!=destination||p->bytes!=n||
        CRYPTO_memcmp(p->token.data(),ticket.token.data(),ticket.token.size())!=0)return MemoryStatus::invalid;
@@ -124,9 +125,10 @@ public:
     }catch(...){p->finish(MemoryStatus::driver_error);}
     const auto result=p->result;
     const auto admitted=p->admitted;
+    const bool scoped=p->scoped_completed;
     lock.unlock();
     if(result!=MemoryStatus::ok){session.mark_peer_uncertain();return MemoryStatus::driver_error;}
-    if(session.synchronize_context()!=MemoryStatus::ok){session.mark_peer_uncertain();return MemoryStatus::driver_error;}
+    if(!scoped&&session.synchronize_context()!=MemoryStatus::ok){session.mark_peer_uncertain();return MemoryStatus::driver_error;}
     auto& sample=samples_[destination-1];
     if(sample.samples>=1024){sample.samples/=2;sample.bytes/=2;sample.admission_ns/=2;sample.payload_ns/=2;}
     auto ns=[](auto elapsed){return static_cast<std::uint64_t>(std::max<std::int64_t>(1,std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()));};

@@ -10,6 +10,13 @@ struct Fake final:MemoryBackend{
   bool ipc_enabled=false,fence_fail=false;unsigned ipc_calls=0;
   bool gdr_enabled=false,scoped=false;unsigned gdr_flushes=0,gdr_releases=0,gdr_allocations=0,scoped_copies=0,context_fences=0;
   bool scoped_peer_supported()const noexcept override{return scoped;}
+  bool native_peer_stream_supported()const noexcept override{return scoped;}
+  bool peer_fail=false;unsigned native_copies=0;
+  MemoryStatus copy_peer_completed(const MemoryBackend& source,DeviceAddress d,DeviceAddress s,std::size_t n)override{
+    auto* other=dynamic_cast<const Fake*>(&source);if(!scoped||!other)return MemoryStatus::unavailable;
+    ++native_copies;if(peer_fail)return MemoryStatus::driver_error;
+    std::copy_n(other->data.begin()+s,n,data.begin()+d);return MemoryStatus::ok;
+  }
   MemoryStatus peer_copy_completed(DeviceAddress d,DeviceAddress s,std::size_t n)override{if(!scoped)return MemoryStatus::unavailable;++scoped_copies;return copy(d,s,n);}
   MemoryStatus create_sync(SyncKind,NativeObject& o)override{o=1;return MemoryStatus::ok;}
   MemoryStatus destroy_sync(SyncKind,NativeObject)override{return MemoryStatus::ok;}
@@ -154,6 +161,33 @@ int main(){
     if(m.gdr_refill(b.handle,0,4,false,region)!=MemoryStatus::ok||
        raw->context_fences!=baseline+1||m.query_transfer(receipt)!=MemoryStatus::ok||
        m.gdr_release(region)!=MemoryStatus::ok)return 42;
+  }
+  {
+    auto a=std::make_unique<Fake>(frees),b=std::make_unique<Fake>(frees);
+    auto* src=a.get();auto* dst=b.get();src->scoped=dst->scoped=true;
+    auto s=std::make_unique<MemorySession>(std::move(a),64,8,false,true);
+    auto d=std::make_unique<MemorySession>(std::move(b),64,8,false,true);
+    auto sh=s->allocate(8),dh=d->allocate(8),x=s->allocate(8),y=s->allocate(8),st=s->create_sync(SyncKind::stream);
+    std::array<std::uint8_t,4> data{1,2,3,4};
+    if(s->upload(sh.handle,0,data)!=MemoryStatus::ok)return 43;
+    std::uint64_t receipt=0;
+    if(s->copy_async(x.handle,0,y.handle,0,4,st.handle,&receipt)!=MemoryStatus::ok||!receipt)return 44;
+    auto baseline=src->context_fences;bool scoped=false;
+    if(s->prepare_peer_source(sh.handle)!=MemoryStatus::ok||
+       d->copy_peer_from(*s,dh.handle,0,sh.handle,0,4,&scoped)!=MemoryStatus::ok||!scoped||
+       src->context_fences!=baseline||dst->context_fences||s->query_transfer(receipt)!=MemoryStatus::not_ready||
+       dst->native_copies!=1||!std::equal(data.begin(),data.end(),dst->data.begin()+1))return 45;
+    dst->peer_fail=true;
+    if(d->copy_peer_from(*s,dh.handle,0,sh.handle,0,4,&scoped)!=MemoryStatus::driver_error||scoped||
+       !s->peer_quarantined()||!d->peer_quarantined()||
+       s->free(sh.handle)!=MemoryStatus::driver_error||d->reset_context()!=MemoryStatus::driver_error)return 46;
+    auto before=frees;s.reset();d.reset();if(frees!=before)return 47;
+    // Process admission latch stays closed after the failed pair.
+    auto a2=std::make_unique<Fake>(frees),b2=std::make_unique<Fake>(frees);auto* raw=b2.get();a2->scoped=b2->scoped=true;
+    auto s2=std::make_unique<MemorySession>(std::move(a2),16,2,false,true);
+    auto d2=std::make_unique<MemorySession>(std::move(b2),16,2,false,true);
+    auto h1=s2->allocate(8),h2=d2->allocate(8);
+    if(d2->copy_peer_from(*s2,h2.handle,0,h1.handle,0,4)!=MemoryStatus::unavailable||raw->native_copies)return 48;
   }
   auto usage=ipc_scratch_usage();
   if(usage.charged_bytes!=2*ipc_scratch_bytes||usage.quarantined_bytes!=usage.charged_bytes)return 25;

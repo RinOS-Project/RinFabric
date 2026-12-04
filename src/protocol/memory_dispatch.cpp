@@ -387,7 +387,7 @@ IoStatus MemoryDispatcher::stream_collection(const Frame& f,const ResponseSink& 
 }
 std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const ResponseSink* sink){
   const auto& b=f.payload;const auto id=f.header.request_id;
-  if(closed_||!enabled(caps_)||id<=last_id_||f.header.payload_size!=b.size()||b.size()>caps_.frame_limit)return {};
+  if((session_&&session_->peer_quarantined())||closed_||!enabled(caps_)||id<=last_id_||f.header.payload_size!=b.size()||b.size()>caps_.frame_limit)return {};
   if(peer_&&peer_->pending()&&f.header.opcode!=static_cast<std::uint32_t>(MemoryOp::peer_receive)&&
      f.header.opcode!=static_cast<std::uint32_t>(MemoryOp::peer_cancel)&&f.header.opcode!=static_cast<std::uint32_t>(MemoryOp::close))return {};
   // No ordinary command or discovery can interleave a write window.
