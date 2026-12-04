@@ -426,3 +426,6 @@
 - [x] Cache one completed, deregistered GPUDirect scratch allocation/DMA-BUF FD per owner session, reuse fresh token with bounded quota, reclaim idle on user allocation pressure/30s maintenance/reset/teardown. Never cache uncertain NIC/driver work. Fake-backend cache/pressure regression added. Persistent registered GPU MR/QP reuse and hardware validation remain pending.
 
 - [x] Implement negotiated persistent GPUDirect MR/QP (extension 26/admission 7–8) with single owner cache, exact-length rearm, CUDA refill/flush on each record, readiness fallback and explicit registration retirement before reset/close/pressure. Fake-backend refill/identity regression added; NIC hardware tests pending.
+
+- [x] Add initial CUDA ChaCha20-Poly1305 AEAD primitives and fixed device kernel owner execution (encrypt/tag and verify-before-decrypt), optional nvcc-generated embedded PTX, CPU OpenSSL differential tests and manual GPU test. No new wire capability yet; GPU execution, independent security review and performance unverified.
+- [ ] Secure GPUDirect negotiated wire path: domain-separated per-ticket key, full ciphertext/tag length and bounded status, receive flush before verification, user publication only after positive authentication, no plaintext fallback or replay, hardware negative tests and parallel MAC optimization.

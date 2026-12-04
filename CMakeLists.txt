@@ -21,6 +21,24 @@ if(RINFABRIC_ENABLE_TLS)
   target_sources(rinfabric PRIVATE src/transport/tls/tls.cpp src/protocol/negotiation.cpp src/server/device_service.cpp src/client/device_client.cpp src/server/memory_service.cpp src/server/peer_transfer.cpp src/server/local_peer.cpp src/client/memory_client.cpp src/client/collective.cpp src/proxy/cuda/remote_pointer.cpp)
   target_link_libraries(rinfabric PRIVATE OpenSSL::SSL OpenSSL::Crypto)
   target_sources(rinfabric PRIVATE src/transport/rdma/rdma.cpp src/transport/rdma/seal.cpp)
+  # Optional CUDA compiler, no link dependency on CUDA runtime or driver.
+  # Core still builds without a toolkit. Generate embedded PTX when available.
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_program(RINFABRIC_NVCC nvcc HINTS "${CUDAToolkit_ROOT}/bin" "$ENV{CUDA_HOME}/bin" /usr/local/cuda/bin)
+    if(RINFABRIC_NVCC)
+      set(gdr_ptx "${CMAKE_CURRENT_BINARY_DIR}/gdr_aead.ptx")
+      set(gdr_header "${CMAKE_CURRENT_BINARY_DIR}/gdr_aead_ptx.hpp")
+      add_custom_command(OUTPUT "${gdr_header}"
+        COMMAND "${RINFABRIC_NVCC}" --ptx --std=c++17 --gpu-architecture=compute_75
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/cuda/gdr_aead.cu" -o "${gdr_ptx}"
+        COMMAND "${CMAKE_COMMAND}" "-DINPUT=${gdr_ptx}" "-DOUTPUT=${gdr_header}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_gdr_ptx.cmake"
+        DEPENDS src/backend/cuda/gdr_aead.cu src/backend/cuda/gdr_aead_core.hpp cmake/embed_gdr_ptx.cmake
+        BYPRODUCTS "${gdr_ptx}" VERBATIM)
+      target_sources(rinfabric PRIVATE "${gdr_header}")
+      target_include_directories(rinfabric PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+      target_compile_definitions(rinfabric PRIVATE RINFABRIC_HAVE_GDR_AEAD=1)
+    endif()
+  endif()
   option(RINFABRIC_ENABLE_RDMA "Use rdma-core when available on Linux" ON)
   if(RINFABRIC_ENABLE_RDMA AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(PkgConfig QUIET)
@@ -283,6 +301,11 @@ if(BUILD_TESTING)
     add_executable(rdma_seal_test tests/rdma_seal_test.cpp)
     target_link_libraries(rdma_seal_test PRIVATE rinfabric)
     add_test(NAME rdma_seal COMMAND rdma_seal_test)
+    add_executable(gdr_aead_test tests/gdr_aead_test.cpp)
+    target_link_libraries(gdr_aead_test PRIVATE rinfabric OpenSSL::Crypto)
+    add_test(NAME gdr_aead_reference COMMAND gdr_aead_test)
+    # Explicit hardware invocation: gdr_aead_test --gpu
+    # No hardware test is registered in GPU-free CI.
     add_executable(rdma_policy_test tests/rdma_policy_test.cpp)
     target_link_libraries(rdma_policy_test PRIVATE rinfabric)
     add_test(NAME rdma_route_policy COMMAND rdma_policy_test)

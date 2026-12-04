@@ -3,6 +3,10 @@
 #include "loader.hpp"
 #include "nvml_topology.hpp"
 #include "vmm_ipc.hpp"
+#include "gdr_aead_core.hpp"
+#ifdef RINFABRIC_HAVE_GDR_AEAD
+#include "gdr_aead_ptx.hpp"
+#endif
 #include <limits>
 #include <string>
 #include <algorithm>
@@ -101,6 +105,7 @@ public:
   ParamInfo param_info=nullptr;
   Launch kernel_launch=nullptr;
   void* reduction_module=nullptr;void* reduction_fn=nullptr;
+  void* gdr_aead_module=nullptr;void* gdr_xor_fn=nullptr;void* gdr_tag_fn=nullptr;void* gdr_verify_fn=nullptr;
   std::thread::id owner=std::this_thread::get_id();
   bool poisoned=false;
   bool staging_cleanup_failed=false;
@@ -404,6 +409,7 @@ DONE:
     if(use_staging&&(!release_downloads()||!release_uploads()||!release_staging()))return MemoryStatus::driver_error;
     if(destroy(ctx)!=0){poisoned=true;return MemoryStatus::driver_error;}
     ctx=nullptr;reduction_module=nullptr;reduction_fn=nullptr;
+    gdr_aead_module=gdr_xor_fn=gdr_tag_fn=gdr_verify_fn=nullptr;
     if(create_context(&ctx,0,device)!=0){poisoned=true;return MemoryStatus::driver_error;}
     Context popped=nullptr;
     if(pop(&popped)!=0||popped!=ctx){poisoned=true;return MemoryStatus::driver_error;}
@@ -449,6 +455,56 @@ DONE:
     return MemoryStatus::ok;
   }
   MemoryStatus copy(DeviceAddress d,DeviceAddress s,std::size_t n)override{return invoke([&]{return dtd(d,s,n);});}
+  MemoryStatus prepare_gdr_aead()override{
+#ifdef RINFABRIC_HAVE_GDR_AEAD
+    if(poisoned||std::this_thread::get_id()!=owner)return MemoryStatus::driver_error;
+    if(gdr_xor_fn&&gdr_tag_fn&&gdr_verify_fn)return MemoryStatus::ok;
+    if(!module_load||!module_unload||!function_get||!kernel_launch||!context_sync)return MemoryStatus::unavailable;
+    auto status=invoke([&]{return module_load(&gdr_aead_module,cuda_detail::gdr_aead_ptx);});
+    if(status==MemoryStatus::ok&&gdr_aead_module){
+      status=invoke([&]{return function_get(&gdr_xor_fn,gdr_aead_module,"rf_gdr_xor");});
+      if(status==MemoryStatus::ok)status=invoke([&]{return function_get(&gdr_tag_fn,gdr_aead_module,"rf_gdr_tag");});
+      if(status==MemoryStatus::ok)status=invoke([&]{return function_get(&gdr_verify_fn,gdr_aead_module,"rf_gdr_verify");});
+      if(status==MemoryStatus::ok&&gdr_xor_fn&&gdr_tag_fn&&gdr_verify_fn)return status;
+    }
+    if(poisoned)return MemoryStatus::driver_error;
+    if(gdr_aead_module&&invoke([&]{return module_unload(gdr_aead_module);})!=MemoryStatus::ok){poisoned=true;return MemoryStatus::driver_error;}
+    gdr_aead_module=gdr_xor_fn=gdr_tag_fn=gdr_verify_fn=nullptr;
+#endif
+    return MemoryStatus::unavailable;
+  }
+  MemoryStatus gdr_aead(DeviceAddress address,std::size_t capacity,std::size_t bytes,std::span<const std::uint8_t> key,std::span<const std::uint8_t> aad,bool encrypt)override{
+    if(!address||address%4||capacity!=gdr_scratch_bytes||address>std::numeric_limits<DeviceAddress>::max()-capacity||
+       !bytes||bytes>gdr_scratch_bytes/2||key.size()!=32||aad.size()!=40)return MemoryStatus::invalid;
+    auto status=prepare_gdr_aead();if(status!=MemoryStatus::ok)return status;
+    // Kernel parameter storage is local to the private owner context.
+    struct Secret {
+      gdr_aead_detail::Input input{};
+      ~Secret(){volatile std::uint8_t* p=input.key;for(unsigned i=0;i<32;++i)p[i]=0;}
+    } secret;
+    std::copy(key.begin(),key.end(),secret.input.key);
+    std::copy(aad.begin(),aad.end(),secret.input.aad);
+    auto n=static_cast<std::uint32_t>(bytes);
+    auto flag=address+capacity-4;
+    void* params[]{&address,&n,&secret.input,&flag};
+    const unsigned blocks=(n+63)/64;
+    auto run=[&](void* fn,unsigned grid,unsigned threads){
+      auto rc=invoke([&]{return kernel_launch(fn,grid,1,1,threads,1,1,0,nullptr,params,nullptr);});
+      if(rc==MemoryStatus::ok)rc=synchronize_context();
+      if(rc!=MemoryStatus::ok)poisoned=true;
+      return rc;
+    };
+    if(!encrypt){
+      status=run(gdr_verify_fn,1,1);if(status!=MemoryStatus::ok)return status;
+      std::uint32_t verified=0;
+      status=invoke([&]{return dth(&verified,flag,sizeof(verified));});
+      if(status!=MemoryStatus::ok){poisoned=true;return status;}
+      // Neither plaintext nor a user allocation is touched on tag failure.
+      if(verified!=1)return MemoryStatus::invalid;
+    }
+    status=run(gdr_xor_fn,(blocks+127)/128,128);if(status!=MemoryStatus::ok)return status;
+    return encrypt?run(gdr_tag_fn,1,1):MemoryStatus::ok;
+  }
   bool gdr_supported()const noexcept override{
 #ifdef __linux__
     return !poisoned&&gdr_device_supported&&range_handle&&pointer_set&&flush_gdr&&context_sync;

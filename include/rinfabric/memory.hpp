@@ -65,6 +65,11 @@ public:
   // Source owner must be fenced and blocked for this entire call. Only
   // unavailable before submission permits fallback. Do not invoke source.
   virtual MemoryStatus copy_peer_from(const MemoryBackend&,DeviceAddress,DeviceAddress,std::size_t){return MemoryStatus::unavailable;}
+  // Internal device-address API, not exposed as a remote operation.
+  // Region must have at least payload + tag and a disjoint 4-byte status
+  // word at the end of the dedicated scratch. One key per record.
+  virtual MemoryStatus prepare_gdr_aead(){return MemoryStatus::unavailable;}
+  virtual MemoryStatus gdr_aead(DeviceAddress,std::size_t,std::size_t,std::span<const std::uint8_t>,std::span<const std::uint8_t>,bool){return MemoryStatus::unavailable;}
   virtual bool gdr_supported()const noexcept{return false;}
   virtual MemoryStatus gdr_allocate(GdrRegion&){return MemoryStatus::unavailable;}
   virtual MemoryStatus gdr_flush(){return MemoryStatus::unavailable;}
