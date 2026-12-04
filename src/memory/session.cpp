@@ -237,6 +237,55 @@ MemoryStatus MemorySession::peer_download_to(std::uint64_t h,std::uint64_t o,std
   }
   return MemoryStatus::ok;
 }
+MemoryStatus MemorySession::peer_receive_transaction(std::uint64_t h,std::uint64_t o,std::size_t n,std::size_t chunk,const PeerChunkSource& source){
+  if(peer_quarantined_||!backend_)return MemoryStatus::driver_error;
+  auto dst=resolve(h,o,n);
+  if(!dst||!n||n>1024*1024||!chunk||chunk>n||!source)return MemoryStatus::invalid;
+  if(!dependency_retire_||!backend_->scoped_peer_supported()||!modules_.empty()||ordering_uncertain_)
+    return MemoryStatus::unavailable;
+  auto rc=peer_preflight(h);if(rc!=MemoryStatus::ok)return rc;
+  // Reserve quota and allocate BEFORE consuming any network bytes.
+  // No externally visible allocation handle is returned.
+  auto scratch=allocate(n);
+  if(scratch.status==MemoryStatus::limit||scratch.status==MemoryStatus::unavailable)return MemoryStatus::unavailable;
+  if(scratch.status!=MemoryStatus::ok)return MemoryStatus::driver_error;
+  auto base=resolve(scratch.handle,0,n);
+  if(!base){(void)free(scratch.handle);return MemoryStatus::driver_error;}
+  bool started=false,uncertain=false;
+  auto finish=[&](MemoryStatus status){
+    if(uncertain){ordering_uncertain_=true;return MemoryStatus::driver_error;}
+    return free(scratch.handle)==MemoryStatus::ok?status:MemoryStatus::driver_error;
+  };
+  try{
+    std::vector<std::uint8_t> plain(chunk);
+    for(std::size_t pos=0;pos<n;){
+      auto bytes=std::span(plain).first(std::min(chunk,n-pos));
+      // A positive producer result proves completion AND authentication.
+      started=true;
+      if(!source(bytes))return finish(MemoryStatus::driver_error);
+      uncertain=true;
+      rc=backend_->peer_upload_completed(*base+pos,bytes);
+      if(rc==MemoryStatus::unavailable){
+        // The completed helper guarantees no submission on unavailable.
+        // No network retry: consume into the same private scratch.
+        rc=backend_->upload(*base+pos,bytes);
+        if(rc==MemoryStatus::ok)rc=synchronize_context();
+      }
+      if(rc!=MemoryStatus::ok)return finish(MemoryStatus::driver_error);
+      uncertain=false;pos+=bytes.size();
+    }
+    // Only here may any user-visible destination bytes change.
+    uncertain=true;
+    rc=copy_peer_scratch(*dst,*base,n);
+    if(rc!=MemoryStatus::ok)return finish(MemoryStatus::driver_error);
+    uncertain=false;
+    return finish(MemoryStatus::ok);
+  }catch(...){
+    // An exception before submission can release private scratch;
+    // uncertain device work must retain it until owner teardown.
+    return finish(started?MemoryStatus::driver_error:MemoryStatus::unavailable);
+  }
+}
 MemoryStatus MemorySession::copy_peer_scratch(DeviceAddress dst,DeviceAddress src,std::size_t n){
   auto rc=backend_->peer_copy_completed(dst,src,n);
   if(rc!=MemoryStatus::unavailable)return rc;

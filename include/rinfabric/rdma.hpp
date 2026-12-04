@@ -48,6 +48,9 @@ public:
   std::span<std::uint8_t> fragment_buffer(std::size_t index)noexcept;
   bool post_fragment(std::size_t index,TcpDeadline);
   bool finish_fragments(TcpDeadline);
+  // Consume exactly one ordered receive CQE; fragment bytes become
+  // readable only after positive completion. No rearm until all complete.
+  bool receive_fragment(std::size_t index,TcpDeadline);
   bool send(TcpDeadline);
   bool receive(TcpDeadline);
 private:

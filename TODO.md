@@ -462,3 +462,6 @@
 
 - [x] Implement negotiated host RDMA fragmented records (extension 30 / admission 12–14), bounded four-WR RC pipeline, distinct per-fragment TLS exporter keys, exact completion checks, reuse mode isolation and whole-record authenticated publication. DtoH ping-pong feeds per-fragment SEND. Extend layout/crypto regressions. No hardware timing or verbs execution validation yet.
 - [ ] Receiver network/DMA overlap using private GPU publication scratch, independently exercise fragmented RDMA hardware including partial CQ failure, stale/duplicate fragments and capability negotiation; asynchronous peer/collective completion APIs.
+
+- [x] Consume fragmented RDMA receive CQEs individually and authenticate/upload each into quota-accounted private GPU scratch while other NIC receives remain posted; publish only after all succeed. Pre-consumption quota/unsupported fallback, no replay and retain uncertain scratch. Add fake-backend late failure and quota regression; hardware execution unverified.
+- [ ] TLS receive-side transactional pipeline, reuse private receiver scratch under pressure, real RDMA/CUDA overlap measurements and asynchronous completion APIs.

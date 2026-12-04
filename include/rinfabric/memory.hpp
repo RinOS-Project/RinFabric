@@ -162,6 +162,11 @@ public:
   MemoryStatus peer_upload(std::uint64_t handle,std::uint64_t offset,std::span<const std::uint8_t>);
   MemoryStatus peer_download(std::uint64_t handle,std::uint64_t offset,std::span<std::uint8_t>);
   MemoryStatus peer_download_to(std::uint64_t handle,std::uint64_t offset,std::size_t,const PeerDownloadSink&);
+  // Internal transactional receive: producer returns only authenticated
+  // chunks. Scratch is ledger-charged, never exposed as a wire handle.
+  // Definite pre-producer unavailability permits whole-record host fallback.
+  using PeerChunkSource=std::function<bool(std::span<std::uint8_t>)>;
+  MemoryStatus peer_receive_transaction(std::uint64_t handle,std::uint64_t offset,std::size_t bytes,std::size_t chunk,const PeerChunkSource&);
   MemoryStatus prepare_peer_source(std::uint64_t handle);
   MemoryStatus copy_peer_from(MemorySession& source,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes,bool* scoped=nullptr);
   bool peer_quarantined()const noexcept{return peer_quarantined_;}

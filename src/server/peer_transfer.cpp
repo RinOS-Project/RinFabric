@@ -291,10 +291,30 @@ public:
         const bool local_ready=use_cache?rdma->prepare_record(wire_bytes):rdma->accept(std::min(deadline,Clock::now()+std::chrono::seconds(2)));
         bool both=false;if(!rdma_ready(*peer,local_ready,both))return MemoryStatus::driver_error;
         if(both){
-          std::vector<std::uint8_t> data(static_cast<std::size_t>(n));
-          if(fragments){if(!receive_fragments(*peer,*rdma,expected,data,deadline))return MemoryStatus::driver_error;}
-          else if(!rdma->receive(deadline)||!rdma_crypt(*peer,expected,data,rdma->buffer(),false))return MemoryStatus::driver_error;
-          status=s.peer_upload(h,o,data);rdma_received=true;rdma_reused=use_cache;
+          status=MemoryStatus::unavailable;
+          if(fragments){
+            std::size_t index=0;
+            status=s.peer_receive_transaction(h,o,static_cast<std::size_t>(n),rdma_fragment_bytes,
+              [&](std::span<std::uint8_t> plain){
+                // Later NIC receives are already posted to distinct MR
+                // spans and can complete during this fragment's HtoD.
+                if(!rdma->receive_fragment(index,deadline)||
+                   !fragment_crypt(*peer,expected,index,rdma->fragment_buffer(index),plain,false))return false;
+                ++index;return true;
+              });
+            if(status==MemoryStatus::unavailable&&index)return MemoryStatus::driver_error;
+            if(status==MemoryStatus::ok&&index!=RdmaFragments{static_cast<std::size_t>(n)}.count())return MemoryStatus::driver_error;
+          }
+          if(status==MemoryStatus::unavailable){
+            // No CQE consumed: quota/legacy fallback remains one full
+            // authenticated host record, never a replay of a partial one.
+            std::vector<std::uint8_t> data(static_cast<std::size_t>(n));
+            if(fragments){if(!receive_fragments(*peer,*rdma,expected,data,deadline))return MemoryStatus::driver_error;}
+            else if(!rdma->receive(deadline)||!rdma_crypt(*peer,expected,data,rdma->buffer(),false))return MemoryStatus::driver_error;
+            status=s.peer_upload(h,o,data);
+          }
+          if(status!=MemoryStatus::ok)return MemoryStatus::driver_error;
+          rdma_received=true;rdma_reused=use_cache;
           if(persistent&&status==MemoryStatus::ok)cached_rdma=std::move(rdma);
         }else{setup_failed=true;rdma_in_failed_[source]=true;peer_route_increment(route.rdma_fallbacks);}
       }else{

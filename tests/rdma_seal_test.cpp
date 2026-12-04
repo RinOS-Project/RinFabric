@@ -37,5 +37,7 @@ int main(){
   key[0]=1;aad[0]=0;
   if(!rdma_seal(key,aad,plain,wire)||rdma_open(key2,aad,wire,out))return 11;
   if(RdmaRecord::listen("0.0.0.0",rdma_payload_limit+rdma_tag_bytes,true,nullptr,true))return 12;
+  // Stub/invalid record must never expose a fragment completion.
+  if(RdmaRecord::connect("127.0.0.1","127.0.0.1",0,rdma_payload_limit+rdma_tag_bytes,std::chrono::steady_clock::now(),true,nullptr,true))return 13;
   return 0;
 }

@@ -211,6 +211,33 @@ int main(){
     if(m->peer_upload(a.handle,0,in)!=MemoryStatus::driver_error||raw->legacy_up||
        m->peer_download(a.handle,0,out)!=MemoryStatus::driver_error||raw->legacy_down!=1)return 53;
   }
+  {
+    // Four authenticated fragments, with a late failure after private
+    // GPU writes. No output publication or leaked ledger charge.
+    auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->scoped=true;
+    auto m=std::make_unique<MemorySession>(std::move(f),64,4,false,true);
+    auto a=m->allocate(16);
+    std::array<std::uint8_t,16> original{},out{},expected{};
+    original.fill(9);for(unsigned i=0;i<expected.size();++i)expected[i]=static_cast<std::uint8_t>(i+1);
+    if(m->upload(a.handle,0,original)!=MemoryStatus::ok)return 54;
+    unsigned fragment=0;
+    auto result=m->peer_receive_transaction(a.handle,0,16,4,[&](std::span<std::uint8_t> b){
+      if(fragment==3)return false;
+      std::copy_n(expected.begin()+4*fragment++,b.size(),b.begin());return true;
+    });
+    if(result!=MemoryStatus::driver_error||fragment!=3||raw->host_up!=3||m->used_bytes()!=16||
+       m->download(a.handle,0,out)!=MemoryStatus::ok||out!=original)return 55;
+    fragment=0;
+    result=m->peer_receive_transaction(a.handle,0,16,4,[&](std::span<std::uint8_t> b){
+      std::copy_n(expected.begin()+4*fragment++,b.size(),b.begin());return true;
+    });
+    if(result!=MemoryStatus::ok||fragment!=4||raw->host_up!=7||m->used_bytes()!=16||
+       m->download(a.handle,0,out)!=MemoryStatus::ok||out!=expected)return 56;
+    auto quota=m->allocate(48);
+    if(quota.status!=MemoryStatus::ok)return 57;
+    fragment=0;
+    if(m->peer_receive_transaction(a.handle,0,16,4,[&](auto){++fragment;return true;})!=MemoryStatus::unavailable||fragment)return 58;
+  }
   auto usage=ipc_scratch_usage();
   if(usage.charged_bytes!=2*ipc_scratch_bytes||usage.quarantined_bytes!=usage.charged_bytes)return 25;
   return 0;
