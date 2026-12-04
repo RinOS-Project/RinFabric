@@ -493,13 +493,43 @@ int main(){
     auto multidim=shape;multidim.grid[1]=2;
     if(m.launch(fn.handle,st.handle,multidim,args)!=MemoryStatus::ok||
        m.collective_copy(c.handle,0,d.handle,0,8)!=MemoryStatus::ok||raw->scoped_copies!=2||raw->context_fences!=base+6)return 122;
-    // A same-named entry in even a one-byte-modified module is opaque.
-    std::string altered=std::string(bounded_add_f32_ptx)+"\n";
+    // A same-named entry with any changed executable token is opaque.
+    std::string altered=bounded_add_f32_ptx;
+    altered.replace(altered.find("add.rn.f32"),10,"sub.rn.f32");
     auto other=m.load_ptx(altered),other_fn=m.get_function(other.handle,"rf_add_f32");
     if(other_fn.status!=MemoryStatus::ok||m.launch(other_fn.handle,st.handle,shape,args)!=MemoryStatus::ok||
        m.collective_copy(c.handle,0,d.handle,0,8)!=MemoryStatus::ok||raw->scoped_copies!=2||raw->context_fences!=base+8)return 123;
     if(m.launch(fn.handle,st.handle,shape,args)!=MemoryStatus::ok||m.free(a.handle)!=MemoryStatus::ok||
        raw->context_fences!=base+9)return 124;
+  }
+  {
+    using Profile=BoundedKernelProfile;
+    if(bounded_kernel_profile(bounded_add_f32_ptx)!=Profile::add_f32||
+       bounded_kernel_profile(bounded_mul_f32_ptx)!=Profile::mul_f32||
+       bounded_kernel_profile(bounded_copy_f32_ptx)!=Profile::copy_f32)return 125;
+    std::string spaced=" \t\r\n";for(char ch:std::string_view(bounded_mul_f32_ptx)){
+      if(ch=='\n')spaced+="\r\n\t";else spaced+=ch;
+    }
+    if(bounded_kernel_profile(spaced)!=Profile::mul_f32)return 126;
+    std::string split=bounded_mul_f32_ptx;split.insert(split.find("mul.rn.f32")+3," ");
+    if(bounded_kernel_profile(split)!=Profile::opaque||
+       bounded_kernel_profile(std::string(bounded_copy_f32_ptx)+"\n.global .u32 extra;")!=Profile::opaque||
+       bounded_kernel_profile(std::string(8193,' ')+bounded_add_f32_ptx)!=Profile::opaque)return 127;
+    auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->scoped=true;raw->next=4;
+    auto m_owner=std::make_unique<MemorySession>(std::move(f),8192,24,true,true);auto& m=*m_owner;
+    auto a=m.allocate(8),b=m.allocate(8),c=m.allocate(8),d=m.allocate(8),st=m.create_sync(SyncKind::stream);
+    const LaunchShape shape{{1,1,1},{2,1,1},0};
+    const std::array<KernelArg,3> args{{{ArgKind::buffer,a.handle,0},{ArgKind::buffer,b.handle,0},{ArgKind::u32,2,0}}};
+    auto base=raw->context_fences;
+    for(auto profile:{Profile::mul_f32,Profile::copy_f32}){
+      auto text=profile==Profile::mul_f32?std::string_view(spaced):std::string_view(bounded_copy_f32_ptx);
+      auto mod=m.load_ptx(text),fn=m.get_function(mod.handle,bounded_kernel_entry(profile));
+      auto copies=raw->scoped_copies;
+      if(fn.status!=MemoryStatus::ok||m.launch(fn.handle,st.handle,shape,args)!=MemoryStatus::ok||
+         m.collective_copy(c.handle,0,d.handle,0,8)!=MemoryStatus::ok||
+         raw->scoped_copies!=copies+1||raw->context_fences!=base||
+         m.synchronize(SyncKind::stream,st.handle)!=MemoryStatus::ok)return 128;
+    }
   }
   auto usage=ipc_scratch_usage();
   if(usage.charged_bytes!=2*ipc_scratch_bytes||usage.quarantined_bytes!=usage.charged_bytes)return 25;

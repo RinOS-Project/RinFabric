@@ -969,7 +969,7 @@ AllocationResult MemorySession::load_ptx(std::string_view text){
   // assumption; retire the cache before loading any module.
   if(reclaim_collective_cache()!=MemoryStatus::ok||reclaim_receive_scratch()!=MemoryStatus::ok)return {MemoryStatus::driver_error};
   auto id=ledger_.reserve(text.size());if(!id)return {MemoryStatus::limit};
-  try{modules_.emplace(*id,Module{0,is_bounded_add_f32_module(text)});}catch(...){ledger_.release(*id);throw;}
+  try{modules_.emplace(*id,Module{0,bounded_kernel_profile(text)});}catch(...){ledger_.release(*id);throw;}
   auto& m=modules_.at(*id);auto s=backend_->load_ptx(text,m.native);
   if(s!=MemoryStatus::ok||!m.native){if(m.native)backend_->unload_module(m.native);modules_.erase(*id);ledger_.release(*id);return {s==MemoryStatus::ok?MemoryStatus::driver_error:s};}
   return {MemoryStatus::ok,*id};
@@ -995,7 +995,7 @@ AllocationResult MemorySession::get_function(std::uint64_t module,std::string_vi
   if(i==modules_.end()||name.empty()||name.size()>255||name.find('\0')!=std::string_view::npos)return {MemoryStatus::invalid};
   if(reclaim_receive_pressure(0)!=MemoryStatus::ok)return {MemoryStatus::driver_error};
   auto id=ledger_.reserve_object();if(!id)return {MemoryStatus::limit};
-  try{functions_.emplace(*id,Function{0,module,i->second.bounded_add&&name=="rf_add_f32"});}catch(...){ledger_.release(*id);throw;}
+  try{functions_.emplace(*id,Function{0,module,name==bounded_kernel_entry(i->second.profile)?i->second.profile:BoundedKernelProfile::opaque});}catch(...){ledger_.release(*id);throw;}
   auto& f=functions_.at(*id);auto s=backend_->get_function(i->second.native,name,f.native);
   if(s!=MemoryStatus::ok||!f.native){functions_.erase(*id);ledger_.release(*id);return {s==MemoryStatus::ok?MemoryStatus::driver_error:s};}
   return {MemoryStatus::ok,*id};
@@ -1043,7 +1043,7 @@ MemoryStatus MemorySession::launch(std::uint64_t fn,std::uint64_t stream,LaunchS
     // Verify this launch's 1D indexing, no 32-bit index wrap and the
     // actual full buffer intervals. Any unproven case remains opaque.
     bool bounded=false;
-    if(f->second.bounded_add&&args.size()==3&&args[0].kind==ArgKind::buffer&&
+    if(f->second.profile!=BoundedKernelProfile::opaque&&args.size()==3&&args[0].kind==ArgKind::buffer&&
        args[1].kind==ArgKind::buffer&&args[2].kind==ArgKind::u32&&args[2].value&&
        shape.grid[1]==1&&shape.grid[2]==1&&shape.block[1]==1&&shape.block[2]==1&&
        std::uint64_t(shape.grid[0])*shape.block[0]<=(std::uint64_t{1}<<32)){
