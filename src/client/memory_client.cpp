@@ -39,6 +39,7 @@ RemoteMemory::RemoteMemory(std::unique_ptr<TlsStream> s,Capabilities c,std::uint
   value=std::getenv("RINFABRIC_RPC_QUERY_PIPELINE");prefer_query_pipeline_=value&&std::strcmp(value,"1")==0;
   value=std::getenv("RINFABRIC_RPC_READ_PIPELINE");prefer_read_pipeline_=value&&std::strcmp(value,"1")==0;
   value=std::getenv("RINFABRIC_RPC_WRITE_PIPELINE");prefer_write_pipeline_=value&&std::strcmp(value,"1")==0;
+  value=std::getenv("RINFABRIC_RPC_COPY_WINDOW");prefer_copy_window_=value&&std::strcmp(value,"1")==0;
 }
 RemoteMemory::~RemoteMemory(){
   if(report_metrics_)try{
@@ -226,6 +227,76 @@ MemoryReply RemoteMemory::query_transfers(std::span<const std::uint64_t> ids,std
   for(std::size_t i=0;i<ids.size();++i)out[i]=static_cast<MemoryStatus>(get(r.data,i*4,4));
   return r;
 }
+MemoryReply RemoteMemory::submit_copy_window(std::span<const SubmissionCommand> commands,std::span<SubmissionResult> out,TcpDeadline d){
+  if(!copy_window_enabled(caps_)||!stream_||!next_||commands.empty()||commands.size()>copy_window_limit||
+     commands.size()!=out.size()||caps_.frame_limit<copy_window_request_bytes||
+     commands.size()-1>std::numeric_limits<std::uint32_t>::max()-next_)
+    return {IoStatus::invalid_frame,MemoryStatus::invalid};
+  using Clock=std::chrono::steady_clock;
+  std::array<Frame,copy_window_limit> frames{};
+  std::array<SubmissionResult,copy_window_limit> parsed{};
+  std::array<Clock::time_point,copy_window_limit> starts{};
+  std::size_t attempted=0,received=0;
+  auto sample=[&](std::size_t i,IoStatus io,MemoryStatus status){
+    auto ns=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-starts[i]).count());
+    metrics_.total_ns+=ns;metrics_.max_ns=std::max(metrics_.max_ns,ns);
+    ++metrics_.latency_bins[ns<=100000?0:ns<=1000000?1:ns<=10000000?2:ns<=100000000?3:4];
+    if(io!=IoStatus::ok)++metrics_.io_errors;else if(status!=MemoryStatus::ok)++metrics_.status_errors;
+  };
+  auto fail=[&](IoStatus io)->MemoryReply{
+    ++metrics_.pipeline_failures;
+    for(std::size_t i=received;i<attempted;++i)sample(i,io,MemoryStatus::driver_error);
+    stream_.reset();return {io,MemoryStatus::driver_error};
+  };
+  try{
+    for(std::size_t i=0;i<commands.size();++i){
+      if(commands[i].op!=MemoryOp::copy_async||!commands[i].valid(caps_.features))
+        return {IoStatus::ok,MemoryStatus::invalid};
+      std::vector<std::uint8_t> b;put(b,commands.size(),4);put(b,i,4);
+      for(auto w:commands[i].words)put(b,w);
+      frames[i]={{static_cast<std::uint32_t>(MemoryOp::copy_window),next_+static_cast<std::uint32_t>(i),copy_window_request_bytes},std::move(b)};
+    }
+    if(Clock::now()>=d)return fail(IoStatus::timeout);
+    stream_->set_deadline(d);++metrics_.pipeline_windows;
+    ++metrics_.submission_batches;metrics_.submission_records+=commands.size();
+    for(std::size_t i=0;i<commands.size();++i){
+      starts[i]=Clock::now();++attempted;++next_;++metrics_.requests;++metrics_.pipeline_requests;
+      auto io=write_frame(*stream_,frames[i],caps_.frame_limit);
+      if(io!=IoStatus::ok)return fail(io);
+      ++metrics_.tx_frames;metrics_.tx_bytes+=header_size+frames[i].payload.size();
+      metrics_.pipeline_peak_inflight=std::max(metrics_.pipeline_peak_inflight,static_cast<std::uint64_t>(i+1));
+    }
+    bool stopped=false;std::uint64_t last=0;
+    for(std::size_t i=0;i<commands.size();++i){
+      Frame f{};auto io=read_frame(*stream_,f,copy_window_reply_bytes);
+      if(io!=IoStatus::ok)return fail(io);
+      ++metrics_.rx_frames;metrics_.rx_bytes+=header_size+f.payload.size();
+      if(f.header.opcode!=memory_reply_opcode||f.header.request_id!=frames[i].header.request_id||
+         f.payload.size()!=copy_window_reply_bytes||get(f.payload,0,4)!=0)return fail(IoStatus::invalid_frame);
+      auto raw=get(f.payload,4,4),receipt=get(f.payload,8);
+      if(stopped){
+        if(raw!=submission_skipped||receipt)return fail(IoStatus::invalid_frame);
+        sample(i,IoStatus::ok,MemoryStatus::ok);
+      }else{
+        if(raw>static_cast<unsigned>(MemoryStatus::limit))return fail(IoStatus::invalid_frame);
+        auto status=static_cast<MemoryStatus>(raw);
+        if(status==MemoryStatus::ok?(bool(receipt)!=commands[i].needs_receipt()||(receipt&&receipt<=last)):bool(receipt))
+          return fail(IoStatus::invalid_frame);
+        if(receipt)last=receipt;
+        parsed[i]={true,status,receipt};stopped=status!=MemoryStatus::ok;
+        sample(i,IoStatus::ok,status);
+      }
+      ++received;
+    }
+    // Publish only after validating every reply, including the skipped suffix.
+    for(auto r:std::span(parsed).first(commands.size())){
+      if(!r.attempted)++metrics_.submission_skipped;
+      else if(r.status==MemoryStatus::ok)++metrics_.submission_ok;
+    }
+    std::copy_n(parsed.begin(),commands.size(),out.begin());
+    return {IoStatus::ok,MemoryStatus::ok};
+  }catch(...){return fail(IoStatus::error);}
+}
 MemoryReply RemoteMemory::submit_batch(std::span<const SubmissionCommand> commands,std::span<SubmissionResult> out,TcpDeadline d){
   // On a transport or protocol failure no result is trustworthy. An
   // all-default vector is NOT proof that commands were skipped.
@@ -241,6 +312,10 @@ MemoryReply RemoteMemory::submit_batch(std::span<const SubmissionCommand> comman
        cmd.wire_bytes(v2)>caps_.frame_limit-size)return {IoStatus::ok,MemoryStatus::invalid};
     size+=cmd.wire_bytes(v2);
   }
+  if(prefer_copy_window_&&copy_window_enabled(caps_)&&commands.size()>1&&commands.size()<=copy_window_limit&&
+     caps_.frame_limit>=copy_window_request_bytes&&
+     std::all_of(commands.begin(),commands.end(),[](const auto& cmd){return cmd.op==MemoryOp::copy_async;}))
+    return submit_copy_window(commands,out,d);
   std::vector<std::uint8_t> payload;payload.reserve(size);
   for(const auto& cmd:commands){
     put(payload,static_cast<std::uint32_t>(cmd.op),4);

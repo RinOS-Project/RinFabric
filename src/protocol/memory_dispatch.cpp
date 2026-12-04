@@ -39,11 +39,44 @@ std::optional<Frame> MemoryDispatcher::dispatch_upload_window(const Frame& f){
   if(w.index==w.count)w={};
   return response;
 }
+std::optional<Frame> MemoryDispatcher::dispatch_copy_window(const Frame& f){
+  const auto& b=f.payload;const auto id=f.header.request_id;
+  if(!copy_window_enabled(caps_)||!session_||b.size()!=copy_window_request_bytes||
+     caps_.frame_limit<copy_window_reply_bytes)return {};
+  const auto count=get(b,0,4),index=get(b,4,4);
+  auto& w=copy_window_;
+  if(!count||count>copy_window_limit||index>=count)return {};
+  if(!w.count){
+    if(index||count-1>std::numeric_limits<std::uint32_t>::max()-id)return {};
+  }else if(id!=last_id_+1||count!=w.count||index!=w.index)return {};
+  SubmissionCommand cmd{};cmd.op=MemoryOp::copy_async;
+  for(std::size_t i=0;i<cmd.words.size();++i)cmd.words[i]=get(b,8+8*i);
+  if(!cmd.valid(caps_.features))return {};
+  // Reserve response bytes before attempting any mutation.
+  Frame response{{memory_reply_opcode,id,copy_window_reply_bytes},std::vector<std::uint8_t>(copy_window_reply_bytes)};
+  if(!w.count)w={static_cast<std::uint32_t>(count),0,0,false};
+  std::uint32_t status=submission_skipped;std::uint64_t receipt=0;
+  if(!w.stopped){
+    const auto& a=cmd.words;
+    auto rc=session_->copy_async(a[0],a[1],a[2],a[3],a[4],a[5],&receipt);
+    if(rc>MemoryStatus::limit)rc=MemoryStatus::driver_error;
+    if(rc==MemoryStatus::ok&&(bool(receipt)!=cmd.needs_receipt()||(receipt&&receipt<=w.last_receipt)))return {};
+    if(rc!=MemoryStatus::ok){receipt=0;w.stopped=true;}
+    if(receipt)w.last_receipt=receipt;
+    status=static_cast<std::uint32_t>(rc);
+  }
+  for(unsigned j=0;j<4;++j)response.payload[4+j]=static_cast<std::uint8_t>(status>>(24-8*j));
+  for(unsigned j=0;j<8;++j)response.payload[8+j]=static_cast<std::uint8_t>(receipt>>(56-8*j));
+  last_id_=id;if(++w.index==w.count)w={};
+  return response;
+}
 std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
   const auto& b=f.payload;const auto id=f.header.request_id;
   if(closed_||!enabled(caps_)||id<=last_id_||f.header.payload_size!=b.size()||b.size()>caps_.frame_limit)return {};
   // No ordinary command or discovery can interleave a write window.
   if(upload_window_.count&&f.header.opcode!=static_cast<std::uint32_t>(MemoryOp::upload_window))return {};
+  if(copy_window_.count&&f.header.opcode!=static_cast<std::uint32_t>(MemoryOp::copy_window))return {};
+  if(f.header.opcode==static_cast<std::uint32_t>(MemoryOp::copy_window))return dispatch_copy_window(f);
   if(f.header.opcode==static_cast<std::uint32_t>(MemoryOp::upload_window))return dispatch_upload_window(f);
   if(f.header.opcode==list_devices_opcode){
     if(!devices_||session_||!(caps_.features&feature_device_list)||!b.empty())return {};
