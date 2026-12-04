@@ -3,6 +3,7 @@
 #include <rinfabric/proxy_collective.h>
 #include <rinfabric/distributed_collective.hpp>
 #include <openssl/crypto.h>
+#include <openssl/ssl.h>
 #include <future>
 #include <vector>
 #include <array>
@@ -122,6 +123,9 @@ ncclResult_t create_bootstrap(ncclUniqueId* out){
   unsigned timeout=default_timeout;if(!load_timeout(timeout))return ncclInvalidUsage;
   auto address=std::getenv("RINFABRIC_NCCL_ADDRESS");if(!address)address="127.0.0.1";
   TlsConfig tls{TlsRole::server,ca,cert,key,peer};
+  // Initialize OpenSSL before the static worker registry so its exit
+  // cleanup cannot precede the join of still-owned TLS coordinators.
+  if(OPENSSL_init_ssl(0,nullptr)!=1)return ncclSystemError;
   auto& registry=bootstrap_workers();std::lock_guard lock(registry.mutex);
   std::erase_if(registry.workers,[](auto& f){return f.wait_for(std::chrono::milliseconds(0))==std::future_status::ready;});
   if(registry.workers.size()>=8)return ncclSystemError;
