@@ -1016,7 +1016,7 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
   for(auto& w:workers)if(w.valid())ok=w.get()&&ok;
   return ok&&!traces[0].live&&!traces[1].live&&(!pipeline||(traces[0].pipeline_calls==2&&traces[0].pipeline_chunks==4&&traces[1].host_uploads==5));
 }
-bool local_peer_roundtrip(const TlsConfig& client,const TlsConfig& server,bool native,bool hybrid=false){
+bool local_peer_roundtrip(const TlsConfig& client,const TlsConfig& server,bool native,bool hybrid=false,bool async=false){
   constexpr std::array<std::uint16_t,2> ports{30001,30002};
   auto group=make_local_peer_group(ports,5);if(!group)return false;
   constexpr auto features=feature_memory|feature_sync|feature_capability_extensions|feature_dependency_retire|feature_read_pipeline|feature_write_pipeline;
@@ -1063,9 +1063,37 @@ bool local_peer_roundtrip(const TlsConfig& client,const TlsConfig& server,bool n
     auto stale=remotes[0]->peer_send(views[0].handle,0,4,cancelled,deadline,6);
     ok=ok&&stale.io==IoStatus::ok&&stale.status==MemoryStatus::invalid;
     for(auto& remote:remotes)remote->reset_metrics();
-    Collective collective(64*1024);
-    auto r=collective.copy_between(views[0],views[1],deadline);
-    ok=ok&&r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.common_prefix==data.size()&&r.direct_bytes==data.size();
+    if(async){
+      auto& src=*remotes[0];auto& dst=*remotes[1];
+      ok=ok&&src.supports_peer_completion()&&dst.supports_peer_completion();
+      for(std::size_t at=0;at<data.size()&&ok;){
+        const auto n=std::min<std::size_t>(64*1024,data.size()-at);
+        PeerTicket ticket{};
+        ok=good(dst.peer_prepare(views[1].handle,at,n,ticket,deadline,5));
+        auto receive=dst.peer_receive_start(deadline);
+        ok=ok&&good(receive)&&receive.handle&&
+          dst.peer_completion(receive.handle,deadline).status==MemoryStatus::not_ready&&
+          dst.peer_completion(receive.handle+1,deadline).status==MemoryStatus::invalid&&
+          dst.allocate(4,deadline).status==MemoryStatus::limit;
+        auto send=src.peer_send_start(views[0].handle,at,n,ticket,deadline,6);
+        ok=ok&&good(send)&&send.handle;
+        auto poll=[&](RemoteMemory& remote,std::uint64_t receipt){
+          for(;;){
+            auto r=remote.peer_completion(receipt,deadline);
+            if(r.io!=IoStatus::ok||r.status!=MemoryStatus::not_ready)return good(r);
+            if(std::chrono::steady_clock::now()>=deadline)return false;
+            std::this_thread::sleep_for(1ms);
+          }
+        };
+        bool sent=poll(src,send.handle),received=poll(dst,receive.handle);
+        ok=ok&&sent&&received&&dst.peer_completion(receive.handle,deadline).status==MemoryStatus::invalid;
+        at+=n;
+      }
+    }else{
+      Collective collective(64*1024);
+      auto r=collective.copy_between(views[0],views[1],deadline);
+      ok=ok&&r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.common_prefix==data.size()&&r.direct_bytes==data.size();
+    }
     for(auto& remote:remotes){auto m=remote->metrics();ok=ok&&m.tx_bytes+m.rx_bytes<4096;}
     auto read=remotes[1]->download_all(views[1].handle,0,out,deadline);
     ok=ok&&read.io==IoStatus::ok&&read.status==MemoryStatus::ok&&read.completed==out.size()&&out==data;
@@ -2094,7 +2122,7 @@ int main(int argc,char** argv){
     if(mode=="--ring-overlap")return tree_overlap_roundtrip(client,server,false,true)&&tree_overlap_roundtrip(client,server,true,true)&&tree_overlap_roundtrip(client,server,false,true,true)&&tree_overlap_roundtrip(client,server,true,true,true)?0:76;
     if(mode=="--tree-overlap")return tree_overlap_roundtrip(client,server,false)&&tree_overlap_roundtrip(client,server,true)&&tree_overlap_roundtrip(client,server,false,false,true)&&tree_overlap_roundtrip(client,server,true,false,true)?0:75;
     if(mode=="--hybrid-tree")return hybrid_tree_roundtrip(client,server)?0:74;
-    if(mode=="--local-peer")return local_peer_roundtrip(client,server,true)&&local_peer_roundtrip(client,server,false)&&local_peer_roundtrip(client,server,true,true)?0:73;
+    if(mode=="--local-peer")return local_peer_roundtrip(client,server,true)&&local_peer_roundtrip(client,server,false)&&local_peer_roundtrip(client,server,true,true)&&local_peer_roundtrip(client,server,true,false,true)&&local_peer_roundtrip(client,server,false,false,true)?0:73;
     if(mode=="--peer-transfer"){
       bool ok=peer_transfer_roundtrip(client,server)&&peer_transfer_roundtrip(client,server,true)&&peer_transfer_roundtrip(client,server,false,false,false,true);
 #ifdef __linux__

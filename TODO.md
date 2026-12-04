@@ -471,3 +471,6 @@
 
 - [x] Add bounded owning AsyncCollectiveJob client API for peer copy and synchronous coordinator collectives, with nonblocking query, deadline wait and exclusive session return, no detached workers or ambiguous retry. Extend TLS loopback with gated pending and broadcast. Server RPCs remain completion-synchronous; no wire changes.
 - [ ] Server-side asynchronous peer receipts / stream-ordered same-session submissions, NCCL ABI and PyTorch backend, actual GPU/NIC overlap benchmarks and lifecycle failure testing.
+
+- [x] Add negotiated server owner-lane peer start/completion receipts (extension 31, opcodes 103/104), bounded one outstanding operation, nonblocking TLS-owner query, consume-once and fail-closed interleaving/teardown. Exercise native/host broker loopback. No new worker per operation; same-session concurrent GPU submission remains unsupported.
+- [ ] Stream/event-ordered peer work and safe independent same-session submission, NCCL/PyTorch integration and hardware verification.

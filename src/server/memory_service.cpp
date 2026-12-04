@@ -90,7 +90,12 @@ public:
 IoStatus serve_stream_worker(TlsStream& stream,Capabilities caps,MemoryFactory factory,std::uint64_t bytes,std::size_t objects,std::chrono::milliseconds idle,DeviceBackend* devices,std::unique_ptr<PeerTransfer> peer){
   SessionLane lane(caps,std::move(factory),bytes,objects,devices,std::move(peer));
   TcpDeadline deadline{};
+  // Network-owned receipt state. The CUDA owner runs the original
+  // validated dispatcher operation; no CUDA call on this TLS thread.
+  std::uint32_t peer_receipt=0,last_request=0;
+  std::optional<MemoryStatus> peer_outcome;
   stream.set_read_maintenance([&]{
+    if(peer_receipt)return true;
     if(!lane.begin({}))return false;
     std::optional<Frame> response;
     return lane.next(response,deadline)==IoStatus::ok&&!response;
@@ -100,7 +105,60 @@ IoStatus serve_stream_worker(TlsStream& stream,Capabilities caps,MemoryFactory f
     deadline=std::chrono::steady_clock::now()+idle;stream.set_deadline(deadline);
     Frame request{};auto status=read_frame(stream,request,caps.frame_limit);
     if(status!=IoStatus::ok)return status;
-    const bool closing=request.header.opcode==static_cast<std::uint32_t>(MemoryOp::close);
+    const auto id=request.header.request_id;
+    if(id<=last_request)return IoStatus::invalid_frame;
+    last_request=id;
+    const auto op=static_cast<MemoryOp>(request.header.opcode);
+    if(op==MemoryOp::peer_completion){
+      if(!peer_completion_enabled(caps)||request.payload.size()!=8)return IoStatus::invalid_frame;
+      const auto receipt=memory_wire::get(request.payload,0);
+      auto outcome=MemoryStatus::invalid;
+      bool consume=false;
+      if(peer_receipt&&receipt==peer_receipt){
+        // Poll without waiting on a peer socket or CUDA fence.
+        // The owner may emit the response just before setting done.
+        for(;;){
+          std::optional<Frame> response;
+          auto rc=lane.next(response,std::chrono::steady_clock::now());
+          if(rc==IoStatus::timeout){outcome=MemoryStatus::not_ready;break;}
+          if(rc!=IoStatus::ok){outcome=MemoryStatus::driver_error;consume=true;break;}
+          if(!response){outcome=peer_outcome.value_or(MemoryStatus::driver_error);consume=true;break;}
+          if(peer_outcome||response->header.request_id!=peer_receipt||
+             response->header.opcode!=memory_reply_opcode||response->payload.size()!=4||
+             memory_wire::get(response->payload,0,4)>static_cast<unsigned>(MemoryStatus::limit))return IoStatus::invalid_frame;
+          peer_outcome=static_cast<MemoryStatus>(memory_wire::get(response->payload,0,4));
+        }
+      }
+      status=write_frame(stream,memory_wire::reply(id,outcome),caps.frame_limit);
+      if(status!=IoStatus::ok)return status;
+      if(consume){
+        peer_receipt=0;peer_outcome.reset();
+        if(outcome==MemoryStatus::driver_error)return IoStatus::error;
+      }
+      continue;
+    }
+    // No interleaving lifecycle or GPU commands while owner work is
+    // outstanding, even if completion is waiting to be consumed.
+    if(peer_receipt)return IoStatus::invalid_frame;
+    if(op==MemoryOp::peer_start){
+      if(!peer_completion_enabled(caps)||request.payload.size()<4)return IoStatus::invalid_frame;
+      const auto inner=static_cast<MemoryOp>(memory_wire::get(request.payload,0,4));
+      const auto n=request.payload.size()-4;
+      if(!((inner==MemoryOp::peer_receive&&n==0)||
+           (inner==MemoryOp::peer_send&&n==58)||
+           (inner==MemoryOp::peer_send_to&&n==66&&peer_directory_enabled(caps))||
+           (inner==MemoryOp::peer_send_reuse&&n==66&&peer_reuse_enabled(caps))))return IoStatus::invalid_frame;
+      auto admission=memory_wire::reply(id,MemoryStatus::ok,memory_wire::words({id}));
+      request.header.opcode=static_cast<std::uint32_t>(inner);
+      request.payload.erase(request.payload.begin(),request.payload.begin()+4);
+      request.header.payload_size=static_cast<std::uint32_t>(n);
+      if(!lane.begin(std::move(request)))return IoStatus::error;
+      peer_receipt=id;
+      status=write_frame(stream,admission,caps.frame_limit);
+      if(status!=IoStatus::ok)return status;
+      continue;
+    }
+    const bool closing=op==MemoryOp::close;
     const bool collecting=request.header.opcode==static_cast<std::uint32_t>(MemoryOp::collection_stream);
     // Validate piece boundaries independently at the network owner.
     // The dispatcher repeats admission before touching any ticket.

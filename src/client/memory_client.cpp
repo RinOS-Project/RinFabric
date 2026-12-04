@@ -72,6 +72,7 @@ RemoteMemory::~RemoteMemory(){
 }
 MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size_t expected,TcpDeadline deadline,std::size_t records){
   MemoryReply r;
+  if(peer_receipt_&&op!=MemoryOp::peer_completion){r.io=IoStatus::ok;r.status=MemoryStatus::limit;return r;}
   if(!stream_||!enabled(caps_)||!next_||b.size()>caps_.frame_limit){r.io=IoStatus::invalid_frame;return r;}
   if(op==MemoryOp::context_reset && !(caps_.features&feature_context_reset)){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if(op==MemoryOp::memory_info && !(caps_.features&feature_memory_info)){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
@@ -125,13 +126,13 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
   }
   r.status=static_cast<MemoryStatus>(get(f.payload,0,4));
   if(r.status==MemoryStatus::staging_busy&&(op!=MemoryOp::staging_reserve||!(caps_.features&feature_staging_control))){r.io=IoStatus::invalid_frame;stream_.reset();return r;}
-  if(r.status==MemoryStatus::not_ready&&(!(caps_.features&feature_sync_query)||(op!=MemoryOp::stream_query&&op!=MemoryOp::event_query&&!(op==MemoryOp::transfer_query&&(caps_.features&feature_transfer_receipts))&&!(op==MemoryOp::download_collect&&(caps_.features&feature_async_d2h))&&(!(caps_.features&feature_async_d2d)||(op!=MemoryOp::free&&op!=MemoryOp::stream_destroy))))){r.io=IoStatus::invalid_frame;stream_.reset();return r;}
+  if(r.status==MemoryStatus::not_ready&&op!=MemoryOp::peer_completion&&(!(caps_.features&feature_sync_query)||(op!=MemoryOp::stream_query&&op!=MemoryOp::event_query&&!(op==MemoryOp::transfer_query&&(caps_.features&feature_transfer_receipts))&&!(op==MemoryOp::download_collect&&(caps_.features&feature_async_d2h))&&(!(caps_.features&feature_async_d2d)||(op!=MemoryOp::free&&op!=MemoryOp::stream_destroy))))){r.io=IoStatus::invalid_frame;stream_.reset();return r;}
   if(f.payload.size()!=4+(r.status==MemoryStatus::ok?expected:0)){r.io=IoStatus::invalid_frame;stream_.reset();return r;}
   if(r.status==MemoryStatus::ok){
     if((op==MemoryOp::upload_async||op==MemoryOp::copy_async||op==MemoryOp::reduce_f32_async)&&(caps_.features&feature_transfer_receipts)){
       r.handle=get(f.payload,4);
       if(op!=MemoryOp::copy_async&&!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}
-    }else if(op==MemoryOp::download_async||op==MemoryOp::allocate||op==MemoryOp::stream_create||op==MemoryOp::event_create||op==MemoryOp::module_load||op==MemoryOp::function_get||op==MemoryOp::module_image_load){r.handle=get(f.payload,4);if(!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}}
+    }else if(op==MemoryOp::peer_start||op==MemoryOp::download_async||op==MemoryOp::allocate||op==MemoryOp::stream_create||op==MemoryOp::event_create||op==MemoryOp::module_load||op==MemoryOp::function_get||op==MemoryOp::module_image_load){r.handle=get(f.payload,4);if(!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}}
     else if(op==MemoryOp::peer_route_stats_v2||op==MemoryOp::peer_route_stats||op==MemoryOp::peer_ipc_stats||op==MemoryOp::peer_locality||op==MemoryOp::nvlink_topology||op==MemoryOp::gpu_topology||op==MemoryOp::gpu_location||op==MemoryOp::peer_link_samples||op==MemoryOp::peer_stats||op==MemoryOp::peer_prepare_reuse||op==MemoryOp::peer_directory||op==MemoryOp::peer_prepare_from||op==MemoryOp::peer_prepare||op==MemoryOp::submission_graph||op==MemoryOp::copy_graph||op==MemoryOp::collection_stream||op==MemoryOp::download_collect_batch||op==MemoryOp::download_collect||op==MemoryOp::download||op==MemoryOp::function_param_info||op==MemoryOp::memory_info||op==MemoryOp::transfer_credits||op==MemoryOp::transfer_query_batch||op==MemoryOp::submission_batch||op==MemoryOp::submission_batch_v2||op==MemoryOp::submission_stream)r.data.assign(f.payload.begin()+4,f.payload.end());
   }
   return r;
@@ -1426,6 +1427,39 @@ MemoryReply RemoteMemory::peer_prepare(std::uint64_t h,std::uint64_t off,std::ui
     std::copy_n(r.data.begin()+2,ticket.token.size(),ticket.token.begin());
     if(!ticket.port){r.io=IoStatus::invalid_frame;stream_.reset();}
   }
+  return r;
+}
+MemoryReply RemoteMemory::start_peer(MemoryOp op,std::vector<std::uint8_t> data,TcpDeadline d){
+  if(!supports_peer_completion())return {IoStatus::ok,MemoryStatus::unavailable};
+  if(peer_receipt_)return {IoStatus::ok,MemoryStatus::limit};
+  std::vector<std::uint8_t> payload;payload.reserve(4+data.size());
+  put(payload,static_cast<std::uint32_t>(op),4);payload.insert(payload.end(),data.begin(),data.end());
+  const auto expected=next_;
+  auto r=call(MemoryOp::peer_start,std::move(payload),8,d);
+  if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok){
+    if(r.handle!=expected){r.io=IoStatus::invalid_frame;stream_.reset();}
+    else peer_receipt_=r.handle;
+  }
+  return r;
+}
+MemoryReply RemoteMemory::peer_receive_start(TcpDeadline d){
+  return start_peer(MemoryOp::peer_receive,{},d);
+}
+MemoryReply RemoteMemory::peer_send_start(std::uint64_t h,std::uint64_t off,std::uint64_t n,const PeerTicket& ticket,TcpDeadline d,std::uint64_t destination,bool reuse){
+  if(!supports_peer_completion())return {IoStatus::ok,MemoryStatus::unavailable};
+  if(!h||!n||n>peer_transfer_limit||!ticket.port||n>std::numeric_limits<std::uint64_t>::max()-off||
+     (destination&&(!peer_bit(destination)||!supports_peer_directory()))||
+     (reuse&&(!destination||!supports_peer_reuse())))return {IoStatus::ok,MemoryStatus::invalid};
+  auto data=words({h,off,n});put(data,ticket.port,2);data.insert(data.end(),ticket.token.begin(),ticket.token.end());
+  if(destination)put(data,destination);
+  return start_peer(reuse?MemoryOp::peer_send_reuse:destination?MemoryOp::peer_send_to:MemoryOp::peer_send,std::move(data),d);
+}
+MemoryReply RemoteMemory::peer_completion(std::uint64_t receipt,TcpDeadline d){
+  if(!supports_peer_completion())return {IoStatus::ok,MemoryStatus::unavailable};
+  if(!receipt||receipt!=peer_receipt_)return {IoStatus::ok,MemoryStatus::invalid};
+  auto r=call(MemoryOp::peer_completion,words({receipt}),0,d);
+  if(r.io!=IoStatus::ok||r.status!=MemoryStatus::not_ready)peer_receipt_=0;
+  if(r.io!=IoStatus::ok||r.status==MemoryStatus::driver_error)stream_.reset();
   return r;
 }
 MemoryReply RemoteMemory::peer_receive(TcpDeadline d){
