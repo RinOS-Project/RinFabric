@@ -974,8 +974,12 @@ AllocationResult MemorySession::load_ptx(std::string_view text){
     auto profile=bounded_kernel_profile(text);
     std::string entry;
     if(profile!=BoundedKernelProfile::opaque)entry=bounded_kernel_entry(profile);
-    else if(auto proved=prove_bounded_elementwise_ptx(text)){
-      profile=BoundedKernelProfile::verified_elementwise;entry=*proved;
+    else{
+      bool signed_bounds=false;
+      if(auto proved=prove_bounded_elementwise_ptx(text,&signed_bounds)){
+        profile=signed_bounds?BoundedKernelProfile::verified_signed_elementwise:BoundedKernelProfile::verified_elementwise;
+        entry=*proved;
+      }
     }
     modules_.emplace(*id,Module{0,profile,std::move(entry)});
   }catch(...){ledger_.release(*id);throw;}
@@ -1055,7 +1059,9 @@ MemoryStatus MemorySession::launch(std::uint64_t fn,std::uint64_t stream,LaunchS
     if(f->second.profile!=BoundedKernelProfile::opaque&&args.size()==3&&args[0].kind==ArgKind::buffer&&
        args[1].kind==ArgKind::buffer&&args[2].kind==ArgKind::u32&&args[2].value&&
        shape.grid[1]==1&&shape.grid[2]==1&&shape.block[1]==1&&shape.block[2]==1&&
-       std::uint64_t(shape.grid[0])*shape.block[0]<=(std::uint64_t{1}<<32)){
+       std::uint64_t(shape.grid[0])*shape.block[0]<=(std::uint64_t{1}<<32)&&
+       (f->second.profile!=BoundedKernelProfile::verified_signed_elementwise||
+        (args[2].value<=0x7fffffffu&&std::uint64_t(shape.grid[0])*shape.block[0]<=(std::uint64_t{1}<<31)))){
       const auto bytes=args[2].value*4;
       auto dst=resolve(args[0].value,args[0].offset,bytes),src=resolve(args[1].value,args[1].offset,bytes);
       bounded=dst&&src&&(*dst%4==0)&&(*src%4==0)&&(*dst>*src?*dst-*src:*src-*dst)>=bytes;

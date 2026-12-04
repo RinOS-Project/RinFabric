@@ -6,7 +6,7 @@ namespace rinfabric {
 namespace ptx_proof_detail {
 enum class Type {none,u32,u64,f32,pred};
 enum class Value {none,block,width,thread,block_base,index,count,dst,src,
-                  wide_index,offset,dst_address,src_address,guard,float_data,bit_data};
+                  wide_index,offset,dst_address,src_address,guard,in_bounds,float_data,bit_data};
 struct Register {std::string_view name;Type type=Type::none;Value value=Value::none;};
 // Restricted straight-line abstract interpreter. The only control edge
 // is a verified out-of-bounds branch to the terminal return.
@@ -18,6 +18,7 @@ class Proof {
   std::array<std::string_view,3> params_{};
   std::string_view entry_,exit_;
   bool guarded_=false,early_return_=false,read_src_=false,wrote_dst_=false;
+  bool signed_bounds_=false;
   std::string_view take(){return bounded_detail::token(text_);}
   std::string_view peek()const{auto t=text_;return bounded_detail::token(t);}
   bool expect(std::string_view t){return take()==t;}
@@ -53,7 +54,9 @@ class Proof {
   }
   bool finish(){return expect(";");}
   bool parameter(std::size_t i,std::string_view type){
-    if(!expect(".param")||!expect(type))return false;
+    if(!expect(".param"))return false;
+    auto actual=take();
+    if(actual!=type){if(i!=2||actual!=".s32")return false;signed_bounds_=true;}
     auto n=take();if(!name(n)||n==entry_)return false;
     for(std::size_t j=0;j<i;++j)if(params_[j]==n)return false;
     params_[i]=n;return true;
@@ -61,8 +64,8 @@ class Proof {
   bool declaration(){
     if(!expect(".reg"))return false;
     auto t=take();Type ty=Type::none;
-    if(t==".b32"||t==".u32")ty=Type::u32;
-    else if(t==".b64"||t==".u64")ty=Type::u64;
+    if(t==".b32"||t==".u32"||t==".s32")ty=Type::u32;
+    else if(t==".b64"||t==".u64"||t==".s64")ty=Type::u64;
     else if(t==".f32")ty=Type::f32;
     else if(t==".pred")ty=Type::pred;
     else return false;
@@ -101,23 +104,37 @@ class Proof {
     auto op=take();
     if(op=="@"){
       if(guarded_)return false;
-      auto p=take();
-      if(value(p,Type::pred)!=Value::guard)return false;
+      bool inverted=peek()=="!";
+      if(inverted)take();
+      auto p=value(take(),Type::pred);
+      if(p!=Value::guard&&p!=Value::in_bounds)return false;
+      const bool exits=(p==Value::guard)!=inverted;
       auto branch=take();
-      if(branch=="ret"){early_return_=true;guarded_=true;return finish();}
+      if(branch=="ret"){
+        if(!exits)return false;
+        early_return_=true;guarded_=true;return finish();
+      }
       if(branch!="bra")return false;
-      exit_=take();
-      if(!name(exit_)||exit_==entry_)return false;
-      for(auto n:params_)if(n==exit_)return false;
-      guarded_=true;return finish();
+      auto label=take();
+      if(!name(label)||label==entry_)return false;
+      for(auto n:params_)if(n==label)return false;
+      if(!finish())return false;
+      if(exits){exit_=label;guarded_=true;return true;}
+      // In-bounds taken edge: the entire fallthrough must terminate,
+      // with no intervening instruction or alternative label. Consume
+      // its return and the exact branch target before interpreting the
+      // guarded body. No joins, loops or other incoming edges.
+      if(!expect("ret")||!finish()||!expect(label)||!expect(":"))return false;
+      early_return_=true;guarded_=true;return true;
     }
-    if(op=="ld.param.u64"||op=="ld.param.u32"){
+    if(op=="ld.param.u64"||op=="ld.param.u32"||op=="ld.param.s32"){
       auto d=take();if(!expect(",")||!expect("["))return false;
       auto p=take();if(!expect("]")||!finish())return false;
-      if(op=="ld.param.u32")return p==params_[2]&&put(d,Type::u32,Value::count);
+      if(op=="ld.param.s32")signed_bounds_=true;
+      if(op!="ld.param.u64")return p==params_[2]&&put(d,Type::u32,Value::count);
       return put(d,Type::u64,p==params_[0]?Value::dst:p==params_[1]?Value::src:Value::none);
     }
-    if(op=="mov.u32"){
+    if(op=="mov.u32"||op=="mov.b32"||op=="mov.s32"){
       auto d=take();if(!expect(","))return false;
       auto a=take();if(!finish())return false;
       auto v=a=="%ctaid.x"?Value::block:a=="%ntid.x"?Value::width:
@@ -134,7 +151,8 @@ class Proof {
          v!=Value::dst_address&&v!=Value::src_address)return false;
       return put(d,Type::u64,v);
     }
-    if(op=="cvt.u64.u32"){
+    if(op=="cvt.u64.u32"||op=="cvt.s64.s32"||op=="cvt.u64.s32"){
+      if(op!="cvt.u64.u32")signed_bounds_=true;
       auto d=take();if(!expect(","))return false;
       return value(take(),Type::u32)==Value::index&&finish()&&put(d,Type::u64,Value::wide_index);
     }
@@ -142,37 +160,43 @@ class Proof {
       auto d=take();if(!expect(","))return false;
       return value(take(),Type::u64)==Value::wide_index&&expect(",")&&expect("2")&&finish()&&put(d,Type::u64,Value::offset);
     }
-    if(op=="mad.wide.u32"){
+    if(op=="mad.wide.u32"||op=="mad.wide.s32"){
+      if(op=="mad.wide.s32")signed_bounds_=true;
       auto d=take();if(!expect(","))return false;
       if(value(take(),Type::u32)!=Value::index||!expect(",")||!expect("4")||!expect(","))return false;
       auto b=value(take(),Type::u64);
       return finish()&&put(d,Type::u64,b==Value::dst?Value::dst_address:b==Value::src?Value::src_address:Value::none);
     }
-    if(op=="mad.lo.u32"||op=="mul.lo.u32"||op=="add.u32"){
+    if(op=="mad.lo.u32"||op=="mul.lo.u32"||op=="add.u32"||
+       op=="mad.lo.s32"||op=="mul.lo.s32"||op=="add.s32"){
+      if(op.ends_with(".s32"))signed_bounds_=true;
       auto d=take();if(!expect(","))return false;
       auto a=value(take(),Type::u32);if(!expect(","))return false;
       auto b=value(take(),Type::u32);
       Value v=Value::none;
-      if(op=="mad.lo.u32"){
+      if(op=="mad.lo.u32"||op=="mad.lo.s32"){
         if(!expect(","))return false;
         auto c=value(take(),Type::u32);
         if(pair(a,b,Value::block,Value::width)&&c==Value::thread)v=Value::index;
-      }else if(op=="mul.lo.u32"&&pair(a,b,Value::block,Value::width))v=Value::block_base;
-      else if(op=="add.u32"&&pair(a,b,Value::block_base,Value::thread))v=Value::index;
+      }else if((op=="mul.lo.u32"||op=="mul.lo.s32")&&pair(a,b,Value::block,Value::width))v=Value::block_base;
+      else if((op=="add.u32"||op=="add.s32")&&pair(a,b,Value::block_base,Value::thread))v=Value::index;
       return finish()&&put(d,Type::u32,v);
     }
-    if(op=="setp.ge.u32"){
+    if(op=="setp.ge.u32"||op=="setp.lt.u32"||op=="setp.ge.s32"||op=="setp.lt.s32"){
+      if(op.ends_with(".s32"))signed_bounds_=true;
       auto d=take();if(!expect(","))return false;
       auto a=value(take(),Type::u32);if(!expect(","))return false;
       auto b=value(take(),Type::u32);
-      return finish()&&a==Value::index&&b==Value::count&&put(d,Type::pred,Value::guard);
+      return finish()&&a==Value::index&&b==Value::count&&
+        put(d,Type::pred,op.starts_with("setp.ge.")?Value::guard:Value::in_bounds);
     }
-    if(op=="mul.wide.u32"){
+    if(op=="mul.wide.u32"||op=="mul.wide.s32"){
+      if(op=="mul.wide.s32")signed_bounds_=true;
       auto d=take();if(!expect(","))return false;
       auto a=value(take(),Type::u32);if(!expect(",")||!expect("4")||!finish())return false;
       return a==Value::index&&put(d,Type::u64,Value::offset);
     }
-    if(op=="add.u64"){
+    if(op=="add.u64"||op=="add.s64"){
       auto d=take();if(!expect(","))return false;
       auto a=value(take(),Type::u64);if(!expect(","))return false;
       auto b=value(take(),Type::u64);
@@ -205,6 +229,7 @@ class Proof {
   }
 public:
   explicit Proof(std::string_view text):text_(text){}
+  bool requires_signed_bounds()const noexcept{return signed_bounds_;}
   std::optional<std::string_view> run(){
     if(text_.size()>8192||!expect(".version"))return {};
     // Explicit ISA/target allowlists; the driver still validates actual
@@ -238,7 +263,10 @@ public:
 }
 // Returns the single proved entry name, borrowed from the supplied source.
 // The proof assumes the same launch/interval checks as the fixed profiles.
-inline std::optional<std::string_view> prove_bounded_elementwise_ptx(std::string_view text){
-  return ptx_proof_detail::Proof(text).run();
+inline std::optional<std::string_view> prove_bounded_elementwise_ptx(std::string_view text,bool* signed_bounds=nullptr){
+  ptx_proof_detail::Proof proof(text);
+  auto entry=proof.run();
+  if(signed_bounds)*signed_bounds=entry.has_value()&&proof.requires_signed_bounds();
+  return entry;
 }
 }
