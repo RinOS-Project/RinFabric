@@ -105,9 +105,7 @@ inline constexpr bool whitespace(char c)noexcept{
 }
 inline constexpr bool word(char c)noexcept{
   return (c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||
-    c=='_'||c=='
-}
-||c=='%'||c=='.';
+    c=='_'||c==36||c=='%'||c=='.';
 }
 inline constexpr std::string_view token(std::string_view& s)noexcept{
   while(!s.empty()&&whitespace(s.front()))s.remove_prefix(1);
