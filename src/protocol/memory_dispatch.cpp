@@ -191,6 +191,17 @@ std::optional<std::vector<Frame>> MemoryDispatcher::dispatch_read_response_windo
   return responses;
 }
 std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
+  return dispatch_impl(f,nullptr);
+}
+IoStatus MemoryDispatcher::stream_submission(const Frame& f,const ResponseSink& sink){
+  if(!sink||f.header.opcode!=static_cast<std::uint32_t>(MemoryOp::submission_stream))return IoStatus::invalid_frame;
+  auto result=dispatch_impl(f,&sink);
+  if(!result)return IoStatus::invalid_frame;
+  // A zero opcode is an internal completion sentinel, never transmitted.
+  if(!result->header.opcode)return IoStatus::ok;
+  return sink(std::move(*result),ResponsePiece::frame)?IoStatus::ok:IoStatus::error;
+}
+std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const ResponseSink* sink){
   const auto& b=f.payload;const auto id=f.header.request_id;
   if(closed_||!enabled(caps_)||id<=last_id_||f.header.payload_size!=b.size()||b.size()>caps_.frame_limit)return {};
   // No ordinary command or discovery can interleave a write window.
@@ -207,6 +218,10 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
     return dispatch_device_request(f,caps_,*devices_);
   }
   auto op=static_cast<MemoryOp>(f.header.opcode);
+  if(op==MemoryOp::submission_stream){
+    if(!sink||!submission_stream_enabled(caps_))return {};
+    op=MemoryOp::submission_batch_v2;
+  }else if(sink)return {};
   if(op==MemoryOp::context_reset && !(caps_.features&feature_context_reset))return {};
   if(op==MemoryOp::memory_info && !(caps_.features&feature_memory_info))return {};
   if(f.header.opcode>=40 && !(caps_.features&feature_sync))return {};
@@ -339,6 +354,18 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
       Frame result{{memory_reply_opcode,id,0},{}};
       auto& data=result.payload;data.reserve(4+command_count*submission_result_bytes);
       put(data,static_cast<std::uint32_t>(MemoryStatus::ok),4);
+      // Allocate every outgoing piece before the first side effect.
+      std::array<Frame,submission_batch_limit> pieces{};
+      if(sink){
+        for(std::size_t i=0;i<command_count;++i)pieces[i].payload.reserve(submission_result_bytes);
+        result.header.payload_size=static_cast<std::uint32_t>(4+command_count*submission_result_bytes);
+        if(!(*sink)(std::move(result),ResponsePiece::begin))return {};
+      }
+      auto publish=[&](std::size_t i,std::uint32_t status,std::uint64_t receipt){
+        if(!sink){put(data,status,4);put(data,receipt);return true;}
+        auto& piece=pieces[i];put(piece.payload,status,4);put(piece.payload,receipt);
+        return (*sink)(std::move(piece),ResponsePiece::body);
+      };
       bool stopped=false;
       // The negotiated extension changes reservation granularity only.
       // A wave is a contiguous same-direction run (at most eight).
@@ -352,7 +379,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
       const bool atomic_wave=op==MemoryOp::submission_batch_v2&&(caps_.features&feature_staging_wave);
       std::uint64_t last_receipt=0,last_download=0;
       for(std::size_t i=0;i<command_count;++i){
-        if(stopped){put(data,submission_skipped,4);put(data,0);continue;}
+        if(stopped){if(!publish(i,submission_skipped,0))return {};continue;}
         const auto& cmd=commands[i];const auto& w=cmd.words;
         MemoryStatus status=MemoryStatus::driver_error;std::uint64_t receipt=0;
         switch(cmd.op){
@@ -392,8 +419,9 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
         if(status==MemoryStatus::ok&&(bool(receipt)!=cmd.needs_receipt()||(receipt&&receipt<=last)))return {};
         if(status!=MemoryStatus::ok){receipt=0;stopped=true;}
         if(receipt)last=receipt;
-        put(data,static_cast<std::uint32_t>(status),4);put(data,receipt);
+        if(!publish(i,static_cast<std::uint32_t>(status),receipt))return {};
       }
+      if(sink)return Frame{}; // complete streamed response
       result.header.payload_size=static_cast<std::uint32_t>(data.size());return result;
     }
     case MemoryOp::context_reset:{

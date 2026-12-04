@@ -923,16 +923,17 @@ bool bulk_window_roundtrip(const TlsConfig& client,const TlsConfig& server,unsig
 // Real v2 dispatcher: the same mixed batch shape emitted by the proxy
 // queue, with owned upload bytes, separate receipt/download namespaces,
 // and an invalid suffix that must never be executed.
-bool staged_scatter_roundtrip(const TlsConfig& client,const TlsConfig& server,bool scatter,bool automatic=false){
+bool staged_scatter_roundtrip(const TlsConfig& client,const TlsConfig& server,bool scatter,bool automatic=false,bool streaming=false){
   auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
-  constexpr auto features=feature_memory|feature_legacy_stream|submission_staging_features|feature_async_h2d|feature_async_d2h;
+  const auto features=feature_memory|feature_legacy_stream|submission_staging_features|feature_async_h2d|feature_async_d2h|(streaming?feature_capability_extensions:0u);
+  const auto extensions=streaming?memory_extensions(true):CapabilityExtensions{};
   constexpr std::uint32_t frame=2*read_pipeline_chunk;
   auto deadline=std::chrono::steady_clock::now()+10s;
   StagingTrace trace;trace.allow_upload_reservations=true;trace.allow_download_reservations=true;
   auto worker=std::async(std::launch::async,[&]{
     IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.server),server,deadline,io);
     if(!stream)return false;
-    auto n=negotiate_server(*stream,{1,features,frame},features,deadline);
+    auto n=negotiate_server(*stream,{1,features,frame,extensions},features,deadline);
     if(n.status!=IoStatus::ok)return false;
     return serve_memory_session(std::move(stream),n.agreed,[&](std::uint32_t,MemoryStatus& s){
       s=MemoryStatus::ok;return std::make_unique<StagingBackend>(trace);
@@ -942,7 +943,7 @@ bool staged_scatter_roundtrip(const TlsConfig& client,const TlsConfig& server,bo
   {
     IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);
     if(stream){
-      auto n=negotiate_client(*stream,{1,features,frame},features,deadline);
+      auto n=negotiate_client(*stream,{1,features,frame,extensions},features,deadline);
       if(n.status==IoStatus::ok){
         RemoteMemory remote(std::move(stream),n.agreed);if(!automatic)remote.enable_tls_exchange(scatter);
         auto is=[](const MemoryReply& r){return r.io==IoStatus::ok&&r.status==MemoryStatus::ok;};
@@ -967,7 +968,8 @@ bool staged_scatter_roundtrip(const TlsConfig& client,const TlsConfig& server,bo
                results[3].attempted&&results[3].status==MemoryStatus::invalid&&!results[4].attempted&&
                m.requests==1&&m.tx_frames==1&&m.rx_frames==1&&m.submission_ok==3&&m.submission_skipped==1&&
                m.staged_scatter_batches==(scatter?1u:0u)&&m.tls_exchange_windows==(scatter?1u:0u)&&
-               m.staged_scatter_upload_bytes==(scatter?payload->size()+8:0u);
+               m.staged_scatter_upload_bytes==(scatter?payload->size()+8:0u)&&
+               m.submission_stream_batches==(streaming?1u:0u);
             ok=is(remote.context_sync(deadline))&&ok;
             auto collected=remote.collect_download(results[2].receipt,8,deadline);
             ok=is(collected)&&collected.data==std::vector<std::uint8_t>(8,1)&&ok;
@@ -1081,6 +1083,10 @@ int main(int argc,char** argv){
     if(mode=="--bulk-window"){
       for(unsigned i=0;i<3;++i)if(!bulk_window_roundtrip(client,server,i))return 41+i;
       return 0;
+    }
+    if(mode=="--submission-stream"){
+      return staged_scatter_roundtrip(client,server,true,true,true)&&
+        staged_scatter_roundtrip(client,server,false,false,true)?0:59;
     }
     if(mode=="--default-optimization"){
       if(!optimization_setting(nullptr,true)||optimization_setting(nullptr,false)||

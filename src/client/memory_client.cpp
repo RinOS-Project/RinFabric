@@ -37,6 +37,7 @@ std::string RpcMetrics::json()const{
   field("read_stream_groups",read_stream_groups);
   field("tls_exchange_windows",tls_exchange_windows);field("tls_exchange_failures",tls_exchange_failures);
   field("staged_scatter_batches",staged_scatter_batches);field("staged_scatter_upload_bytes",staged_scatter_upload_bytes);
+  field("submission_stream_batches",submission_stream_batches);
   field("collection_direct_batches",collection_direct_batches);field("collection_direct_bytes",collection_direct_bytes);
   field("bulk_windows",bulk_windows);field("bulk_upload_bytes",bulk_upload_bytes);field("bulk_download_bytes",bulk_download_bytes);
   field("bulk_skipped",bulk_skipped);field("bulk_tx_peak",bulk_tx_peak);field("bulk_rx_peak",bulk_rx_peak);
@@ -56,6 +57,7 @@ RemoteMemory::RemoteMemory(std::unique_ptr<TlsStream> s,Capabilities c,std::uint
   prefer_command_window_=optimization_enabled("RINFABRIC_RPC_COMMAND_WINDOW",false);
   prefer_read_scheduler_=optimization_enabled("RINFABRIC_RPC_READ_SCHEDULER");
   prefer_tls_exchange_=optimization_enabled("RINFABRIC_RPC_TLS_EXCHANGE");
+  prefer_submission_stream_=optimization_enabled("RINFABRIC_RPC_SUBMISSION_STREAM");
   prefer_bulk_window_=optimization_enabled("RINFABRIC_RPC_BULK_WINDOW");
   force_bulk_window_=optimization_enabled("RINFABRIC_RPC_BULK_WINDOW",false);
 }
@@ -77,6 +79,7 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
   if(op==MemoryOp::upload_async&&(!(caps_.features&feature_async_h2d)||!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query))){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if(op==MemoryOp::download_collect_batch&&(caps_.features&download_collect_batch_features)!=download_collect_batch_features){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if(op==MemoryOp::transfer_query_batch&&!(caps_.features&feature_transfer_query_batch)){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
+  if(op==MemoryOp::submission_stream&&!submission_stream_enabled(caps_)){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if((op==MemoryOp::submission_batch||op==MemoryOp::submission_batch_v2)&&(caps_.features&submission_batch_features)!=submission_batch_features){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if(op==MemoryOp::submission_batch_v2&&!(caps_.features&feature_submission_batch_v2)){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if((op==MemoryOp::transfer_query||op==MemoryOp::transfer_query_batch)&&(!(caps_.features&feature_transfer_receipts)||!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query))){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
@@ -86,7 +89,8 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
   if(op==MemoryOp::module_image_load && !(caps_.features&feature_binary_module)){r.io=IoStatus::invalid_frame;return r;}
   if(op==MemoryOp::function_param_info && !(caps_.features&feature_param_info)){r.io=IoStatus::invalid_frame;return r;}
   ++metrics_.requests;
-  if(op==MemoryOp::submission_batch||op==MemoryOp::submission_batch_v2){++metrics_.submission_batches;metrics_.submission_records+=records;}
+  if(op==MemoryOp::submission_batch||op==MemoryOp::submission_batch_v2||op==MemoryOp::submission_stream){++metrics_.submission_batches;metrics_.submission_records+=records;}
+  if(op==MemoryOp::submission_stream)++metrics_.submission_stream_batches;
   if(op==MemoryOp::download_collect_batch){++metrics_.collection_batches;metrics_.collection_records+=records;}
   struct Sample {
     RpcMetrics& m;MemoryReply& r;
@@ -120,7 +124,7 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
       r.handle=get(f.payload,4);
       if(op==MemoryOp::upload_async&&!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}
     }else if(op==MemoryOp::download_async||op==MemoryOp::allocate||op==MemoryOp::stream_create||op==MemoryOp::event_create||op==MemoryOp::module_load||op==MemoryOp::function_get||op==MemoryOp::module_image_load){r.handle=get(f.payload,4);if(!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}}
-    else if(op==MemoryOp::download_collect_batch||op==MemoryOp::download_collect||op==MemoryOp::download||op==MemoryOp::function_param_info||op==MemoryOp::memory_info||op==MemoryOp::transfer_credits||op==MemoryOp::transfer_query_batch||op==MemoryOp::submission_batch||op==MemoryOp::submission_batch_v2)r.data.assign(f.payload.begin()+4,f.payload.end());
+    else if(op==MemoryOp::download_collect_batch||op==MemoryOp::download_collect||op==MemoryOp::download||op==MemoryOp::function_param_info||op==MemoryOp::memory_info||op==MemoryOp::transfer_credits||op==MemoryOp::transfer_query_batch||op==MemoryOp::submission_batch||op==MemoryOp::submission_batch_v2||op==MemoryOp::submission_stream)r.data.assign(f.payload.begin()+4,f.payload.end());
   }
   return r;
 }
@@ -480,7 +484,7 @@ MemoryReply RemoteMemory::submit_ordered_window(std::span<const SubmissionComman
 // Preserve the v2 wire image and its server-side prevalidation/staging
 // waves. Only upload bodies are borrowed from immutable owned snapshots;
 // small metadata is serialized separately. The same owner uses the pump.
-MemoryReply RemoteMemory::submit_staged_scatter(std::span<const SubmissionCommand> commands,std::size_t size,TcpDeadline d){
+MemoryReply RemoteMemory::submit_staged_scatter(std::span<const SubmissionCommand> commands,std::size_t size,TcpDeadline d,MemoryOp op){
   MemoryReply r;
   if(!stream_||!enabled(caps_)||!next_||size>caps_.frame_limit||
      size>tls_exchange_byte_limit-header_size)return {IoStatus::invalid_frame,MemoryStatus::invalid};
@@ -499,7 +503,7 @@ MemoryReply RemoteMemory::submit_staged_scatter(std::span<const SubmissionComman
     std::array<std::vector<std::uint8_t>,submission_batch_limit> metadata{};
     std::array<std::span<const std::uint8_t>,tls_exchange_span_limit> parts{};
     const auto id=next_;
-    auto header=encode({static_cast<std::uint32_t>(MemoryOp::submission_batch_v2),id,static_cast<std::uint32_t>(size)});
+    auto header=encode({static_cast<std::uint32_t>(op),id,static_cast<std::uint32_t>(size)});
     if(!header)return fail(IoStatus::invalid_frame);
     std::size_t count=1,bytes=0,upload_bytes=0;
     parts[0]=*header;
@@ -531,6 +535,7 @@ MemoryReply RemoteMemory::submit_staged_scatter(std::span<const SubmissionComman
     WireHeader incoming{};
     ++next_;++metrics_.requests;++metrics_.submission_batches;metrics_.submission_records+=commands.size();
     ++metrics_.tls_exchange_windows;++metrics_.staged_scatter_batches;
+    if(op==MemoryOp::submission_stream)++metrics_.submission_stream_batches;
     Sample sample{metrics_,r};
     stream_->set_deadline(d);
     auto x=stream_->exchange_exact(std::span(parts).first(count),incoming);
@@ -582,8 +587,16 @@ MemoryReply RemoteMemory::submit_batch(std::span<const SubmissionCommand> comman
   const auto uploads=static_cast<std::size_t>(std::count_if(commands.begin(),commands.end(),[](const auto& cmd){return cmd.op==MemoryOp::upload_async;}));
   const bool scatter=prefer_tls_exchange_&&v2&&uploads&&
     1+commands.size()+uploads<=tls_exchange_span_limit&&size<=tls_exchange_byte_limit-header_size;
+  // Stream only work-bearing batches where overlapping dispatch with
+  // response transmission may be useful. Tiny DtoD/event groups keep
+  // the compact single-write path. Same logical frame size either way.
+  const bool streaming=prefer_submission_stream_&&submission_stream_enabled(caps_)&&commands.size()>1&&
+    (size>=64*1024||std::any_of(commands.begin(),commands.end(),[](const auto& cmd){
+      return cmd.staged()||cmd.op==MemoryOp::kernel_launch;
+    }));
+  const auto op=streaming?MemoryOp::submission_stream:(v2?MemoryOp::submission_batch_v2:MemoryOp::submission_batch);
   MemoryReply r;
-  if(scatter)r=submit_staged_scatter(commands,size,d);
+  if(scatter)r=submit_staged_scatter(commands,size,d,op);
   else{
   std::vector<std::uint8_t> payload;payload.reserve(size);
   for(const auto& cmd:commands){
@@ -602,7 +615,7 @@ MemoryReply RemoteMemory::submit_batch(std::span<const SubmissionCommand> comman
       for(auto a:std::span(cmd.args).first(cmd.arg_count)){put(payload,static_cast<std::uint32_t>(a.kind),4);put(payload,a.value);put(payload,a.offset);}
     }else for(auto w:cmd.words)put(payload,w);
   }
-  r=call(v2?MemoryOp::submission_batch_v2:MemoryOp::submission_batch,std::move(payload),commands.size()*submission_result_bytes,d,commands.size());
+  r=call(op,std::move(payload),commands.size()*submission_result_bytes,d,commands.size());
   }
   if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok)return r;
   bool stopped=false;

@@ -13,15 +13,17 @@ namespace {
 class SessionLane {
   std::mutex mutex_;
   std::condition_variable ready_;
-  std::optional<Frame> job_,response_;
+  struct Piece {Frame frame;ResponsePiece kind=ResponsePiece::frame;};
+  std::optional<Frame> job_;
+  std::optional<Piece> response_;
   bool maintenance_=false,busy_=false,done_=false,stop_=false;
   IoStatus status_=IoStatus::error;
   std::thread owner_;
-  bool emit(Frame&& f){
+  bool emit(Frame&& f,ResponsePiece kind=ResponsePiece::frame){
     std::unique_lock lock(mutex_);
     ready_.wait(lock,[&]{return stop_||!response_;});
     if(stop_)return false;
-    response_.emplace(std::move(f));ready_.notify_all();return true;
+    response_.emplace(Piece{std::move(f),kind});ready_.notify_all();return true;
   }
   void run(Capabilities caps,MemoryFactory factory,std::uint64_t bytes,std::size_t objects,DeviceBackend* devices)noexcept{
     try{
@@ -37,6 +39,8 @@ class SessionLane {
         IoStatus status=IoStatus::invalid_frame;
         try{
           if(maintain)status=dispatcher.maintain_idle_staging()==MemoryStatus::ok?IoStatus::ok:IoStatus::error;
+          else if(job->header.opcode==static_cast<std::uint32_t>(MemoryOp::submission_stream))
+            status=dispatcher.stream_submission(*job,[&](Frame&& f,ResponsePiece kind){return emit(std::move(f),kind);});
           else if(job->header.opcode==static_cast<std::uint32_t>(MemoryOp::read_stream_window))
             status=dispatcher.stream_read_response_window(*job,[&](Frame&& f){return emit(std::move(f));});
           else if(job->header.opcode==static_cast<std::uint32_t>(MemoryOp::read_response_window)){
@@ -68,11 +72,15 @@ public:
     ready_.notify_all();return true;
   }
   // Empty response with ok means the entire job has finished.
-  IoStatus next(std::optional<Frame>& out,TcpDeadline deadline){
+  IoStatus next(std::optional<Frame>& out,TcpDeadline deadline,ResponsePiece* kind=nullptr){
     std::unique_lock lock(mutex_);out.reset();
     if(!busy_)return IoStatus::error;
     if(!ready_.wait_until(lock,deadline,[&]{return response_||done_||stop_;}))return IoStatus::timeout;
-    if(response_){out=std::move(response_);response_.reset();ready_.notify_all();return IoStatus::ok;}
+    if(response_){
+      if(!kind&&response_->kind!=ResponsePiece::frame)return IoStatus::error;
+      if(kind)*kind=response_->kind;
+      out=std::move(response_->frame);response_.reset();ready_.notify_all();return IoStatus::ok;
+    }
     if(!done_)return IoStatus::error;
     busy_=false;return status_;
   }
@@ -92,12 +100,30 @@ IoStatus serve_stream_worker(TlsStream& stream,Capabilities caps,MemoryFactory f
     if(status!=IoStatus::ok)return status;
     const bool closing=request.header.opcode==static_cast<std::uint32_t>(MemoryOp::close);
     if(!lane.begin(std::move(request)))return IoStatus::error;
+    std::size_t remaining=0;
     for(;;){
-      std::optional<Frame> response;status=lane.next(response,deadline);
+      std::optional<Frame> response;ResponsePiece kind=ResponsePiece::frame;
+      status=lane.next(response,deadline,&kind);
       if(status!=IoStatus::ok)return status;
-      if(!response)break;
-      // GPU owner may execute the next read while this write is blocked.
-      status=write_frame(stream,*response,caps.frame_limit);
+      if(!response){if(remaining)return IoStatus::invalid_frame;break;}
+      // Only the network owner writes TLS. Streamed pieces form exactly
+      // one ordinary wire frame; never interleave any other response.
+      if(kind==ResponsePiece::begin){
+        auto& f=*response;
+        if(remaining||f.header.opcode!=memory_reply_opcode||f.payload.size()!=4||
+           f.header.payload_size<=4||f.header.payload_size>caps.frame_limit||
+           (f.header.payload_size-4)%submission_result_bytes)return IoStatus::invalid_frame;
+        auto header=encode(f.header);if(!header)return IoStatus::invalid_frame;
+        status=stream.write_exact(*header);
+        if(status==IoStatus::ok)status=stream.write_exact(f.payload);
+        remaining=f.header.payload_size-4;
+      }else if(kind==ResponsePiece::body){
+        if(response->payload.size()!=submission_result_bytes||remaining<submission_result_bytes)return IoStatus::invalid_frame;
+        status=stream.write_exact(response->payload);remaining-=submission_result_bytes;
+      }else{
+        if(remaining)return IoStatus::invalid_frame;
+        status=write_frame(stream,*response,caps.frame_limit);
+      }
       if(status!=IoStatus::ok)return status;
     }
     if(closing)return IoStatus::ok;
