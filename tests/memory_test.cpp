@@ -738,6 +738,67 @@ ret;
        m.collective_copy(c.handle,0,d.handle,0,8)!=MemoryStatus::ok||
        raw->scoped_copies!=1||raw->context_fences!=base+2)return 145;
   }
+  {
+    const std::string text=R"ptx(
+.version 8.4
+.target sm_80
+.address_size 64
+.visible .entry diamond_elementwise(.param .u64 output,.param .u64 input,.param .u32 length){
+.reg .b32 %r<7>;
+.reg .b64 %rd<7>;
+.reg .pred %p<3>;
+.reg .f32 %f<2>;
+mov.u32 %r1,%ctaid.x;
+mov.u32 %r2,%ntid.x;
+mov.u32 %r3,%tid.x;
+mad.lo.u32 %r4,%r1,%r2,%r3;
+ld.param.u32 %r5,[length];
+setp.ge.u32 %p1,%r4,%r5;
+@%p1 bra done;
+ld.param.u64 %rd1,[input];
+ld.param.u64 %rd2,[output];
+setp.eq.u32 %p2,%r1,0;
+@%p2 bra alternative;
+mul.wide.u32 %rd3,%r4,4;
+add.u64 %rd4,%rd1,%rd3;
+bra join;
+alternative:
+mad.wide.u32 %rd4,%r4,4,%rd1;
+join:
+mad.wide.u32 %rd5,%r4,4,%rd2;
+ld.global.f32 %f1,[%rd4];
+st.global.f32 [%rd5],%f1;
+done:
+ret;
+}
+)ptx";
+    if(prove_bounded_elementwise_ptx(text)!=std::optional<std::string_view>{"diamond_elementwise"})return 146;
+    auto changed=[&](std::string_view from,std::string_view to){
+      auto bad=text;auto at=bad.find(from);if(at==std::string::npos)return std::string{};
+      bad.replace(at,from.size(),to);return bad;
+    };
+    // Divergent provenance at the join, missing definitions, backward
+    // edges, invalid targets and executable unguarded exit all fail.
+    if(prove_bounded_elementwise_ptx(changed("mad.wide.u32 %rd4,%r4,4,%rd1","mad.wide.u32 %rd4,%r4,4,%rd2"))||
+       prove_bounded_elementwise_ptx(changed("mad.wide.u32 %rd4,%r4,4,%rd1","mov.u64 %rd6,%rd1"))||
+       prove_bounded_elementwise_ptx(changed("bra join;","bra alternative;"))||
+       prove_bounded_elementwise_ptx(changed("bra join;","bra missing;"))||
+       prove_bounded_elementwise_ptx(changed("join:\nmad","join:\njoin:\nmad"))||
+       prove_bounded_elementwise_ptx(changed("done:\nret;","done:\nld.global.f32 %f1,[%rd4];\nret;"))||
+       prove_bounded_elementwise_ptx(changed("@%p2 bra alternative;","@%p0 bra alternative;")))return 147;
+    auto backwards=changed("join:\nmad","join:\nbra alternative;\nmad");
+    if(prove_bounded_elementwise_ptx(backwards))return 148;
+    auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->scoped=true;raw->next=4;
+    auto m_owner=std::make_unique<MemorySession>(std::move(f),8192,24,true,true);auto& m=*m_owner;
+    auto mod=m.load_ptx(text),fn=m.get_function(mod.handle,"diamond_elementwise");
+    auto a=m.allocate(8),b=m.allocate(8),c=m.allocate(8),d=m.allocate(8),st=m.create_sync(SyncKind::stream);
+    const LaunchShape shape{{1,1,1},{2,1,1},0};
+    const std::array<KernelArg,3> args{{{ArgKind::buffer,a.handle,0},{ArgKind::buffer,b.handle,0},{ArgKind::u32,2,0}}};
+    auto base=raw->context_fences;
+    if(fn.status!=MemoryStatus::ok||m.launch(fn.handle,st.handle,shape,args)!=MemoryStatus::ok||
+       m.collective_copy(c.handle,0,d.handle,0,8)!=MemoryStatus::ok||
+       raw->scoped_copies!=1||raw->context_fences!=base)return 149;
+  }
   auto usage=ipc_scratch_usage();
   if(usage.charged_bytes!=2*ipc_scratch_bytes||usage.quarantined_bytes!=usage.charged_bytes)return 25;
   return 0;

@@ -6,10 +6,10 @@ namespace rinfabric {
 namespace ptx_proof_detail {
 enum class Type {none,u32,u64,f32,pred};
 enum class Value {none,block,width,thread,block_base,index,count,dst,src,
-                  wide_index,offset,dst_address,src_address,guard,in_bounds,float_data,bit_data};
+                  wide_index,offset,dst_address,src_address,guard,in_bounds,data_pred,float_data,bit_data};
 struct Register {std::string_view name;Type type=Type::none;Value value=Value::none;};
-// Restricted straight-line abstract interpreter. The only control edge
-// is a verified out-of-bounds branch to the terminal return.
+// Bounded abstract interpreter: a verified initial bounds guard,
+// followed by a forward-only control-flow graph.
 class Proof {
   std::string_view text_;
   std::array<Register,64> regs_{};
@@ -190,6 +190,14 @@ class Proof {
       return finish()&&a==Value::index&&b==Value::count&&
         put(d,Type::pred,op.starts_with("setp.ge.")?Value::guard:Value::in_bounds);
     }
+    if(op=="setp.eq.u32"||op=="setp.ne.u32"){
+      auto d=take();if(!expect(","))return false;
+      auto a=value(take(),Type::u32);if(!expect(","))return false;
+      auto operand=take();auto b=value(operand,Type::u32);
+      // A data predicate is never proof of the initial bounds guard.
+      // Both successors will be checked, independent of its value.
+      return finish()&&a!=Value::none&&(b!=Value::none||operand=="0")&&put(d,Type::pred,Value::data_pred);
+    }
     if(op=="mul.wide.u32"||op=="mul.wide.s32"){
       if(op=="mul.wide.s32")signed_bounds_=true;
       auto d=take();if(!expect(","))return false;
@@ -227,6 +235,94 @@ class Proof {
     }
     return false;
   }
+  struct Node {std::string_view text;};
+  struct Label {std::string_view name;std::size_t target=0;};
+  struct State {
+    std::array<Value,64> values{};
+    bool reachable=false;
+  };
+  void merge(State& dst)const{
+    if(!dst.reachable){
+      dst.reachable=true;
+      for(std::size_t i=0;i<used_;++i)dst.values[i]=regs_[i].value;
+    }else{
+      for(std::size_t i=0;i<used_;++i)
+        if(dst.values[i]!=regs_[i].value)dst.values[i]=Value::none;
+    }
+  }
+  bool run_body(unsigned budget){
+    std::array<Node,128> nodes{};
+    std::array<Label,32> labels{};
+    std::size_t count=0,label_count=0;
+    // Parse every statement and label before executing any abstract
+    // edge. Source views are borrowed; no per-instruction allocation.
+    while(peek()!="}"){
+      auto start=text_;auto first=take();if(first.empty())return false;
+      if(peek()==":"){
+        if(!name(first)||first==entry_||label_count==labels.size())return false;
+        for(auto p:params_)if(first==p)return false;
+        for(std::size_t j=0;j<label_count;++j)if(labels[j].name==first)return false;
+        take();labels[label_count++]={first,count};continue;
+      }
+      if(count>=budget||count==nodes.size())return false;
+      auto t=first;
+      while(t!=";"){
+        if(t.empty()||t=="{"||t=="}"||t==":")return false;
+        t=take();
+      }
+      nodes[count++].text=start.substr(0,start.size()-text_.size());
+    }
+    if(!expect("}")||!take().empty()||!count)return false;
+    for(std::size_t j=0;j<label_count;++j)if(labels[j].target>=count)return false;
+    auto target=[&](std::string_view n)->std::optional<std::size_t>{
+      for(std::size_t j=0;j<label_count;++j)if(labels[j].name==n)return labels[j].target;
+      return {};
+    };
+    std::optional<std::size_t> outside;
+    if(!early_return_){
+      outside=target(exit_);
+      if(!outside||*outside!=count-1)return false;
+      auto t=nodes[*outside].text;
+      // The unguarded incoming edge must terminate immediately.
+      if(bounded_detail::token(t)!="ret"||bounded_detail::token(t)!=";"||
+         !bounded_detail::token(t).empty())return false;
+    }
+    std::array<State,128> states{};
+    merge(states[0]);
+    bool returned=false;
+    // All edges must point forward. Lexical order is therefore a
+    // topological order, and every predecessor is merged before use.
+    for(std::size_t i=0;i<count;++i){
+      if(!states[i].reachable){
+        // The initial out-of-bounds edge can be the only predecessor
+        // of its verified terminal return. Other dead code is opaque.
+        if(outside&&i==*outside){returned=true;continue;}
+        return false;
+      }
+      for(std::size_t j=0;j<used_;++j)regs_[j].value=states[i].values[j];
+      text_=nodes[i].text;auto op=peek();
+      if(op=="ret"){
+        if(!expect("ret")||!finish()||!take().empty())return false;
+        returned=true;continue;
+      }
+      if(op=="bra"||op=="@"){
+        bool conditional=op=="@";
+        if(conditional){
+          take();if(peek()=="!")take();
+          auto p=value(take(),Type::pred);
+          if(p!=Value::guard&&p!=Value::in_bounds&&p!=Value::data_pred)return false;
+        }
+        if(!expect("bra"))return false;
+        auto next=target(take());
+        if(!next||*next<=i||!finish()||!take().empty())return false;
+        merge(states[*next]);
+        if(!conditional)continue;
+      }else if(!instruction()||!take().empty())return false;
+      if(i+1>=count)return false;
+      merge(states[i+1]);
+    }
+    return returned&&read_src_&&wrote_dst_;
+  }
 public:
   explicit Proof(std::string_view text):text_(text){}
   bool requires_signed_bounds()const noexcept{return signed_bounds_;}
@@ -250,12 +346,8 @@ public:
        !expect(")")||!expect("{"))return {};
     while(peek()==".reg")if(!declaration())return {};
     for(unsigned n=0;n<128;++n){
-      if(guarded_&&(early_return_?peek()=="ret":peek()==exit_)){
-        if(!early_return_&&(!expect(exit_)||!expect(":")))return {};
-        if(!expect("ret")||!finish()||!expect("}")||!take().empty()||!read_src_||!wrote_dst_)return {};
-        return entry_;
-      }
       if(!instruction())return {};
+      if(guarded_)return run_body(127-n)?std::optional<std::string_view>{entry_}:std::nullopt;
     }
     return {};
   }
