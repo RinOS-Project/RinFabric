@@ -25,11 +25,13 @@
 #include <rinfabric/native_completion_events.hpp>
 #include <rinfabric/async_upload_chunks.hpp>
 #include <thread>
+#include <future>
 #include <chrono>
 #include "native_context.hpp"
 #include <cuda.h>
 #include <rinfabric/proxy_collective.h>
 #include <rinfabric/collective_rendezvous.hpp>
+#include <rinfabric/async_collective.hpp>
 #include <rinfabric/proxy_launch.hpp>
 #include <fstream>
 #include <cstdio>
@@ -292,16 +294,19 @@ template<class F> CUresult guarded(F&& f) noexcept{
 }
 // Shared process ownership pins the context map; each operation owns exactly
 // one context lock. Exclusive lifecycle operations cannot overlap.
-template<class F> CUresult guarded_context(F&& f,bool copy_pipeline=false) noexcept{
+template<class F> CUresult guarded_context(F&& f,bool copy_pipeline=false,bool nonblocking=false) noexcept{
   try{
     auto& s=state();
-    auto gate=s.gate.shared();
+    auto gate=nonblocking?s.gate.try_shared():s.gate.shared();
+    if(!gate.owns_lock())return CUDA_ERROR_NOT_READY;
     // Only the calling thread's stack is modified. Never inspect another
     // context's mutable activity without its own operation lock.
     while(!context_stack.empty()){
       auto c=bound(s);
       if(c){
-        std::lock_guard operation(c->operation_mutex);
+        std::unique_lock operation(c->operation_mutex,std::defer_lock);
+        if(nonblocking){if(!operation.try_lock())return CUDA_ERROR_NOT_READY;}
+        else operation.lock();
         finish_queued_copy(s,*c,!copy_pipeline);
         if(c->pending_copy_error!=CUDA_SUCCESS)finish_queued_copy(s,*c,true);
         if(auto rc=take_copy_error(*c);rc!=CUDA_SUCCESS)return rc;
@@ -1047,7 +1052,7 @@ RF_EXPORT CUresult CUDAAPI cuMemcpyPeer(CUdeviceptr dst,CUcontext dst_ctx,CUdevi
   });
 }
 namespace {
-CUresult execute_collective(RinFabricCollectiveOpV1 op,const RinFabricCollectiveRankV1* ranks,std::size_t count,std::uint64_t bytes,std::size_t root,TcpDeadline d){
+CUresult execute_collective(RinFabricCollectiveOpV1 op,const RinFabricCollectiveRankV1* ranks,std::size_t count,std::uint64_t bytes,std::size_t root,TcpDeadline d,std::span<const CUstream> streams={},const std::function<void()>& admitted={}){
   try{
     if(!ranks||!count||count>collective_rank_limit||!bytes||root>=count||bytes>std::numeric_limits<std::uint64_t>::max()/count)return CUDA_ERROR_INVALID_VALUE;
     RemotePointers::CollectiveOp operation;
@@ -1059,6 +1064,7 @@ CUresult execute_collective(RinFabricCollectiveOpV1 op,const RinFabricCollective
       default:return CUDA_ERROR_INVALID_VALUE;
     }
     if(op!=RINFABRIC_BROADCAST_V1&&root)return CUDA_ERROR_INVALID_VALUE;
+    if(admitted&&streams.size()!=count)return CUDA_ERROR_INVALID_VALUE;
     const bool fp32=op==RINFABRIC_ALLREDUCE_SUM_F32_V1||op==RINFABRIC_REDUCE_SCATTER_SUM_F32_V1;
     if(fp32&&bytes%4)return CUDA_ERROR_INVALID_VALUE;
     auto& s=state();auto gate=s.gate.shared();
@@ -1081,6 +1087,10 @@ CUresult execute_collective(RinFabricCollectiveOpV1 op,const RinFabricCollective
       if(auto rc=take_copy_error(c);rc!=CUDA_SUCCESS)return rc;
       if(!live(&c))return CUDA_ERROR_INVALID_CONTEXT;
       if(c.native)return CUDA_ERROR_NOT_SUPPORTED;
+      if(admitted){
+        auto stream=c.objects.find(reinterpret_cast<std::uintptr_t>(streams[i]));
+        if(stream==c.objects.end()||stream->second.kind!=SyncKind::stream||!stream->second.remote)return CUDA_ERROR_INVALID_HANDLE;
+      }
       const auto send_bytes=op==RINFABRIC_REDUCE_SCATTER_SUM_F32_V1?bytes*count:bytes;
       const auto recv_bytes=op==RINFABRIC_ALLGATHER_V1?bytes*count:bytes;
       if(!s.addresses.resolve(c.id,ranks[i].recv,recv_bytes))return CUDA_ERROR_INVALID_VALUE;
@@ -1093,9 +1103,23 @@ CUresult execute_collective(RinFabricCollectiveOpV1 op,const RinFabricCollective
       args[i]={c.pointers.get(),ranks[i].send,ranks[i].recv};
     }
     if(std::chrono::steady_clock::now()>=d)return CUDA_ERROR_NOT_READY;
-    for(std::size_t i=0;i<count;++i)if(auto rc=sync_context(*contexts[i],d);rc!=CUDA_SUCCESS)return rc;
+    // All context locks and the shared lifecycle gate remain held by
+    // this worker from admission until positive completion or failure.
+    // Publish delayed errors before releasing them, including exceptions.
+    CUresult terminal=CUDA_ERROR_UNKNOWN;
+    struct PublishError {
+      std::span<Context*> contexts;CUresult& result;bool active=false;
+      ~PublishError(){
+        if(active&&result!=CUDA_SUCCESS)for(auto* c:contexts){
+          if(c->pending_copy_error==CUDA_SUCCESS)c->pending_copy_error=result;
+          c->writeback_order_uncertain=true;
+        }
+      }
+    } publish{std::span(contexts).first(count),terminal};
+    if(admitted){publish.active=true;admitted();}
+    for(std::size_t i=0;i<count;++i)if(auto rc=sync_context(*contexts[i],d);rc!=CUDA_SUCCESS){terminal=rc;return rc;}
     auto result=RemotePointers::collective(operation,std::span(args).first(count),bytes,root,d);
-    auto rc=status(result.io,result.status);
+    auto rc=status(result.io,result.status);terminal=rc;
     if(rc!=CUDA_SUCCESS){
       for(std::size_t i=0;i<count;++i)if(!contexts[i]->pointers->active())contexts[i]->writeback_order_uncertain=true;
     }
@@ -1119,10 +1143,23 @@ std::shared_ptr<ProxyCommunicator> find_communicator(std::uint64_t id){
   auto& registry=communicators();std::lock_guard lock(registry.mutex);
   auto i=registry.groups.find(id);return i==registry.groups.end()?nullptr:i->second;
 }
-int execute_communicator(const ProxyCommunicator& group,const RendezvousRequest& req,std::span<const RendezvousBuffers> buffers,TcpDeadline end){
+int execute_communicator(const ProxyCommunicator& group,const RendezvousRequest& req,std::span<const RendezvousBuffers> buffers,TcpDeadline end,std::span<const CUstream> streams={},const std::function<void()>& admitted={}){
   std::array<RinFabricCollectiveRankV1,collective_rank_limit> args{};
   for(std::size_t i=0;i<buffers.size();++i)args[i]={group.contexts[i],buffers[i].send,buffers[i].recv};
-  return static_cast<int>(execute_collective(static_cast<RinFabricCollectiveOpV1>(req.op),args.data(),buffers.size(),req.bytes,req.root,end));
+  return static_cast<int>(execute_collective(static_cast<RinFabricCollectiveOpV1>(req.op),args.data(),buffers.size(),req.bytes,req.root,end,streams,admitted));
+}
+// Registry owns futures until explicit release. A std::async future
+// joins at destruction; this registry is constructed after State and
+// Communicators, so outstanding workers join before either is destroyed.
+struct CollectiveJobs {
+  std::mutex mutex;
+  std::uint64_t next=1;
+  std::unordered_map<std::uint64_t,std::shared_future<CUresult>> jobs;
+};
+CollectiveJobs& collective_jobs(){static CollectiveJobs j;return j;}
+std::shared_future<CUresult> find_collective_job(std::uint64_t id){
+  auto& j=collective_jobs();std::lock_guard lock(j.mutex);
+  auto i=j.jobs.find(id);return i==j.jobs.end()?std::shared_future<CUresult>{}:i->second;
 }
 CUresult communicator_status(RendezvousResult result){
   switch(result.code){
@@ -1191,6 +1228,81 @@ RF_EXPORT CUresult CUDAAPI rinfabricCommSubmitGroupV1(std::uint64_t comm,RinFabr
       }));
   }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
   catch(...){return CUDA_ERROR_UNKNOWN;}
+}
+RF_EXPORT CUresult CUDAAPI rinfabricCommEnqueueGroupV1(std::uint64_t comm,RinFabricCollectiveOpV1 op,
+    const RinFabricCommStreamBuffersV1* buffers,std::size_t count,std::uint64_t bytes,std::size_t root,std::uint32_t timeout_ms,std::uint64_t* job){
+  if(!job)return CUDA_ERROR_INVALID_VALUE;
+  *job=0;
+  try{
+    if(!buffers||!count||count>collective_rank_limit||!timeout_ms||timeout_ms>600000)return CUDA_ERROR_INVALID_VALUE;
+    auto group=find_communicator(comm);if(!group)return CUDA_ERROR_INVALID_HANDLE;
+    if(count!=group->ranks)return CUDA_ERROR_INVALID_VALUE;
+    const auto d=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms);
+    std::array<RendezvousBuffers,collective_rank_limit> args{};
+    std::array<CUstream,collective_rank_limit> streams{};
+    for(std::size_t i=0;i<count;++i){args[i]={buffers[i].send,buffers[i].recv};streams[i]=buffers[i].stream;}
+    const RendezvousRequest req{static_cast<std::uint32_t>(op),bytes,root};
+    auto admission=std::make_shared<std::promise<CUresult>>();
+    auto ready=admission->get_future();
+    auto& registry=collective_jobs();
+    std::uint64_t id=0;
+    {
+      std::lock_guard lock(registry.mutex);
+      if(registry.jobs.size()>=async_collective_limit||registry.next==std::numeric_limits<std::uint64_t>::max())return CUDA_ERROR_OUT_OF_MEMORY;
+      id=registry.next++;
+      // Reserve registry storage before launching: no untracked job on
+      // allocation failure. Worker never accesses the registry.
+      auto slot=registry.jobs.try_emplace(id).first;
+      try{
+        slot->second=std::async(std::launch::async,[group,args,streams,count,req,d,admission]{
+          bool accepted=false;CUresult rc=CUDA_ERROR_UNKNOWN;
+          try{
+            rc=communicator_status(group->rendezvous.submit_group(req,std::span(args).first(count),d,
+              [&](const RendezvousRequest& request,std::span<const RendezvousBuffers> b,TcpDeadline end){
+                return execute_communicator(*group,request,b,end,std::span(streams).first(count),[&]{
+                  admission->set_value(CUDA_SUCCESS);accepted=true;
+                });
+              }));
+          }catch(...){}
+          if(!accepted)admission->set_value(rc);
+          return rc;
+        }).share();
+      }catch(...){registry.jobs.erase(slot);throw;}
+    }
+    // No context or registry lock held here. Admission only returns
+    // after the worker has validated pointers and acquired ownership.
+    const auto rc=ready.get();
+    if(rc!=CUDA_SUCCESS){
+      auto f=find_collective_job(id);if(f.valid())f.wait();
+      std::lock_guard lock(registry.mutex);registry.jobs.erase(id);return rc;
+    }
+    *job=id;return CUDA_SUCCESS;
+  }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
+  catch(...){return CUDA_ERROR_UNKNOWN;}
+}
+RF_EXPORT CUresult CUDAAPI rinfabricCollectiveJobQueryV1(std::uint64_t job,CUresult* completion){
+  if(!completion)return CUDA_ERROR_INVALID_VALUE;
+  try{
+    auto f=find_collective_job(job);if(!f.valid())return CUDA_ERROR_INVALID_HANDLE;
+    if(f.wait_for(0ms)!=std::future_status::ready)return CUDA_ERROR_NOT_READY;
+    *completion=f.get();return CUDA_SUCCESS;
+  }catch(...){return CUDA_ERROR_UNKNOWN;}
+}
+RF_EXPORT CUresult CUDAAPI rinfabricCollectiveJobWaitV1(std::uint64_t job,std::uint32_t timeout_ms,CUresult* completion){
+  if(!completion||timeout_ms>600000)return CUDA_ERROR_INVALID_VALUE;
+  try{
+    auto f=find_collective_job(job);if(!f.valid())return CUDA_ERROR_INVALID_HANDLE;
+    if(f.wait_for(std::chrono::milliseconds(timeout_ms))!=std::future_status::ready)return CUDA_ERROR_NOT_READY;
+    *completion=f.get();return CUDA_SUCCESS;
+  }catch(...){return CUDA_ERROR_UNKNOWN;}
+}
+RF_EXPORT CUresult CUDAAPI rinfabricCollectiveJobReleaseV1(std::uint64_t job){
+  try{
+    auto& registry=collective_jobs();std::lock_guard lock(registry.mutex);
+    auto i=registry.jobs.find(job);if(i==registry.jobs.end())return CUDA_ERROR_INVALID_HANDLE;
+    if(i->second.wait_for(0ms)!=std::future_status::ready)return CUDA_ERROR_NOT_READY;
+    registry.jobs.erase(i);return CUDA_SUCCESS;
+  }catch(...){return CUDA_ERROR_UNKNOWN;}
 }
 RF_EXPORT CUresult CUDAAPI rinfabricCommDestroyV1(std::uint64_t comm){
   try{
@@ -1937,7 +2049,7 @@ RF_EXPORT CUresult CUDAAPI cuStreamQuery(CUstream stream){
       else c->transfers.mark_uncertain();
     }
     return rc;
-  });
+  },false,true);
 }
 RF_EXPORT CUresult CUDAAPI cuEventCreate(CUevent* out,unsigned int flags){
   return guarded_context([&](State& s){if(flags!=CU_EVENT_DISABLE_TIMING)return CUDA_ERROR_NOT_SUPPORTED;return create_object(s,out,SyncKind::event);});

@@ -37,6 +37,10 @@ EXPORTS
     rinfabricCommCreateV1
     rinfabricCommSubmitV1
     rinfabricCommSubmitGroupV1
+    rinfabricCommEnqueueGroupV1
+    rinfabricCollectiveJobQueryV1
+    rinfabricCollectiveJobWaitV1
+    rinfabricCollectiveJobReleaseV1
     rinfabricCommDestroyV1
     cuMemcpyDtoD_v2
     cuMemcpyHtoDAsync_v2

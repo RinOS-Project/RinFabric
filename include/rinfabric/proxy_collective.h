@@ -47,6 +47,24 @@ typedef struct RinFabricCommBuffersV1 {
 } RinFabricCommBuffersV1;
 CUresult CUDAAPI rinfabricCommSubmitGroupV1(uint64_t comm,RinFabricCollectiveOpV1 op,
   const RinFabricCommBuffersV1* buffers,size_t rank_count,uint64_t shard_bytes,size_t root,uint32_t timeout_ms);
+// Asynchronous full-rank admission with one explicit proxy stream per rank.
+// On success the worker already owns all participating contexts. It
+// conservatively fences their entire contexts before execution; later
+// proxy calls on those contexts serialize until the job completes.
+// No default/PTDS stream or independent same-context overlap in V1.
+// Query/Wait return CUDA_SUCCESS only when a terminal result is available;
+// that result (including backend errors) is stored in completion.
+// A wait timeout does not cancel the operation. Release refuses live jobs.
+typedef struct RinFabricCommStreamBuffersV1 {
+  CUdeviceptr send;
+  CUdeviceptr recv;
+  CUstream stream;
+} RinFabricCommStreamBuffersV1;
+CUresult CUDAAPI rinfabricCommEnqueueGroupV1(uint64_t comm,RinFabricCollectiveOpV1 op,
+  const RinFabricCommStreamBuffersV1* buffers,size_t rank_count,uint64_t shard_bytes,size_t root,uint32_t timeout_ms,uint64_t* job);
+CUresult CUDAAPI rinfabricCollectiveJobQueryV1(uint64_t job,CUresult* completion);
+CUresult CUDAAPI rinfabricCollectiveJobWaitV1(uint64_t job,uint32_t timeout_ms,CUresult* completion);
+CUresult CUDAAPI rinfabricCollectiveJobReleaseV1(uint64_t job);
 CUresult CUDAAPI rinfabricCommDestroyV1(uint64_t comm);
 #ifdef __cplusplus
 }
