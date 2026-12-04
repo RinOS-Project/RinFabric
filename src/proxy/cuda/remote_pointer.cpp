@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/remote_pointer.hpp>
+#include <rinfabric/collective.hpp>
 #include <utility>
 namespace rinfabric {
 namespace {
@@ -58,6 +59,19 @@ MemoryReply RemotePointers::copy(std::uint64_t dst,std::uint64_t src,std::uint64
   if(!remote_||!a||!b)return invalid();
   auto reply=remote_->copy(a->handle,a->offset,b->handle,b->offset,bytes,d);
   if(reply.io!=IoStatus::ok)invalidate();return reply;
+}
+TransferResult RemotePointers::copy_from(RemotePointers& source,std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,TcpDeadline d){
+  if(this==&source||!remote_||!source.remote_||!bytes)return invalid_transfer();
+  auto a=space_.resolve(session_,dst,bytes),b=source.space_.resolve(source.session_,src,bytes);
+  if(!a||!b)return invalid_transfer();
+  auto r=Collective{}.copy_between({source.remote_.get(),b->handle,b->offset,bytes},
+                                    {remote_.get(),a->handle,a->offset,bytes},d);
+  if(r.io!=IoStatus::ok||r.status==MemoryStatus::driver_error||r.write_uncertain){
+    // Either control session may have disconnected or have ambiguous
+    // state. Invalidate both namespaces rather than retain stale tokens.
+    invalidate();source.invalidate();
+  }
+  return {r.io,r.status,r.common_prefix};
 }
 MemoryReply RemotePointers::transfer_credits(TransferCredits& out,TcpDeadline d){
   if(!remote_){out={};return invalid();}

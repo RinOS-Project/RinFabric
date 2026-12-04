@@ -24,6 +24,8 @@ public:
   TransferResult upload(std::uint64_t,std::span<const std::uint8_t>,TcpDeadline);
   TransferResult download(std::uint64_t,std::span<std::uint8_t>,TcpDeadline);
   MemoryReply copy(std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,TcpDeadline);
+  // Both adapters must be exclusively owned and previously fenced.
+  TransferResult copy_from(RemotePointers& source,std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,TcpDeadline);
   MemoryReply download_async(std::uint64_t src,std::uint64_t bytes,std::uint64_t stream,TcpDeadline);
   MemoryReply collect_download(std::uint64_t ticket,std::uint64_t bytes,TcpDeadline);
   TransferResult collect_download_batch(std::span<const DownloadRequest>,std::span<std::uint8_t>,TcpDeadline);

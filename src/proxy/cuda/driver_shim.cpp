@@ -1010,6 +1010,12 @@ RF_EXPORT CUresult CUDAAPI cuMemcpyPeer(CUdeviceptr dst,CUcontext dst_ctx,CUdevi
       if(a->native)return a->native->invoke([&](NativeDriver& driver){return driver.copy(dst,src,bytes);});
       auto reply=a->pointers->copy(dst,src,bytes,d);return status(reply.io,reply.status);
     }
+    if(!a->native&&!b->native){
+      auto reply=a->pointers->copy_from(*b->pointers,dst,src,bytes,d);
+      rc=status(reply.io,reply.status);
+      if(rc!=CUDA_SUCCESS||reply.completed!=bytes){a->writeback_order_uncertain=true;b->writeback_order_uncertain=true;return rc==CUDA_SUCCESS?CUDA_ERROR_UNKNOWN:rc;}
+      return sync_context(*a,d);
+    }
     auto result=staged_copy(dst,src,bytes,
       [&](std::uint64_t address,std::span<std::uint8_t> chunk){
         if(std::chrono::steady_clock::now()>=d){rc=CUDA_ERROR_UNKNOWN;return false;}

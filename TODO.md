@@ -370,3 +370,5 @@
 
 - [x] Add multi-peer authenticated directory/allowlist (bit 12/opcodes 86–88), node-specific rendezvous, operator CLI, reciprocal edge selection in copy_between and tree/ring private scratch transfer. Maintain no replay and legacy protocol (implementation only).
 - [ ] Verify multi-peer CI, add distinct-cert three-node direct tree/ring and missing-edge/invalid-identity regression; parallelize disjoint direct edges and integrate CUDA proxy synchronous peer copy. CI backlog remains queued; no real multi-host validation.
+
+- [x] Integrate synchronous CUDA Proxy remote/remote cuMemcpyPeer with direct/relay automatic copy, existing context locks and fences; invalidate both remote namespaces on ambiguity. Extend two-session mTLS regression to multi-entry directory, unlisted source rejection and successful direct transfer. Three-node direct collective validation still pending.

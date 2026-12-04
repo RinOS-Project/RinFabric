@@ -746,7 +746,7 @@ bool gpu_collective_roundtrip(const TlsConfig& client,const TlsConfig& server,bo
   for(auto& w:workers)if(w.valid())ok=w.get()&&ok;
   return ok&&traces[0].adds==(supported?2u:0u)&&traces[1].adds==0&&traces[0].prepares>0&&!traces[0].live&&!traces[1].live;
 }
-bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server){
+bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,bool directory=false){
   // Dedicated port on loopback; the server only binds it during prepare.
   auto port_probe=TcpListener::bind_ipv4("127.0.0.1",0);
   if(!port_probe)return false;
@@ -763,15 +763,22 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server){
     auto pair=make_loopback_pair();if(!pair.client||!pair.server){ok=false;break;}
     workers[i]=std::async(std::launch::async,[&,i,tcp=std::move(pair.server)]()mutable{
       IoStatus io;auto stream=TlsStream::authenticate(std::move(tcp),server,deadline,io);if(!stream)return false;
-      auto n=negotiate_server(*stream,{1,features,256*1024,memory_extensions(true,true,false)},features,deadline);
+      auto n=negotiate_server(*stream,{1,features,256*1024,memory_extensions(true,true,directory)},features,deadline);
       if(n.status!=IoStatus::ok)return false;
-      auto peer=make_peer_transfer(PeerConfig{"127.0.0.1","127.0.0.1",port,port,i?server:client});
+      PeerConfig config{"127.0.0.1","127.0.0.1",port,port,i?server:client};
+      if(directory){
+        config.local_id=i+1;
+        config.peers.push_back(PeerEndpoint{2-i,"127.0.0.1",port,config.tls.peer_dns_name});
+        config.peers.push_back(PeerEndpoint{3,"127.0.0.1",static_cast<std::uint16_t>(port==65535?port-1:port+1),"other.rinfabric.test"});
+      }
+      auto peer=make_peer_transfer(std::move(config));
+      if(!peer)return false;
       return serve_memory_session(std::move(stream),n.agreed,[&](std::uint32_t,MemoryStatus& status){
         status=MemoryStatus::ok;return std::make_unique<ReduceBackend>(traces[i]);
       },512*1024,8,20s,nullptr,std::move(peer))==IoStatus::ok;
     });
     IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);if(!stream){ok=false;break;}
-    auto n=negotiate_client(*stream,{1,features,256*1024,memory_extensions(true,true,false)},features,deadline);
+    auto n=negotiate_client(*stream,{1,features,256*1024,memory_extensions(true,true,directory)},features,deadline);
     if(n.status!=IoStatus::ok){ok=false;break;}
     remotes[i]=std::make_unique<RemoteMemory>(std::move(stream),n.agreed);
     if(!ok_reply(remotes[i]->open(0,deadline))){ok=false;break;}
@@ -784,7 +791,14 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server){
     auto uploaded=remotes[0]->upload_all(views[0].handle,0,data,deadline);
     ok=uploaded.io==IoStatus::ok&&uploaded.status==MemoryStatus::ok&&uploaded.completed==data.size();
     PeerTicket discarded{};
-    ok=ok&&ok_reply(remotes[1]->peer_prepare(views[1].handle,0,8,discarded,deadline))&&ok_reply(remotes[1]->peer_cancel(deadline));
+    if(directory){
+      PeerDirectory a{},b{};
+      ok=ok&&ok_reply(remotes[0]->peer_directory(a,deadline))&&ok_reply(remotes[1]->peer_directory(b,deadline))&&
+        a.id==1&&b.id==2&&a.allowed==(peer_bit(2)|peer_bit(3))&&b.allowed==(peer_bit(1)|peer_bit(3));
+      auto unknown=remotes[1]->peer_prepare(views[1].handle,0,8,discarded,deadline,4);
+      ok=ok&&unknown.io==IoStatus::ok&&unknown.status==MemoryStatus::invalid;
+    }
+    ok=ok&&ok_reply(remotes[1]->peer_prepare(views[1].handle,0,8,discarded,deadline,directory?1:0))&&ok_reply(remotes[1]->peer_cancel(deadline));
     auto stale=remotes[1]->peer_receive(deadline);
     ok=ok&&stale.io==IoStatus::ok&&stale.status==MemoryStatus::invalid;
     for(auto& r:remotes)r->reset_metrics();
@@ -1662,7 +1676,7 @@ int main(int argc,char** argv){
       for(unsigned i=0;i<3;++i)if(!bulk_window_roundtrip(client,server,i))return 41+i;
       return 0;
     }
-    if(mode=="--peer-transfer")return peer_transfer_roundtrip(client,server)?0:72;
+    if(mode=="--peer-transfer")return peer_transfer_roundtrip(client,server)&&peer_transfer_roundtrip(client,server,true)?0:72;
     if(mode=="--tree-collective")return ring_collective_roundtrip(client,server,true,true)&&ring_collective_roundtrip(client,server,false,true)?0:71;
     if(mode=="--ring-collective")return ring_collective_roundtrip(client,server,true)&&ring_collective_roundtrip(client,server,false)?0:70;
     if(mode=="--gpu-collective")return gpu_collective_roundtrip(client,server,true)&&gpu_collective_roundtrip(client,server,false)?0:69;
