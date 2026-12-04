@@ -97,7 +97,7 @@ MemoryReply RemoteMemory::submit_batch(std::span<const SubmissionCommand> comman
     if(v2)put(payload,cmd.wire_bytes(true)-8,4);
     if(cmd.op==MemoryOp::upload_async){
       for(std::size_t i=0;i<3;++i)put(payload,cmd.words[i]);
-      payload.insert(payload.end(),cmd.upload_data->begin(),cmd.upload_data->end());
+      auto data=cmd.upload_payload();payload.insert(payload.end(),data.begin(),data.end());
     }else if(cmd.op==MemoryOp::download_async){
       for(std::size_t i=0;i<4;++i)put(payload,cmd.words[i]);
     }else if(cmd.op==MemoryOp::kernel_launch){

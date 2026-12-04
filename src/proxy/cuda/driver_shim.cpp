@@ -1369,9 +1369,24 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
             }
           }
         }
-        auto queued=c->submission_lane->enqueue(charge,transfer_deadline,[pointers,reply,upload,download,dst,src,bytes,handle,transfer_deadline,download_chunk,reserve_download]{
+        // Multi-chunk jobs remain FIFO barriers: their internal waves
+        // have separate results and must finish before the next logical job.
+        std::optional<RemoteRange> wave_range;
+        const auto* wave_env=env("RINFABRIC_HOST_ASYNC_BATCH_WAVES");
+        const auto frame=c->frame_limit;
+        const auto upload_chunk=async_upload_chunk_limit(frame);
+        if(c->submission_lane->batching_kernels()&&staged_batch&&std::strcmp(staged_batch,"1")==0&&
+           wave_env&&std::strcmp(wave_env,"1")==0&&
+           (c->features&submission_staging_features)==submission_staging_features){
+          if(upload&&staged_wave_fits(bytes,upload_chunk,frame,false))
+            wave_range=s.addresses.resolve(c->id,dst,bytes);
+          else if(download&&staged_wave_fits(bytes,download_chunk,frame,true))
+            wave_range=s.addresses.resolve(c->id,src,bytes);
+        }
+        auto queued=c->submission_lane->enqueue(charge,transfer_deadline,[pointers,reply,upload,download,dst,src,bytes,handle,transfer_deadline,download_chunk,reserve_download,wave_range,frame,upload_chunk]{
+          auto send=[&](auto commands,auto results,auto d){return pointers->submit_batch(commands,results,d);};
           if(download){
-            auto outcome=download->dispatch(bytes,download_chunk,transfer_deadline,[&](auto count){
+            auto outcome=wave_range?download->dispatch_waves(wave_range->handle,wave_range->offset,handle,bytes,download_chunk,frame,transfer_deadline,send):download->dispatch(bytes,download_chunk,transfer_deadline,[&](auto count){
               return reserve_download?pointers->reserve_staging(true,count,transfer_deadline):MemoryReply{IoStatus::ok,MemoryStatus::ok};
             },[&](auto offset,auto n){
               return pointers->download_async(src+offset,n,handle,transfer_deadline);
@@ -1381,6 +1396,10 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
           }
           if(upload){
             auto outcome=upload->dispatch([&](auto data,auto ids){
+              if(wave_range){
+                auto snapshot=std::shared_ptr<const std::vector<std::uint8_t>>(upload,&upload->data);
+                return submit_staged_waves(wave_range->handle,wave_range->offset,handle,bytes,upload_chunk,frame,std::move(snapshot),ids,transfer_deadline,send);
+              }
               return pointers->upload_async_all(dst,data,handle,transfer_deadline,ids);
             });
             reply->io=upload->result.io;reply->status=upload->result.status;

@@ -21,6 +21,11 @@ struct SubmissionCommand {
   std::size_t arg_count=0;
   // Immutable owned payload; alias the existing caller snapshot without copying.
   std::shared_ptr<const std::vector<std::uint8_t>> upload_data;
+  std::size_t upload_begin=0,upload_size=0;
+  std::span<const std::uint8_t> upload_payload()const noexcept{
+    if(!upload_data||upload_begin>upload_data->size()||upload_size>upload_data->size()-upload_begin)return {};
+    return std::span<const std::uint8_t>(*upload_data).subspan(upload_begin,upload_size);
+  }
   static SubmissionCommand copy(std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes,std::uint64_t stream){
     return {MemoryOp::copy_async,{dst,doff,src,soff,bytes,stream}};
   }
@@ -33,7 +38,11 @@ struct SubmissionCommand {
     std::copy(args.begin(),args.end(),c.args.begin());return c;
   }
   static SubmissionCommand upload(std::uint64_t dst,std::uint64_t offset,std::uint64_t stream,std::shared_ptr<const std::vector<std::uint8_t>> data){
-    SubmissionCommand c{MemoryOp::upload_async,{dst,offset,stream}};c.upload_data=std::move(data);return c;
+    const auto size=data?data->size():0;
+    return upload_slice(dst,offset,stream,std::move(data),0,size);
+  }
+  static SubmissionCommand upload_slice(std::uint64_t dst,std::uint64_t offset,std::uint64_t stream,std::shared_ptr<const std::vector<std::uint8_t>> data,std::size_t begin,std::size_t size){
+    SubmissionCommand c{MemoryOp::upload_async,{dst,offset,stream}};c.upload_data=std::move(data);c.upload_begin=begin;c.upload_size=size;return c;
   }
   static SubmissionCommand download(std::uint64_t src,std::uint64_t offset,std::uint64_t bytes,std::uint64_t stream){
     return {MemoryOp::download_async,{src,offset,bytes,stream}};
@@ -41,7 +50,7 @@ struct SubmissionCommand {
   bool staged()const noexcept{return op==MemoryOp::upload_async||op==MemoryOp::download_async;}
   bool download_id()const noexcept{return op==MemoryOp::download_async;}
   std::size_t wire_bytes(bool v2)const noexcept{
-    if(v2&&op==MemoryOp::upload_async)return 32+(upload_data?upload_data->size():0);
+    if(v2&&op==MemoryOp::upload_async)return 32+upload_payload().size();
     if(v2&&op==MemoryOp::download_async)return 40;
     return v2?56+(op==MemoryOp::kernel_launch?20*arg_count:0):submission_command_bytes;
   }
@@ -50,11 +59,11 @@ struct SubmissionCommand {
     if(staged()){
       const auto feature=op==MemoryOp::upload_async?feature_async_h2d:feature_async_d2h;
       if((features&(submission_staging_features|feature))!=(submission_staging_features|feature)||arg_count||!words[0])return false;
-      if(op==MemoryOp::upload_async)return upload_data&&!upload_data->empty()&&upload_data->size()<=1024*1024&&
+      if(op==MemoryOp::upload_async)return !upload_payload().empty()&&upload_payload().size()<=1024*1024&&
         stream_ok(words[2])&&!words[3]&&!words[4]&&!words[5];
-      return !upload_data&&words[2]&&words[2]<=1024*1024&&stream_ok(words[3])&&!words[4]&&!words[5];
+      return !upload_data&&!upload_begin&&!upload_size&&words[2]&&words[2]<=1024*1024&&stream_ok(words[3])&&!words[4]&&!words[5];
     }
-    if(upload_data)return false;
+    if(upload_data||upload_begin||upload_size)return false;
     if(op==MemoryOp::kernel_launch){
       if((features&(feature_submission_batch_v2|feature_kernel|feature_sync))!=(feature_submission_batch_v2|feature_kernel|feature_sync)||
          !words[0]||!stream_ok(words[1])||arg_count>args.size()||shape.shared_bytes>98304)return false;

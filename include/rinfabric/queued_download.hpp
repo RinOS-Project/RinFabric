@@ -3,6 +3,7 @@
 #include <rinfabric/host_submission_queue.hpp>
 #include <rinfabric/memory_rpc.hpp>
 #include <rinfabric/async_upload_chunks.hpp>
+#include <rinfabric/staged_batch_wave.hpp>
 namespace rinfabric {
 // Worker-private metadata only. No destination pointer or ledger access.
 struct QueuedDownload {
@@ -56,6 +57,27 @@ struct QueuedDownload {
      return Dispatch::uncertain;
    }
    return Dispatch::submitted;
+ }
+ template<class Send>
+ HostSubmissionQueue::Dispatch dispatch_waves(std::uint64_t allocation,std::uint64_t offset,std::uint64_t stream,
+    std::size_t bytes,std::size_t chunk,std::size_t frame,TcpDeadline deadline,Send&& send){
+   using Dispatch=HostSubmissionQueue::Dispatch;
+   if(started||!async_upload_fits(bytes,chunk)){reply={IoStatus::ok,MemoryStatus::invalid};return Dispatch::rejected;}
+   started=true;
+   std::array<std::uint64_t,async_upload_max_chunks> ids{};
+   auto result=submit_staged_waves(allocation,offset,stream,bytes,chunk,frame,{},
+     std::span(ids).first(async_chunk_count(bytes,chunk)),deadline,std::forward<Send>(send));
+   reply={result.io,result.status};
+   while(acknowledged<result.completed){
+     const auto n=std::min(chunk,bytes-acknowledged);
+     segments[count]={acknowledged,n,ids[count]};++count;acknowledged+=n;
+   }
+   if(result.io==IoStatus::ok&&result.status==MemoryStatus::ok&&acknowledged==bytes)return Dispatch::submitted;
+   const bool rejected=result.io==IoStatus::ok&&(result.status==MemoryStatus::invalid||result.status==MemoryStatus::limit||result.status==MemoryStatus::unavailable);
+   if(rejected)return acknowledged?Dispatch::uncertain:Dispatch::rejected;
+   if(acknowledged<bytes)segments[count++]={acknowledged,std::min(chunk,bytes-acknowledged),0};
+   if(reply.io==IoStatus::ok&&reply.status==MemoryStatus::ok)reply.io=IoStatus::invalid_frame;
+   return Dispatch::uncertain;
  }
  template<class Ledger,class Ticket>
  bool import(Ledger& ledger,Ticket ticket)const noexcept{

@@ -57,6 +57,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
           if((caps_.features&(submission_staging_features|feature_async_h2d))!=(submission_staging_features|feature_async_h2d)||size<=24||size-24>1024*1024)return {};
           for(std::size_t i=0;i<3;++i)cmd.words[i]=get(b,pos+8*i);
           cmd.upload_data=std::make_shared<const std::vector<std::uint8_t>>(b.begin()+pos+24,b.begin()+pos+size);
+          cmd.upload_size=cmd.upload_data->size();
         }else if(cmd.op==MemoryOp::download_async){
           if(size!=32)return {};
           for(std::size_t i=0;i<4;++i)cmd.words[i]=get(b,pos+8*i);
@@ -155,7 +156,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
             }
             if(cmd.download_id()){
               auto result=session_->download_async(w[0],w[1],w[2],w[3]);status=result.status;receipt=result.handle;
-            }else status=session_->upload_async(w[0],w[1],*cmd.upload_data,w[2],&receipt);
+            }else status=session_->upload_async(w[0],w[1],cmd.upload_payload(),w[2],&receipt);
             break;
           }
           case MemoryOp::kernel_launch:status=session_->launch(w[0],w[1],cmd.shape,std::span(cmd.args).first(cmd.arg_count));break;

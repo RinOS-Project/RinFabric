@@ -268,5 +268,40 @@ int main(){
    if(!download.accept_batch(d->handle)||download.count!=1||download.segments[0].remote!=1||
       download.segments[0].bytes!=8||download.accept_batch(2))return 36;
  }
+ // Wave results preserve only a positively validated prefix; a lost
+ // second RPC must never resend or release the unconfirmed destination.
+ for(unsigned mode=0;mode<4;++mode){
+   auto data=std::make_shared<const std::vector<std::uint8_t>>(20,7);
+   std::array<std::uint64_t,5> ids{};unsigned calls=0;
+   auto result=submit_staged_waves(1,10,0,20,4,72,data,ids,Q::Clock::now()+5s,
+     [&](auto cmds,auto out,auto)->MemoryReply{
+       ++calls;
+       if(cmds.size()!=(calls==3?1u:2u)||cmds[0].words[1]!=10+(calls-1)*8||
+          cmds[0].upload_payload().size()!=4||cmds[0].upload_payload().data()!=data->data()+(calls-1)*8)
+         return {IoStatus::error};
+       if(calls==2&&mode==1)return {IoStatus::error};
+       for(std::size_t i=0;i<out.size();++i)out[i]={true,MemoryStatus::ok,(calls-1)*2+i+1};
+       if(calls==2&&mode==2)out[1]={true,MemoryStatus::limit,0};
+       if(calls==2&&mode==3)out[0].receipt=2;
+       return {IoStatus::ok,MemoryStatus::ok};
+     });
+   if(!mode){
+     if(result.io!=IoStatus::ok||result.status!=MemoryStatus::ok||result.completed!=20||calls!=3||ids[4]!=5)return 37;
+   }else if(mode==2){
+     if(result.io!=IoStatus::ok||result.status!=MemoryStatus::limit||result.completed!=12||calls!=2||ids[2]!=3||ids[3])return 38;
+   }else if(result.io==IoStatus::ok||result.completed!=8||calls!=2||ids[2])return 39;
+ }
+ {
+   QueuedDownload download;
+   auto outcome=download.dispatch_waves(1,0,0,12,4,80,Q::Clock::now()+5s,
+     [calls=0u](auto,auto out,auto)mutable->MemoryReply{
+       if(++calls==2)return {IoStatus::error};
+       out[0]={true,MemoryStatus::ok,5};out[1]={true,MemoryStatus::ok,6};return {IoStatus::ok,MemoryStatus::ok};
+     });
+   if(outcome!=Q::Dispatch::uncertain||download.acknowledged!=8||download.count!=3||
+      download.segments[0].remote!=5||download.segments[2].offset!=8||download.segments[2].remote)return 40;
+ }
+ if(!staged_wave_fits(20,4,72,false)||staged_wave_fits(20,4,71,false)||
+    !staged_wave_fits(12,4,80,true)||staged_wave_fits(12,4,79,true))return 41;
  return 0;
 }
