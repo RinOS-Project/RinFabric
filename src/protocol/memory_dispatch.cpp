@@ -516,8 +516,14 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     case MemoryOp::peer_channel_probe:case MemoryOp::peer_channel_reset:if(b.size()!=16||!peer_bit(get(b,0))||get(b,8)>1)return {};break;
     case MemoryOp::peer_prepare:if(b.size()!=24)return {};break;
     case MemoryOp::peer_prepare_reuse:case MemoryOp::peer_prepare_from:
-      // Optional explicit source consent is valid only on the negotiated extension.
-      if((b.size()!=32&&!(b.size()==40&&caps_.extensions.has(extension_peer_ipc_consent)&&get(b,32)==1))||!peer_bit(get(b,24)))return {};
+      // Independently negotiated consent bits, legacy 32-byte requests stay valid.
+      if((b.size()!=32&&b.size()!=40)||!peer_bit(get(b,24)))return {};
+      if(b.size()==40){
+        const auto routes=get(b,32);
+        if(!routes||(routes&~std::uint64_t{3})||
+           ((routes&1)&&!caps_.extensions.has(extension_peer_ipc_consent))||
+           ((routes&2)&&!caps_.extensions.has(extension_peer_rdma)))return {};
+      }
       break;
     case MemoryOp::peer_send:if(b.size()!=58)return {};break;
     case MemoryOp::peer_send_reuse:case MemoryOp::peer_send_to:if(b.size()!=66||!peer_bit(get(b,58)))return {};break;
@@ -790,7 +796,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     case MemoryOp::peer_prepare_reuse:case MemoryOp::peer_prepare_from:case MemoryOp::peer_prepare:{
       // Reserve reply storage before creating the listening endpoint.
       std::vector<std::uint8_t> data;data.reserve(34);PeerTicket ticket{};
-      auto status=peer_->prepare(*session_,get(b,0),get(b,8),get(b,16),ticket,op==MemoryOp::peer_prepare?0:get(b,24),op==MemoryOp::peer_prepare_reuse,b.size()==40);
+      auto status=peer_->prepare(*session_,get(b,0),get(b,8),get(b,16),ticket,op==MemoryOp::peer_prepare?0:get(b,24),op==MemoryOp::peer_prepare_reuse,b.size()==40&&(get(b,32)&1),b.size()==40&&(get(b,32)&2));
       if(status!=MemoryStatus::ok)return reply(id,status);
       put(data,ticket.port,2);data.insert(data.end(),ticket.token.begin(),ticket.token.end());
       return reply(id,status,std::move(data));

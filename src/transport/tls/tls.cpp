@@ -84,6 +84,11 @@ TlsStream::TlsStream(std::unique_ptr<Impl> p):impl_(std::move(p)){}
 TlsStream::~TlsStream()=default;
 void TlsStream::set_read_maintenance(std::function<bool()> callback){impl_->read_maintenance=std::move(callback);}
 void TlsStream::set_deadline(TcpDeadline d){impl_->deadline=d;impl_->tcp->set_deadline(d);}
+bool TlsStream::export_peer_rdma_key(std::span<const std::uint8_t> header,std::span<std::uint8_t> key){
+  constexpr char label[]="EXPORTER-RinFabric-peer-rdma-v1";
+  return !impl_->failed&&header.size()==40&&key.size()==32&&
+    SSL_export_keying_material(impl_->ssl.get(),key.data(),key.size(),label,sizeof(label)-1,header.data(),header.size(),1)==1;
+}
 std::unique_ptr<TlsStream> TlsStream::authenticate(std::unique_ptr<TcpStream> tcp,const TlsConfig& cfg,TcpDeadline deadline,IoStatus& status){
   status=IoStatus::error;
   if(!tcp || !valid_name(cfg.peer_dns_name) || !path_ok(cfg.ca_file) || !path_ok(cfg.certificate_file) || !path_ok(cfg.key_file)) return {};

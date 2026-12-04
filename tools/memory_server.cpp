@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/memory_rpc.hpp>
 #include <rinfabric/optimization_policy.hpp>
+#include <rinfabric/rdma.hpp>
 #include "cli_parse.hpp"
 #include <iostream>
 #include <rinfabric/admission.hpp>
@@ -45,7 +46,10 @@ IoStatus serve(std::unique_ptr<TcpStream> tcp,const Config& cfg,std::unique_ptr<
  const bool local_group=bool(local);
  auto peer=local_group?std::move(local):(cfg.peer?make_peer_transfer(*cfg.peer):nullptr);
  const bool reuse=!local_group||bool(cfg.peer);
- auto n=negotiate_server(*tls,{1,features,1024*1024,memory_extensions(optimization_enabled("RINFABRIC_RPC_READ_STREAM_WORKER"),bool(peer),local_group||(cfg.peer&&cfg.peer->local_id),reuse)},feature_memory,deadline);
+ auto extensions=memory_extensions(optimization_enabled("RINFABRIC_RPC_READ_STREAM_WORKER"),bool(peer),local_group||(cfg.peer&&cfg.peer->local_id),reuse);
+ if(!optimization_enabled("RINFABRIC_PEER_RDMA")||!rdma_runtime_available())
+   extensions.words[0]&=~(std::uint32_t{1}<<extension_peer_rdma);
+ auto n=negotiate_server(*tls,{1,features,1024*1024,extensions},feature_memory,deadline);
  if(n.status!=IoStatus::ok)return n.status;
  if(n.agreed.frame_limit<memory_min_frame)return IoStatus::invalid_frame;
  auto factory=[ordinal=cfg.ordinal,pinned=cfg.pinned_staging](std::uint32_t requested,MemoryStatus& s)->std::unique_ptr<MemoryBackend>{

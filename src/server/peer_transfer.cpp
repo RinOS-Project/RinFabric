@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <limits>
 #include "ipc_socket.hpp"
+#include <rinfabric/rdma.hpp>
+#include <rinfabric/optimization_policy.hpp>
 namespace rinfabric {
 namespace {
 using Clock=std::chrono::steady_clock;
@@ -17,7 +19,8 @@ class DirectPeer final:public PeerTransfer {
   std::uint64_t handle_=0,offset_=0,bytes_=0;
   bool active_=false;
   std::uint64_t source_=0;
-  bool reuse_=false,source_ipc_=false;
+  bool reuse_=false,source_ipc_=false,source_rdma_=false;
+  std::array<bool,65> rdma_in_failed_{},rdma_out_failed_{};
   // Each authenticated direction belongs to a single configured identity
   // and the lifetime of this private control session. No independent LRU
   // eviction: the remote endpoint must not silently expect a stale socket.
@@ -36,6 +39,18 @@ class DirectPeer final:public PeerTransfer {
     std::copy(ticket.token.begin(),ticket.token.end(),h.begin());
     for(unsigned i=0;i<8;++i)h[32+i]=static_cast<std::uint8_t>(n>>(56-8*i));
     return h;
+  }
+  // Exchange independent setup results over TLS before posting any SEND.
+  static bool rdma_ready(TlsStream& s,bool local,bool& both){
+    const std::array<std::uint8_t,1> tx{static_cast<std::uint8_t>(local)};
+    std::array<std::uint8_t,1> rx{};
+    if(s.write_exact(tx)!=IoStatus::ok||s.read_exact(rx)!=IoStatus::ok||rx[0]>1)return false;
+    both=local&&rx[0];return true;
+  }
+  static bool rdma_crypt(TlsStream& s,const std::array<std::uint8_t,40>& h,std::span<std::uint8_t> plain,std::span<std::uint8_t> wire,bool encrypt){
+    struct Key {std::array<std::uint8_t,32> bytes{};~Key(){OPENSSL_cleanse(bytes.data(),bytes.size());}} key;
+    if(!s.export_peer_rdma_key(h,key.bytes))return false;
+    return encrypt?rdma_seal(key.bytes,h,plain,wire):rdma_open(key.bytes,h,wire,plain);
   }
   static bool ack(TlsStream& s){
     std::array<std::uint8_t,1> b{};return s.read_exact(b)==IoStatus::ok&&b[0]==1;
@@ -81,9 +96,9 @@ public:
   }
   void cancel()noexcept override{
     active_=false;OPENSSL_cleanse(token_.data(),token_.size());
-    handle_=offset_=bytes_=source_=0;expiry_={};reuse_=false;source_ipc_=false;
+    handle_=offset_=bytes_=source_=0;expiry_={};reuse_=false;source_ipc_=false;source_rdma_=false;
   }
-  MemoryStatus prepare(MemorySession& s,std::uint64_t h,std::uint64_t o,std::uint64_t n,PeerTicket& out,std::uint64_t source,bool reuse,bool source_ipc)override{
+  MemoryStatus prepare(MemorySession& s,std::uint64_t h,std::uint64_t o,std::uint64_t n,PeerTicket& out,std::uint64_t source,bool reuse,bool source_ipc,bool source_rdma)override{
     if((reuse&&!source)||(cfg_.local_id?!endpoint(source):source!=0))return MemoryStatus::invalid;
     if(pending())return MemoryStatus::limit;
     if(!valid(s,h,o,n))return MemoryStatus::invalid;
@@ -92,7 +107,7 @@ public:
     if(!listener_)listener_=TcpListener::bind_ipv4(cfg_.bind_ip,cfg_.bind_port);
     if(!listener_)return MemoryStatus::limit;
     if(RAND_bytes(token_.data(),static_cast<int>(token_.size()))!=1){cancel();return MemoryStatus::driver_error;}
-    handle_=h;offset_=o;bytes_=n;source_=source;reuse_=reuse;source_ipc_=source_ipc;expiry_=Clock::now()+15s;
+    handle_=h;offset_=o;bytes_=n;source_=source;reuse_=reuse;source_ipc_=source_ipc;source_rdma_=source_rdma;expiry_=Clock::now()+15s;
     out={listener_->port(),token_};active_=true;
     return MemoryStatus::ok;
   }
@@ -101,7 +116,7 @@ public:
     // Consume the rendezvous before accepting any connection. No replay,
     // including failed authentication or a mismatched token.
     auto deadline=expiry_;auto expected=header(PeerTicket{listener_->port(),token_},bytes_);
-    auto h=handle_,o=offset_,n=bytes_;auto source=source_;auto reuse=reuse_;auto token=token_;auto source_ipc=source_ipc_;cancel();
+    auto h=handle_,o=offset_,n=bytes_;auto source=source_;auto reuse=reuse_;auto token=token_;auto source_ipc=source_ipc_;auto source_rdma=source_rdma_;cancel();
     if(!valid(s,h,o,n))return MemoryStatus::invalid;
     std::unique_ptr<TlsStream> peer;
     if(reuse)peer=std::move(incoming_[source]);
@@ -119,9 +134,9 @@ public:
     constexpr std::array<std::uint8_t,1> yes{1};
     if(peer->read_exact(got)!=IoStatus::ok||CRYPTO_memcmp(expected.data(),got.data(),got.size())!=0)return reuse?MemoryStatus::driver_error:MemoryStatus::invalid;
     MemoryStatus status=MemoryStatus::unavailable;
-    bool imported=false;
-#ifdef __linux__
+    bool imported=false,rdma_received=false;
     auto configured=endpoint(source);
+#ifdef __linux__
     auto local=source_ipc&&configured&&configured->ipc&&s.ipc_scratch_available()?ipc_detail::listener(token):ipc_detail::Fd{};
     if(local&&s.reserve_ipc_import()==MemoryStatus::ok){
       // Release only an unused reservation on every early exit.
@@ -136,8 +151,26 @@ public:
       }
     }else
 #endif
-    if(peer->write_exact(yes)!=IoStatus::ok)return MemoryStatus::driver_error;
-    if(!imported){
+    {
+      auto rdma=source_rdma&&configured&&n>=rdma_threshold&&!rdma_in_failed_[source]&&
+        optimization_enabled("RINFABRIC_PEER_RDMA")?RdmaRecord::listen(cfg_.bind_ip,static_cast<std::size_t>(n)+rdma_tag_bytes):nullptr;
+      if(rdma&&rdma->port()){
+        const auto port=rdma->port();
+        const std::array<std::uint8_t,3> offer{3,static_cast<std::uint8_t>(port>>8),static_cast<std::uint8_t>(port)};
+        if(peer->write_exact(offer)!=IoStatus::ok)return MemoryStatus::driver_error;
+        const bool local_ready=rdma->accept(std::min(deadline,Clock::now()+std::chrono::seconds(2)));
+        bool both=false;if(!rdma_ready(*peer,local_ready,both))return MemoryStatus::driver_error;
+        if(both){
+          std::vector<std::uint8_t> data(static_cast<std::size_t>(n));
+          if(!rdma->receive(deadline)||!rdma_crypt(*peer,expected,data,rdma->buffer(),false))return MemoryStatus::driver_error;
+          status=s.upload(h,o,data);rdma_received=true;
+        }else rdma_in_failed_[source]=true;
+      }else{
+        if(source_rdma&&configured&&n>=rdma_threshold)rdma_in_failed_[source]=true;
+        if(peer->write_exact(yes)!=IoStatus::ok)return MemoryStatus::driver_error;
+      }
+    }
+    if(!imported&&!rdma_received){
       std::vector<std::uint8_t> data(static_cast<std::size_t>(n));
       if(peer->read_exact(data)!=IoStatus::ok)return MemoryStatus::driver_error;
       // No destination write until the entire authenticated payload arrives.
@@ -171,10 +204,26 @@ public:
     const auto admission_start=Clock::now();
     std::array<std::uint8_t,1> admission{};
     if(peer->write_exact(hello)!=IoStatus::ok||peer->read_exact(admission)!=IoStatus::ok||
-       (admission[0]!=1&&admission[0]!=2))return MemoryStatus::driver_error;
+       (admission[0]!=1&&admission[0]!=2&&admission[0]!=3))return MemoryStatus::driver_error;
     const auto admission_end=Clock::now();
     const auto payload_start=Clock::now();
-    bool exported=false;
+    bool exported=false,rdma_sent=false;
+    if(admission[0]==3){
+      std::array<std::uint8_t,2> wire_port{};
+      if(peer->read_exact(wire_port)!=IoStatus::ok)return MemoryStatus::driver_error;
+      const auto rdma_port=static_cast<std::uint16_t>((std::uint16_t(wire_port[0])<<8)|wire_port[1]);
+      if(!rdma_port||!p||n<rdma_threshold)return MemoryStatus::driver_error;
+      auto rdma=!rdma_out_failed_[destination]&&optimization_enabled("RINFABRIC_PEER_RDMA")?
+        RdmaRecord::connect(cfg_.bind_ip,p->ip,rdma_port,static_cast<std::size_t>(n)+rdma_tag_bytes,
+          std::min(deadline,Clock::now()+std::chrono::seconds(2))):nullptr;
+      bool both=false;if(!rdma_ready(*peer,bool(rdma),both))return MemoryStatus::driver_error;
+      if(both){
+        std::vector<std::uint8_t> data(static_cast<std::size_t>(n));
+        if(s.download(h,o,data)!=MemoryStatus::ok||!rdma_crypt(*peer,hello,data,rdma->buffer(),true)||
+           !rdma->send(deadline)||!ack(*peer))return MemoryStatus::driver_error;
+        rdma_sent=true;
+      }else rdma_out_failed_[destination]=true;
+    }
     if(admission[0]==2){
       std::array<std::uint8_t,1> mode{0};
 #ifdef __linux__
@@ -200,7 +249,7 @@ public:
 #endif
       if(!exported&&peer->write_exact(mode)!=IoStatus::ok)return MemoryStatus::driver_error;
     }
-    if(!exported){
+    if(!exported&&!rdma_sent){
       std::vector<std::uint8_t> data(static_cast<std::size_t>(n));
       auto status=s.download(h,o,data);
       if(status!=MemoryStatus::ok)return reuse?MemoryStatus::driver_error:status;

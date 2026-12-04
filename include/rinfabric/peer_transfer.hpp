@@ -32,7 +32,7 @@ public:
   virtual MemoryStatus reset_channel(std::uint64_t,bool){return MemoryStatus::unavailable;}
   virtual bool pending()noexcept=0;
   virtual void cancel()noexcept=0;
-  virtual MemoryStatus prepare(MemorySession&,std::uint64_t,std::uint64_t,std::uint64_t,PeerTicket&,std::uint64_t source=0,bool reuse=false,bool source_ipc=false)=0;
+  virtual MemoryStatus prepare(MemorySession&,std::uint64_t,std::uint64_t,std::uint64_t,PeerTicket&,std::uint64_t source=0,bool reuse=false,bool source_ipc=false,bool source_rdma=false)=0;
   virtual MemoryStatus receive(MemorySession&)=0;
   virtual MemoryStatus send(MemorySession&,std::uint64_t,std::uint64_t,std::uint64_t,const PeerTicket&,std::uint64_t destination=0,bool reuse=false)=0;
 };

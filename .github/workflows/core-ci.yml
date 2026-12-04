@@ -15,7 +15,7 @@ jobs:
         tls: ['ON', 'OFF']
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y libssl-dev
+      - run: sudo apt-get update && sudo apt-get install -y libssl-dev librdmacm-dev libibverbs-dev pkg-config
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DRINFABRIC_ENABLE_TLS=${{ matrix.tls }} -DRINFABRIC_BUILD_CUDA_PROXY=OFF -DBUILD_TESTING=ON
       - run: cmake --build build --parallel 2
       - run: ctest --test-dir build --output-on-failure --timeout 60

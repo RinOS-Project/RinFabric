@@ -1388,14 +1388,15 @@ MemoryReply RemoteMemory::peer_directory(PeerDirectory& out,TcpDeadline d){
   }
   return r;
 }
-MemoryReply RemoteMemory::peer_prepare(std::uint64_t h,std::uint64_t off,std::uint64_t n,PeerTicket& ticket,TcpDeadline d,std::uint64_t source,bool reuse,bool source_ipc){
+MemoryReply RemoteMemory::peer_prepare(std::uint64_t h,std::uint64_t off,std::uint64_t n,PeerTicket& ticket,TcpDeadline d,std::uint64_t source,bool reuse,bool source_ipc,bool source_rdma){
   ticket={};
   if(!supports_peer_transfer())return {IoStatus::ok,MemoryStatus::unavailable};
   if(!h||!n||n>peer_transfer_limit||n>std::numeric_limits<std::uint64_t>::max()-off)return {IoStatus::ok,MemoryStatus::invalid};
   if(source&&(!peer_bit(source)||!supports_peer_directory()))return {IoStatus::ok,MemoryStatus::invalid};
   if(reuse&&(!source||!supports_peer_reuse()))return {IoStatus::ok,MemoryStatus::invalid};
   auto data=words({h,off,n});if(source)put(data,source);
-  if(source&&source_ipc&&supports_peer_ipc_consent())put(data,1);
+  const std::uint64_t routes=(source_ipc&&supports_peer_ipc_consent()?1u:0u)|(source_rdma&&supports_peer_rdma()?2u:0u);
+  if(source&&routes)put(data,routes);
   auto r=call(reuse?MemoryOp::peer_prepare_reuse:source?MemoryOp::peer_prepare_from:MemoryOp::peer_prepare,std::move(data),34,d);
   if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok){
     ticket.port=static_cast<std::uint16_t>(get(r.data,0,2));

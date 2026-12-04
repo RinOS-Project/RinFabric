@@ -25,6 +25,8 @@ public:
   TlsStream(const TlsStream&)=delete;
   TlsStream& operator=(const TlsStream&)=delete;
   void set_deadline(TcpDeadline);
+  // A distinct per-ticket key, bound to the mutually authenticated TLS session.
+  bool export_peer_rdma_key(std::span<const std::uint8_t> ticket_header,std::span<std::uint8_t> key);
   // Called on the reading thread during idle TCP waits; false aborts TLS.
   void set_read_maintenance(std::function<bool()>);
   IoStatus read_exact(std::span<std::uint8_t>) override;
