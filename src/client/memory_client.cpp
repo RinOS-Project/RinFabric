@@ -40,6 +40,7 @@ RemoteMemory::RemoteMemory(std::unique_ptr<TlsStream> s,Capabilities c,std::uint
   value=std::getenv("RINFABRIC_RPC_READ_PIPELINE");prefer_read_pipeline_=value&&std::strcmp(value,"1")==0;
   value=std::getenv("RINFABRIC_RPC_WRITE_PIPELINE");prefer_write_pipeline_=value&&std::strcmp(value,"1")==0;
   value=std::getenv("RINFABRIC_RPC_COPY_WINDOW");prefer_copy_window_=value&&std::strcmp(value,"1")==0;
+  value=std::getenv("RINFABRIC_RPC_COMMAND_WINDOW");prefer_command_window_=value&&std::strcmp(value,"1")==0;
 }
 RemoteMemory::~RemoteMemory(){
   if(report_metrics_)try{
@@ -227,8 +228,13 @@ MemoryReply RemoteMemory::query_transfers(std::span<const std::uint64_t> ids,std
   for(std::size_t i=0;i<ids.size();++i)out[i]=static_cast<MemoryStatus>(get(r.data,i*4,4));
   return r;
 }
-MemoryReply RemoteMemory::submit_copy_window(std::span<const SubmissionCommand> commands,std::span<SubmissionResult> out,TcpDeadline d){
-  if(!copy_window_enabled(caps_)||!stream_||!next_||commands.empty()||commands.size()>copy_window_limit||
+MemoryReply RemoteMemory::submit_command_window(std::span<const SubmissionCommand> commands,std::span<SubmissionResult> out,TcpDeadline d){
+  std::fill(out.begin(),out.end(),SubmissionResult{});
+  if(!command_window_enabled(caps_))return {IoStatus::ok,MemoryStatus::unavailable};
+  return submit_ordered_window(commands,out,d,true);
+}
+MemoryReply RemoteMemory::submit_ordered_window(std::span<const SubmissionCommand> commands,std::span<SubmissionResult> out,TcpDeadline d,bool mixed){
+  if(!(mixed?command_window_enabled(caps_):copy_window_enabled(caps_))||!stream_||!next_||commands.empty()||commands.size()>copy_window_limit||
      commands.size()!=out.size()||caps_.frame_limit<copy_window_request_bytes||
      commands.size()-1>std::numeric_limits<std::uint32_t>::max()-next_)
     return {IoStatus::invalid_frame,MemoryStatus::invalid};
@@ -250,11 +256,21 @@ MemoryReply RemoteMemory::submit_copy_window(std::span<const SubmissionCommand> 
   };
   try{
     for(std::size_t i=0;i<commands.size();++i){
-      if(commands[i].op!=MemoryOp::copy_async||!commands[i].valid(caps_.features))
+      const auto& cmd=commands[i];
+      if(!command_window_valid(cmd,caps_.features)||(!mixed&&cmd.op!=MemoryOp::copy_async)||
+         (mixed&&command_window_bytes(cmd)>caps_.frame_limit))
         return {IoStatus::ok,MemoryStatus::invalid};
       std::vector<std::uint8_t> b;put(b,commands.size(),4);put(b,i,4);
-      for(auto w:commands[i].words)put(b,w);
-      frames[i]={{static_cast<std::uint32_t>(MemoryOp::copy_window),next_+static_cast<std::uint32_t>(i),copy_window_request_bytes},std::move(b)};
+      if(mixed)put(b,static_cast<std::uint32_t>(cmd.op),4);
+      if(cmd.op==MemoryOp::kernel_launch){
+        put(b,cmd.words[0]);put(b,cmd.words[1]);
+        for(auto x:cmd.shape.grid)put(b,x,4);
+        for(auto x:cmd.shape.block)put(b,x,4);
+        put(b,cmd.shape.shared_bytes,4);put(b,cmd.arg_count,4);
+        for(auto arg:std::span(cmd.args).first(cmd.arg_count)){put(b,static_cast<std::uint32_t>(arg.kind),4);put(b,arg.value);put(b,arg.offset);}
+      }else for(auto w:cmd.words)put(b,w);
+      frames[i]={{static_cast<std::uint32_t>(mixed?MemoryOp::command_window:MemoryOp::copy_window),
+        next_+static_cast<std::uint32_t>(i),static_cast<std::uint32_t>(b.size())},std::move(b)};
     }
     if(Clock::now()>=d)return fail(IoStatus::timeout);
     stream_->set_deadline(d);++metrics_.pipeline_windows;
@@ -312,10 +328,14 @@ MemoryReply RemoteMemory::submit_batch(std::span<const SubmissionCommand> comman
        cmd.wire_bytes(v2)>caps_.frame_limit-size)return {IoStatus::ok,MemoryStatus::invalid};
     size+=cmd.wire_bytes(v2);
   }
+  if(prefer_command_window_&&command_window_enabled(caps_)&&commands.size()>1&&commands.size()<=copy_window_limit&&
+     std::all_of(commands.begin(),commands.end(),[&](const auto& cmd){
+       return command_window_valid(cmd,caps_.features)&&command_window_bytes(cmd)<=caps_.frame_limit;
+     }))return submit_ordered_window(commands,out,d,true);
   if(prefer_copy_window_&&copy_window_enabled(caps_)&&commands.size()>1&&commands.size()<=copy_window_limit&&
      caps_.frame_limit>=copy_window_request_bytes&&
      std::all_of(commands.begin(),commands.end(),[](const auto& cmd){return cmd.op==MemoryOp::copy_async;}))
-    return submit_copy_window(commands,out,d);
+    return submit_ordered_window(commands,out,d,false);
   std::vector<std::uint8_t> payload;payload.reserve(size);
   for(const auto& cmd:commands){
     put(payload,static_cast<std::uint32_t>(cmd.op),4);

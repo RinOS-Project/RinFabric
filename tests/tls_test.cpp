@@ -640,6 +640,53 @@ bool extension_roundtrip(const TlsConfig& client,const TlsConfig& server,unsigne
 }
 // A malformed extension welcome or a bit the client did not advertise
 // cannot silently downgrade to legacy mode.
+bool command_window_roundtrip(const TlsConfig& client,const TlsConfig& server,bool supported){
+  auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
+  constexpr auto features=feature_memory|feature_legacy_stream|submission_batch_features|feature_submission_batch_v2|feature_capability_extensions;
+  auto offered=memory_extensions();if(!supported)offered.words[0]&=~(std::uint32_t{1}<<extension_command_window);
+  auto deadline=std::chrono::steady_clock::now()+8s;
+  StagingTrace trace;
+  auto worker=std::async(std::launch::async,[&]{
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.server),server,deadline,io);
+    if(!stream)return false;
+    auto n=negotiate_server(*stream,{1,features,1024,offered},feature_memory,deadline);
+    if(n.status!=IoStatus::ok)return false;
+    return serve_memory_session(std::move(stream),n.agreed,[&](std::uint32_t,MemoryStatus& s){
+      s=MemoryStatus::ok;return std::make_unique<StagingBackend>(trace);
+    },128,8,8s)==IoStatus::ok;
+  });
+  bool ok=false;
+  {
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);
+    if(stream){
+      auto n=negotiate_client(*stream,{1,features,1024,memory_extensions()},feature_memory,deadline);
+      if(n.status==IoStatus::ok){
+        RemoteMemory remote(std::move(stream),n.agreed);
+        auto is=[](const MemoryReply& r){return r.io==IoStatus::ok&&r.status==MemoryStatus::ok;};
+        if(is(remote.open(0,deadline))){
+          auto a=remote.allocate(16,deadline),b=remote.allocate(16,deadline);
+          if(is(a)&&is(b)){
+            std::array commands{SubmissionCommand::copy(b.handle,0,a.handle,0,4,0),
+              SubmissionCommand::record(999,0),SubmissionCommand::copy(b.handle,4,a.handle,4,4,0)};
+            std::array<SubmissionResult,3> out{};
+            remote.reset_metrics();
+            auto r=remote.submit_command_window(commands,out,deadline);
+            if(supported){
+              auto m=remote.metrics();
+              ok=is(r)&&out[0].attempted&&out[0].status==MemoryStatus::ok&&out[0].receipt&&
+                out[1].attempted&&out[1].status==MemoryStatus::invalid&&!out[1].receipt&&!out[2].attempted&&
+                m.pipeline_requests==3&&m.pipeline_windows==1&&m.submission_ok==1&&m.submission_skipped==1;
+            }else ok=r.io==IoStatus::ok&&r.status==MemoryStatus::unavailable&&!remote.metrics().requests;
+            ok=is(remote.context_sync(deadline))&&ok;
+            ok=is(remote.free(a.handle,deadline))&&is(remote.free(b.handle,deadline))&&ok;
+          }
+          ok=is(remote.close(deadline))&&ok;
+        }
+      }
+    }
+  }
+  return worker.get()&&ok;
+}
 bool extension_fault(const TlsConfig& client,const TlsConfig& server,bool unknown){
   auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
   Capabilities caps{1,feature_memory|feature_capability_extensions,1024};
@@ -737,5 +784,6 @@ int main(int argc,char** argv){
   if(!write_pipeline_fault(client,server,true)||!write_pipeline_fault(client,server,false))return 25;
   for(unsigned mode=0;mode<5;++mode)if(!extension_roundtrip(client,server,mode))return 26+mode;
   if(!extension_fault(client,server,false)||!extension_fault(client,server,true))return 31;
+  if(!command_window_roundtrip(client,server,true)||!command_window_roundtrip(client,server,false))return 32;
   return 0;
 }
