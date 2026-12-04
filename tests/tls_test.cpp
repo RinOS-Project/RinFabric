@@ -704,7 +704,7 @@ bool extension_roundtrip(const TlsConfig& client,const TlsConfig& server,unsigne
 }
 // A malformed extension welcome or a bit the client did not advertise
 // cannot silently downgrade to legacy mode.
-bool command_window_roundtrip(const TlsConfig& client,const TlsConfig& server,bool supported){
+bool command_window_roundtrip(const TlsConfig& client,const TlsConfig& server,bool supported,bool pump=false){
   auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
   constexpr auto features=feature_memory|feature_legacy_stream|submission_batch_features|feature_submission_batch_v2|feature_capability_extensions;
   auto offered=memory_extensions();if(!supported)offered.words[0]&=~(std::uint32_t{1}<<extension_command_window);
@@ -730,6 +730,7 @@ bool command_window_roundtrip(const TlsConfig& client,const TlsConfig& server,bo
         if(is(remote.open(0,deadline))){
           auto a=remote.allocate(16,deadline),b=remote.allocate(16,deadline);
           if(is(a)&&is(b)){
+            remote.enable_tls_exchange(pump);
             std::array commands{SubmissionCommand::copy(b.handle,0,a.handle,0,4,0),
               SubmissionCommand::record(999,0),SubmissionCommand::copy(b.handle,4,a.handle,4,4,0)};
             std::array<SubmissionResult,3> out{};
@@ -739,7 +740,8 @@ bool command_window_roundtrip(const TlsConfig& client,const TlsConfig& server,bo
               auto m=remote.metrics();
               ok=is(r)&&out[0].attempted&&out[0].status==MemoryStatus::ok&&out[0].receipt&&
                 out[1].attempted&&out[1].status==MemoryStatus::invalid&&!out[1].receipt&&!out[2].attempted&&
-                m.pipeline_requests==3&&m.pipeline_windows==1&&m.submission_ok==1&&m.submission_skipped==1;
+                m.pipeline_requests==3&&m.pipeline_windows==1&&m.submission_ok==1&&m.submission_skipped==1&&
+                m.tls_exchange_windows==(pump?1u:0u)&&!m.tls_exchange_failures;
             }else ok=r.io==IoStatus::ok&&r.status==MemoryStatus::unavailable&&!remote.metrics().requests;
             ok=is(remote.context_sync(deadline))&&ok;
             ok=is(remote.free(a.handle,deadline))&&is(remote.free(b.handle,deadline))&&ok;
@@ -750,6 +752,49 @@ bool command_window_roundtrip(const TlsConfig& client,const TlsConfig& server,bo
     }
   }
   return worker.get()&&ok;
+}
+// Simultaneous large transfers exceed ordinary socket buffer capacity.
+// Both owners run the pump; neither side starts with a blocking write.
+bool tls_duplex_roundtrip(const TlsConfig& client,const TlsConfig& server){
+  auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
+  auto deadline=std::chrono::steady_clock::now()+20s;
+  auto exchange=[&](std::unique_ptr<TcpStream> tcp,const TlsConfig& cfg,std::size_t send_size,std::size_t recv_size,unsigned seed,unsigned peer_seed){
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(tcp),cfg,deadline,io);if(!stream)return false;
+    std::vector<std::uint8_t> tx(send_size),rx(recv_size,0);
+    auto value=[](std::size_t i,unsigned s){return static_cast<std::uint8_t>((i*17+s)%251);};
+    for(std::size_t i=0;i<tx.size();++i)tx[i]=value(i,seed);
+    std::array<std::span<const std::uint8_t>,3> parts{std::span(tx).first(13),{},std::span(tx).subspan(13)};
+    auto r=stream->exchange_exact(parts,rx);
+    if(r.status!=IoStatus::ok||r.accepted!=tx.size()||r.received!=rx.size())return false;
+    for(std::size_t i=0;i<rx.size();++i)if(rx[i]!=value(i,peer_seed))return false;
+    // Ordinary framing remains usable after the pump drained its output.
+    Frame f{{99,12,1},{42}},reply{};
+    if(cfg.role==TlsRole::client)return write_frame(*stream,f)==IoStatus::ok&&read_frame(*stream,reply)==IoStatus::ok&&reply.payload==f.payload;
+    return read_frame(*stream,reply)==IoStatus::ok&&reply.payload==f.payload&&write_frame(*stream,reply)==IoStatus::ok;
+  };
+  constexpr std::size_t a=6*1024*1024+17,b=5*1024*1024+23;
+  auto worker=std::async(std::launch::async,[&]{return exchange(std::move(pair.server),server,b,a,71,19);});
+  bool ok=exchange(std::move(pair.client),client,a,b,19,71);
+  return worker.get()&&ok;
+}
+bool tls_duplex_timeout(const TlsConfig& client,const TlsConfig& server){
+  auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
+  auto deadline=std::chrono::steady_clock::now()+5s;
+  std::promise<void> ready,release;auto started=ready.get_future();auto finish=release.get_future();
+  auto worker=std::async(std::launch::async,[&]{
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.server),server,deadline,io);
+    ready.set_value();if(!stream)return false;
+    return finish.wait_until(deadline)==std::future_status::ready;
+  });
+  IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);
+  bool ok=false;
+  if(stream&&started.wait_until(deadline)==std::future_status::ready){
+    stream->set_deadline(std::chrono::steady_clock::now()+100ms);
+    std::array<std::uint8_t,1> rx{};
+    auto r=stream->exchange_exact({},rx);
+    ok=r.status==IoStatus::timeout&&!r.received&&stream->read_exact(rx)==IoStatus::error;
+  }
+  release.set_value();stream.reset();return worker.get()&&ok;
 }
 bool extension_fault(const TlsConfig& client,const TlsConfig& server,bool unknown){
   auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
@@ -851,5 +896,8 @@ int main(int argc,char** argv){
   if(!command_window_roundtrip(client,server,true)||!command_window_roundtrip(client,server,false))return 32;
   if(!read_pipeline_roundtrip(client,server,true,true))return 33;
   for(unsigned mode=0;mode<4;++mode)if(!read_scheduler_fault(client,server,mode))return 34+mode;
+  if(!tls_duplex_roundtrip(client,server))return 38;
+  if(!tls_duplex_timeout(client,server))return 39;
+  if(!command_window_roundtrip(client,server,true,true))return 40;
   return 0;
 }

@@ -194,6 +194,7 @@ struct RpcMetrics {
   std::uint64_t upload_window_ok_bytes=0,upload_window_skipped=0;
   std::uint64_t read_scheduler_windows=0,read_scheduler_reordered=0;
   std::uint64_t read_scheduler_request_peak=0,read_scheduler_reply_peak=0;
+  std::uint64_t tls_exchange_windows=0,tls_exchange_failures=0;
   // Cumulative exchange counts in <=100us, <=1ms, <=10ms, <=100ms, >100ms bins.
   std::array<std::uint64_t,5> latency_bins{};
   std::string json()const;
@@ -207,6 +208,7 @@ public:
   void reset_metrics()noexcept{metrics_={};}
   // Owner thread only. Selection still requires the negotiated extension.
   void enable_read_scheduler(bool enabled=true)noexcept{prefer_read_scheduler_=enabled;}
+  void enable_tls_exchange(bool enabled=true)noexcept{prefer_tls_exchange_=enabled;}
   MemoryReply reset_context(TcpDeadline);
   MemoryReply memory_info(TcpDeadline);
   MemoryReply transfer_credits(TransferCredits&,TcpDeadline);
@@ -261,7 +263,7 @@ public:
   TransferResult download_pipelined(std::uint64_t,std::uint64_t,std::span<std::uint8_t>,TcpDeadline);
 private:
   MemoryReply submit_ordered_window(std::span<const SubmissionCommand>,std::span<SubmissionResult>,TcpDeadline,bool mixed);
-  bool prefer_copy_window_=false,prefer_command_window_=false;
+  bool prefer_copy_window_=false,prefer_command_window_=false,prefer_tls_exchange_=false;
   struct ReadRequest {std::array<std::uint64_t,3> words{};std::size_t expected=0;};
   using ReadSink=std::function<void(std::size_t,MemoryStatus,std::span<const std::uint8_t>)>;
   MemoryReply read_pipeline_window(MemoryOp,std::span<const ReadRequest>,TcpDeadline,const ReadSink&);

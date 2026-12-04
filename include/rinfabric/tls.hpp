@@ -11,6 +11,13 @@ struct TlsConfig {
   // Required DNS identity of the peer, on BOTH sides. No wildcard matching.
   std::string peer_dns_name;
 };
+// Bounded caller-owned plaintext buffers; no record/application replay.
+inline constexpr std::size_t tls_exchange_byte_limit=8*1024*1024+4096;
+inline constexpr std::size_t tls_exchange_span_limit=32;
+struct TlsExchangeResult {
+  IoStatus status=IoStatus::error;
+  std::size_t accepted=0,received=0; // accepted by TLS, not peer acknowledgement
+};
 class TlsStream final : public ByteStream {
 public:
   struct Impl;
@@ -22,6 +29,11 @@ public:
   void set_read_maintenance(std::function<bool()>);
   IoStatus read_exact(std::span<std::uint8_t>) override;
   IoStatus write_exact(std::span<const std::uint8_t>) override;
+  // Exchange known-length plaintext in both directions on the same owner.
+  // Nonoverlapping immutable send spans and writable receive span must stay
+  // valid for the call. On failure the TLS stream is permanently unusable.
+  // Not for idle-maintenance/server dispatch; caller validates framing.
+  TlsExchangeResult exchange_exact(std::span<const std::span<const std::uint8_t>>,std::span<std::uint8_t>);
   // Consumes TCP ownership even on failure. No plaintext fallback.
   static std::unique_ptr<TlsStream> authenticate(std::unique_ptr<TcpStream>,const TlsConfig&,TcpDeadline,IoStatus&);
 private:

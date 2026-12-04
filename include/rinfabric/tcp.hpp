@@ -15,6 +15,12 @@ public:
   TcpStream& operator=(const TcpStream&) = delete;
   // Partial I/O for layered transports; count is zero on failure.
   IoStatus read_some(std::span<std::uint8_t>, std::size_t& count);
+  // Immediate nonblocking socket operations: ok with count==0 means would-block.
+  // The socket remains owned by the caller; no internal threads.
+  IoStatus try_read(std::span<std::uint8_t>,std::size_t& count);
+  IoStatus try_write(std::span<const std::uint8_t>,std::size_t& count);
+  // Wait for either requested direction using the existing absolute deadline.
+  IoStatus wait_io(bool reading,bool writing);
   void set_deadline(std::chrono::steady_clock::time_point);
   IoStatus read_exact(std::span<std::uint8_t>) override;
   IoStatus write_exact(std::span<const std::uint8_t>) override;

@@ -71,6 +71,49 @@ struct TcpStream::Impl {
 TcpStream::TcpStream(std::unique_ptr<Impl> p):impl_(std::move(p)){}
 TcpStream::~TcpStream()=default;
 void TcpStream::set_deadline(Clock::time_point d){impl_->deadline=d;}
+IoStatus TcpStream::try_read(std::span<std::uint8_t> b,std::size_t& count){
+  count=0;if(b.empty())return IoStatus::ok;
+  if(Clock::now()>=impl_->deadline)return IoStatus::timeout;
+  auto n=recv(impl_->handle.s,reinterpret_cast<char*>(b.data()),static_cast<int>(std::min<std::size_t>(b.size(),INT_MAX)),0);
+  if(n==0)return IoStatus::closed;
+  if(n<0)return retry()?IoStatus::ok:IoStatus::error;
+  count=static_cast<std::size_t>(n);return IoStatus::ok;
+}
+IoStatus TcpStream::try_write(std::span<const std::uint8_t> b,std::size_t& count){
+  count=0;if(b.empty())return IoStatus::ok;
+  if(Clock::now()>=impl_->deadline)return IoStatus::timeout;
+#ifdef _WIN32
+  constexpr int flags=0;
+#else
+  constexpr int flags=MSG_NOSIGNAL;
+#endif
+  auto n=send(impl_->handle.s,reinterpret_cast<const char*>(b.data()),static_cast<int>(std::min<std::size_t>(b.size(),INT_MAX)),flags);
+  if(n==0)return IoStatus::closed;
+  if(n<0)return retry()?IoStatus::ok:IoStatus::error;
+  count=static_cast<std::size_t>(n);return IoStatus::ok;
+}
+IoStatus TcpStream::wait_io(bool reading,bool writing){
+  if(!reading&&!writing)return IoStatus::error;
+  const auto s=impl_->handle.s;
+#ifndef _WIN32
+  if(s>=FD_SETSIZE)return IoStatus::error;
+#endif
+  for(;;){
+    auto now=Clock::now();if(now>=impl_->deadline)return IoStatus::timeout;
+    auto us=std::chrono::duration_cast<std::chrono::microseconds>(impl_->deadline-now).count();
+    us=std::clamp<decltype(us)>(us,1,1000000);
+    timeval tv{static_cast<long>(us/1000000),static_cast<long>(us%1000000)};
+    fd_set rd,wr,errors;FD_ZERO(&rd);FD_ZERO(&wr);FD_ZERO(&errors);
+    if(reading)FD_SET(s,&rd);if(writing)FD_SET(s,&wr);FD_SET(s,&errors);
+#ifdef _WIN32
+    auto n=select(0,reading?&rd:nullptr,writing?&wr:nullptr,&errors,&tv);
+#else
+    auto n=select(s+1,reading?&rd:nullptr,writing?&wr:nullptr,&errors,&tv);
+#endif
+    if(n>0)return FD_ISSET(s,&errors)?IoStatus::error:IoStatus::ok;
+    if(n<0&&!retry())return IoStatus::error;
+  }
+}
 IoStatus TcpStream::read_some(std::span<std::uint8_t> b,std::size_t& count){
   count=0;
   if(b.empty()) return IoStatus::ok;

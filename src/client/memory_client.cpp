@@ -32,6 +32,7 @@ std::string RpcMetrics::json()const{
   field("upload_window_ok_bytes",upload_window_ok_bytes);field("upload_window_skipped",upload_window_skipped);
   field("read_scheduler_windows",read_scheduler_windows);field("read_scheduler_reordered",read_scheduler_reordered);
   field("read_scheduler_request_peak",read_scheduler_request_peak);field("read_scheduler_reply_peak",read_scheduler_reply_peak);
+  field("tls_exchange_windows",tls_exchange_windows);field("tls_exchange_failures",tls_exchange_failures);
   out<<",\"latency_bins\":[";
   for(std::size_t i=0;i<latency_bins.size();++i){if(i)out<<',';out<<latency_bins[i];}
   out<<"]}";return out.str();
@@ -44,6 +45,7 @@ RemoteMemory::RemoteMemory(std::unique_ptr<TlsStream> s,Capabilities c,std::uint
   value=std::getenv("RINFABRIC_RPC_COPY_WINDOW");prefer_copy_window_=value&&std::strcmp(value,"1")==0;
   value=std::getenv("RINFABRIC_RPC_COMMAND_WINDOW");prefer_command_window_=value&&std::strcmp(value,"1")==0;
   value=std::getenv("RINFABRIC_RPC_READ_SCHEDULER");prefer_read_scheduler_=value&&std::strcmp(value,"1")==0;
+  value=std::getenv("RINFABRIC_RPC_TLS_EXCHANGE");prefer_tls_exchange_=value&&std::strcmp(value,"1")==0;
 }
 RemoteMemory::~RemoteMemory(){
   if(report_metrics_)try{
@@ -366,7 +368,24 @@ MemoryReply RemoteMemory::submit_ordered_window(std::span<const SubmissionComman
     if(Clock::now()>=d)return fail(IoStatus::timeout);
     stream_->set_deadline(d);++metrics_.pipeline_windows;
     ++metrics_.submission_batches;metrics_.submission_records+=commands.size();
-    for(std::size_t i=0;i<commands.size();++i){
+    constexpr auto reply_bytes=header_size+copy_window_reply_bytes;
+    std::array<std::uint8_t,copy_window_limit*reply_bytes> replies{};
+    if(prefer_tls_exchange_){
+      std::array<WireHeader,copy_window_limit> headers{};
+      std::array<std::span<const std::uint8_t>,2*copy_window_limit> parts{};
+      for(std::size_t i=0;i<commands.size();++i){
+        auto header=encode(frames[i].header);if(!header)return fail(IoStatus::invalid_frame);
+        headers[i]=*header;parts[2*i]=headers[i];parts[2*i+1]=frames[i].payload;
+      }
+      // Mark the whole claimed group potentially attempted before entering
+      // the transport. A lost exchange publishes no command evidence.
+      for(std::size_t i=0;i<commands.size();++i){starts[i]=Clock::now();++attempted;++next_;++metrics_.requests;++metrics_.pipeline_requests;}
+      ++metrics_.tls_exchange_windows;
+      auto x=stream_->exchange_exact(std::span(parts).first(2*commands.size()),std::span(replies).first(reply_bytes*commands.size()));
+      if(x.status!=IoStatus::ok){++metrics_.tls_exchange_failures;return fail(x.status);}
+      metrics_.pipeline_peak_inflight=std::max(metrics_.pipeline_peak_inflight,static_cast<std::uint64_t>(commands.size()));
+      for(std::size_t i=0;i<commands.size();++i){++metrics_.tx_frames;metrics_.tx_bytes+=header_size+frames[i].payload.size();}
+    }else for(std::size_t i=0;i<commands.size();++i){
       starts[i]=Clock::now();++attempted;++next_;++metrics_.requests;++metrics_.pipeline_requests;
       auto io=write_frame(*stream_,frames[i],caps_.frame_limit);
       if(io!=IoStatus::ok)return fail(io);
@@ -375,8 +394,16 @@ MemoryReply RemoteMemory::submit_ordered_window(std::span<const SubmissionComman
     }
     bool stopped=false;std::uint64_t last=0;
     for(std::size_t i=0;i<commands.size();++i){
-      Frame f{};auto io=read_frame(*stream_,f,copy_window_reply_bytes);
-      if(io!=IoStatus::ok)return fail(io);
+      Frame f{};
+      if(prefer_tls_exchange_){
+        auto bytes=std::span(replies).subspan(i*reply_bytes,reply_bytes);
+        auto header=decode(bytes.first(header_size));
+        if(!header||header->payload_size!=copy_window_reply_bytes)return fail(IoStatus::invalid_frame);
+        f.header=*header;f.payload.assign(bytes.begin()+header_size,bytes.end());
+      }else{
+        auto io=read_frame(*stream_,f,copy_window_reply_bytes);
+        if(io!=IoStatus::ok)return fail(io);
+      }
       ++metrics_.rx_frames;metrics_.rx_bytes+=header_size+f.payload.size();
       if(f.header.opcode!=memory_reply_opcode||f.header.request_id!=frames[i].header.request_id||
          f.payload.size()!=copy_window_reply_bytes||get(f.payload,0,4)!=0)return fail(IoStatus::invalid_frame);

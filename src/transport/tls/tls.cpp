@@ -118,6 +118,85 @@ std::unique_ptr<TlsStream> TlsStream::authenticate(std::unique_ptr<TcpStream> tc
   if(!verified){status=IoStatus::error;return {};}
   return std::unique_ptr<TlsStream>(new TlsStream(std::move(p)));
 }
+TlsExchangeResult TlsStream::exchange_exact(std::span<const std::span<const std::uint8_t>> outgoing,std::span<std::uint8_t> incoming){
+  auto& p=*impl_;
+  TlsExchangeResult result{};
+  auto fail=[&](IoStatus status){p.failed=true;result.status=status;return result;};
+  if(p.failed)return result;
+  std::size_t total=0;
+  if(outgoing.size()>tls_exchange_span_limit||incoming.size()>tls_exchange_byte_limit||p.read_maintenance)
+    return fail(IoStatus::invalid_frame);
+  for(auto part:outgoing){
+    if(part.size()>tls_exchange_byte_limit-total)return fail(IoStatus::invalid_frame);
+    total+=part.size();
+  }
+  constexpr std::size_t record=16384,encrypted_limit=4*record;
+  std::array<std::uint8_t,record> encrypted_out{},encrypted_in{};
+  std::size_t out_at=0,out_size=0,part=0,offset=0;
+  auto* rbio=SSL_get_rbio(p.ssl.get());auto* wbio=SSL_get_wbio(p.ssl.get());
+  bool need_input=false;
+  // Never leave an outstanding SSL_write retry while calling SSL_read.
+  // With the authenticated TLS 1.3 memory BIO configuration, normal
+  // application writes complete without WANT_READ/WANT_WRITE; unexpected
+  // write retry or renegotiation-like states fail closed.
+  auto pending_out=[&](){return out_size-out_at+static_cast<std::size_t>(BIO_ctrl_pending(wbio));};
+  for(;;){
+    if(std::chrono::steady_clock::now()>=p.deadline)return fail(IoStatus::timeout);
+    if(pending_out()>encrypted_limit||BIO_ctrl_pending(rbio)>encrypted_limit)return fail(IoStatus::error);
+    bool progress=false;
+    // Flush at most one encrypted chunk without blocking the receive side.
+    if(out_at==out_size&&BIO_ctrl_pending(wbio)){
+      int n=BIO_read(wbio,encrypted_out.data(),static_cast<int>(encrypted_out.size()));
+      if(n<=0)return fail(IoStatus::error);
+      out_at=0;out_size=static_cast<std::size_t>(n);progress=true;
+    }
+    if(out_at<out_size){
+      std::size_t n=0;auto rc=p.tcp->try_write(std::span<const std::uint8_t>(encrypted_out).subspan(out_at,out_size-out_at),n);
+      if(rc!=IoStatus::ok)return fail(rc);
+      out_at+=n;progress=progress||n!=0;
+    }
+    if(result.received<incoming.size()&&need_input){
+      std::size_t n=0;auto rc=p.tcp->try_read(encrypted_in,n);
+      if(rc!=IoStatus::ok)return fail(rc==IoStatus::closed?IoStatus::error:rc);
+      if(n){
+        if(n>encrypted_limit-BIO_ctrl_pending(rbio)||
+           BIO_write(rbio,encrypted_in.data(),static_cast<int>(n))!=static_cast<int>(n))return fail(IoStatus::error);
+        need_input=false;progress=true;
+      }
+    }
+    // Leave room for one maximum-sized record/control response.
+    if(result.received<incoming.size()&&!need_input&&pending_out()<=encrypted_limit-2*record){
+      std::size_t n=0;ERR_clear_error();
+      auto dest=incoming.subspan(result.received,std::min(record,incoming.size()-result.received));
+      const int ret=SSL_read_ex(p.ssl.get(),dest.data(),dest.size(),&n);
+      const int err=ret>0?SSL_ERROR_NONE:SSL_get_error(p.ssl.get(),ret);
+      if(ret>0){
+        if(!n||n>dest.size())return fail(IoStatus::error);
+        result.received+=n;progress=true;
+      }else if(err==SSL_ERROR_WANT_READ)need_input=true;
+      else return fail(err==SSL_ERROR_ZERO_RETURN?IoStatus::closed:IoStatus::error);
+    }
+    while(part<outgoing.size()&&offset==outgoing[part].size()){++part;offset=0;}
+    // Bound encrypted backlog independently of the caller's plaintext size.
+    if(part<outgoing.size()&&pending_out()<=encrypted_limit-2*record){
+      const auto src=outgoing[part].subspan(offset,std::min(record,outgoing[part].size()-offset));
+      std::size_t n=0;ERR_clear_error();
+      const int ret=SSL_write_ex(p.ssl.get(),src.data(),src.size(),&n);
+      if(ret<=0||!n||n>src.size())return fail(IoStatus::error);
+      offset+=n;result.accepted+=n;progress=true;
+    }
+    if(pending_out()>encrypted_limit||BIO_ctrl_pending(rbio)>encrypted_limit)return fail(IoStatus::error);
+    if(result.accepted==total&&result.received==incoming.size()&&!pending_out()){
+      result.status=IoStatus::ok;return result;
+    }
+    if(!progress){
+      const bool reading=result.received<incoming.size()&&need_input;
+      const bool writing=pending_out()!=0;
+      if(!reading&&!writing)return fail(IoStatus::error);
+      auto rc=p.tcp->wait_io(reading,writing);if(rc!=IoStatus::ok)return fail(rc);
+    }
+  }
+}
 IoStatus TlsStream::read_exact(std::span<std::uint8_t> b){
   while(!b.empty()){
     std::size_t n=0;
