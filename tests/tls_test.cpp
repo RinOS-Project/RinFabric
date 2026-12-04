@@ -2,6 +2,7 @@
 #include <rinfabric/tls.hpp>
 #include <rinfabric/session.hpp>
 #include <rinfabric/memory_rpc.hpp>
+#include <rinfabric/collective.hpp>
 #include <rinfabric/optimization_policy.hpp>
 #include <future>
 #include <thread>
@@ -644,6 +645,84 @@ struct WriteBackend final:MemoryBackend{
   }
   MemoryStatus copy(DeviceAddress,DeviceAddress,std::size_t)override{return MemoryStatus::unavailable;}
 };
+// Two independently authenticated sessions. A rank-local allocation
+// handle can have the same numeric value in both sessions.
+bool collective_roundtrip(const TlsConfig& client,const TlsConfig& server,bool fail){
+  constexpr auto features=feature_memory|feature_read_pipeline|feature_write_pipeline|feature_capability_extensions;
+  auto deadline=std::chrono::steady_clock::now()+12s;
+  std::array<WriteTrace,2> traces{};
+  traces[1].fail_at=fail?2:0;
+  std::array<std::future<bool>,2> workers{};
+  std::array<std::unique_ptr<RemoteMemory>,2> remotes{};
+  std::array<TensorView,2> input{},output{};
+  auto is=[](const MemoryReply& r){return r.io==IoStatus::ok&&r.status==MemoryStatus::ok;};
+  auto transferred=[](const TransferResult& r,std::size_t n){return r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.completed==n;};
+  bool ok=true;
+  for(std::size_t i=0;i<2;++i){
+    auto pair=make_loopback_pair();
+    if(!pair.client||!pair.server){ok=false;break;}
+    workers[i]=std::async(std::launch::async,[&,i,tcp=std::move(pair.server)]()mutable{
+      IoStatus io;auto stream=TlsStream::authenticate(std::move(tcp),server,deadline,io);
+      if(!stream)return false;
+      auto n=negotiate_server(*stream,{1,features,1024,memory_extensions(true)},features,deadline);
+      if(n.status!=IoStatus::ok)return false;
+      return serve_memory_session(std::move(stream),n.agreed,[&](std::uint32_t,MemoryStatus& status){
+        status=MemoryStatus::ok;return std::make_unique<WriteBackend>(traces[i]);
+      },1024,8,12s)==IoStatus::ok;
+    });
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);
+    if(!stream){ok=false;break;}
+    auto n=negotiate_client(*stream,{1,features,1024,memory_extensions(true)},features,deadline);
+    if(n.status!=IoStatus::ok){ok=false;break;}
+    remotes[i]=std::make_unique<RemoteMemory>(std::move(stream),n.agreed);
+    auto& remote=*remotes[i];
+    if(!is(remote.open(0,deadline))){ok=false;break;}
+    auto a=remote.allocate(128,deadline);
+    if(!is(a)){ok=false;break;}
+    input[i]={&remote,a.handle,0,12};output[i]={&remote,a.handle,32,24};
+    // rank0 = [1,1,1], rank1 = [2,2,2], little endian binary32.
+    std::array<std::uint8_t,12> data{};
+    for(std::size_t j=0;j<data.size();j+=4){data[j+2]=i?0:0x80;data[j+3]=i?0x40:0x3f;}
+    if(!transferred(remote.upload_all(a.handle,0,data,deadline),data.size())){ok=false;break;}
+  }
+  if(ok){
+    Collective collective(8); // exercise a short final chunk
+    auto invalid=output;invalid[1].session=invalid[0].session;
+    auto bad=collective.allgather(input,invalid,deadline);
+    ok=bad.phase==CollectivePhase::validation&&bad.status==MemoryStatus::invalid;
+    auto r=collective.allreduce_sum_f32(input,input,deadline);
+    if(fail){
+      ok=ok&&r.io==IoStatus::ok&&r.status==MemoryStatus::limit&&r.phase==CollectivePhase::write&&
+        r.failed_rank==1&&r.written[0]==8&&!r.written[1]&&!r.common_prefix&&r.write_uncertain;
+    }else{
+      ok=ok&&r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.common_prefix==12&&r.written[1]==12;
+      for(auto v:input){
+        std::array<std::uint8_t,12> bytes{};
+        ok=transferred(v.session->download_all(v.handle,v.offset,bytes,deadline),bytes.size())&&ok;
+        for(std::size_t j=0;j<bytes.size();j+=4)ok=ok&&!bytes[j]&&!bytes[j+1]&&bytes[j+2]==0x40&&bytes[j+3]==0x40;
+      }
+      // Restore differing rank shards; gather must preserve rank order.
+      std::array<std::uint8_t,12> one{},two{};one.fill(0x11);two.fill(0x22);
+      ok=transferred(input[0].session->upload_all(input[0].handle,0,one,deadline),one.size())&&ok;
+      ok=transferred(input[1].session->upload_all(input[1].handle,0,two,deadline),two.size())&&ok;
+      auto gathered=collective.allgather(input,output,deadline);
+      ok=ok&&gathered.status==MemoryStatus::ok&&gathered.io==IoStatus::ok&&gathered.common_prefix==24;
+      for(auto v:output){
+        std::array<std::uint8_t,24> bytes{};
+        ok=transferred(v.session->download_all(v.handle,v.offset,bytes,deadline),bytes.size())&&ok;
+        ok=ok&&std::equal(one.begin(),one.end(),bytes.begin())&&std::equal(two.begin(),two.end(),bytes.begin()+12);
+      }
+      auto broadcast=collective.broadcast(input,1,deadline);
+      ok=ok&&broadcast.status==MemoryStatus::ok&&broadcast.io==IoStatus::ok&&broadcast.common_prefix==12;
+      std::array<std::uint8_t,12> bytes{};
+      ok=transferred(input[0].session->download_all(input[0].handle,0,bytes,deadline),bytes.size())&&ok&&bytes==two;
+    }
+  }
+  for(auto& remote:remotes)if(remote){ok=is(remote->close(deadline))&&ok;remote.reset();}
+  for(auto& worker:workers)if(worker.valid())ok=worker.get()&&ok;
+  if(!ok)std::cerr<<"collective roundtrip failed; failure injection="<<fail<<"\n";
+  return ok;
+}
 bool write_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,unsigned mode,bool pump=false){
   auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
   constexpr auto features=feature_memory|feature_write_pipeline;
@@ -1330,6 +1409,9 @@ int main(int argc,char** argv){
     if(mode=="--bulk-window"){
       for(unsigned i=0;i<3;++i)if(!bulk_window_roundtrip(client,server,i))return 41+i;
       return 0;
+    }
+    if(mode=="--collective"){
+      return collective_roundtrip(client,server,false)&&collective_roundtrip(client,server,true)?0:68;
     }
     if(mode=="--submission-graph"){
       return submission_graph_roundtrip(client,server,false)&&submission_graph_roundtrip(client,server,true)?0:67;

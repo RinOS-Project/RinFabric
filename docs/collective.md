@@ -1,0 +1,13 @@
+# Distributed tensor views and host-mediated collectives
+
+`rinfabric/collective.hpp` exposes a synchronous multi-session coordinator with rank-indexed borrowed `TensorView` ranges. Each rank must reference a different authenticated `RemoteMemory` connection; rank is not a GPU ordinal. Handles remain session-local, even if numerically equal. The caller creates and owns sessions and allocations, holds exclusive access for the entire call, and establishes ordering with external GPU work. Logical size/offset, rank membership, overflow and alias checks precede data movement; actual device allocation bounds are checked by each server on each RPC (no distributed atomic preflight).
+
+- Broadcast: equal-sized views, root chosen by rank, root is not redundantly uploaded.
+- AllGather: equal byte-sized input shards, disjoint output ranges of rank_count * shard_bytes, rank-major concatenation on each rank.
+- AllReduce SUM: little-endian IEEE754 FP32, equal input/output lengths, exact in-place or disjoint rank-local ranges; partial aliases rejected. Read every rank's chunk before any output write. Sum on coordinator CPU in rank order, not NCCL/GPU reduction; floating-point special values follow host FP arithmetic.
+- 1–64 ranks, default 2 MiB chunks, at most 2 MiB private scratch for broadcast/gather or 4 MiB for reduction (excluding underlying RPC and TLS buffers). Existing upload_all/download_all automatically select negotiated optimized transfer paths. No opt-in variable, no new wire opcodes. All calls use one absolute deadline and fail-stop.
+- Return contains confirmed output bytes per rank and common prefix, failure phase/rank and conservative write uncertainty. Broadcast counts root's already-present bytes as confirmed. No rollback or automatic replay, and output may differ across ranks after failure. Do not retry an in-place sum on partially modified inputs. Rank-major prefix for AllGather. A failed read does not publish the current chunk; failures of writes can leave some ranks modified. Exceptions fail closed at the collective operation level; caller must discard any uncertain output and recover affected sessions before reuse.
+
+This is a correctness-first reference host-staged transport, not a ring algorithm, native GPU collective, distributed rendezvous, RDMA, or PyTorch/NCCL backend. Operations currently use the coordinator's owner thread sequentially across sessions. Existing rank-local DAG submission remains separate; cross-rank dependency and event scheduling is a next step.
+
+Authenticated two-session test covers rank-local handle namespaces, chunk-tail handling, in-place sum, rank-major gather, root broadcast, invalid duplicate ranks and partial write failure.
