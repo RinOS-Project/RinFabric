@@ -870,6 +870,8 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
         from_routes.outgoing.routes[0].transfers==(tls_bytes?9:0)&&to_routes.incoming.routes[0].transfers==(tls_bytes?9:0)&&
         !from_routes.incoming.routes[0].bytes&&!to_routes.outgoing.routes[0].bytes&&!unused_routes.outgoing.routes[0].bytes&&
         !from_routes.outgoing.routes[1].bytes&&!from_routes.outgoing.routes[2].bytes;
+      ok=ok&&remotes[0]->supports_peer_route_stats_v2()&&remotes[1]->supports_peer_route_stats_v2();
+      for(std::size_t j=3;j<peer_route_count;++j)ok=ok&&!from_routes.outgoing.routes[j].bytes&&!to_routes.incoming.routes[j].bytes;
       auto invalid_route=remotes[0]->peer_route_stats(4,unused_routes,deadline);
       ok=ok&&invalid_route.io==IoStatus::ok&&invalid_route.status==MemoryStatus::invalid;
       GpuLocation location{};ok=ok&&ok_reply(remotes[0]->gpu_location(location,deadline))&&location.uuid[0]==1&&location.pci_bus_id[5]=='0';

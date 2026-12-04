@@ -434,3 +434,6 @@
 - [ ] Independently validate encrypted GPUDirect on real GPUs/NICs, including tampering and persistent QP reuse; audit GPU crypto, erase key parameter storage where supported, optimize Poly1305 and add dedicated route metrics. Runtime known-answer check is not a substitute for this validation.
 
 - [x] Parallelize GPU Poly1305 via weighted 64-block segments and 128-thread modular reduction, reuse existing disjoint scratch workspace, wipe global partials, extend per-context KAT to a multi-segment independent tag and CPU differential boundary coverage. No wire changes; real GPU/NIC throughput and independent crypto audit still pending.
+
+- [x] Add GDR route statistics v2 (extension 28/opcode 101; preserve legacy 100), separate encrypted/plaintext and cold/warm costs, integrate receiver-side eligible-route learning across TLS, host RDMA and GDR with bounded exploration and no security downgrade. Preserve warm direct cache during alternate trials. Add policy/metrics regressions; hardware performance not measured.
+- [x] Fix missing grid-Z argument in parallel MAC final kernel launch (Core CI compile failure at 0a9d073); move large MemorySession locals in test onto heap to address suspected MSVC Debug stack overflow. CI retest pending.

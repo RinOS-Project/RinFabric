@@ -503,7 +503,7 @@ DONE:
       const unsigned groups=(gdr_aead_detail::segments(n)+threads-1)/threads;
       auto rc=invoke([&]{
         int result=kernel_launch(gdr_partial_fn,groups,1,1,threads,1,1,0,nullptr,params,nullptr);
-        return result?result:kernel_launch(final_fn,1,1,threads,1,1,0,nullptr,params,nullptr);
+        return result?result:kernel_launch(final_fn,1,1,1,threads,1,1,0,nullptr,params,nullptr);
       });
       if(rc==MemoryStatus::ok)rc=synchronize_context();
       if(rc!=MemoryStatus::ok)poisoned=true;

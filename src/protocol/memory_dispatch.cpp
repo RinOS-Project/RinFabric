@@ -422,6 +422,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
   if((op==MemoryOp::reduce_f32_prepare||op==MemoryOp::reduce_f32_add)&&!reduce_f32_enabled(caps_))return {};
   if((op==MemoryOp::peer_channel_probe||op==MemoryOp::peer_channel_reset)&&(!peer_||!peer_reuse_enabled(caps_)||!caps_.extensions.has(extension_peer_recovery)))return {};
   if(op==MemoryOp::peer_route_stats&&(!peer_||!peer_route_stats_enabled(caps_)))return {};
+  if(op==MemoryOp::peer_route_stats_v2&&(!peer_||!peer_route_stats_v2_enabled(caps_)))return {};
   if(op==MemoryOp::peer_ipc_stats&&(!peer_||!peer_directory_enabled(caps_)||!caps_.extensions.has(extension_peer_ipc_stats)))return {};
   if(op==MemoryOp::peer_locality&&(!peer_||!peer_directory_enabled(caps_)||!caps_.extensions.has(extension_peer_locality)))return {};
   if(op==MemoryOp::peer_link_samples&&(!peer_||!peer_link_samples_enabled(caps_)))return {};
@@ -514,7 +515,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     case MemoryOp::upload:if(b.size()<16)return {};break;
     case MemoryOp::download:if(b.size()!=24||get(b,16)>caps_.frame_limit-4)return {};break;
     case MemoryOp::copy:case MemoryOp::reduce_f32_add:if(b.size()!=40)return {};break;
-    case MemoryOp::peer_route_stats:if(b.size()!=8||!peer_bit(get(b,0)))return {};break;
+    case MemoryOp::peer_route_stats_v2:case MemoryOp::peer_route_stats:if(b.size()!=8||!peer_bit(get(b,0)))return {};break;
     case MemoryOp::peer_channel_probe:case MemoryOp::peer_channel_reset:if(b.size()!=16||!peer_bit(get(b,0))||get(b,8)>1)return {};break;
     case MemoryOp::peer_prepare:if(b.size()!=24)return {};break;
     case MemoryOp::peer_prepare_reuse:case MemoryOp::peer_prepare_from:
@@ -772,14 +773,16 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     case MemoryOp::peer_channel_probe:return reply(id,peer_->probe_channel(get(b,0),get(b,8)==1));
     case MemoryOp::peer_channel_reset:return reply(id,peer_->reset_channel(get(b,0),get(b,8)==1));
     case MemoryOp::peer_ipc_stats:{auto s=peer_->ipc_stats();return reply(id,MemoryStatus::ok,words({s.exported_bytes,s.imported_bytes}));}
-    case MemoryOp::peer_route_stats:{
+    case MemoryOp::peer_route_stats_v2:case MemoryOp::peer_route_stats:{
       auto target=get(b,0);
       if(!(peer_->directory().allowed&peer_bit(target)))return reply(id,MemoryStatus::invalid);
       auto stats=peer_->route_stats(target);
-      std::vector<std::uint8_t> data;data.reserve(peer_route_stats_bytes);
+      const bool v2=op==MemoryOp::peer_route_stats_v2;
+      std::vector<std::uint8_t> data;data.reserve(v2?peer_route_stats_v2_bytes:peer_route_stats_bytes);
       for(const auto* direction:{&stats.outgoing,&stats.incoming}){
-        for(auto sample:direction->routes){put(data,sample.transfers);put(data,sample.bytes);put(data,sample.elapsed_ns);}
+        for(std::size_t j=0;j<(v2?peer_route_count:3);++j){auto sample=direction->routes[j];put(data,sample.transfers);put(data,sample.bytes);put(data,sample.elapsed_ns);}
         put(data,direction->rdma_fallbacks);put(data,direction->policy_tls);
+        if(v2){put(data,direction->gdr_fallbacks);put(data,direction->policy_bypass_gdr);}
       }
       return reply(id,MemoryStatus::ok,std::move(data));
     }

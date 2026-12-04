@@ -179,7 +179,7 @@ public:
     constexpr std::array<std::uint8_t,1> yes{1};
     if(peer->read_exact(got)!=IoStatus::ok||CRYPTO_memcmp(expected.data(),got.data(),got.size())!=0)return reuse?MemoryStatus::driver_error:MemoryStatus::invalid;
     MemoryStatus status=MemoryStatus::unavailable;
-    bool imported=false,rdma_received=false,rdma_reused=false,clean_tls=false,train_policy=false,gdr_received=false,gdr_offered=false;
+    bool imported=false,rdma_received=false,rdma_reused=false,gdr_received=false,gdr_offered=false,gdr_reused=false,train_policy=false,setup_failed=false;
     const auto route_start=Clock::now();
     auto& route=route_stats_[source].incoming;
     auto configured=endpoint(source);
@@ -201,7 +201,17 @@ public:
     {
       // Secure direct records take precedence. No plaintext downgrade.
       const bool allowed=configured&&(secure?cuda_gdr_aead_compiled():source_gdr&&configured->trusted_gdr);
-      if(allowed&&n>=rdma_threshold&&!gdr_in_failed_[source]&&s.gdr_supported()&&gdr_runtime_available()&&optimization_enabled("RINFABRIC_PEER_RDMA")){
+      const bool enabled=n>=rdma_threshold&&optimization_enabled("RINFABRIC_PEER_RDMA");
+      const bool gdr_candidate=enabled&&allowed&&!gdr_in_failed_[source]&&s.gdr_supported()&&gdr_runtime_available();
+      const bool host_candidate=enabled&&source_rdma&&configured&&!rdma_in_failed_[source];
+      const auto gdr_kind=secure?(direct?PeerRoute::gdr_aead_reused:PeerRoute::gdr_aead_new):(direct?PeerRoute::gdr_reused:PeerRoute::gdr_new);
+      const auto host_kind=persistent&&cached_rdma?PeerRoute::rdma_reused:PeerRoute::rdma_new;
+      const unsigned choices=route_bit(PeerRoute::tls)|(gdr_candidate?route_bit(gdr_kind):0u)|(host_candidate?route_bit(host_kind):0u);
+      train_policy=gdr_candidate||host_candidate;
+      const auto selected=rdma_policy_[source].choose(n,choices);
+      if(gdr_candidate&&selected!=gdr_kind)peer_route_increment(route.policy_bypass_gdr);
+      if(train_policy&&selected==PeerRoute::tls)peer_route_increment(route.policy_tls);
+      if(gdr_candidate&&selected==gdr_kind){
         const auto direct_bytes=static_cast<std::size_t>(n)+(secure?rdma_tag_bytes:0);
         GdrKey key;if(secure&&!peer->export_peer_gdr_key(expected,key.bytes))return MemoryStatus::driver_error;
         const bool reused=bool(direct);
@@ -228,20 +238,16 @@ public:
             if(scratch.region.uncertain)return MemoryStatus::driver_error;
             auto committed=secure?s.gdr_commit(h,o,n,scratch.region,key.bytes,expected):s.gdr_commit(h,o,n,scratch.region);
             if(committed!=MemoryStatus::ok)return MemoryStatus::driver_error;
-            gdr_received=true;status=MemoryStatus::ok;
-          }else if(!reused)gdr_in_failed_[source]=true;
-        }else gdr_in_failed_[source]=true;
+            gdr_received=true;gdr_reused=reused;status=MemoryStatus::ok;
+          }else{setup_failed=true;peer_route_increment(route.gdr_fallbacks);if(!reused)gdr_in_failed_[source]=true;}
+        }else{setup_failed=true;peer_route_increment(route.gdr_fallbacks);gdr_in_failed_[source]=true;}
         if(!gdr_received||!gdr_persist){if(direct->retire(gdr_received)!=MemoryStatus::ok)return MemoryStatus::driver_error;direct.reset();}
       }
-      if(!gdr_received&&direct){if(direct->retire()!=MemoryStatus::ok)return MemoryStatus::driver_error;direct.reset();}
       if(!gdr_offered){
       const auto wire_bytes=static_cast<std::size_t>(n)+rdma_tag_bytes;
-      const bool candidate=source_rdma&&configured&&n>=rdma_threshold&&!rdma_in_failed_[source]&&optimization_enabled("RINFABRIC_PEER_RDMA");
       const bool has_cache=persistent&&bool(cached_rdma);
-      const bool eligible=candidate&&rdma_policy_[source].prefer_rdma(n,has_cache,persistent);
+      const bool eligible=host_candidate&&(selected==host_kind||setup_failed);
       const bool use_cache=eligible&&has_cache;
-      train_policy=candidate;
-      if(candidate&&!eligible)peer_route_increment(route.policy_tls);
       if(eligible&&!use_cache)cached_rdma.reset();
       auto rdma=use_cache?std::move(cached_rdma):eligible?RdmaRecord::listen(cfg_.bind_ip,wire_bytes,persistent):nullptr;
       if(rdma&&(use_cache||rdma->port())){
@@ -255,15 +261,13 @@ public:
           if(!rdma->receive(deadline)||!rdma_crypt(*peer,expected,data,rdma->buffer(),false))return MemoryStatus::driver_error;
           status=s.upload(h,o,data);rdma_received=true;rdma_reused=use_cache;
           if(persistent&&status==MemoryStatus::ok)cached_rdma=std::move(rdma);
-        }else{rdma_in_failed_[source]=true;peer_route_increment(route.rdma_fallbacks);}
+        }else{setup_failed=true;rdma_in_failed_[source]=true;peer_route_increment(route.rdma_fallbacks);}
       }else{
-        if(eligible){rdma_in_failed_[source]=true;peer_route_increment(route.rdma_fallbacks);}
-        else clean_tls=true;
+        if(eligible){setup_failed=true;rdma_in_failed_[source]=true;peer_route_increment(route.rdma_fallbacks);}
         if(peer->write_exact(yes)!=IoStatus::ok)return MemoryStatus::driver_error;
       }
       }
     }
-    if(!gdr_received&&direct){if(direct->retire()!=MemoryStatus::ok)return MemoryStatus::driver_error;direct.reset();}
     if(!imported&&!rdma_received&&!gdr_received){
       std::vector<std::uint8_t> data(static_cast<std::size_t>(n));
       if(peer->read_exact(data)!=IoStatus::ok)return MemoryStatus::driver_error;
@@ -273,13 +277,14 @@ public:
     if(status!=MemoryStatus::ok)return reuse?MemoryStatus::driver_error:status;
     if(peer->write_exact(yes)!=IoStatus::ok)return MemoryStatus::driver_error;
     stats_.bytes+=n;if(imported)ipc_stats_.imported_bytes+=n;
-    if(!imported&&!gdr_received){
-      const auto kind=rdma_received?(rdma_reused?PeerRoute::rdma_reused:PeerRoute::rdma_new):PeerRoute::tls;
+    if(!imported){
+      const auto kind=gdr_received?(secure?(gdr_reused?PeerRoute::gdr_aead_reused:PeerRoute::gdr_aead_new):(gdr_reused?PeerRoute::gdr_reused:PeerRoute::gdr_new)):
+        rdma_received?(rdma_reused?PeerRoute::rdma_reused:PeerRoute::rdma_new):PeerRoute::tls;
       const auto ns=elapsed_ns(route_start);
       record_peer_route(route,kind,n,ns);
-      if(train_policy&&(rdma_received||clean_tls))rdma_policy_[source].observe(n,kind,ns);
+      if(train_policy&&!setup_failed)rdma_policy_[source].observe(n,kind,ns);
     }
-    if(reuse){incoming_[source]=std::move(peer);rdma_in_[source]=std::move(cached_rdma);if(gdr_received&&direct){direct->idle_since=Clock::now();gdr_cache_=std::move(direct);}}
+    if(reuse){incoming_[source]=std::move(peer);rdma_in_[source]=std::move(cached_rdma);if(direct){if(gdr_received)direct->idle_since=Clock::now();gdr_cache_=std::move(direct);}}
     return MemoryStatus::ok;
   }
   MemoryStatus send(MemorySession& s,std::uint64_t h,std::uint64_t o,std::uint64_t n,const PeerTicket& ticket,std::uint64_t destination,bool reuse)override{
@@ -346,7 +351,7 @@ public:
       if(both){
         if(!direct->record->send(deadline)||!ack(*peer))return MemoryStatus::driver_error;
         gdr_sent=true;
-      }else if(!reused)gdr_out_failed_[destination]=true;
+      }else{peer_route_increment(route.gdr_fallbacks);if(!reused)gdr_out_failed_[destination]=true;}
       if(direct&&(!gdr_sent||!persistent)){if(direct->retire(gdr_sent)!=MemoryStatus::ok)return MemoryStatus::driver_error;direct.reset();}
     }else if(admission[0]>=3){
       const bool persistent=admission[0]>=4,use_cache=admission[0]==5;
@@ -400,7 +405,6 @@ public:
 #endif
       if(!exported&&peer->write_exact(mode)!=IoStatus::ok)return MemoryStatus::driver_error;
     }
-    if(!gdr_sent&&direct){if(direct->retire()!=MemoryStatus::ok)return MemoryStatus::driver_error;direct.reset();}
     if(!exported&&!rdma_sent&&!gdr_sent){
       std::vector<std::uint8_t> data(static_cast<std::size_t>(n));
       auto status=s.download(h,o,data);
@@ -416,8 +420,12 @@ public:
       ++s.samples;s.bytes+=n;s.admission_ns+=ns(admission_end-admission_start);s.payload_ns+=ns(payload_end-payload_start);
     }
     stats_.bytes+=n;if(exported)ipc_stats_.exported_bytes+=n;
-    if(!exported&&!gdr_sent)record_peer_route(route,rdma_sent?(admission[0]==5?PeerRoute::rdma_reused:PeerRoute::rdma_new):PeerRoute::tls,n,elapsed_ns(admission_start));
-    if(reuse){outgoing_[destination]=std::move(peer);rdma_out_[destination]=std::move(cached_rdma);if(gdr_sent&&direct){direct->idle_since=Clock::now();gdr_cache_=std::move(direct);}}
+    if(!exported){
+      const auto kind=gdr_sent?(admission[0]>=9?(admission[0]==11?PeerRoute::gdr_aead_reused:PeerRoute::gdr_aead_new):(admission[0]==8?PeerRoute::gdr_reused:PeerRoute::gdr_new)):
+        rdma_sent?(admission[0]==5?PeerRoute::rdma_reused:PeerRoute::rdma_new):PeerRoute::tls;
+      record_peer_route(route,kind,n,elapsed_ns(admission_start));
+    }
+    if(reuse){outgoing_[destination]=std::move(peer);rdma_out_[destination]=std::move(cached_rdma);if(direct){if(gdr_sent)direct->idle_since=Clock::now();gdr_cache_=std::move(direct);}}
     return MemoryStatus::ok;
   }
 };

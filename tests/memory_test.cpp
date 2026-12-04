@@ -31,7 +31,7 @@ struct Fake final:MemoryBackend{
 int main(){
   unsigned frees=0;
   {
-    auto f=std::make_unique<Fake>(frees);auto* raw=f.get();MemorySession m(std::move(f),32,2);
+    auto f=std::make_unique<Fake>(frees);auto* raw=f.get();auto m_owner=std::make_unique<MemorySession>(std::move(f),32,2);auto& m=*m_owner;
     raw->fail=true;if(m.allocate(8).status!=MemoryStatus::driver_error||m.used_bytes())return 1;
     raw->fail=false;auto a=m.allocate(16),b=m.allocate(16);
     if(a.status!=MemoryStatus::ok||b.status!=MemoryStatus::ok||m.allocate(1).status!=MemoryStatus::limit)return 2;
@@ -43,7 +43,7 @@ int main(){
   if(frees!=2)return 6;
   {
     auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->ipc_enabled=true;
-    MemorySession m(std::move(f),ipc_scratch_bytes+16,2);
+    auto m_owner=std::make_unique<MemorySession>(std::move(f),ipc_scratch_bytes+16,2);auto& m=*m_owner;
     auto a=m.allocate(16);if(a.status!=MemoryStatus::ok||!m.ipc_scratch_available())return 7;
     int fd=-1;std::uint64_t charge=0;raw->fence_fail=true;
     if(m.ipc_export(a.handle,0,8,fd,charge)!=MemoryStatus::driver_error||m.used_bytes()!=16||charge||raw->ipc_calls)return 8;
@@ -54,13 +54,13 @@ int main(){
   }
   {
     auto f=std::make_unique<Fake>(frees);f->ipc_enabled=true;
-    MemorySession m(std::move(f),ipc_scratch_bytes,2);
+    auto m_owner=std::make_unique<MemorySession>(std::move(f),ipc_scratch_bytes,2);auto& m=*m_owner;
     if(m.allocate(16).status!=MemoryStatus::ok||m.ipc_scratch_available())return 12;
   }
   if(ipc_scratch_usage().charged_bytes)return 13;
   {
     auto f=std::make_unique<Fake>(frees);f->ipc_enabled=true;f->export_result=MemoryStatus::ok;
-    MemorySession m(std::move(f),ipc_scratch_bytes+16,2);
+    auto m_owner=std::make_unique<MemorySession>(std::move(f),ipc_scratch_bytes+16,2);auto& m=*m_owner;
     auto a=m.allocate(16);int fd=-1;std::uint64_t charge=0;
     if(m.ipc_export(a.handle,0,8,fd,charge)!=MemoryStatus::ok||!charge||ipc_scratch_usage().charged_bytes!=ipc_scratch_bytes)return 14;
     m.release_ipc_charge(charge+1);
@@ -73,7 +73,7 @@ int main(){
   if(ipc_scratch_usage().quarantined_bytes!=ipc_scratch_bytes)return 18;
   {
     auto f=std::make_unique<Fake>(frees);f->ipc_enabled=true;f->import_result=MemoryStatus::driver_error;
-    MemorySession m(std::move(f),ipc_scratch_bytes+16,2);
+    auto m_owner=std::make_unique<MemorySession>(std::move(f),ipc_scratch_bytes+16,2);auto& m=*m_owner;
     auto a=m.allocate(16);
     if(m.reserve_ipc_import()!=MemoryStatus::ok||m.reserve_ipc_import()!=MemoryStatus::not_ready)return 19;
     m.cancel_ipc_import();
@@ -90,14 +90,14 @@ int main(){
       held.push_back(std::move(m));
     }
     auto f=std::make_unique<Fake>(frees);f->ipc_enabled=true;
-    MemorySession extra(std::move(f),ipc_scratch_bytes,1);
+    auto extra_owner=std::make_unique<MemorySession>(std::move(f),ipc_scratch_bytes,1);auto& extra=*extra_owner;
     if(extra.ipc_scratch_available()||extra.reserve_ipc_import()!=MemoryStatus::limit||extra.used_bytes())return 23;
     held.clear();
     if(extra.reserve_ipc_import()!=MemoryStatus::ok)return 24;
   }
   {
     auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->gdr_enabled=true;
-    MemorySession m(std::move(f),gdr_scratch_bytes+16,2);
+    auto m_owner=std::make_unique<MemorySession>(std::move(f),gdr_scratch_bytes+16,2);auto& m=*m_owner;
     auto a=m.allocate(16);GdrRegion r{};
     std::array<std::uint8_t,4> in{5,6,7,8},out{};
     if(m.upload(a.handle,0,in)!=MemoryStatus::ok||m.gdr_prepare(a.handle,0,4,false,r)!=MemoryStatus::ok||m.used_bytes()!=gdr_scratch_bytes+16)return 26;
@@ -113,7 +113,7 @@ int main(){
   }
   {
     auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->gdr_enabled=true;
-    MemorySession m(std::move(f),gdr_scratch_bytes+16,2);
+    auto m_owner=std::make_unique<MemorySession>(std::move(f),gdr_scratch_bytes+16,2);auto& m=*m_owner;
     auto a=m.allocate(16);GdrRegion r{};
     std::array<std::uint8_t,32> key{};std::array<std::uint8_t,40> aad{};
     std::array<std::uint8_t,4> in{1,2,3,4},out{},zero{};

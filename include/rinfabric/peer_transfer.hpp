@@ -10,14 +10,17 @@ struct PeerDirectory {std::uint64_t id=0,allowed=0;};
 struct PeerTransportStats {std::uint64_t handshakes=0,reuses=0,bytes=0;};
 struct PeerIpcStats {std::uint64_t exported_bytes=0,imported_bytes=0;};
 // Per named peer, outgoing then incoming. TLS fallback timing includes setup.
-enum class PeerRoute : std::size_t { tls=0,rdma_new=1,rdma_reused=2 };
+enum class PeerRoute : std::size_t { tls=0,rdma_new=1,rdma_reused=2,gdr_new=3,gdr_reused=4,gdr_aead_new=5,gdr_aead_reused=6 };
+inline constexpr std::size_t peer_route_count=7;
+inline constexpr unsigned route_bit(PeerRoute r)noexcept{return 1u<<static_cast<unsigned>(r);}
 struct PeerRouteSample {std::uint64_t transfers=0,bytes=0,elapsed_ns=0;};
 struct PeerRouteDirection {
-  std::array<PeerRouteSample,3> routes{};
-  std::uint64_t rdma_fallbacks=0,policy_tls=0;
+  std::array<PeerRouteSample,peer_route_count> routes{};
+  std::uint64_t rdma_fallbacks=0,policy_tls=0,gdr_fallbacks=0,policy_bypass_gdr=0;
 };
 struct PeerRouteStats {PeerRouteDirection outgoing{},incoming{};};
-inline constexpr std::size_t peer_route_stats_bytes=2*(3*3+2)*8;
+inline constexpr std::size_t peer_route_stats_bytes=2*(3*3+2)*8; // v1 unchanged
+inline constexpr std::size_t peer_route_stats_v2_bytes=2*(peer_route_count*3+4)*8;
 // Successful outgoing transfers only. Admission is header/ACK time;
 // payload includes receiver upload and final ACK, excludes local DtoH.
 struct PeerLinkSample {std::uint64_t samples=0,bytes=0,admission_ns=0,payload_ns=0;};
