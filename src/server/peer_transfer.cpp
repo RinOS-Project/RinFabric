@@ -123,7 +123,9 @@ public:
 #ifdef __linux__
     auto configured=endpoint(source);
     auto local=source_ipc&&configured&&configured->ipc&&s.ipc_scratch_available()?ipc_detail::listener(token):ipc_detail::Fd{};
-    if(local){
+    if(local&&s.reserve_ipc_import()==MemoryStatus::ok){
+      // Release only an unused reservation on every early exit.
+      struct ImportGuard {MemorySession& session;~ImportGuard(){session.cancel_ipc_import();}} guard{s};
       constexpr std::array<std::uint8_t,1> offer{2};
       std::array<std::uint8_t,1> mode{};
       if(peer->write_exact(offer)!=IoStatus::ok||peer->read_exact(mode)!=IoStatus::ok||mode[0]>1)return MemoryStatus::driver_error;
@@ -190,7 +192,7 @@ public:
           const auto sent=ipc_detail::send_fd_status(local.value,fd.value,ticket.token,deadline);
           if(sent==ipc_detail::FdSend::not_sent){release_local();return MemoryStatus::driver_error;}
           // A possible handoff or lost final ACK is never retried or treated
-          // as confirmed cleanup. Retain the ledger charge for this session.
+          // as confirmed cleanup. Session teardown quarantines the process charge.
           if(sent!=ipc_detail::FdSend::sent||!ack(*peer))return MemoryStatus::driver_error;
           release_local();exported=true;
         }else if(status!=MemoryStatus::unavailable&&status!=MemoryStatus::limit)return MemoryStatus::driver_error;

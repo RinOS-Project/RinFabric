@@ -42,6 +42,11 @@ struct NvlinkTopology {
 };
 // Only dedicated VMM allocations are shareable; never export user allocations.
 inline constexpr std::size_t ipc_scratch_bytes=2*1024*1024;
+// Conservative process-wide admission across all GPUs; imports and exports
+// are charged independently even when they refer to the same allocation.
+inline constexpr std::size_t ipc_process_limit_bytes=64*1024*1024;
+struct IpcScratchUsage {std::uint64_t charged_bytes=0,quarantined_bytes=0;};
+IpcScratchUsage ipc_scratch_usage() noexcept;
 class MemoryBackend {
 public:
   virtual ~MemoryBackend()=default;
@@ -124,10 +129,14 @@ public:
   MemoryStatus copy_peer_from(const MemorySession& source,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes);
   void mark_peer_uncertain()noexcept{ordering_uncertain_=true;}
   bool ipc_supported()const noexcept{return backend_&&backend_->ipc_supported();}
-  bool ipc_scratch_available()const noexcept{return ipc_supported()&&ledger_.object_available()&&ipc_scratch_bytes<=ledger_.byte_limit()-ledger_.used_bytes();}
+  bool ipc_scratch_available()const noexcept;
+  // Reserve admission before announcing an IPC offer. Unused reservations
+  // may be canceled; a started import is never canceled speculatively.
+  MemoryStatus reserve_ipc_import();
+  void cancel_ipc_import() noexcept;
   MemoryStatus ipc_export(std::uint64_t handle,std::uint64_t offset,std::uint64_t bytes,int& fd,std::uint64_t& charge);
   MemoryStatus ipc_import(std::uint64_t handle,std::uint64_t offset,std::uint64_t bytes,int fd);
-  void release_ipc_charge(std::uint64_t charge)noexcept{if(charge)ledger_.release(charge);}
+  void release_ipc_charge(std::uint64_t charge)noexcept;
   AllocationResult download_async(std::uint64_t handle,std::uint64_t offset,std::uint64_t bytes,std::uint64_t stream);
   MemoryStatus collect_download(std::uint64_t ticket,std::span<std::uint8_t>);
   MemoryStatus reserve_staging(bool download,std::uint64_t count);
@@ -189,6 +198,8 @@ private:
   std::optional<NativeObject> operation_stream(std::uint64_t) const;
   std::unique_ptr<MemoryBackend> backend_;
   ResourceLedger ledger_;
+  std::uint64_t ipc_export_charge_=0,ipc_import_charge_=0;
+  bool ipc_import_started_=false;
   std::unordered_map<std::uint64_t,Allocation> allocations_;
   std::unordered_map<std::uint64_t,SyncObject> sync_;
   std::unordered_map<std::uint64_t,NativeObject> modules_;

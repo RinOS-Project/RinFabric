@@ -2,15 +2,17 @@
 #include <rinfabric/memory.hpp>
 #include <array>
 #include <algorithm>
+#include <vector>
 using namespace rinfabric;
 struct Fake final:MemoryBackend{
   std::array<std::uint8_t,128> data{};unsigned& frees;bool fail=false;DeviceAddress next=1;
   explicit Fake(unsigned& f):frees(f){}
   bool ipc_enabled=false,fence_fail=false;unsigned ipc_calls=0;
+  MemoryStatus export_result=MemoryStatus::unavailable,import_result=MemoryStatus::unavailable;
   bool ipc_supported()const noexcept override{return ipc_enabled;}
   MemoryStatus synchronize_context()override{return fence_fail?MemoryStatus::driver_error:MemoryStatus::ok;}
-  MemoryStatus ipc_export(DeviceAddress,std::size_t,int&)override{++ipc_calls;return MemoryStatus::unavailable;}
-  MemoryStatus ipc_import(DeviceAddress,std::size_t,int)override{++ipc_calls;return MemoryStatus::unavailable;}
+  MemoryStatus ipc_export(DeviceAddress,std::size_t,int&)override{++ipc_calls;return export_result;}
+  MemoryStatus ipc_import(DeviceAddress,std::size_t,int)override{++ipc_calls;return import_result;}
   MemoryStatus allocate(std::size_t n,DeviceAddress& p)override{if(fail)return MemoryStatus::driver_error;p=next;next+=n;return MemoryStatus::ok;}
   MemoryStatus free(DeviceAddress)override{++frees;return MemoryStatus::ok;}
   MemoryStatus upload(DeviceAddress p,std::span<const std::uint8_t> b)override{std::copy(b.begin(),b.end(),data.begin()+p);return MemoryStatus::ok;}
@@ -46,5 +48,45 @@ int main(){
     MemorySession m(std::move(f),ipc_scratch_bytes,2);
     if(m.allocate(16).status!=MemoryStatus::ok||m.ipc_scratch_available())return 12;
   }
+  if(ipc_scratch_usage().charged_bytes)return 13;
+  {
+    auto f=std::make_unique<Fake>(frees);f->ipc_enabled=true;f->export_result=MemoryStatus::ok;
+    MemorySession m(std::move(f),ipc_scratch_bytes+16,2);
+    auto a=m.allocate(16);int fd=-1;std::uint64_t charge=0;
+    if(m.ipc_export(a.handle,0,8,fd,charge)!=MemoryStatus::ok||!charge||ipc_scratch_usage().charged_bytes!=ipc_scratch_bytes)return 14;
+    m.release_ipc_charge(charge+1);
+    if(ipc_scratch_usage().charged_bytes!=ipc_scratch_bytes||m.reset_context()!=MemoryStatus::not_ready)return 15;
+    m.release_ipc_charge(charge);m.release_ipc_charge(charge);
+    if(ipc_scratch_usage().charged_bytes||m.used_bytes()!=16)return 16;
+    if(m.ipc_export(a.handle,0,8,fd,charge)!=MemoryStatus::ok)return 17;
+    // No ACK: destructor must retain the global charge.
+  }
+  if(ipc_scratch_usage().quarantined_bytes!=ipc_scratch_bytes)return 18;
+  {
+    auto f=std::make_unique<Fake>(frees);f->ipc_enabled=true;f->import_result=MemoryStatus::driver_error;
+    MemorySession m(std::move(f),ipc_scratch_bytes+16,2);
+    auto a=m.allocate(16);
+    if(m.reserve_ipc_import()!=MemoryStatus::ok||m.reserve_ipc_import()!=MemoryStatus::not_ready)return 19;
+    m.cancel_ipc_import();
+    if(ipc_scratch_usage().charged_bytes!=ipc_scratch_bytes||m.used_bytes()!=16)return 20;
+    if(m.ipc_import(a.handle,0,8,0)!=MemoryStatus::driver_error||ipc_scratch_usage().quarantined_bytes!=2*ipc_scratch_bytes)return 21;
+  }
+  {
+    // Other sessions cannot reuse the quarantined capacity.
+    std::vector<std::unique_ptr<MemorySession>> held;
+    for(std::size_t i=2;i<ipc_process_limit_bytes/ipc_scratch_bytes;++i){
+      auto f=std::make_unique<Fake>(frees);f->ipc_enabled=true;
+      auto m=std::make_unique<MemorySession>(std::move(f),ipc_scratch_bytes,1);
+      if(m->reserve_ipc_import()!=MemoryStatus::ok)return 22;
+      held.push_back(std::move(m));
+    }
+    auto f=std::make_unique<Fake>(frees);f->ipc_enabled=true;
+    MemorySession extra(std::move(f),ipc_scratch_bytes,1);
+    if(extra.ipc_scratch_available()||extra.reserve_ipc_import()!=MemoryStatus::limit||extra.used_bytes())return 23;
+    held.clear();
+    if(extra.reserve_ipc_import()!=MemoryStatus::ok)return 24;
+  }
+  auto usage=ipc_scratch_usage();
+  if(usage.charged_bytes!=2*ipc_scratch_bytes||usage.quarantined_bytes!=usage.charged_bytes)return 25;
   return 0;
 }

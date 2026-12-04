@@ -3,9 +3,35 @@
 #include <limits>
 #include <algorithm>
 #include <utility>
+#include <atomic>
 namespace rinfabric {
+namespace {
+// Low 32 bits: admitted slots (including quarantine); high 32 bits:
+// quarantined subset. One atomic snapshot makes the counters coherent.
+std::atomic<std::uint64_t> ipc_slots{0};
+constexpr std::uint64_t ipc_slot_limit=ipc_process_limit_bytes/ipc_scratch_bytes;
+bool acquire_ipc_slot() noexcept{
+  auto state=ipc_slots.load(std::memory_order_relaxed);
+  while(static_cast<std::uint32_t>(state)<ipc_slot_limit){
+    if(ipc_slots.compare_exchange_weak(state,state+1,std::memory_order_acq_rel,std::memory_order_relaxed))return true;
+  }
+  return false;
+}
+void release_ipc_slot() noexcept{ipc_slots.fetch_sub(1,std::memory_order_acq_rel);}
+void quarantine_ipc_slot() noexcept{ipc_slots.fetch_add(std::uint64_t{1}<<32,std::memory_order_acq_rel);}
+}
+IpcScratchUsage ipc_scratch_usage() noexcept{
+  const auto state=ipc_slots.load(std::memory_order_acquire);
+  return {std::uint64_t(static_cast<std::uint32_t>(state))*ipc_scratch_bytes,(state>>32)*ipc_scratch_bytes};
+}
 MemorySession::MemorySession(std::unique_ptr<MemoryBackend> b,std::uint64_t bytes,std::size_t objects,bool legacy_stream,bool dependency_retire):legacy_stream_(legacy_stream),dependency_retire_(dependency_retire),backend_(std::move(b)),ledger_(bytes,objects){}
 MemorySession::~MemorySession(){
+  // No positive peer ACK can arrive after this session is destroyed.
+  if(ipc_export_charge_)quarantine_ipc_slot();
+  if(ipc_import_charge_){
+    if(ipc_import_started_)quarantine_ipc_slot();
+    else cancel_ipc_import();
+  }
   if(backend_){
     if(ordering_uncertain_||!async_transfers_.empty()||!async_leases_.empty()||!sync_.empty()||!modules_.empty()){
       if(synchronize_context()!=MemoryStatus::ok)return; // leave cleanup to private context destruction
@@ -17,6 +43,7 @@ MemorySession::~MemorySession(){
 }
 MemoryStatus MemorySession::reset_context(){
   if(!backend_)return MemoryStatus::unavailable;
+  if(ipc_export_charge_||ipc_import_charge_)return MemoryStatus::not_ready;
   if(!async_leases_.empty()&&synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
   backend_->cancel_staging_wait();
   auto status=backend_->reset_context();
@@ -94,31 +121,60 @@ MemoryStatus MemorySession::reduce_add_f32(std::uint64_t dst,std::uint64_t d,std
   if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return rc;}
   return synchronize_context();
 }
+bool MemorySession::ipc_scratch_available()const noexcept{
+  return ipc_supported()&&ledger_.object_available()&&
+    ipc_scratch_bytes<=ledger_.byte_limit()-ledger_.used_bytes()&&
+    ipc_scratch_usage().charged_bytes<ipc_process_limit_bytes;
+}
+MemoryStatus MemorySession::reserve_ipc_import(){
+  if(ipc_import_charge_)return MemoryStatus::not_ready;
+  if(!ipc_supported())return MemoryStatus::unavailable;
+  auto id=ledger_.reserve(ipc_scratch_bytes);if(!id)return MemoryStatus::limit;
+  if(!acquire_ipc_slot()){ledger_.release(*id);return MemoryStatus::limit;}
+  ipc_import_charge_=*id;ipc_import_started_=false;
+  return MemoryStatus::ok;
+}
+void MemorySession::cancel_ipc_import() noexcept{
+  if(!ipc_import_charge_||ipc_import_started_)return;
+  ledger_.release(std::exchange(ipc_import_charge_,0));release_ipc_slot();
+}
+void MemorySession::release_ipc_charge(std::uint64_t charge) noexcept{
+  if(!charge||charge!=ipc_export_charge_)return;
+  ledger_.release(std::exchange(ipc_export_charge_,0));release_ipc_slot();
+}
 MemoryStatus MemorySession::ipc_export(std::uint64_t h,std::uint64_t o,std::uint64_t n,int& fd,std::uint64_t& charge){
   fd=-1;charge=0;auto src=resolve(h,o,n);
   if(!src||!n||n>ipc_scratch_bytes/2)return MemoryStatus::invalid;
   if(!ipc_supported())return MemoryStatus::unavailable;
+  if(ipc_export_charge_)return MemoryStatus::limit;
   auto id=ledger_.reserve(ipc_scratch_bytes);if(!id)return MemoryStatus::limit;
+  if(!acquire_ipc_slot()){ledger_.release(*id);return MemoryStatus::limit;}
+  ipc_export_charge_=*id;
   auto rc=synchronize_context();
-  // No IPC scratch was allocated if the initial context fence failed.
-  if(rc!=MemoryStatus::ok){ledger_.release(*id);return rc;}
+  if(rc!=MemoryStatus::ok){release_ipc_charge(*id);return rc;}
   rc=backend_->ipc_export(*src,static_cast<std::size_t>(n),fd);
   if(rc==MemoryStatus::ok){charge=*id;return rc;}
-  if(rc==MemoryStatus::unavailable||rc==MemoryStatus::limit)ledger_.release(*id);
-  else ordering_uncertain_=true;
+  if(rc==MemoryStatus::unavailable||rc==MemoryStatus::limit)release_ipc_charge(*id);
+  else{
+    ipc_export_charge_=0;quarantine_ipc_slot();ordering_uncertain_=true;
+  }
   return rc;
 }
 MemoryStatus MemorySession::ipc_import(std::uint64_t h,std::uint64_t o,std::uint64_t n,int fd){
   auto dst=resolve(h,o,n);
-  if(!dst||!n||n>ipc_scratch_bytes/2||fd<0)return MemoryStatus::invalid;
-  if(!ipc_supported())return MemoryStatus::unavailable;
-  auto id=ledger_.reserve(ipc_scratch_bytes);if(!id)return MemoryStatus::limit;
+  if(!dst||!n||n>ipc_scratch_bytes/2||fd<0){cancel_ipc_import();return MemoryStatus::invalid;}
+  if(!ipc_supported()){cancel_ipc_import();return MemoryStatus::unavailable;}
+  if(ipc_import_started_)return MemoryStatus::not_ready;
+  if(!ipc_import_charge_){auto rc=reserve_ipc_import();if(rc!=MemoryStatus::ok)return rc;}
   auto rc=synchronize_context();
-  // No IPC scratch was allocated if the initial context fence failed.
-  if(rc!=MemoryStatus::ok){ledger_.release(*id);return rc;}
+  if(rc!=MemoryStatus::ok){cancel_ipc_import();return rc;}
+  ipc_import_started_=true;
   rc=backend_->ipc_import(*dst,static_cast<std::size_t>(n),fd);
-  if(rc==MemoryStatus::ok||rc==MemoryStatus::unavailable||rc==MemoryStatus::limit)ledger_.release(*id);
-  else ordering_uncertain_=true;
+  ipc_import_started_=false;
+  if(rc==MemoryStatus::ok||rc==MemoryStatus::unavailable||rc==MemoryStatus::limit)cancel_ipc_import();
+  else{
+    ipc_import_charge_=0;quarantine_ipc_slot();ordering_uncertain_=true;
+  }
   return rc;
 }
 MemoryStatus MemorySession::copy_peer_from(const MemorySession& source,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes){

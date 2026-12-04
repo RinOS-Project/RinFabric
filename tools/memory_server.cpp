@@ -53,7 +53,13 @@ IoStatus serve(std::unique_ptr<TcpStream> tcp,const Config& cfg,std::unique_ptr<
    return open_cuda_memory(ordinal,s,pinned);
  };
  AllowedDevice devices(cfg.ordinal);
- return serve_memory_session(std::move(tls),n.agreed,factory,cfg.budget,1024,30s,&devices,std::move(peer));
+ auto result=serve_memory_session(std::move(tls),n.agreed,factory,cfg.budget,1024,30s,&devices,std::move(peer));
+ auto ipc=ipc_scratch_usage();
+ const auto* metrics=std::getenv("RINFABRIC_RPC_METRICS");
+ if(ipc.quarantined_bytes||(metrics&&std::strcmp(metrics,"1")==0))
+   std::osyncstream(std::cerr)<<"RINFABRIC_IPC_METRICS {\"schema\":1,\"process_charged_bytes\":"<<ipc.charged_bytes
+     <<",\"process_quarantined_bytes\":"<<ipc.quarantined_bytes<<",\"process_limit_bytes\":"<<ipc_process_limit_bytes<<"}\n";
+ return result;
 }
 struct Worker {
  std::shared_ptr<std::atomic<bool>> done;
