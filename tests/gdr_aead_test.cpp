@@ -30,7 +30,7 @@ int main(int argc,char** argv){
     }
   }
   std::mt19937 rng(8439);
-  for(auto size:{1u,15u,16u,17u,31u,32u,63u,64u,65u,127u,128u,129u,4095u,4096u,65537u,1048576u}){
+  for(auto size:{1u,15u,16u,17u,31u,32u,63u,64u,65u,127u,128u,129u,959u,960u,961u,975u,976u,977u,1023u,1024u,1025u,4095u,4096u,4097u,65537u,131071u,131072u,131073u,1048575u,1048576u}){
     for(unsigned trial=0;trial<4;++trial){
       Input input{};for(auto& x:input.key)x=static_cast<Byte>(rng());for(auto& x:input.aad)x=static_cast<Byte>(rng());
       std::vector<Byte> plain(size),wire(size+16),expected(size+16);
@@ -40,6 +40,19 @@ int main(int argc,char** argv){
       for(U32 i=0;i<(size+63)/64;++i)xor_block(wire.data(),size,i,input);
       tag(wire.data(),size,input,wire.data()+size);
       if(wire!=expected||!check(wire.data(),size,input)){std::fprintf(stderr,"reference mismatch: %u\n",size);return 3;}
+      // Emulate the actual CUDA block/lane reduction, including uneven
+      // segment counts and lane-strided workspace at maximum payload.
+      std::array<Field,reduce_threads> shared{};
+      for(U32 lane=0;lane<reduce_threads;++lane)
+        for(U32 j=lane;j<segments(size);j+=reduce_threads)
+          shared[lane]=field_add(shared[lane],weighted_segment(wire.data(),size,input,j));
+      for(U32 stride=reduce_threads/2;stride;stride/=2)
+        for(U32 lane=0;lane<stride;++lane)shared[lane]=field_add(shared[lane],shared[lane+stride]);
+      std::array<Byte,16> parallel{};
+      finish_segments(shared[0],input,parallel.data());
+      if(!std::equal(parallel.begin(),parallel.end(),expected.begin()+size)){
+        std::fprintf(stderr,"parallel MAC mismatch: %u\n",size);return 13;
+      }
       if(gpu){
         auto transform=[&](bool seal){return backend->gdr_aead(device,gdr_scratch_bytes,size,input.key,input.aad,seal);};
         if(backend->upload(device,plain)!=MemoryStatus::ok||transform(true)!=MemoryStatus::ok||

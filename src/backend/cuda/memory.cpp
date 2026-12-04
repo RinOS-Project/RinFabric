@@ -105,7 +105,7 @@ public:
   ParamInfo param_info=nullptr;
   Launch kernel_launch=nullptr;
   void* reduction_module=nullptr;void* reduction_fn=nullptr;
-  void* gdr_aead_module=nullptr;void* gdr_xor_fn=nullptr;void* gdr_tag_fn=nullptr;void* gdr_verify_fn=nullptr;
+  void* gdr_aead_module=nullptr;void* gdr_xor_fn=nullptr;void* gdr_partial_fn=nullptr;void* gdr_tag_fn=nullptr;void* gdr_verify_fn=nullptr;
   bool gdr_aead_validated=false,gdr_aead_rejected=false;
   std::thread::id owner=std::this_thread::get_id();
   bool poisoned=false;
@@ -410,7 +410,7 @@ DONE:
     if(use_staging&&(!release_downloads()||!release_uploads()||!release_staging()))return MemoryStatus::driver_error;
     if(destroy(ctx)!=0){poisoned=true;return MemoryStatus::driver_error;}
     ctx=nullptr;reduction_module=nullptr;reduction_fn=nullptr;
-    gdr_aead_module=gdr_xor_fn=gdr_tag_fn=gdr_verify_fn=nullptr;gdr_aead_validated=gdr_aead_rejected=false;
+    gdr_aead_module=gdr_xor_fn=gdr_partial_fn=gdr_tag_fn=gdr_verify_fn=nullptr;gdr_aead_validated=gdr_aead_rejected=false;
     if(create_context(&ctx,0,device)!=0){poisoned=true;return MemoryStatus::driver_error;}
     Context popped=nullptr;
     if(pop(&popped)!=0||popped!=ctx){poisoned=true;return MemoryStatus::driver_error;}
@@ -459,18 +459,19 @@ DONE:
   MemoryStatus prepare_gdr_aead()override{
 #ifdef RINFABRIC_HAVE_GDR_AEAD
     if(poisoned||std::this_thread::get_id()!=owner)return MemoryStatus::driver_error;
-    if(gdr_xor_fn&&gdr_tag_fn&&gdr_verify_fn)return MemoryStatus::ok;
+    if(gdr_xor_fn&&gdr_partial_fn&&gdr_tag_fn&&gdr_verify_fn)return MemoryStatus::ok;
     if(!module_load||!module_unload||!function_get||!kernel_launch||!context_sync)return MemoryStatus::unavailable;
     auto status=invoke([&]{return module_load(&gdr_aead_module,cuda_detail::gdr_aead_ptx);});
     if(status==MemoryStatus::ok&&gdr_aead_module){
       status=invoke([&]{return function_get(&gdr_xor_fn,gdr_aead_module,"rf_gdr_xor");});
+      if(status==MemoryStatus::ok)status=invoke([&]{return function_get(&gdr_partial_fn,gdr_aead_module,"rf_gdr_partial");});
       if(status==MemoryStatus::ok)status=invoke([&]{return function_get(&gdr_tag_fn,gdr_aead_module,"rf_gdr_tag");});
       if(status==MemoryStatus::ok)status=invoke([&]{return function_get(&gdr_verify_fn,gdr_aead_module,"rf_gdr_verify");});
-      if(status==MemoryStatus::ok&&gdr_xor_fn&&gdr_tag_fn&&gdr_verify_fn)return status;
+      if(status==MemoryStatus::ok&&gdr_xor_fn&&gdr_partial_fn&&gdr_tag_fn&&gdr_verify_fn)return status;
     }
     if(poisoned)return MemoryStatus::driver_error;
     if(gdr_aead_module&&invoke([&]{return module_unload(gdr_aead_module);})!=MemoryStatus::ok){poisoned=true;return MemoryStatus::driver_error;}
-    gdr_aead_module=gdr_xor_fn=gdr_tag_fn=gdr_verify_fn=nullptr;
+    gdr_aead_module=gdr_xor_fn=gdr_partial_fn=gdr_tag_fn=gdr_verify_fn=nullptr;
 #endif
     return MemoryStatus::unavailable;
   }
@@ -495,8 +496,21 @@ DONE:
       if(rc!=MemoryStatus::ok)poisoned=true;
       return rc;
     };
+    auto mac=[&](void* final_fn){
+      // Same private default stream orders partial and final kernels.
+      // One context fence after final completion, no per-stage roundtrip.
+      constexpr unsigned threads=gdr_aead_detail::reduce_threads;
+      const unsigned groups=(gdr_aead_detail::segments(n)+threads-1)/threads;
+      auto rc=invoke([&]{
+        int result=kernel_launch(gdr_partial_fn,groups,1,1,threads,1,1,0,nullptr,params,nullptr);
+        return result?result:kernel_launch(final_fn,1,1,threads,1,1,0,nullptr,params,nullptr);
+      });
+      if(rc==MemoryStatus::ok)rc=synchronize_context();
+      if(rc!=MemoryStatus::ok)poisoned=true;
+      return rc;
+    };
     if(!encrypt){
-      status=run(gdr_verify_fn,1,1);if(status!=MemoryStatus::ok)return status;
+      status=mac(gdr_verify_fn);if(status!=MemoryStatus::ok)return status;
       std::uint32_t verified=0;
       status=invoke([&]{return dth(&verified,flag,sizeof(verified));});
       if(status!=MemoryStatus::ok){poisoned=true;return status;}
@@ -504,7 +518,7 @@ DONE:
       if(verified!=1)return MemoryStatus::invalid;
     }
     status=run(gdr_xor_fn,(blocks+127)/128,128);if(status!=MemoryStatus::ok)return status;
-    return encrypt?run(gdr_tag_fn,1,1):MemoryStatus::ok;
+    return encrypt?mac(gdr_tag_fn):MemoryStatus::ok;
   }
   MemoryStatus validate_gdr_aead(DeviceAddress address,std::size_t capacity)override{
     if(gdr_aead_validated)return MemoryStatus::ok;
@@ -538,6 +552,18 @@ DONE:
     if(rc!=MemoryStatus::ok)return reject();
     if(get(decoded)!=MemoryStatus::ok)return MemoryStatus::driver_error;
     if(decoded!=plain)return reject();
+    // A second independent known-answer tag crosses several 64-block
+    // segments, including a partial final ciphertext block.
+    constexpr std::array<std::uint8_t,16> multi_tag{28,2,145,102,9,240,57,190,156,84,27,156,40,252,93,12};
+    std::array<std::uint8_t,4097> multi{},roundtrip{};
+    std::array<std::uint8_t,16> actual_tag{};
+    for(auto& x:key)x^=0x80;
+    for(unsigned i=0;i<multi.size();++i)multi[i]=static_cast<std::uint8_t>(i);
+    if(put(multi)!=MemoryStatus::ok||gdr_aead(address,capacity,multi.size(),key,aad,true)!=MemoryStatus::ok||
+       invoke([&]{return dth(actual_tag.data(),address+multi.size(),actual_tag.size());})!=MemoryStatus::ok)return MemoryStatus::driver_error;
+    if(actual_tag!=multi_tag)return reject();
+    if(gdr_aead(address,capacity,multi.size(),key,aad,false)!=MemoryStatus::ok||get(roundtrip)!=MemoryStatus::ok)return MemoryStatus::driver_error;
+    if(roundtrip!=multi)return reject();
     gdr_aead_validated=true;return MemoryStatus::ok;
   }
   bool gdr_supported()const noexcept override{

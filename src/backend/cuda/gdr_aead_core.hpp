@@ -99,6 +99,82 @@ RF_AEAD_INLINE void tag(const Byte* data,U32 n,const Input& input,Byte* out){
   Byte lengths[16]={};store(lengths,40);store(lengths+8,n);p.full(lengths);
   p.finish(key,out);
 }
+// Weighted segment reduction in F_(2^130-5). A segment containing k
+// blocks has h = sum(m_i*r^(k-i)). Multiplying by r^(blocks_after)
+// lets independent segments be summed in any order, modulo p.
+struct Field {U32 v[5];};
+static_assert(sizeof(Field)==20);
+inline constexpr U32 segment_blocks=64,reduce_threads=128;
+inline constexpr U32 max_payload=1024*1024;
+inline constexpr U32 workspace_offset=max_payload+16;
+inline constexpr U32 max_segments=((max_payload+15)/16+4+segment_blocks-1)/segment_blocks;
+inline constexpr U32 workspace_bytes=max_segments*sizeof(Field);
+static_assert(workspace_offset+workspace_bytes<2*1024*1024-4);
+RF_AEAD_INLINE Field normalized(Field a){
+  // Bounds: each input limb is at most 2*(2^26-1)+small carry.
+  // Three fixed carry sweeps avoid secret-dependent control flow.
+  constexpr U32 mask=0x3ffffff;
+  for(unsigned round=0;round<3;++round){
+    for(unsigned i=0;i<4;++i){a.v[i+1]+=a.v[i]>>26;a.v[i]&=mask;}
+    U32 c=a.v[4]>>26;a.v[4]&=mask;a.v[0]+=c*5;
+  }
+  return a;
+}
+RF_AEAD_INLINE Field field_add(Field a,Field b){
+  for(unsigned i=0;i<5;++i)a.v[i]+=b.v[i];
+  return normalized(a);
+}
+RF_AEAD_INLINE Field field_mul(Field a,Field b){
+  a=normalized(a);b=normalized(b);
+  // Each convolution has at most five 26x26 products and a factor
+  // of five for wrapped limbs; all intermediates fit uint64_t.
+  U64 d[5]={};
+  for(unsigned i=0;i<5;++i)for(unsigned j=0;j<5;++j){
+    unsigned k=i+j;
+    if(k<5)d[k]+=U64(a.v[i])*b.v[j];
+    else d[k-5]+=U64(a.v[i])*b.v[j]*5;
+  }
+  constexpr U64 mask=0x3ffffff;
+  for(unsigned i=0;i<4;++i){d[i+1]+=d[i]>>26;d[i]&=mask;}
+  d[0]+=(d[4]>>26)*5;d[4]&=mask;
+  // The wrapped carry can exceed 32 bits before reduction.
+  d[1]+=d[0]>>26;d[0]&=mask;
+  Field out{};for(unsigned i=0;i<5;++i)out.v[i]=static_cast<U32>(d[i]);
+  return normalized(out);
+}
+RF_AEAD_INLINE Field field_power(Field r,U32 exponent){
+  Field out{{1,0,0,0,0}};
+  // Exponent depends solely on the public record length and segment index.
+  while(exponent){
+    if(exponent&1)out=field_mul(out,r);
+    exponent>>=1;if(exponent)r=field_mul(r,r);
+  }
+  return out;
+}
+RF_AEAD_INLINE U32 record_blocks(U32 n){return (n+15)/16+4;}
+RF_AEAD_INLINE U32 segments(U32 n){return (record_blocks(n)+segment_blocks-1)/segment_blocks;}
+RF_AEAD_INLINE Field weighted_segment(const Byte* data,U32 n,const Input& input,U32 index){
+  const U32 total=record_blocks(n),begin=index*segment_blocks;
+  if(begin>=total)return Field{};
+  const U32 end=total-begin<segment_blocks?total:begin+segment_blocks;
+  Byte key[64];block(input.key,0,key);Poly p(key);
+  for(U32 i=begin;i<end;++i){
+    if(i<2)p.full(input.aad+16*i);
+    else if(i==2){Byte tail[16]={};for(unsigned j=0;j<8;++j)tail[j]=input.aad[32+j];p.full(tail);}
+    else if(i==total-1){Byte lengths[16]={};store(lengths,40);store(lengths+8,n);p.full(lengths);}
+    else{
+      U32 offset=(i-3)*16;
+      if(n-offset>=16)p.full(data+offset);
+      else{Byte tail[16]={};for(U32 j=0;j<n-offset;++j)tail[j]=data[offset+j];p.full(tail);}
+    }
+  }
+  Field h{{p.h0,p.h1,p.h2,p.h3,p.h4}},r{{p.r0,p.r1,p.r2,p.r3,p.r4}};
+  return field_mul(h,field_power(r,total-end));
+}
+RF_AEAD_INLINE void finish_segments(Field h,const Input& input,Byte* out){
+  Byte key[64];block(input.key,0,key);Poly p(key);h=normalized(h);
+  p.h0=h.v[0];p.h1=h.v[1];p.h2=h.v[2];p.h3=h.v[3];p.h4=h.v[4];p.finish(key,out);
+}
 RF_AEAD_INLINE bool check(const Byte* data,U32 n,const Input& input){
   Byte expected[16];tag(data,n,input,expected);U32 diff=0;
   for(unsigned i=0;i<16;++i)diff|=U32(expected[i]^data[n+i]);

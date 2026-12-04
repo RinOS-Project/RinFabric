@@ -432,3 +432,5 @@
 
 - [x] Integrate authenticated GPUDirect device AEAD with separate extension 27/admission 9–11, domain-separated TLS exporter key, per-context GPU known-answer gate, exact ciphertext/tag size, cache security-mode isolation and verify-before-publication. Legacy trusted mode remains separate; no automatic plaintext downgrade. Add fake-backend tag-failure/legacy-bypass regression (not run).
 - [ ] Independently validate encrypted GPUDirect on real GPUs/NICs, including tampering and persistent QP reuse; audit GPU crypto, erase key parameter storage where supported, optimize Poly1305 and add dedicated route metrics. Runtime known-answer check is not a substitute for this validation.
+
+- [x] Parallelize GPU Poly1305 via weighted 64-block segments and 128-thread modular reduction, reuse existing disjoint scratch workspace, wipe global partials, extend per-context KAT to a multi-segment independent tag and CPU differential boundary coverage. No wire changes; real GPU/NIC throughput and independent crypto audit still pending.
