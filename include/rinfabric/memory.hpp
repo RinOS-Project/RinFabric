@@ -77,6 +77,7 @@ public:
   AllocationResult allocate(std::uint64_t bytes);
   MemoryStatus free(std::uint64_t handle);
   MemoryStatus upload(std::uint64_t handle,std::uint64_t offset,std::span<const std::uint8_t>);
+  bool valid_transfer_range(std::uint64_t handle,std::uint64_t offset,std::uint64_t bytes)const{return resolve(handle,offset,bytes).has_value();}
   MemoryStatus download(std::uint64_t handle,std::uint64_t offset,std::span<std::uint8_t>);
   MemoryStatus copy(std::uint64_t dst,std::uint64_t dst_offset,std::uint64_t src,std::uint64_t src_offset,std::uint64_t bytes);
   AllocationResult download_async(std::uint64_t handle,std::uint64_t offset,std::uint64_t bytes,std::uint64_t stream);

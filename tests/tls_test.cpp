@@ -483,6 +483,116 @@ bool read_pipeline_fault(const TlsConfig& client,const TlsConfig& server,unsigne
   }
   return worker.get()&&ok;
 }
+// Exercise real server fail-stop behavior, including an error after one
+// successful write and a later window that cannot be admitted.
+struct WriteTrace {unsigned calls=0,fail_at=0;std::vector<std::uint8_t> bytes;};
+struct WriteBackend final:MemoryBackend{
+  WriteTrace& trace;
+  explicit WriteBackend(WriteTrace& t):trace(t){}
+  MemoryStatus allocate(std::size_t n,DeviceAddress& p)override{p=4096;trace.bytes.assign(n,0xcc);return MemoryStatus::ok;}
+  MemoryStatus free(DeviceAddress)override{return MemoryStatus::ok;}
+  MemoryStatus upload(DeviceAddress p,std::span<const std::uint8_t> in)override{
+    if(++trace.calls==trace.fail_at)return MemoryStatus::limit;
+    std::copy(in.begin(),in.end(),trace.bytes.begin()+(p-4096));return MemoryStatus::ok;
+  }
+  MemoryStatus download(DeviceAddress p,std::span<std::uint8_t> out)override{
+    std::copy_n(trace.bytes.begin()+(p-4096),out.size(),out.begin());return MemoryStatus::ok;
+  }
+  MemoryStatus copy(DeviceAddress,DeviceAddress,std::size_t)override{return MemoryStatus::unavailable;}
+};
+bool write_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,unsigned mode){
+  auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
+  constexpr auto features=feature_memory|feature_write_pipeline;
+  const auto offered=mode==3?feature_memory:features;
+  auto deadline=std::chrono::steady_clock::now()+5s;
+  WriteTrace trace;trace.fail_at=mode==1?2:mode==2?10:0;
+  auto worker=std::async(std::launch::async,[&]{
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.server),server,deadline,io);
+    if(!stream)return false;
+    auto agreed=negotiate_server(*stream,{1,offered,1024},feature_memory,deadline);
+    if(agreed.status!=IoStatus::ok)return false;
+    return serve_memory_session(std::move(stream),agreed.agreed,[&](std::uint32_t,MemoryStatus& s){
+      s=MemoryStatus::ok;return std::make_unique<WriteBackend>(trace);
+    },16384,8,5s)==IoStatus::ok;
+  });
+  bool ok=false;std::vector<std::uint8_t> input(10*992+17);
+  for(std::size_t i=0;i<input.size();++i)input[i]=static_cast<std::uint8_t>(i%251);
+  {
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);
+    if(stream){
+      auto agreed=negotiate_client(*stream,{1,features,1024},feature_memory,deadline);
+      if(agreed.status==IoStatus::ok){
+        RemoteMemory remote(std::move(stream),agreed.agreed);
+        auto is=[](const auto& r){return r.io==IoStatus::ok&&r.status==MemoryStatus::ok;};
+        if(is(remote.open(0,deadline))){
+          auto a=remote.allocate(16384,deadline);
+          if(is(a)){
+            remote.reset_metrics();
+            auto r=remote.upload_pipelined(a.handle,7,input,deadline);
+            auto m=remote.metrics();
+            auto prefix=mode==1?992u:mode==2?9u*992u:input.size();
+            if(mode==3){
+              ok=r.io==IoStatus::ok&&r.status==MemoryStatus::unavailable&&!r.completed&&!m.requests;
+              auto fallback=remote.upload_all(a.handle,7,input,deadline);
+              ok=ok&&is(fallback)&&fallback.completed==input.size()&&!remote.metrics().pipeline_requests;
+            }else{
+              ok=r.io==IoStatus::ok&&r.completed==prefix&&r.status==(mode?MemoryStatus::limit:MemoryStatus::ok)&&
+                 m.pipeline_windows==(mode==1?1u:2u)&&m.pipeline_requests==(mode==1?8u:11u)&&
+                 m.pipeline_peak_inflight==8&&m.tx_frames==m.requests&&m.rx_frames==m.requests&&
+                 m.upload_window_ok_bytes==prefix&&m.upload_window_skipped==(mode==1?6u:mode==2?1u:0u)&&
+                 m.pipeline_failures==(mode?1u:0u);
+            }
+            std::vector<std::uint8_t> output(input.size(),0);
+            auto read=remote.download_all(a.handle,7,output,deadline);
+            ok=ok&&is(read)&&read.completed==output.size()&&std::equal(output.begin(),output.begin()+prefix,input.begin())&&
+               std::all_of(output.begin()+prefix,output.end(),[](auto b){return b==0xcc;});
+            ok=is(remote.free(a.handle,deadline))&&ok;
+          }
+          ok=is(remote.close(deadline))&&ok;
+        }
+      }
+    }
+  }
+  if(!worker.get())return false;
+  return ok&&trace.calls==(mode==1?2u:mode==2?10u:mode==3?10u:11u);
+}
+// A peer accepts all three requests before replying, then loses a reply
+// or lies about executing a skipped suffix. The client must disconnect.
+bool write_pipeline_fault(const TlsConfig& client,const TlsConfig& server,bool lost){
+  auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
+  constexpr auto features=feature_memory|feature_write_pipeline;
+  auto deadline=std::chrono::steady_clock::now()+5s;
+  auto worker=std::async(std::launch::async,[&]{
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.server),server,deadline,io);
+    if(!stream)return false;
+    if(negotiate_server(*stream,{1,features,1024},features,deadline).status!=IoStatus::ok)return false;
+    std::array<Frame,3> requests{};
+    for(auto& r:requests)if(read_frame(*stream,r,1024)!=IoStatus::ok||r.header.opcode!=static_cast<unsigned>(MemoryOp::upload_window))return false;
+    auto send=[&](std::size_t i,MemoryStatus status){
+      return write_frame(*stream,Frame{{memory_reply_opcode,requests[i].header.request_id,8},
+        {0,0,0,0,0,0,0,static_cast<std::uint8_t>(status)}},1024)==IoStatus::ok;
+    };
+    if(!send(0,MemoryStatus::ok))return false;
+    if(lost)return true;
+    return send(1,MemoryStatus::limit)&&send(2,MemoryStatus::ok);
+  });
+  bool ok=false;
+  {
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);
+    if(stream){
+      auto agreed=negotiate_client(*stream,{1,features,1024},features,deadline);
+      if(agreed.status==IoStatus::ok){
+        RemoteMemory remote(std::move(stream),agreed.agreed);
+        std::vector<std::uint8_t> data(1985,1);
+        auto r=remote.upload_pipelined(1,0,data,deadline);
+        auto m=remote.metrics();
+        ok=r.io!=IoStatus::ok&&r.completed==992&&m.pipeline_requests==3&&m.pipeline_failures==1&&
+           m.upload_window_ok_bytes==992&&remote.upload(1,0,std::span<const std::uint8_t>(data).first(1),deadline).io==IoStatus::invalid_frame;
+      }
+    }
+  }
+  return worker.get()&&ok;
+}
 }
 int main(int argc,char** argv){
   if(argc!=7&&(argc!=8||std::string_view(argv[7])!="--rpc-benchmark")) return 1;
@@ -550,5 +660,7 @@ int main(int argc,char** argv){
   for(unsigned mode=0;mode<4;++mode)if(!query_pipeline_fault(client,server,mode))return 12+mode;
   if(!read_pipeline_roundtrip(client,server,true)||!read_pipeline_roundtrip(client,server,false))return 16;
   for(unsigned mode=0;mode<4;++mode)if(!read_pipeline_fault(client,server,mode))return 17+mode;
+  for(unsigned mode=0;mode<4;++mode)if(!write_pipeline_roundtrip(client,server,mode))return 21+mode;
+  if(!write_pipeline_fault(client,server,true)||!write_pipeline_fault(client,server,false))return 25;
   return 0;
 }

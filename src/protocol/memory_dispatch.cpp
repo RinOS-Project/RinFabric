@@ -2,12 +2,49 @@
 #include <rinfabric/memory_rpc.hpp>
 #include "memory_wire.hpp"
 #include <utility>
+#include <limits>
 namespace rinfabric {
 using namespace memory_wire;
 MemoryDispatcher::MemoryDispatcher(Capabilities c,MemoryFactory f,std::uint64_t b,std::size_t n,DeviceBackend* devices):devices_(devices),caps_(c),factory_(std::move(f)),bytes_(b),objects_(n){}
+std::optional<Frame> MemoryDispatcher::dispatch_upload_window(const Frame& f){
+  const auto& b=f.payload;const auto id=f.header.request_id;
+  const auto chunk=upload_window_chunk(caps_.frame_limit);
+  if(!(caps_.features&feature_write_pipeline)||!session_||!chunk||b.size()<=upload_window_header)return {};
+  const auto h=get(b,0),offset=get(b,8),count=get(b,16,4),index=get(b,20,4),total=get(b,24);
+  const auto bytes=b.size()-upload_window_header;
+  if(!h||!total||total>upload_window_limit*chunk||!count||count>upload_window_limit||
+     count!=total/chunk+bool(total%chunk)||index>=count)return {};
+  auto& w=upload_window_;
+  if(!w.count){
+    if(index||total>std::numeric_limits<std::uint64_t>::max()-offset||
+       count-1>std::numeric_limits<std::uint32_t>::max()-id)return {};
+  }else if(id!=last_id_+1||h!=w.handle||count!=w.count||total!=w.total||
+            index!=w.index||offset!=w.base+w.advanced)return {};
+  const auto advanced=w.count?w.advanced:0;
+  if(bytes!=std::min<std::uint64_t>(chunk,total-advanced))return {};
+  // Allocate the response before any write; its outer status is always OK
+  // for a structurally valid record, with a separate execution status.
+  Frame response{{memory_reply_opcode,id,8},std::vector<std::uint8_t>(8)};
+  if(!w.count)w={h,offset,total,0,static_cast<std::uint32_t>(count),0,false};
+  std::uint32_t status=submission_skipped;
+  if(!w.stopped){
+    // First record checks the entire logical window's allocation range.
+    auto rc=w.index==0&&!session_->valid_transfer_range(h,w.base,w.total)?MemoryStatus::invalid:
+      session_->upload(h,offset,std::span<const std::uint8_t>(b).subspan(upload_window_header));
+    if(rc>MemoryStatus::limit)rc=MemoryStatus::driver_error;
+    status=static_cast<std::uint32_t>(rc);w.stopped=rc!=MemoryStatus::ok;
+  }
+  for(unsigned j=0;j<4;++j)response.payload[4+j]=static_cast<std::uint8_t>(status>>(24-8*j));
+  last_id_=id;w.advanced+=bytes;++w.index;
+  if(w.index==w.count)w={};
+  return response;
+}
 std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
   const auto& b=f.payload;const auto id=f.header.request_id;
   if(closed_||!enabled(caps_)||id<=last_id_||f.header.payload_size!=b.size()||b.size()>caps_.frame_limit)return {};
+  // No ordinary command or discovery can interleave a write window.
+  if(upload_window_.count&&f.header.opcode!=static_cast<std::uint32_t>(MemoryOp::upload_window))return {};
+  if(f.header.opcode==static_cast<std::uint32_t>(MemoryOp::upload_window))return dispatch_upload_window(f);
   if(f.header.opcode==list_devices_opcode){
     if(!devices_||session_||!(caps_.features&feature_device_list)||!b.empty())return {};
     last_id_=id;

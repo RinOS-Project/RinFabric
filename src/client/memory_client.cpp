@@ -29,6 +29,7 @@ std::string RpcMetrics::json()const{
   field("collection_partial",collection_partial);field("collection_not_ready",collection_not_ready);
   field("pipeline_windows",pipeline_windows);field("pipeline_requests",pipeline_requests);
   field("pipeline_peak_inflight",pipeline_peak_inflight);field("pipeline_failures",pipeline_failures);
+  field("upload_window_ok_bytes",upload_window_ok_bytes);field("upload_window_skipped",upload_window_skipped);
   out<<",\"latency_bins\":[";
   for(std::size_t i=0;i<latency_bins.size();++i){if(i)out<<',';out<<latency_bins[i];}
   out<<"]}";return out.str();
@@ -37,6 +38,7 @@ RemoteMemory::RemoteMemory(std::unique_ptr<TlsStream> s,Capabilities c,std::uint
   const auto* value=std::getenv("RINFABRIC_RPC_METRICS");report_metrics_=value&&std::strcmp(value,"1")==0;
   value=std::getenv("RINFABRIC_RPC_QUERY_PIPELINE");prefer_query_pipeline_=value&&std::strcmp(value,"1")==0;
   value=std::getenv("RINFABRIC_RPC_READ_PIPELINE");prefer_read_pipeline_=value&&std::strcmp(value,"1")==0;
+  value=std::getenv("RINFABRIC_RPC_WRITE_PIPELINE");prefer_write_pipeline_=value&&std::strcmp(value,"1")==0;
 }
 RemoteMemory::~RemoteMemory(){
   if(report_metrics_)try{
@@ -445,7 +447,89 @@ TransferResult RemoteMemory::upload_async_all(std::uint64_t h,std::uint64_t offs
   }else result.completed=submit_upload_chunks(offset,data,chunk,submit);
   return result;
 }
+TransferResult RemoteMemory::upload_pipelined(std::uint64_t h,std::uint64_t offset,std::span<const std::uint8_t> data,TcpDeadline d){
+  if(!(caps_.features&feature_write_pipeline))return {IoStatus::ok,MemoryStatus::unavailable,0};
+  const auto chunk=upload_window_chunk(caps_.frame_limit);
+  if(!enabled(caps_)||!h||!chunk||data.size()>std::numeric_limits<std::uint64_t>::max()-offset)
+    return {IoStatus::invalid_frame,MemoryStatus::invalid,0};
+  if(data.empty()){auto r=upload(h,offset,data,d);return {r.io,r.status,0};}
+  const auto chunks=data.size()/chunk+bool(data.size()%chunk);
+  if(!stream_||!next_||chunks-1>std::numeric_limits<std::uint32_t>::max()-next_)
+    return {IoStatus::invalid_frame,MemoryStatus::invalid,0};
+  using Clock=std::chrono::steady_clock;
+  TransferResult result{IoStatus::ok,MemoryStatus::ok,0};
+  std::array<std::uint32_t,upload_window_limit> ids{};
+  std::array<std::size_t,upload_window_limit> sizes{};
+  std::array<Clock::time_point,upload_window_limit> starts{};
+  std::size_t attempted=0,received=0;
+  auto sample=[&](std::size_t i,IoStatus io,MemoryStatus status){
+    auto ns=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-starts[i]).count());
+    metrics_.total_ns+=ns;metrics_.max_ns=std::max(metrics_.max_ns,ns);
+    ++metrics_.latency_bins[ns<=100000?0:ns<=1000000?1:ns<=10000000?2:ns<=100000000?3:4];
+    if(io!=IoStatus::ok)++metrics_.io_errors;
+    else if(status!=MemoryStatus::ok)++metrics_.status_errors;
+  };
+  auto fail=[&](IoStatus io,MemoryStatus status=MemoryStatus::driver_error){
+    ++metrics_.pipeline_failures;
+    for(std::size_t i=received;i<attempted;++i)sample(i,io,status);
+    stream_.reset();result.io=io;result.status=status;return result;
+  };
+  try{
+    while(result.completed<data.size()){
+      attempted=received=0;
+      if(Clock::now()>=d)return fail(IoStatus::timeout);
+      const auto base=static_cast<std::size_t>(result.completed);
+      const auto total=std::min(data.size()-base,upload_window_limit*chunk);
+      const auto count=total/chunk+bool(total%chunk);
+      stream_->set_deadline(d);++metrics_.pipeline_windows;
+      std::size_t at=0;
+      // Each reply is only 28 application bytes; the server can finish
+      // its response before reading the next bulk request without a large
+      // bidirectional write cycle. Keep one outgoing payload in memory.
+      for(std::size_t i=0;i<count;++i){
+        const auto n=std::min(chunk,total-at);
+        auto payload=words({h,offset+base+at});put(payload,count,4);put(payload,i,4);put(payload,total);
+        payload.insert(payload.end(),data.begin()+base+at,data.begin()+base+at+n);
+        ids[i]=next_++;sizes[i]=n;at+=n;
+        Frame frame{{static_cast<std::uint32_t>(MemoryOp::upload_window),ids[i],static_cast<std::uint32_t>(payload.size())},std::move(payload)};
+        starts[i]=Clock::now();++attempted;++metrics_.requests;++metrics_.pipeline_requests;
+        auto io=write_frame(*stream_,frame,caps_.frame_limit);
+        if(io!=IoStatus::ok)return fail(io);
+        ++metrics_.tx_frames;metrics_.tx_bytes+=header_size+frame.payload.size();
+        metrics_.pipeline_peak_inflight=std::max(metrics_.pipeline_peak_inflight,static_cast<std::uint64_t>(i+1));
+      }
+      auto first_failure=MemoryStatus::ok;
+      for(std::size_t i=0;i<count;++i){
+        Frame reply{};auto io=read_frame(*stream_,reply,8);
+        if(io!=IoStatus::ok)return fail(io);
+        ++metrics_.rx_frames;metrics_.rx_bytes+=header_size+reply.payload.size();
+        if(reply.header.opcode!=memory_reply_opcode||reply.header.request_id!=ids[i]||
+           reply.payload.size()!=8||get(reply.payload,0,4)!=0)return fail(IoStatus::invalid_frame);
+        auto raw=get(reply.payload,4,4);
+        if(first_failure!=MemoryStatus::ok){
+          if(raw!=submission_skipped)return fail(IoStatus::invalid_frame);
+          ++metrics_.upload_window_skipped;sample(i,IoStatus::ok,MemoryStatus::ok);++received;continue;
+        }
+        if(raw>static_cast<unsigned>(MemoryStatus::limit))return fail(IoStatus::invalid_frame);
+        auto status=static_cast<MemoryStatus>(raw);
+        sample(i,IoStatus::ok,status);++received;
+        if(status==MemoryStatus::ok){result.completed+=sizes[i];metrics_.upload_window_ok_bytes+=sizes[i];}
+        else first_failure=status;
+      }
+      if(first_failure!=MemoryStatus::ok){
+        // Drain and validate all skipped records before allowing reuse.
+        // A backend error may have changed the failing chunk; disconnect.
+        if(first_failure==MemoryStatus::driver_error)return fail(IoStatus::error,first_failure);
+        ++metrics_.pipeline_failures;result.status=first_failure;return result;
+      }
+    }
+  }catch(...){return fail(IoStatus::error);}
+  return result;
+}
 TransferResult RemoteMemory::upload_all(std::uint64_t h,std::uint64_t offset,std::span<const std::uint8_t> data,TcpDeadline d){
+  if(prefer_write_pipeline_&&(caps_.features&feature_write_pipeline)&&enabled(caps_)&&
+     upload_window_chunk(caps_.frame_limit)&&data.size()>upload_window_chunk(caps_.frame_limit))
+    return upload_pipelined(h,offset,data,d);
   if(!enabled(caps_)||data.size()>std::numeric_limits<std::uint64_t>::max()-offset)return {IoStatus::invalid_frame,MemoryStatus::invalid,0};
   TransferResult result{IoStatus::ok,MemoryStatus::ok,0};
   do {

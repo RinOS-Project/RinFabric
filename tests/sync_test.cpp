@@ -9,7 +9,8 @@ struct Fake final:MemoryBackend{
   DeviceAddress address=4096;
   MemoryStatus allocate(std::size_t n,DeviceAddress& p)override{p=address;address+=n+4096;return MemoryStatus::ok;}
   MemoryStatus free(DeviceAddress)override{return MemoryStatus::ok;}
-  MemoryStatus upload(DeviceAddress,std::span<const std::uint8_t>)override{return MemoryStatus::ok;}
+  unsigned sync_writes=0,fail_write=0;
+  MemoryStatus upload(DeviceAddress,std::span<const std::uint8_t>)override{++sync_writes;return sync_writes==fail_write?MemoryStatus::limit:MemoryStatus::ok;}
   MemoryStatus download(DeviceAddress,std::span<std::uint8_t>)override{return MemoryStatus::ok;}
   MemoryStatus copy(DeviceAddress,DeviceAddress,std::size_t)override{return MemoryStatus::ok;}
   std::uint64_t pending_download=0;bool ready=false;
@@ -457,6 +458,39 @@ int main(){
     }else if(fake->upload_calls!=1||fake->wave_ends!=1||get(r->payload,4,4)||!get(r->payload,8)||
        get(r->payload,16,4)!=static_cast<unsigned>(MemoryStatus::invalid)||get(r->payload,28,4)!=submission_skipped)return 169;
     if(!send(MemoryOp::context_sync)||!send(MemoryOp::close))return 170;
+  }
+  // Upload windows are distinct from ordinary uploads: validate the
+  // complete destination range, enforce record order, and skip the suffix.
+  for(unsigned mode=0;mode<6;++mode){
+    Fake* fake=nullptr;
+    const auto features=feature_memory|(mode==5?0u:feature_write_pipeline);
+    MemoryDispatcher dispatcher({1,features,1024},[&](auto,MemoryStatus& s){
+      s=MemoryStatus::ok;auto b=std::make_unique<Fake>(destroyed);fake=b.get();return b;
+    },4096,8);
+    unsigned id=2;
+    auto send=[&](MemoryOp op,std::vector<std::uint8_t> payload={}){
+      return dispatcher.dispatch({{static_cast<std::uint32_t>(op),id++,static_cast<std::uint32_t>(payload.size())},std::move(payload)});
+    };
+    if(!send(MemoryOp::open,{0,0,0,0}))return 171;
+    auto a=send(MemoryOp::allocate,words({4096}));if(!a||a->payload.size()!=12)return 172;
+    const auto h=get(a->payload,4);
+    auto record=[&](unsigned index,std::uint64_t base=0){
+      auto b=words({h,base+index*992});put(b,3,4);put(b,index,4);put(b,1991);
+      b.insert(b.end(),index==2?7:992,0x5a);return send(MemoryOp::upload_window,std::move(b));
+    };
+    if(mode==5){if(record(0)||fake->sync_writes)return 173;continue;}
+    if(mode==1)fake->fail_write=2;
+    const auto base=mode==2?3000:0;
+    auto r=record(0,base);
+    if(!r||r->payload.size()!=8||get(r->payload,0,4)||
+       get(r->payload,4,4)!=static_cast<unsigned>(mode==2?MemoryStatus::invalid:MemoryStatus::ok))return 174;
+    if(mode==3){if(send(MemoryOp::free,words({h}))||fake->sync_writes!=1)return 175;continue;}
+    if(mode==4){if(record(2)||fake->sync_writes!=1)return 176;continue;}
+    r=record(1,base);
+    if(!r||get(r->payload,4,4)!=(mode==2?submission_skipped:static_cast<unsigned>(mode==1?MemoryStatus::limit:MemoryStatus::ok)))return 177;
+    r=record(2,base);
+    if(!r||get(r->payload,4,4)!=(mode?submission_skipped:0)||fake->sync_writes!=(mode==2?0:mode==1?2:3))return 178;
+    if(!send(MemoryOp::free,words({h}))||!send(MemoryOp::close))return 179;
   }
   return 0;
 }
