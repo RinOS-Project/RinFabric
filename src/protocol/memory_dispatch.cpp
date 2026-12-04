@@ -24,6 +24,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
   if((op==MemoryOp::staging_reserve||op==MemoryOp::staging_cancel)&&(!(caps_.features&feature_staging_reserve)||!(caps_.features&feature_transfer_credits)||!(caps_.features&feature_sync_query)||!(caps_.features&feature_async_d2d)))return {};
   if(op==MemoryOp::transfer_credits&&(!(caps_.features&feature_transfer_credits)||!(caps_.features&feature_sync_query)||!(caps_.features&feature_async_d2d)||!(caps_.features&(feature_async_h2d|feature_async_d2h))))return {};
   if(op==MemoryOp::upload_async&&(!(caps_.features&feature_async_h2d)||!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query)))return {};
+  if(op==MemoryOp::download_collect_batch&&(caps_.features&download_collect_batch_features)!=download_collect_batch_features)return {};
   if(op==MemoryOp::transfer_query_batch&&!(caps_.features&feature_transfer_query_batch))return {};
   if((op==MemoryOp::submission_batch||op==MemoryOp::submission_batch_v2)&&(caps_.features&submission_batch_features)!=submission_batch_features)return {};
   if(op==MemoryOp::submission_batch_v2&&!(caps_.features&feature_submission_batch_v2))return {};
@@ -33,7 +34,17 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
   if(op==MemoryOp::module_image_load && !(caps_.features&feature_binary_module))return {};
   std::array<SubmissionCommand,submission_batch_limit> commands{};
   std::size_t command_count=0;
+  std::array<DownloadRequest,download_collect_batch_limit> downloads{};
+  std::size_t download_count=0,download_reply_size=0;
   switch(op){
+    case MemoryOp::download_collect_batch:{
+      if(b.empty()||b.size()%16||b.size()/16>downloads.size())return {};
+      download_count=b.size()/16;
+      for(std::size_t i=0;i<download_count;++i)downloads[i]={get(b,i*16),get(b,i*16+8)};
+      download_reply_size=download_collect_reply_size(std::span(downloads).first(download_count),caps_.frame_limit);
+      if(!download_reply_size)return {};
+      break;
+    }
     case MemoryOp::submission_batch:{
       if(b.empty()||b.size()%submission_command_bytes||b.size()/submission_command_bytes>submission_batch_limit)return {};
       command_count=b.size()/submission_command_bytes;
@@ -203,6 +214,25 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
     }
     case MemoryOp::copy:return reply(id,session_->copy(get(b,0),get(b,8),get(b,16),get(b,24),get(b,32)));
     case MemoryOp::download_async:{auto a=session_->download_async(get(b,0),get(b,8),get(b,16),get(b,24));return reply(id,a.status,words({a.handle}));}
+    case MemoryOp::download_collect_batch:{
+      // Allocate the entire response before consuming any collection ID.
+      Frame result{{memory_reply_opcode,id,static_cast<std::uint32_t>(download_reply_size)},std::vector<std::uint8_t>(download_reply_size)};
+      auto& data=result.payload;std::size_t pos=4;bool stopped=false;
+      for(std::size_t i=0;i<download_count;++i){
+        auto req=downloads[i];auto n=static_cast<std::size_t>(req.bytes);
+        auto part=std::span(data).subspan(pos+4,n);
+        std::uint32_t status=submission_skipped;
+        if(!stopped){
+          auto rc=session_->collect_download(req.id,part);
+          if(rc>MemoryStatus::limit)rc=MemoryStatus::driver_error;
+          status=static_cast<std::uint32_t>(rc);stopped=rc!=MemoryStatus::ok;
+          if(stopped)std::fill(part.begin(),part.end(),0);
+        }
+        for(unsigned j=0;j<4;++j)data[pos+j]=static_cast<std::uint8_t>(status>>(24-8*j));
+        pos+=4+n;
+      }
+      return result;
+    }
     case MemoryOp::download_collect:{std::vector<std::uint8_t> data(static_cast<std::size_t>(get(b,8)));auto rc=session_->collect_download(get(b,0),data);return reply(id,rc,std::move(data));}
     case MemoryOp::transfer_query:return reply(id,session_->query_transfer(get(b,0)));
     case MemoryOp::transfer_query_batch:{

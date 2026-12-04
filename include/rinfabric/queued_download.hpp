@@ -91,9 +91,9 @@ struct QueuedDownload {
  }
  // Collect intermediate waves privately to release bounded remote slots.
  // Leave the final wave for public synchronization, as in the direct path.
- template<class Credit,class Reserve,class Send,class Collect,class Batch=std::nullptr_t>
+ template<class Credit,class Reserve,class Send,class Collect,class Batch=std::nullptr_t,class CollectBatch=std::nullptr_t>
  HostSubmissionQueue::Dispatch dispatch_streaming(std::size_t bytes,std::size_t chunk,TcpDeadline deadline,
-    Credit&& credit,Reserve&& reserve,Send&& send,Collect&& collect,Batch&& batch=nullptr){
+    Credit&& credit,Reserve&& reserve,Send&& send,Collect&& collect,Batch&& batch=nullptr,CollectBatch&& collect_batch=nullptr){
    using Dispatch=HostSubmissionQueue::Dispatch;
    if(started||!streaming||scratch.size()!=bytes||!async_stream_download_fits(bytes,chunk)){
      reply={IoStatus::ok,MemoryStatus::invalid};return Dispatch::rejected;
@@ -180,6 +180,34 @@ struct QueuedDownload {
      while(count){
        auto part=segments[0];
        if(HostSubmissionQueue::Clock::now()>=deadline)return expired();
+       if constexpr(!std::is_same_v<std::remove_cvref_t<CollectBatch>,std::nullptr_t>){
+         // The callback writes only a fully validated consumed prefix into
+         // private scratch. nullopt is a no-send fallback, never a retry.
+         std::optional<TransferResult> batch_result;
+         try{batch_result=collect_batch(std::span<const Segment>(segments).first(count),scratch.data()+collected_prefix,deadline);}
+         catch(...){batch_result=TransferResult{IoStatus::error,MemoryStatus::driver_error,0};}
+         if(batch_result){
+           auto result=*batch_result;
+           std::size_t consumed=0,prefix=0;
+           while(consumed<count&&prefix<result.completed)prefix+=segments[consumed++].bytes;
+           if(result.io!=IoStatus::ok||prefix!=result.completed||
+              (!consumed&&result.status==MemoryStatus::ok)){
+             reply={result.io==IoStatus::ok?IoStatus::invalid_frame:result.io,result.status};
+             segments[0].remote=0;count=1;return Dispatch::uncertain;
+           }
+           collected_prefix+=prefix;
+           for(std::size_t i=consumed;i<count;++i)segments[i-consumed]=segments[i];
+           count-=consumed;
+           if(result.status!=MemoryStatus::ok&&result.status!=MemoryStatus::not_ready){
+             reply={IoStatus::ok,result.status};
+             if(count){segments[0].remote=0;count=1;}
+             return Dispatch::uncertain;
+           }
+           if(consumed)continue;
+           // First ID was explicitly not-ready, not consumed. Use existing
+           // bounded singleton polling; no busy-loop of batch calls.
+         }
+       }
        try{reply=collect(part.remote,part.bytes,deadline);}catch(...){reply={IoStatus::error};}
        if(reply.io!=IoStatus::ok||reply.status!=MemoryStatus::ok||reply.data.size()!=part.bytes){
          if(reply.io!=IoStatus::ok||(reply.status==MemoryStatus::ok&&reply.data.size()!=part.bytes)){

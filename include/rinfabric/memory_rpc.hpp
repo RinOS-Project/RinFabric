@@ -6,11 +6,26 @@
 #include <memory>
 #include <rinfabric/device_rpc.hpp>
 namespace rinfabric {
-inline constexpr std::uint32_t feature_memory=2u, feature_sync=4u, feature_kernel=8u, feature_binary_module=16u, feature_small_scalar=32u, feature_param_info=64u, feature_memory_info=128u, feature_context_reset=256u, feature_uuid_open=1024u, feature_legacy_stream=2048u, feature_thread_streams=4096u, feature_sync_query=8192u, feature_async_d2d=16384u, feature_async_h2d=32768u, feature_async_d2h=65536u, feature_dependency_retire=131072u, feature_transfer_credits=262144u, feature_staging_reserve=524288u, feature_staging_control=1048576u, feature_transfer_receipts=2097152u, feature_transfer_query_batch=4194304u, feature_submission_batch=8388608u, feature_submission_batch_v2=16777216u, feature_submission_batch_staging=33554432u;
-enum class MemoryOp:std::uint32_t { context_reset=30, memory_info=31, open=32, allocate=33, free=34, upload=35, download=36, copy=37, close=38, stream_create=40, stream_destroy=41, stream_sync=42, event_create=43, event_destroy=44, event_record=45, event_sync=46, stream_wait_event=47, context_sync=48, module_load=49, module_unload=50, function_get=51, function_release=52, kernel_launch=53, module_image_load=54, function_param_info=55, stream_query=56, event_query=57, copy_async=58, upload_async=59, download_async=60, download_collect=61, transfer_credits=62, staging_reserve=63, staging_cancel=64, transfer_query=65, transfer_query_batch=66, submission_batch=67, submission_batch_v2=68 };
+inline constexpr std::uint32_t feature_memory=2u, feature_sync=4u, feature_kernel=8u, feature_binary_module=16u, feature_small_scalar=32u, feature_param_info=64u, feature_memory_info=128u, feature_context_reset=256u, feature_uuid_open=1024u, feature_legacy_stream=2048u, feature_thread_streams=4096u, feature_sync_query=8192u, feature_async_d2d=16384u, feature_async_h2d=32768u, feature_async_d2h=65536u, feature_dependency_retire=131072u, feature_transfer_credits=262144u, feature_staging_reserve=524288u, feature_staging_control=1048576u, feature_transfer_receipts=2097152u, feature_transfer_query_batch=4194304u, feature_submission_batch=8388608u, feature_submission_batch_v2=16777216u, feature_submission_batch_staging=33554432u, feature_download_collect_batch=67108864u;
+enum class MemoryOp:std::uint32_t { context_reset=30, memory_info=31, open=32, allocate=33, free=34, upload=35, download=36, copy=37, close=38, stream_create=40, stream_destroy=41, stream_sync=42, event_create=43, event_destroy=44, event_record=45, event_sync=46, stream_wait_event=47, context_sync=48, module_load=49, module_unload=50, function_get=51, function_release=52, kernel_launch=53, module_image_load=54, function_param_info=55, stream_query=56, event_query=57, copy_async=58, upload_async=59, download_async=60, download_collect=61, transfer_credits=62, staging_reserve=63, staging_cancel=64, transfer_query=65, transfer_query_batch=66, submission_batch=67, submission_batch_v2=68, download_collect_batch=69 };
 // Fixed-width v1 submission batch: opcode + six u64 words, big endian.
 inline constexpr std::size_t submission_batch_limit=16,submission_command_bytes=52,submission_result_bytes=12;
 inline constexpr std::uint32_t submission_skipped=0xffffffffu;
+inline constexpr auto download_collect_batch_features=feature_download_collect_batch|feature_sync|feature_sync_query|feature_async_d2d|feature_async_d2h;
+inline constexpr std::size_t download_collect_batch_limit=8;
+struct DownloadRequest {std::uint64_t id=0,bytes=0;};
+// Includes outer status and per-record status. Zero means invalid.
+inline std::size_t download_collect_reply_size(std::span<const DownloadRequest> requests,std::size_t frame)noexcept{
+  if(requests.empty()||requests.size()>download_collect_batch_limit||frame<4||requests.size()*16>frame)return 0;
+  std::size_t size=4;
+  for(std::size_t i=0;i<requests.size();++i){
+    auto r=requests[i];
+    if(!r.id||!r.bytes||r.bytes>1024*1024||frame-size<4||r.bytes>frame-size-4)return 0;
+    for(std::size_t j=0;j<i;++j)if(requests[j].id==r.id)return 0;
+    size+=4+static_cast<std::size_t>(r.bytes);
+  }
+  return size;
+}
 inline constexpr auto submission_batch_features=feature_submission_batch|feature_sync|feature_sync_query|feature_async_d2d|feature_transfer_receipts|feature_dependency_retire;
 inline constexpr auto submission_staging_features=submission_batch_features|feature_submission_batch_v2|feature_submission_batch_staging|feature_transfer_credits|feature_staging_reserve|feature_staging_control;
 struct SubmissionCommand {
@@ -151,6 +166,8 @@ public:
   MemoryReply upload_async(std::uint64_t,std::uint64_t,std::span<const std::uint8_t>,std::uint64_t,TcpDeadline);
   MemoryReply download_async(std::uint64_t,std::uint64_t,std::uint64_t,std::uint64_t,TcpDeadline);
   MemoryReply collect_download(std::uint64_t,std::uint64_t,TcpDeadline);
+  // Only the validated consumed prefix is copied to the supplied scratch.
+  TransferResult collect_download_batch(std::span<const DownloadRequest>,std::span<std::uint8_t>,TcpDeadline);
   MemoryReply close(TcpDeadline);
   MemoryReply stream_create(TcpDeadline);
   MemoryReply stream_destroy(std::uint64_t,TcpDeadline);

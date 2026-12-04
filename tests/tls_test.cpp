@@ -16,6 +16,18 @@ struct StagingBackend final:MemoryBackend {
   StagingTrace& trace;
   explicit StagingBackend(StagingTrace& t):trace(t){}
   DeviceAddress next=4096;
+  std::array<std::uint64_t,8> downloads{};
+  bool second_ready=false;
+  MemoryStatus download_async(DeviceAddress,std::size_t,NativeObject,std::uint64_t id)override{
+    for(auto& slot:downloads)if(!slot){slot=id;return MemoryStatus::ok;}return MemoryStatus::limit;
+  }
+  MemoryStatus collect_download(std::uint64_t id,std::span<std::uint8_t> out)override{
+    for(auto& slot:downloads)if(slot==id){
+      if(id==2&&!second_ready){second_ready=true;return MemoryStatus::not_ready;}
+      std::fill(out.begin(),out.end(),static_cast<std::uint8_t>(id));slot=0;return MemoryStatus::ok;
+    }
+    return MemoryStatus::invalid;
+  }
   MemoryStatus allocate(std::size_t n,DeviceAddress& address)override{address=next;next+=n+4096;return MemoryStatus::ok;}
   MemoryStatus free(DeviceAddress)override{return MemoryStatus::ok;}
   MemoryStatus upload_async(DeviceAddress,std::span<const std::uint8_t>,NativeObject)override{return MemoryStatus::ok;}
@@ -121,7 +133,7 @@ bool receipt_chunks_roundtrip(const TlsConfig& client,const TlsConfig& server,bo
   auto pair=make_loopback_pair();
   if(!pair.client||!pair.server)return false;
   const auto features=feature_memory|feature_sync|feature_sync_query|feature_async_d2d|
-                          feature_async_h2d|feature_legacy_stream|feature_transfer_receipts|feature_transfer_query_batch|feature_dependency_retire|feature_submission_batch|(v2?(feature_submission_batch_v2|feature_submission_batch_staging|feature_transfer_credits|feature_staging_reserve|feature_staging_control):0u);
+                          feature_async_h2d|feature_legacy_stream|feature_transfer_receipts|feature_transfer_query_batch|feature_dependency_retire|feature_submission_batch|(v2?(feature_submission_batch_v2|feature_submission_batch_staging|feature_async_d2h|feature_download_collect_batch|feature_transfer_credits|feature_staging_reserve|feature_staging_control):0u);
   auto deadline=std::chrono::steady_clock::now()+8s;
   StagingTrace trace;
   // Receipt success fixture must not inherit the deliberate reservation
@@ -187,6 +199,23 @@ bool receipt_chunks_roundtrip(const TlsConfig& client,const TlsConfig& server,bo
                  results[1].attempted&&results[1].status==MemoryStatus::ok&&results[1].receipt>results[0].receipt;
               ok=ok&&is(remote.context_sync(deadline),MemoryStatus::ok)&&
                  is(remote.query_transfer(results[1].receipt,deadline),MemoryStatus::ok);
+            }
+            if(v2&&ok){
+              auto d1=remote.download_async(a.handle,0,8,0,deadline);
+              auto d2=remote.download_async(a.handle,8,8,0,deadline);
+              auto d3=remote.download_async(a.handle,16,8,0,deadline);
+              std::array requests{DownloadRequest{d1.handle,8},DownloadRequest{d2.handle,8},DownloadRequest{d3.handle,8}};
+              std::array<std::uint8_t,24> scratch{};scratch.fill(0xcc);
+              auto duplicate=requests;duplicate[1]=duplicate[0];
+              auto bad=remote.collect_download_batch(duplicate,scratch,deadline);
+              auto prefix=remote.collect_download_batch(requests,scratch,deadline);
+              ok=is(d1,MemoryStatus::ok)&&is(d2,MemoryStatus::ok)&&is(d3,MemoryStatus::ok)&&
+                 bad.io==IoStatus::ok&&bad.status==MemoryStatus::invalid&&!bad.completed&&
+                 prefix.io==IoStatus::ok&&prefix.status==MemoryStatus::not_ready&&prefix.completed==8&&
+                 scratch[0]==1&&scratch[7]==1&&scratch[8]==0xcc&&scratch[23]==0xcc;
+              auto suffix=remote.collect_download_batch(std::span(requests).subspan(1),std::span(scratch).subspan(8),deadline);
+              ok=ok&&suffix.io==IoStatus::ok&&suffix.status==MemoryStatus::ok&&suffix.completed==16&&
+                 scratch[8]==2&&scratch[23]==3&&is(remote.collect_download(d1.handle,8,deadline),MemoryStatus::invalid);
             }
             ok=ok&&is(remote.free(a.handle,deadline),MemoryStatus::ok);
           }

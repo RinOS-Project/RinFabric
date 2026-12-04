@@ -85,6 +85,12 @@ MemoryReply RemotePointers::download_async(std::uint64_t src,std::uint64_t bytes
   auto reply=remote_->download_async(a->handle,a->offset,bytes,stream,d);
   if(reply.io!=IoStatus::ok)invalidate();return reply;
 }
+TransferResult RemotePointers::collect_download_batch(std::span<const DownloadRequest> requests,std::span<std::uint8_t> scratch,TcpDeadline d){
+  if(!remote_)return {IoStatus::error,MemoryStatus::unavailable,0};
+  auto result=remote_->collect_download_batch(requests,scratch,d);
+  if(result.io!=IoStatus::ok)invalidate();
+  return result;
+}
 MemoryReply RemotePointers::collect_download(std::uint64_t ticket,std::uint64_t bytes,TcpDeadline d){
   if(!remote_)return invalid();
   auto reply=remote_->collect_download(ticket,bytes,d);

@@ -407,7 +407,7 @@ RF_EXPORT CUresult CUDAAPI cuInit(unsigned int flags){
       reservation=NativeVaReservation::reserve(*va_bytes);
       if(!reservation)return CUDA_ERROR_NOT_SUPPORTED;
     }
-    s.requested_features=feature_memory|feature_device_list|feature_device_uuid|feature_uuid_open|feature_memory_info|feature_context_reset|feature_sync|feature_legacy_stream|feature_thread_streams|feature_sync_query|feature_async_d2d|feature_async_h2d|feature_async_d2h|feature_dependency_retire|feature_transfer_credits|feature_staging_reserve|feature_staging_control|feature_transfer_receipts|feature_transfer_query_batch|feature_submission_batch|feature_submission_batch_v2|feature_submission_batch_staging|
+    s.requested_features=feature_memory|feature_device_list|feature_device_uuid|feature_uuid_open|feature_memory_info|feature_context_reset|feature_sync|feature_legacy_stream|feature_thread_streams|feature_sync_query|feature_async_d2d|feature_async_h2d|feature_async_d2h|feature_dependency_retire|feature_transfer_credits|feature_staging_reserve|feature_staging_control|feature_transfer_receipts|feature_transfer_query_batch|feature_submission_batch|feature_submission_batch_v2|feature_submission_batch_staging|feature_download_collect_batch|
       (env("RINFABRIC_TRUSTED_KERNEL")&&std::strcmp(env("RINFABRIC_TRUSTED_KERNEL"),"1")==0?(feature_kernel|feature_small_scalar|feature_param_info|feature_binary_module):0u);
     std::vector<RemoteDevice> candidates;candidates.reserve(endpoints->size());
     auto d=deadline();
@@ -1341,7 +1341,15 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
             std::span<const std::uint8_t>(static_cast<const std::uint8_t*>(host_src),bytes),receipts.size());
         }
         auto* pointers=c->pointers.get();
-        const auto download_chunk=async_download_chunk_limit(c->frame_limit);
+        auto download_chunk=async_download_chunk_limit(c->frame_limit);
+        const auto* collect_env=env("RINFABRIC_HOST_ASYNC_BATCH_COLLECT");
+        const bool batch_collect=streamed_download&&collect_env&&std::strcmp(collect_env,"1")==0&&
+          (c->features&download_collect_batch_features)==download_collect_batch_features;
+        if(batch_collect&&c->frame_limit>20){
+          // A full-sized chunk otherwise fills the response by itself.
+          const auto smaller=std::min<std::size_t>(download_chunk,(c->frame_limit-4)/2-4);
+          if(async_stream_download_fits(bytes,smaller))download_chunk=smaller;
+        }
         const bool reserve_download=(c->features&reservation_features)==reservation_features;
         std::optional<HostSubmissionQueue::BatchItem> batch_item;
         if(kind==AsyncCopyKind::device&&c->submission_lane->batching()){
@@ -1394,7 +1402,7 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
           else if(download&&staged_wave_fits(bytes,download_chunk,frame,true))
             wave_range=s.addresses.resolve(c->id,src,bytes);
         }
-        auto queued=c->submission_lane->enqueue(charge,transfer_deadline,[pointers,reply,upload,download,dst,src,bytes,handle,transfer_deadline,download_chunk,reserve_download,wave_range,frame,upload_chunk]{
+        auto queued=c->submission_lane->enqueue(charge,transfer_deadline,[pointers,reply,upload,download,dst,src,bytes,handle,transfer_deadline,download_chunk,reserve_download,wave_range,frame,upload_chunk,batch_collect]{
           auto send=[&](auto commands,auto results,auto d){return pointers->submit_batch(commands,results,d);};
           if(download&&download->streaming){
             auto outcome=download->dispatch_streaming(bytes,download_chunk,transfer_deadline,
@@ -1417,6 +1425,19 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
                 if(!wave_range||!staged_wave_fits(wave_bytes,download_chunk,frame,true))return {};
                 return submit_staged_waves(wave_range->handle,wave_range->offset+offset,handle,
                   wave_bytes,download_chunk,frame,{},ids,transfer_deadline,send);
+              },[&](auto segments,auto* scratch,auto deadline)->std::optional<TransferResult>{
+                if(!batch_collect)return {};
+                std::array<DownloadRequest,download_collect_batch_limit> requests{};
+                std::size_t count=0,bytes=0;
+                for(auto part:segments){
+                  if(count==requests.size())break;
+                  requests[count]={part.remote,part.bytes};
+                  if(!download_collect_reply_size(std::span(requests).first(count+1),frame))break;
+                  ++count;bytes+=part.bytes;
+                }
+                if(count<2)return {};
+                return pointers->collect_download_batch(std::span(requests).first(count),
+                  std::span<std::uint8_t>(scratch,bytes),deadline);
               });
             reply->io=download->reply.io;reply->status=download->reply.status;
             return outcome;

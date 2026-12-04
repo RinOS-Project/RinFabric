@@ -388,5 +388,32 @@ int main(){
        get(stopped->payload,28,4)!=submission_skipped||!fake->cancel_calls||fake->pending_download)return 124;
     if(!send(MemoryOp::close))return 125;
   }
+  // Full request validation must precede destructive collection.
+  {
+    Fake* fake=nullptr;
+    constexpr auto features=feature_memory|feature_legacy_stream|download_collect_batch_features;
+    MemoryDispatcher dispatcher({1,features,1024},[&](auto,MemoryStatus& s){
+      s=MemoryStatus::ok;auto b=std::make_unique<Fake>(destroyed);fake=b.get();return b;
+    },64,8);
+    unsigned id=2;
+    auto send=[&](MemoryOp op,std::vector<std::uint8_t> payload={}){
+      return dispatcher.dispatch({{static_cast<std::uint32_t>(op),id++,static_cast<std::uint32_t>(payload.size())},std::move(payload)});
+    };
+    if(!send(MemoryOp::open,{0,0,0,0}))return 126;
+    auto a=send(MemoryOp::allocate,words({16}));if(!a||a->payload.size()!=12)return 127;
+    auto d=send(MemoryOp::download_async,words({get(a->payload,4),0,8,0}));
+    if(!d||d->payload.size()!=12)return 128;
+    auto ticket=get(d->payload,4);
+    if(send(MemoryOp::download_collect_batch,words({ticket,8,ticket,8}))||fake->ready)return 129;
+    if(send(MemoryOp::download_collect_batch,words({ticket,8,ticket+1,1024}))||fake->ready)return 130;
+    auto pending=send(MemoryOp::download_collect_batch,words({ticket,8,ticket+1,8}));
+    if(!pending||pending->payload.size()!=28||get(pending->payload,4,4)!=static_cast<unsigned>(MemoryStatus::not_ready)||
+       get(pending->payload,16,4)!=submission_skipped||get(pending->payload,8)||get(pending->payload,20))return 131;
+    auto partial=send(MemoryOp::download_collect_batch,words({ticket,8,ticket+1,8,ticket+2,8}));
+    if(!partial||partial->payload.size()!=40||get(partial->payload,4,4)||partial->payload[8]!=0x5a||
+       get(partial->payload,16,4)!=static_cast<unsigned>(MemoryStatus::invalid)||get(partial->payload,28,4)!=submission_skipped||
+       get(partial->payload,20)||get(partial->payload,32)||fake->pending_download)return 132;
+    if(!send(MemoryOp::close))return 133;
+  }
   return 0;
 }

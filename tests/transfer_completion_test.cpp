@@ -397,6 +397,36 @@ int main(){
         job.acknowledged!=(mode==2?16u:12u))return 147;
    }
  }
+ // Batch collection consumes a known prefix, falls back to singleton
+ // polling only on an explicit not-ready first ID, never replays unknown IDs.
+ for(unsigned mode=0;mode<3;++mode){
+   QueuedDownload job;
+   if(!job.prepare_streaming(40))return 148;
+   unsigned calls=0,singles=0,sends=0;
+   auto outcome=job.dispatch_streaming(40,4,HostSubmissionQueue::Clock::now()+std::chrono::seconds(5),
+     [](TransferCredits& c){c.download=3;return MemoryReply{IoStatus::ok,MemoryStatus::ok};},
+     [](auto){return MemoryReply{IoStatus::ok,MemoryStatus::ok};},
+     [&](auto offset,auto){++sends;return MemoryReply{IoStatus::ok,MemoryStatus::ok,offset/4+1};},
+     [&](auto id,auto n,auto){++singles;return MemoryReply{IoStatus::ok,MemoryStatus::ok,0,std::vector<std::uint8_t>(n,static_cast<std::uint8_t>(id))};},
+     nullptr,[&](auto segments,auto* scratch,auto)->std::optional<TransferResult>{
+       if(segments.size()<2)return {};
+       ++calls;
+       if(mode==1)return TransferResult{IoStatus::error,MemoryStatus::driver_error,0};
+       if(mode==2)return TransferResult{IoStatus::ok,MemoryStatus::ok,5};
+       if(calls==1){std::memset(scratch,1,4);return TransferResult{IoStatus::ok,MemoryStatus::not_ready,4};}
+       if(calls==2)return TransferResult{IoStatus::ok,MemoryStatus::not_ready,0};
+       std::size_t bytes=0;
+       for(auto part:segments){std::memset(scratch+bytes,static_cast<int>(part.remote),part.bytes);bytes+=part.bytes;}
+       return TransferResult{IoStatus::ok,MemoryStatus::ok,bytes};
+     });
+   using D=HostSubmissionQueue::Dispatch;
+   if(!mode){
+     if(outcome!=D::submitted||sends!=10||singles!=2||job.collected_prefix!=36||
+        job.count!=1||job.segments[0].remote!=10||job.scratch.data()[0]!=1||
+        job.scratch.data()[4]!=2||job.scratch.data()[32]!=9)return 149;
+   }else if(outcome!=D::uncertain||sends!=3||singles||calls!=1||job.collected_prefix||
+            job.count!=1||job.segments[0].remote)return 150;
+ }
  // The dedicated CTest environment supplies a small deterministic budget.
  if(DeferredDownload::used_bytes()!=0)return 73;
  const auto budget=DeferredDownload::configured_limit();
