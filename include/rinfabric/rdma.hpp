@@ -48,17 +48,20 @@ public:
   // False or exception aborts; never replay a potentially submitted record.
   using WaitProgress=std::function<bool()>;
   bool accept(TcpDeadline,const WaitProgress&);
+  static std::unique_ptr<RdmaRecord> connect(std::string_view bind_ip,std::string_view peer_ip,std::uint16_t port,std::size_t wire_bytes,TcpDeadline,bool persistent,GdrRegion* direct,bool fragmented,const WaitProgress&);
   bool prepare_record(std::size_t wire_bytes);
   std::span<std::uint8_t> buffer()noexcept;
   bool fragmented()const noexcept;
   std::span<std::uint8_t> fragment_buffer(std::size_t index)noexcept;
   bool post_fragment(std::size_t index,TcpDeadline);
   bool finish_fragments(TcpDeadline);
+  bool finish_fragments(TcpDeadline,const WaitProgress&);
   // Consume exactly one ordered receive CQE; fragment bytes become
   // readable only after positive completion. No rearm until all complete.
   bool receive_fragment(std::size_t index,TcpDeadline);
   bool receive_fragment(std::size_t index,TcpDeadline,const WaitProgress&);
   bool send(TcpDeadline);
+  bool send(TcpDeadline,const WaitProgress&);
   bool receive(TcpDeadline);
   bool receive(TcpDeadline,const WaitProgress&);
 private:

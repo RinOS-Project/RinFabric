@@ -64,11 +64,18 @@ class DirectPeer final:public PeerTransfer {
     for(unsigned i=0;i<8;++i)h[32+i]=static_cast<std::uint8_t>(n>>(56-8*i));
     return h;
   }
+  // Scope owner callbacks to a read, never retain them in cached TLS.
+  static bool read_wait(TlsStream& s,std::span<std::uint8_t> bytes,const RdmaRecord::WaitProgress& progress={}){
+    if(progress)s.set_read_maintenance(progress,2ms);
+    const auto io=s.read_exact(bytes);
+    if(progress)s.set_read_maintenance({});
+    return io==IoStatus::ok;
+  }
   // Exchange independent setup results over TLS before posting any SEND.
-  static bool rdma_ready(TlsStream& s,bool local,bool& both){
+  static bool rdma_ready(TlsStream& s,bool local,bool& both,const RdmaRecord::WaitProgress& progress={}){
     const std::array<std::uint8_t,1> tx{static_cast<std::uint8_t>(local)};
     std::array<std::uint8_t,1> rx{};
-    if(s.write_exact(tx)!=IoStatus::ok||s.read_exact(rx)!=IoStatus::ok||rx[0]>1)return false;
+    if(s.write_exact(tx)!=IoStatus::ok||!read_wait(s,rx,progress)||rx[0]>1)return false;
     both=local&&rx[0];return true;
   }
   struct GdrKey {std::array<std::uint8_t,32> bytes{};~GdrKey(){OPENSSL_cleanse(bytes.data(),bytes.size());}};
@@ -95,7 +102,7 @@ class DirectPeer final:public PeerTransfer {
     return true;
   }
   static bool send_fragments(MemorySession& s,TlsStream& peer,RdmaRecord& record,const std::array<std::uint8_t,40>& header,
-                             std::uint64_t h,std::uint64_t o,std::size_t n,TcpDeadline deadline){
+                             std::uint64_t h,std::uint64_t o,std::size_t n,TcpDeadline deadline,const RdmaRecord::WaitProgress& progress={}){
     RdmaFragments layout{n};std::size_t index=0;
     // CUDA ping-pong produces one fragment at a time; legacy fallback
     // supplies the whole record. Never expose partial authenticated data.
@@ -109,13 +116,13 @@ class DirectPeer final:public PeerTransfer {
       }
       return true;
     });
-    return status==MemoryStatus::ok&&index==layout.count()&&record.finish_fragments(deadline)&&ack(peer);
+    return status==MemoryStatus::ok&&index==layout.count()&&record.finish_fragments(deadline,progress)&&ack(peer,progress);
   }
   static std::uint64_t elapsed_ns(Clock::time_point start){
     return static_cast<std::uint64_t>(std::max<std::int64_t>(1,std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count()));
   }
-  static bool ack(TlsStream& s){
-    std::array<std::uint8_t,1> b{};return s.read_exact(b)==IoStatus::ok&&b[0]==1;
+  static bool ack(TlsStream& s,const RdmaRecord::WaitProgress& progress={}){
+    std::array<std::uint8_t,1> b{};return read_wait(s,b,progress)&&b[0]==1;
   }
 public:
   explicit DirectPeer(PeerConfig c):cfg_(std::move(c)){}
@@ -432,6 +439,14 @@ public:
        (admission[0]<1||admission[0]>14))return MemoryStatus::driver_error;
     const auto admission_end=Clock::now();
     const auto payload_start=Clock::now();
+    // Fixed side work cannot resolve the private host/GDR MR. The
+    // original source handle and peer stream stay excluded throughout.
+    bool progress_failed=false;
+    RdmaRecord::WaitProgress rdma_progress;
+    if(progress)rdma_progress=[&]{
+      bool ok=false;try{ok=progress(h);}catch(...){}
+      progress_failed=!ok;return ok;
+    };
     bool exported=false,rdma_sent=false,gdr_sent=false;
     auto& route=route_stats_[destination].outgoing;
     if(admission[0]>=6&&admission[0]<=11){
@@ -459,13 +474,14 @@ public:
         if(prepared!=MemoryStatus::ok&&prepared!=MemoryStatus::unavailable&&prepared!=MemoryStatus::limit)return MemoryStatus::driver_error;
         if(prepared==MemoryStatus::ok){
           if(secure&&s.gdr_seal(n,scratch.region,key.bytes,hello)!=MemoryStatus::ok)return MemoryStatus::driver_error;
-          if(!reused)direct->record=RdmaRecord::connect(cfg_.bind_ip,p->ip,port,direct_bytes,std::min(deadline,Clock::now()+2s),persistent,&scratch.region);
+          if(!reused)direct->record=RdmaRecord::connect(cfg_.bind_ip,p->ip,port,direct_bytes,std::min(deadline,Clock::now()+2s),persistent,&scratch.region,false,rdma_progress);
+          if(progress_failed)return MemoryStatus::driver_error;
           local_ready=direct->record&&(!reused||direct->record->prepare_record(direct_bytes));
         }
       }
-      bool both=false;if(!rdma_ready(*peer,local_ready,both))return MemoryStatus::driver_error;
+      bool both=false;if(!rdma_ready(*peer,local_ready,both,rdma_progress))return MemoryStatus::driver_error;
       if(both){
-        if(!direct->record->send(deadline)||!ack(*peer))return MemoryStatus::driver_error;
+        if(!direct->record->send(deadline,rdma_progress)||!ack(*peer,rdma_progress))return MemoryStatus::driver_error;
         gdr_sent=true;
       }else{peer_route_increment(route.gdr_fallbacks);if(!reused)gdr_out_failed_[destination]=true;}
       if(direct&&(!gdr_sent||!persistent)){if(direct->retire(gdr_sent)!=MemoryStatus::ok)return MemoryStatus::driver_error;direct.reset();}
@@ -486,17 +502,18 @@ public:
       if(!use_cache){
         cached_rdma.reset();
         if(eligible)rdma=RdmaRecord::connect(cfg_.bind_ip,p->ip,rdma_port,wire_bytes,
-          std::min(deadline,Clock::now()+std::chrono::seconds(2)),persistent,nullptr,fragments);
+          std::min(deadline,Clock::now()+std::chrono::seconds(2)),persistent,nullptr,fragments,rdma_progress);
+        if(progress_failed)return MemoryStatus::driver_error;
       }
       const bool local_ready=eligible&&rdma&&rdma->fragmented()==fragments&&(!use_cache||rdma->prepare_record(wire_bytes));
-      bool both=false;if(!rdma_ready(*peer,local_ready,both))return MemoryStatus::driver_error;
+      bool both=false;if(!rdma_ready(*peer,local_ready,both,rdma_progress))return MemoryStatus::driver_error;
       if(both){
         if(fragments){
-          if(!send_fragments(s,*peer,*rdma,hello,h,o,static_cast<std::size_t>(n),deadline))return MemoryStatus::driver_error;
+          if(!send_fragments(s,*peer,*rdma,hello,h,o,static_cast<std::size_t>(n),deadline,rdma_progress))return MemoryStatus::driver_error;
         }else{
           std::vector<std::uint8_t> data(static_cast<std::size_t>(n));
           if(s.peer_download(h,o,data)!=MemoryStatus::ok||!rdma_crypt(*peer,hello,data,rdma->buffer(),true)||
-             !rdma->send(deadline)||!ack(*peer))return MemoryStatus::driver_error;
+             !rdma->send(deadline,rdma_progress)||!ack(*peer,rdma_progress))return MemoryStatus::driver_error;
         }
         rdma_sent=true;
         if(persistent)cached_rdma=std::move(rdma);
