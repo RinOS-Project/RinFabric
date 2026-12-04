@@ -33,6 +33,7 @@ using Free=int(RF_CUDA_CALL*)(DeviceAddress);
 using HtoD=int(RF_CUDA_CALL*)(DeviceAddress,const void*,std::size_t);
 using DtoH=int(RF_CUDA_CALL*)(void*,DeviceAddress,std::size_t);
 using DtoD=int(RF_CUDA_CALL*)(DeviceAddress,DeviceAddress,std::size_t);
+using PeerCopy=int(RF_CUDA_CALL*)(DeviceAddress,Context,DeviceAddress,Context,std::size_t);
 using DtoHAsync=int(RF_CUDA_CALL*)(void*,DeviceAddress,std::size_t,void*);
 using HtoDAsync=int(RF_CUDA_CALL*)(DeviceAddress,const void*,std::size_t,void*);
 using DtoDAsync=int(RF_CUDA_CALL*)(DeviceAddress,DeviceAddress,std::size_t,void*);
@@ -76,6 +77,7 @@ public:
   CanAccessPeer can_access_peer=nullptr;P2PAttribute p2p_attribute=nullptr;
   MemInfo mem_info=nullptr;
   Alloc alloc=nullptr; Free release=nullptr; HtoD htd=nullptr; DtoH dth=nullptr; DtoD dtd=nullptr;
+  PeerCopy peer_copy=nullptr;
   DtoDAsync dtd_async=nullptr;
   HtoDAsync htd_async=nullptr;
   DtoHAsync dth_async=nullptr;
@@ -438,6 +440,18 @@ DONE:
     return MemoryStatus::ok;
   }
   MemoryStatus copy(DeviceAddress d,DeviceAddress s,std::size_t n)override{return invoke([&]{return dtd(d,s,n);});}
+  MemoryStatus copy_peer_from(const MemoryBackend& source,DeviceAddress dst,DeviceAddress src,std::size_t n)override{
+    auto* other=dynamic_cast<const CudaMemory*>(&source);
+    if(!other||other==this||!peer_copy||!can_access_peer)return MemoryStatus::unavailable;
+    if(poisoned||other->poisoned||!ctx||!other->ctx||std::this_thread::get_id()!=owner)return MemoryStatus::driver_error;
+    if(device!=other->device){
+      int access=0;
+      if(can_access_peer(&access,device,other->device)!=0||access!=1)return MemoryStatus::unavailable;
+    }
+    // Source owner is blocked by the local broker; native handles are
+    // never serialized or given to the remote control client.
+    return invoke([&]{return peer_copy(dst,ctx,src,other->ctx,n);});
+  }
   MemoryStatus download_async(DeviceAddress src,std::size_t bytes,NativeObject stream,std::uint64_t ticket)override{
     if(!use_staging||!dth_async||!host_alloc||!host_free||!event_query||!event_record||!event_create||!event_destroy)return MemoryStatus::unavailable;
     if(!ticket||!bytes||bytes>PinnedBudget::chunk)return MemoryStatus::invalid;
@@ -724,6 +738,7 @@ std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStat
   b->pci_bus_id=b->lib.symbol<PciBusId>("cuDeviceGetPCIBusId");
   b->device_count=b->lib.symbol<DeviceCount>("cuDeviceGetCount");b->device_get=get;
   b->can_access_peer=b->lib.symbol<CanAccessPeer>("cuDeviceCanAccessPeer");
+  b->peer_copy=b->lib.symbol<PeerCopy>("cuMemcpyPeer");
   b->p2p_attribute=b->lib.symbol<P2PAttribute>("cuDeviceGetP2PAttribute");
   b->mem_info=b->lib.symbol<MemInfo>("cuMemGetInfo_v2");
   b->alloc=b->lib.symbol<Alloc>("cuMemAlloc_v2");b->release=b->lib.symbol<Free>("cuMemFree_v2");

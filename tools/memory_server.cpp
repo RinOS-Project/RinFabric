@@ -36,14 +36,15 @@ struct Config {
  bool pinned_staging;
  std::optional<PeerConfig> peer;
 };
-IoStatus serve(std::unique_ptr<TcpStream> tcp,const Config& cfg){
+IoStatus serve(std::unique_ptr<TcpStream> tcp,const Config& cfg,std::unique_ptr<PeerTransfer> local={}){
  auto deadline=std::chrono::steady_clock::now()+10s;
  IoStatus status;
  auto tls=TlsStream::authenticate(std::move(tcp),cfg.tls,deadline,status);
  if(!tls)return status;
  const auto features=feature_device_list|feature_device_uuid|feature_uuid_open|feature_memory|feature_memory_info|feature_context_reset|feature_sync|feature_legacy_stream|feature_thread_streams|feature_sync_query|feature_async_d2d|feature_dependency_retire|feature_transfer_receipts|feature_transfer_query_batch|feature_query_pipeline|feature_read_pipeline|feature_write_pipeline|feature_capability_extensions|feature_submission_batch|feature_submission_batch_v2|(cfg.pinned_staging?(feature_async_h2d|feature_async_d2h|feature_transfer_credits|feature_staging_reserve|feature_staging_control|feature_submission_batch_staging|feature_download_collect_batch|feature_staging_wave):0u)|(cfg.kernels?(feature_kernel|feature_binary_module|feature_small_scalar|feature_param_info):0u);
- auto peer=cfg.peer?make_peer_transfer(*cfg.peer):nullptr;
- auto n=negotiate_server(*tls,{1,features,1024*1024,memory_extensions(optimization_enabled("RINFABRIC_RPC_READ_STREAM_WORKER"),bool(peer),cfg.peer&&cfg.peer->local_id)},feature_memory,deadline);
+ const bool local_group=bool(local);
+ auto peer=local_group?std::move(local):(cfg.peer?make_peer_transfer(*cfg.peer):nullptr);
+ auto n=negotiate_server(*tls,{1,features,1024*1024,memory_extensions(optimization_enabled("RINFABRIC_RPC_READ_STREAM_WORKER"),bool(peer),local_group||(cfg.peer&&cfg.peer->local_id),!local_group)},feature_memory,deadline);
  if(n.status!=IoStatus::ok)return n.status;
  if(n.agreed.frame_limit<memory_min_frame)return IoStatus::invalid_frame;
  auto factory=[ordinal=cfg.ordinal,pinned=cfg.pinned_staging](std::uint32_t requested,MemoryStatus& s)->std::unique_ptr<MemoryBackend>{
@@ -65,8 +66,9 @@ int main(int argc,char** argv){
  bool pinned=optimization_enabled("RINFABRIC_PINNED_STAGING")&&cuda_pinned_staging_supported();
  bool pinned_option=false;
  std::optional<PeerConfig> peer;
+ std::vector<std::pair<std::uint16_t,std::uint32_t>> local_gpus;
  std::uint32_t max_clients=1;std::uint64_t global=0;
- if(argc<9){std::cerr<<"Usage: rinfabric-memory-server BIND_IP PORT CA CERT KEY CLIENT_DNS GPU_ORDINAL MAX_BYTES [--trusted-kernel] [--pinned-staging|--no-pinned-staging] [--multi MAX_CLIENTS GLOBAL_BYTES] [--peer BIND_IP BIND_PORT PEER_IP PEER_PORT PEER_DNS CA CERT KEY | --peer-node ID BIND_IP BIND_PORT CA CERT KEY --peer-link ID IP PORT DNS ...]\n";return 2;}
+ if(argc<9){std::cerr<<"Usage: rinfabric-memory-server BIND_IP PORT CA CERT KEY CLIENT_DNS GPU_ORDINAL MAX_BYTES [--trusted-kernel] [--pinned-staging|--no-pinned-staging] [--multi MAX_CLIENTS GLOBAL_BYTES | --local-gpu PORT GPU_ORDINAL ...] [--peer BIND_IP BIND_PORT PEER_IP PEER_PORT PEER_DNS CA CERT KEY | --peer-node ID BIND_IP BIND_PORT CA CERT KEY --peer-link ID IP PORT DNS ...]\n";return 2;}
  std::uint16_t port=0;std::uint32_t ordinal=0;std::uint64_t budget=0;
  if(!parse_number(argv[2],port)||!port||!parse_number(argv[7],ordinal)||!parse_number(argv[8],budget)||!budget)return 2;
  for(int i=9;i<argc;++i){
@@ -74,7 +76,12 @@ int main(int argc,char** argv){
    if(flag=="--trusted-kernel"&&!kernels)kernels=true;
    else if(flag=="--pinned-staging"&&!pinned_option){pinned=true;pinned_option=true;}
    else if(flag=="--no-pinned-staging"&&!pinned_option){pinned=false;pinned_option=true;}
-   else if(flag=="--peer-node"&&!peer&&i+6<argc){
+   else if(flag=="--local-gpu"&&i+2<argc){
+     std::uint16_t p=0;std::uint32_t gpu=0;
+     if(!parse_number(argv[++i],p)||!p||!parse_number(argv[++i],gpu)||local_gpus.size()>=63||p==port||gpu==ordinal)return 2;
+     for(auto [old_port,old_gpu]:local_gpus)if(p==old_port||gpu==old_gpu)return 2;
+     local_gpus.emplace_back(p,gpu);
+   }else if(flag=="--peer-node"&&!peer&&i+6<argc){
      PeerConfig p;if(!parse_number(argv[++i],p.local_id)||!peer_bit(p.local_id))return 2;
      p.bind_ip=argv[++i];if(!parse_number(argv[++i],p.bind_port)||!p.bind_port)return 2;
      p.tls.role=TlsRole::server;p.tls.ca_file=argv[++i];p.tls.certificate_file=argv[++i];p.tls.key_file=argv[++i];peer=std::move(p);
@@ -94,11 +101,39 @@ int main(int argc,char** argv){
    }else return 2;
  }
  // Do not enable arbitrary GPU execution on the multi-tenant server.
+ if(!local_gpus.empty()&&(multi||peer)){std::cerr<<"Local GPU group requires dedicated control listeners; cannot combine with multi or external peers\n";return 2;}
  if(peer&&!make_peer_transfer(*peer)){std::cerr<<"Invalid peer configuration\n";return 2;}
  if(multi&&peer){std::cerr<<"Peer transfer requires a dedicated single-client server\n";return 2;}
  if(multi&&kernels){std::cerr<<"Multi-client mode does not support trusted kernel execution\n";return 2;}
  if(!multi)global=budget;
  Config cfg{{TlsRole::server,argv[3],argv[4],argv[5],argv[6]},ordinal,budget,kernels,pinned,std::move(peer)};
+ if(!local_gpus.empty()){
+   // Each listener has exactly one authenticated session, one GPU and
+   // its own byte/object quota. All members share the configured trust
+   // domain; never enable this mode for unrelated clients.
+   local_gpus.insert(local_gpus.begin(),{port,ordinal});
+   std::vector<std::uint16_t> ports;std::vector<std::unique_ptr<TcpListener>> listeners;
+   for(auto [p,gpu]:local_gpus){
+     auto listener=TcpListener::bind_ipv4(argv[1],p);
+     if(!listener){std::cerr<<"Local GPU group bind failed\n";return 1;}
+     ports.push_back(p);listeners.push_back(std::move(listener));
+   }
+   auto group=make_local_peer_group(ports);if(!group)return 2;
+   std::atomic<bool> failed=false;
+   std::vector<std::jthread> threads;threads.reserve(ports.size());
+   for(std::size_t i=0;i<ports.size();++i){
+     auto member=make_local_peer(group,i+1);if(!member){failed=true;break;}
+     std::cout<<"GPU "<<local_gpus[i].second<<" listening on port "<<ports[i]<<", node "<<i+1<<std::endl;
+     auto member_cfg=cfg;member_cfg.ordinal=local_gpus[i].second;
+     threads.emplace_back([&,listener=std::move(listeners[i]),member=std::move(member),member_cfg=std::move(member_cfg)]()mutable{
+       try{
+         auto tcp=listener->accept_until(std::chrono::steady_clock::now()+60s);listener.reset();
+         if(tcp.status!=IoStatus::ok||serve(std::move(tcp.stream),member_cfg,std::move(member))!=IoStatus::ok)failed=true;
+       }catch(...){failed=true;}
+     });
+   }
+   threads.clear();return failed?1:0;
+ }
  auto listener=TcpListener::bind_ipv4(argv[1],port);
  if(!listener){std::cerr<<"Bind failed\n";return 1;}
  std::cout<<"Listening on port "<<listener->port()<<std::endl;

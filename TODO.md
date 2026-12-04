@@ -384,3 +384,6 @@
 
 - [x] Add optional NVML NVLink state/type and direct GPU target matching RPC (bit 17/opcode 95), explicit inspected/active/classified/switch/peer masks. Use actual native CUDA cuMemcpyPeer for two local proxy contexts with device capability preflight, paired range guards/fences and no replay, safe staged fallback before submission (implementation only).
 - [ ] Verify CI backlog and native two-GPU route/NVML on hardware; add server-side same-process multi-GPU trusted ownership or restricted CUDA IPC export lifetime before remote GPU-native peer DMA. NVSwitch fabric reachability, host/NUMA distance, RDMA/GPUDirect and PyTorch/NCCL pending.
+
+- [x] Dedicated multi-GPU server group (--local-gpu), separate authenticated owner sessions/quotas, process-local one-use peer broker and actual CUDA cross-context cuMemcpyPeer, preflight-only server-host fallback, integrate existing direct collective and proxy routing, GPU-free native hook/fallback regression (implementation only).
+- [ ] Verify queued CI, hardware native transfer and multi-node group concurrency; support mixed external/local nodes and report native vs server-host byte counters. Cross-process CUDA IPC, RDMA/GPUDirect, coordinated recovery and NCCL/PyTorch remain pending.

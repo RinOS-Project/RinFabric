@@ -7,7 +7,7 @@ namespace rinfabric {
 MemorySession::MemorySession(std::unique_ptr<MemoryBackend> b,std::uint64_t bytes,std::size_t objects,bool legacy_stream,bool dependency_retire):legacy_stream_(legacy_stream),dependency_retire_(dependency_retire),backend_(std::move(b)),ledger_(bytes,objects){}
 MemorySession::~MemorySession(){
   if(backend_){
-    if(!async_transfers_.empty()||!async_leases_.empty()||!sync_.empty()||!modules_.empty()){
+    if(ordering_uncertain_||!async_transfers_.empty()||!async_leases_.empty()||!sync_.empty()||!modules_.empty()){
       if(synchronize_context()!=MemoryStatus::ok)return; // leave cleanup to private context destruction
     }
     for(auto& [id,m]:modules_)backend_->unload_module(m);
@@ -93,6 +93,16 @@ MemoryStatus MemorySession::reduce_add_f32(std::uint64_t dst,std::uint64_t d,std
   rc=backend_->reduce_add_f32(*a,*b,static_cast<std::size_t>(n));
   if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return rc;}
   return synchronize_context();
+}
+MemoryStatus MemorySession::copy_peer_from(const MemorySession& source,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes){
+  if(this==&source||!backend_||!source.backend_||!bytes||bytes>std::numeric_limits<std::size_t>::max())return MemoryStatus::invalid;
+  auto a=resolve(dst,doff,bytes),b=source.resolve(src,soff,bytes);
+  if(!a||!b)return MemoryStatus::invalid;
+  auto status=synchronize_context();if(status!=MemoryStatus::ok)return MemoryStatus::driver_error;
+  status=backend_->copy_peer_from(*source.backend_,*a,*b,static_cast<std::size_t>(bytes));
+  if(status==MemoryStatus::unavailable)return status;
+  if(status!=MemoryStatus::ok){ordering_uncertain_=true;return MemoryStatus::driver_error;}
+  return synchronize_context()==MemoryStatus::ok?MemoryStatus::ok:MemoryStatus::driver_error;
 }
 MemoryStatus MemorySession::copy(std::uint64_t dst,std::uint64_t d,std::uint64_t src,std::uint64_t s,std::uint64_t n){
   auto a=resolve(dst,d,n),b=resolve(src,s,n);

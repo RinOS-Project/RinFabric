@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <rinfabric/peer_transfer.hpp>
+#include <openssl/rand.h>
+#include <openssl/crypto.h>
+#include <condition_variable>
+#include <mutex>
+namespace rinfabric {
+namespace {
+using Clock=std::chrono::steady_clock;
+using namespace std::chrono_literals;
+enum class Phase {prepared,offered,stage,staged,done};
+struct LocalTicket {
+  std::mutex mutex;
+  std::condition_variable cv;
+  PeerToken token{};
+  TcpDeadline expiry{};
+  std::uint64_t from=0,to=0,handle=0,offset=0,bytes=0,src_handle=0,src_offset=0;
+  MemorySession* source=nullptr; // borrowed only while sender is blocked
+  Phase phase=Phase::prepared;
+  MemoryStatus result=MemoryStatus::driver_error;
+  std::vector<std::uint8_t> data;
+  ~LocalTicket(){OPENSSL_cleanse(token.data(),token.size());}
+  void finish(MemoryStatus status)noexcept{source=nullptr;result=status;phase=Phase::done;cv.notify_all();}
+};
+}
+class LocalPeerGroup {
+public:
+  std::mutex mutex;
+  std::array<std::uint16_t,65> ports{};
+  std::array<std::shared_ptr<LocalTicket>,65> tickets{};
+  std::uint64_t members=0,claimed=0;
+};
+namespace {
+class LocalPeer final:public PeerTransfer {
+  std::shared_ptr<LocalPeerGroup> group_;
+  std::uint64_t id_;
+  std::shared_ptr<LocalTicket> pending_;
+  PeerLinkTable samples_{};
+  void remove(const std::shared_ptr<LocalTicket>& p)noexcept{
+    std::lock_guard lock(group_->mutex);
+    if(group_->tickets[id_]==p)group_->tickets[id_].reset();
+  }
+public:
+  LocalPeer(std::shared_ptr<LocalPeerGroup> g,std::uint64_t id):group_(std::move(g)),id_(id){}
+  ~LocalPeer()override{
+    cancel();
+    std::lock_guard lock(group_->mutex);group_->claimed&=~peer_bit(id_);
+  }
+  PeerDirectory directory()const noexcept override{return {id_,group_->members&~peer_bit(id_)};}
+  PeerLinkTable link_samples()const noexcept override{return samples_;}
+  bool pending()noexcept override{
+    if(pending_&&Clock::now()>=pending_->expiry)cancel();
+    return bool(pending_);
+  }
+  void cancel()noexcept override{
+    if(!pending_)return;
+    auto p=std::move(pending_);
+    {std::lock_guard lock(p->mutex);if(p->phase!=Phase::done)p->finish(MemoryStatus::driver_error);}
+    remove(p);
+  }
+  MemoryStatus prepare(MemorySession& session,std::uint64_t h,std::uint64_t o,std::uint64_t n,PeerTicket& out,std::uint64_t source,bool reuse)override{
+    if(reuse||!(directory().allowed&peer_bit(source))||!n||n>peer_transfer_limit||!session.valid_transfer_range(h,o,n))return MemoryStatus::invalid;
+    if(pending())return MemoryStatus::limit;
+    auto p=std::make_shared<LocalTicket>();
+    if(RAND_bytes(p->token.data(),static_cast<int>(p->token.size()))!=1)return MemoryStatus::driver_error;
+    p->expiry=Clock::now()+15s;p->from=source;p->to=id_;p->handle=h;p->offset=o;p->bytes=n;
+    {std::lock_guard lock(group_->mutex);if(group_->tickets[id_])return MemoryStatus::limit;group_->tickets[id_]=p;}
+    out={group_->ports[id_],p->token};pending_=std::move(p);return MemoryStatus::ok;
+  }
+  MemoryStatus receive(MemorySession& session)override{
+    if(!pending())return MemoryStatus::invalid;
+    auto p=std::move(pending_);
+    // Keep published until a sender claims it. Only the designated
+    // sender can transition prepared -> offered, exactly once.
+    std::unique_lock lock(p->mutex);
+    auto finish=[&](MemoryStatus status){
+      p->finish(status);lock.unlock();remove(p);return status;
+    };
+    if(!p->cv.wait_until(lock,p->expiry,[&]{return p->phase!=Phase::prepared;}))return finish(MemoryStatus::driver_error);
+    if(p->phase!=Phase::offered||!p->source)return finish(MemoryStatus::driver_error);
+    try{
+      // The sender cannot time out or destroy its session during this
+      // call: it needs this same mutex before returning.
+      auto status=session.copy_peer_from(*p->source,p->handle,p->offset,p->src_handle,p->src_offset,p->bytes);
+      if(status!=MemoryStatus::unavailable)return finish(status==MemoryStatus::ok?status:MemoryStatus::driver_error);
+      // Definite pre-submission unsupported: bounded fallback on the
+      // respective context owners, not across the control sockets.
+      p->phase=Phase::stage;p->cv.notify_all();
+      if(!p->cv.wait_until(lock,p->expiry,[&]{return p->phase!=Phase::stage;}))return finish(MemoryStatus::driver_error);
+      if(p->phase!=Phase::staged||p->data.size()!=p->bytes)return finish(MemoryStatus::driver_error);
+      status=session.upload(p->handle,p->offset,p->data);
+      if(status==MemoryStatus::ok)status=session.synchronize_context();
+      return finish(status==MemoryStatus::ok?status:MemoryStatus::driver_error);
+    }catch(...){session.mark_peer_uncertain();return finish(MemoryStatus::driver_error);}
+  }
+  MemoryStatus send(MemorySession& session,std::uint64_t h,std::uint64_t o,std::uint64_t n,const PeerTicket& ticket,std::uint64_t destination,bool reuse)override{
+    if(reuse||pending()||!(directory().allowed&peer_bit(destination))||ticket.port!=group_->ports[destination]||
+       !n||n>peer_transfer_limit||!session.valid_transfer_range(h,o,n))return MemoryStatus::invalid;
+    std::shared_ptr<LocalTicket> p;
+    {std::lock_guard lock(group_->mutex);p=group_->tickets[destination];}
+    if(!p)return MemoryStatus::invalid;
+    // Fence source before publishing its borrowed context/address.
+    if(session.synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
+    std::unique_lock lock(p->mutex);
+    if(p->phase!=Phase::prepared||Clock::now()>=p->expiry||p->from!=id_||p->to!=destination||p->bytes!=n||
+       CRYPTO_memcmp(p->token.data(),ticket.token.data(),ticket.token.size())!=0)return MemoryStatus::invalid;
+    auto start=Clock::now();
+    p->source=&session;p->src_handle=h;p->src_offset=o;p->phase=Phase::offered;p->cv.notify_all();
+    try{
+      // wait_until reacquires the lock. A submitted native call holds
+      // that lock to completion even beyond the deadline; no UAF.
+      if(!p->cv.wait_until(lock,p->expiry,[&]{return p->phase!=Phase::offered;}))p->finish(MemoryStatus::driver_error);
+      if(p->phase==Phase::stage){
+        p->data.resize(static_cast<std::size_t>(n));
+        auto status=session.download(h,o,p->data);
+        if(status!=MemoryStatus::ok)p->finish(MemoryStatus::driver_error);
+        else{
+          p->phase=Phase::staged;p->cv.notify_all();
+          if(!p->cv.wait_until(lock,p->expiry,[&]{return p->phase==Phase::done;}))p->finish(MemoryStatus::driver_error);
+        }
+      }
+    }catch(...){p->finish(MemoryStatus::driver_error);}
+    const auto result=p->result;
+    lock.unlock();
+    if(result!=MemoryStatus::ok){session.mark_peer_uncertain();return MemoryStatus::driver_error;}
+    if(session.synchronize_context()!=MemoryStatus::ok){session.mark_peer_uncertain();return MemoryStatus::driver_error;}
+    auto& sample=samples_[destination-1];
+    if(sample.samples>=1024){sample.samples/=2;sample.bytes/=2;sample.admission_ns/=2;sample.payload_ns/=2;}
+    ++sample.samples;sample.bytes+=n;++sample.admission_ns;
+    sample.payload_ns+=static_cast<std::uint64_t>(std::max<std::int64_t>(1,std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count()));
+    return MemoryStatus::ok;
+  }
+};
+}
+std::shared_ptr<LocalPeerGroup> make_local_peer_group(std::span<const std::uint16_t> ports){
+  if(ports.size()<2||ports.size()>64)return {};
+  auto group=std::make_shared<LocalPeerGroup>();
+  for(std::size_t i=0;i<ports.size();++i){
+    if(!ports[i]||std::find(ports.begin(),ports.begin()+i,ports[i])!=ports.begin()+i)return {};
+    group->ports[i+1]=ports[i];group->members|=peer_bit(i+1);
+  }
+  return group;
+}
+std::unique_ptr<PeerTransfer> make_local_peer(std::shared_ptr<LocalPeerGroup> group,std::uint64_t id){
+  if(!group||!(group->members&peer_bit(id)))return {};
+  std::lock_guard lock(group->mutex);
+  if(group->claimed&peer_bit(id))return {};
+  auto peer=std::make_unique<LocalPeer>(group,id);group->claimed|=peer_bit(id);return peer;
+}
+}

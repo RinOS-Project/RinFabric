@@ -54,6 +54,9 @@ public:
   virtual MemoryStatus upload(DeviceAddress,std::span<const std::uint8_t>)=0;
   virtual MemoryStatus download(DeviceAddress,std::span<std::uint8_t>)=0;
   virtual MemoryStatus copy(DeviceAddress dst,DeviceAddress src,std::size_t)=0;
+  // Source owner must be fenced and blocked for this entire call. Only
+  // unavailable before submission permits fallback. Do not invoke source.
+  virtual MemoryStatus copy_peer_from(const MemoryBackend&,DeviceAddress,DeviceAddress,std::size_t){return MemoryStatus::unavailable;}
   virtual MemoryStatus download_async(DeviceAddress,std::size_t,NativeObject,std::uint64_t) {return MemoryStatus::unavailable;}
   virtual MemoryStatus collect_download(std::uint64_t,std::span<std::uint8_t>) {return MemoryStatus::unavailable;}
   // Owner-thread maintenance; must not fence or discard pending transfers.
@@ -113,6 +116,8 @@ public:
   bool valid_graph_function(std::uint64_t fn)const{return functions_.contains(fn);}
   MemoryStatus download(std::uint64_t handle,std::uint64_t offset,std::span<std::uint8_t>);
   MemoryStatus copy(std::uint64_t dst,std::uint64_t dst_offset,std::uint64_t src,std::uint64_t src_offset,std::uint64_t bytes);
+  MemoryStatus copy_peer_from(const MemorySession& source,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes);
+  void mark_peer_uncertain()noexcept{ordering_uncertain_=true;}
   AllocationResult download_async(std::uint64_t handle,std::uint64_t offset,std::uint64_t bytes,std::uint64_t stream);
   MemoryStatus collect_download(std::uint64_t ticket,std::span<std::uint8_t>);
   MemoryStatus reserve_staging(bool download,std::uint64_t count);

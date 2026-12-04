@@ -664,7 +664,7 @@ struct WriteBackend final:MemoryBackend{
 };
 // Two independently authenticated sessions. A rank-local allocation
 // handle can have the same numeric value in both sessions.
-struct ReduceTrace{unsigned prepares=0,adds=0;std::size_t live=0;bool supported=true;};
+struct ReduceTrace{unsigned prepares=0,adds=0,peer_copies=0;std::size_t live=0;bool supported=true,native_peer=false;};
 struct ReduceBackend final:MemoryBackend{
   ReduceTrace& trace;DeviceAddress next=4096;
   std::map<DeviceAddress,std::vector<std::uint8_t>> buffers;
@@ -686,6 +686,14 @@ struct ReduceBackend final:MemoryBackend{
   }
   MemoryStatus copy(DeviceAddress dst,DeviceAddress src,std::size_t n)override{
     auto a=range(dst,n),b=range(src,n);if(a.size()!=n||b.size()!=n)return MemoryStatus::invalid;std::copy(b.begin(),b.end(),a.begin());return MemoryStatus::ok;
+  }
+  MemoryStatus copy_peer_from(const MemoryBackend& source,DeviceAddress dst,DeviceAddress src,std::size_t n)override{
+    if(!trace.native_peer)return MemoryStatus::unavailable;
+    auto other=dynamic_cast<const ReduceBackend*>(&source);if(!other)return MemoryStatus::unavailable;
+    auto i=other->buffers.upper_bound(src);if(i==other->buffers.begin())return MemoryStatus::invalid;--i;
+    auto offset=src-i->first;if(offset>i->second.size()||n>i->second.size()-offset)return MemoryStatus::invalid;
+    auto out=range(dst,n);if(out.size()!=n)return MemoryStatus::invalid;
+    std::copy_n(i->second.begin()+offset,n,out.begin());++trace.peer_copies;return MemoryStatus::ok;
   }
   MemoryStatus synchronize_context()override{return MemoryStatus::ok;}
   MemoryStatus gpu_location(GpuLocation& out)override{out={};out.uuid[0]=1;constexpr char bus[]="0000:01:00.0";std::copy_n(bus,sizeof(bus),out.pci_bus_id.begin());return MemoryStatus::ok;}
@@ -832,6 +840,56 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
   for(auto& remote:remotes)if(remote){ok=ok_reply(remote->close(deadline))&&ok;remote.reset();}
   for(auto& w:workers)if(w.valid())ok=w.get()&&ok;
   return ok&&!traces[0].live&&!traces[1].live;
+}
+bool local_peer_roundtrip(const TlsConfig& client,const TlsConfig& server,bool native){
+  constexpr std::array<std::uint16_t,2> ports{30001,30002};
+  auto group=make_local_peer_group(ports);if(!group)return false;
+  constexpr auto features=feature_memory|feature_sync|feature_capability_extensions|feature_dependency_retire|feature_read_pipeline|feature_write_pipeline;
+  auto deadline=std::chrono::steady_clock::now()+15s;
+  std::array<ReduceTrace,2> traces{};traces[1].native_peer=native;
+  std::array<std::future<bool>,2> workers{};std::array<std::unique_ptr<RemoteMemory>,2> remotes{};
+  std::array<TensorView,2> views{};
+  auto good=[](const MemoryReply& r){return r.io==IoStatus::ok&&r.status==MemoryStatus::ok;};
+  bool ok=true;
+  for(std::size_t i=0;i<2;++i){
+    auto peer=make_local_peer(group,i+1);if(!peer||make_local_peer(group,i+1)){ok=false;break;}
+    auto pair=make_loopback_pair();if(!pair.client||!pair.server){ok=false;break;}
+    workers[i]=std::async(std::launch::async,[&,i,tcp=std::move(pair.server),peer=std::move(peer)]()mutable{
+      IoStatus io;auto stream=TlsStream::authenticate(std::move(tcp),server,deadline,io);if(!stream)return false;
+      auto n=negotiate_server(*stream,{1,features,256*1024,memory_extensions(true,true,true,false)},features,deadline);
+      if(n.status!=IoStatus::ok)return false;
+      return serve_memory_session(std::move(stream),n.agreed,[&](std::uint32_t,MemoryStatus& status){
+        status=MemoryStatus::ok;return std::make_unique<ReduceBackend>(traces[i]);
+      },512*1024,8,15s,nullptr,std::move(peer))==IoStatus::ok;
+    });
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);if(!stream){ok=false;break;}
+    auto n=negotiate_client(*stream,{1,features,256*1024,memory_extensions(true,true)},features,deadline);
+    if(n.status!=IoStatus::ok){ok=false;break;}
+    remotes[i]=std::make_unique<RemoteMemory>(std::move(stream),n.agreed);
+    if(!good(remotes[i]->open(0,deadline))){ok=false;break;}
+    auto a=remotes[i]->allocate(64*1024+7,deadline);if(!good(a)){ok=false;break;}
+    views[i]={remotes[i].get(),a.handle,0,64*1024+7};
+  }
+  if(ok){
+    std::vector<std::uint8_t> data(static_cast<std::size_t>(views[0].bytes)),out(data.size());
+    for(std::size_t i=0;i<data.size();++i)data[i]=static_cast<std::uint8_t>(i%251);
+    auto upload=remotes[0]->upload_all(views[0].handle,0,data,deadline);
+    ok=upload.io==IoStatus::ok&&upload.status==MemoryStatus::ok&&upload.completed==data.size();
+    PeerTicket cancelled{};ok=ok&&good(remotes[1]->peer_prepare(views[1].handle,0,4,cancelled,deadline,1))&&good(remotes[1]->peer_cancel(deadline));
+    auto stale=remotes[0]->peer_send(views[0].handle,0,4,cancelled,deadline,2);
+    ok=ok&&stale.io==IoStatus::ok&&stale.status==MemoryStatus::invalid;
+    for(auto& remote:remotes)remote->reset_metrics();
+    Collective collective(64*1024);
+    auto r=collective.copy_between(views[0],views[1],deadline);
+    ok=ok&&r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.common_prefix==data.size()&&r.direct_bytes==data.size();
+    for(auto& remote:remotes){auto m=remote->metrics();ok=ok&&m.tx_bytes+m.rx_bytes<4096;}
+    auto read=remotes[1]->download_all(views[1].handle,0,out,deadline);
+    ok=ok&&read.io==IoStatus::ok&&read.status==MemoryStatus::ok&&read.completed==out.size()&&out==data;
+    for(auto v:views)ok=good(v.session->free(v.handle,deadline))&&ok;
+  }
+  for(auto& remote:remotes)if(remote){ok=good(remote->close(deadline))&&ok;remote.reset();}
+  for(auto& worker:workers)if(worker.valid())ok=worker.get()&&ok;
+  return ok&&!traces[0].live&&!traces[1].live&&traces[1].peer_copies==(native?2u:0u);
 }
 bool ring_collective_roundtrip(const TlsConfig& client,const TlsConfig& server,bool supported,bool tree=false){
   constexpr auto features=feature_memory|feature_sync|feature_capability_extensions|feature_read_pipeline|feature_write_pipeline|feature_dependency_retire;
@@ -1697,6 +1755,7 @@ int main(int argc,char** argv){
       for(unsigned i=0;i<3;++i)if(!bulk_window_roundtrip(client,server,i))return 41+i;
       return 0;
     }
+    if(mode=="--local-peer")return local_peer_roundtrip(client,server,true)&&local_peer_roundtrip(client,server,false)?0:73;
     if(mode=="--peer-transfer")return peer_transfer_roundtrip(client,server)&&peer_transfer_roundtrip(client,server,true)?0:72;
     if(mode=="--tree-collective")return ring_collective_roundtrip(client,server,true,true)&&ring_collective_roundtrip(client,server,false,true)?0:71;
     if(mode=="--ring-collective")return ring_collective_roundtrip(client,server,true)&&ring_collective_roundtrip(client,server,false)?0:70;

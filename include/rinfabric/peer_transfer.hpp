@@ -38,4 +38,9 @@ struct PeerConfig {
   std::vector<PeerEndpoint> peers;
 };
 std::unique_ptr<PeerTransfer> make_peer_transfer(PeerConfig);
+// One dedicated trust domain, one control session per member. Group
+// identity is the shared process-local broker, not an IP or PCI address.
+class LocalPeerGroup;
+std::shared_ptr<LocalPeerGroup> make_local_peer_group(std::span<const std::uint16_t> ports);
+std::unique_ptr<PeerTransfer> make_local_peer(std::shared_ptr<LocalPeerGroup>,std::uint64_t id);
 }
