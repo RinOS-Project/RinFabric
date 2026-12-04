@@ -201,6 +201,13 @@ IoStatus MemoryDispatcher::stream_submission(const Frame& f,const ResponseSink& 
   if(!result->header.opcode)return IoStatus::ok;
   return sink(std::move(*result),ResponsePiece::frame)?IoStatus::ok:IoStatus::error;
 }
+IoStatus MemoryDispatcher::stream_collection(const Frame& f,const ResponseSink& sink){
+  if(!sink||f.header.opcode!=static_cast<std::uint32_t>(MemoryOp::collection_stream))return IoStatus::invalid_frame;
+  auto result=dispatch_impl(f,&sink);
+  if(!result)return IoStatus::invalid_frame;
+  if(!result->header.opcode)return IoStatus::ok;
+  return sink(std::move(*result),ResponsePiece::frame)?IoStatus::ok:IoStatus::error;
+}
 std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const ResponseSink* sink){
   const auto& b=f.payload;const auto id=f.header.request_id;
   if(closed_||!enabled(caps_)||id<=last_id_||f.header.payload_size!=b.size()||b.size()>caps_.frame_limit)return {};
@@ -221,6 +228,9 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
   if(op==MemoryOp::submission_stream){
     if(!sink||!submission_stream_enabled(caps_))return {};
     op=MemoryOp::submission_batch_v2;
+  }else if(op==MemoryOp::collection_stream){
+    if(!sink||!collection_stream_enabled(caps_))return {};
+    op=MemoryOp::download_collect_batch;
   }else if(sink)return {};
   if(op==MemoryOp::context_reset && !(caps_.features&feature_context_reset))return {};
   if(op==MemoryOp::memory_info && !(caps_.features&feature_memory_info))return {};
@@ -464,12 +474,21 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     case MemoryOp::copy:return reply(id,session_->copy(get(b,0),get(b,8),get(b,16),get(b,24),get(b,32)));
     case MemoryOp::download_async:{auto a=session_->download_async(get(b,0),get(b,8),get(b,16),get(b,24));return reply(id,a.status,words({a.handle}));}
     case MemoryOp::download_collect_batch:{
-      // Allocate the entire response before consuming any collection ID.
-      Frame result{{memory_reply_opcode,id,static_cast<std::uint32_t>(download_reply_size)},std::vector<std::uint8_t>(download_reply_size)};
-      auto& data=result.payload;std::size_t pos=4;bool stopped=false;
+      // Reserve all response storage before the first destructive collect.
+      // In streaming mode each record owns its final wire bytes; moving
+      // it to the mailbox avoids a second large buffer or assembly copy.
+      Frame result{{memory_reply_opcode,id,static_cast<std::uint32_t>(download_reply_size)},
+        std::vector<std::uint8_t>(sink?4:download_reply_size)};
+      std::array<Frame,download_collect_batch_limit> pieces{};
+      if(sink){
+        for(std::size_t i=0;i<download_count;++i)pieces[i].payload.resize(4+static_cast<std::size_t>(downloads[i].bytes));
+        if(!(*sink)(std::move(result),ResponsePiece::collection_begin))return {};
+      }
+      std::size_t pos=4;bool stopped=false;
       for(std::size_t i=0;i<download_count;++i){
         auto req=downloads[i];auto n=static_cast<std::size_t>(req.bytes);
-        auto part=std::span(data).subspan(pos+4,n);
+        auto record=sink?std::span(pieces[i].payload):std::span(result.payload).subspan(pos,4+n);
+        auto part=record.subspan(4,n);
         std::uint32_t status=submission_skipped;
         if(!stopped){
           auto rc=session_->collect_download(req.id,part);
@@ -477,9 +496,11 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
           status=static_cast<std::uint32_t>(rc);stopped=rc!=MemoryStatus::ok;
           if(stopped)std::fill(part.begin(),part.end(),0);
         }
-        for(unsigned j=0;j<4;++j)data[pos+j]=static_cast<std::uint8_t>(status>>(24-8*j));
+        for(unsigned j=0;j<4;++j)record[j]=static_cast<std::uint8_t>(status>>(24-8*j));
+        if(sink&&!(*sink)(std::move(pieces[i]),ResponsePiece::collection_body))return {};
         pos+=4+n;
       }
+      if(sink)return Frame{};
       return result;
     }
     case MemoryOp::download_collect:{

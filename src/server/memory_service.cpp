@@ -39,6 +39,8 @@ class SessionLane {
         IoStatus status=IoStatus::invalid_frame;
         try{
           if(maintain)status=dispatcher.maintain_idle_staging()==MemoryStatus::ok?IoStatus::ok:IoStatus::error;
+          else if(job->header.opcode==static_cast<std::uint32_t>(MemoryOp::collection_stream))
+            status=dispatcher.stream_collection(*job,[&](Frame&& f,ResponsePiece kind){return emit(std::move(f),kind);});
           else if(job->header.opcode==static_cast<std::uint32_t>(MemoryOp::submission_stream))
             status=dispatcher.stream_submission(*job,[&](Frame&& f,ResponsePiece kind){return emit(std::move(f),kind);});
           else if(job->header.opcode==static_cast<std::uint32_t>(MemoryOp::read_stream_window))
@@ -99,29 +101,53 @@ IoStatus serve_stream_worker(TlsStream& stream,Capabilities caps,MemoryFactory f
     Frame request{};auto status=read_frame(stream,request,caps.frame_limit);
     if(status!=IoStatus::ok)return status;
     const bool closing=request.header.opcode==static_cast<std::uint32_t>(MemoryOp::close);
+    const bool collecting=request.header.opcode==static_cast<std::uint32_t>(MemoryOp::collection_stream);
+    // Validate piece boundaries independently at the network owner.
+    // The dispatcher repeats admission before touching any ticket.
+    std::array<DownloadRequest,download_collect_batch_limit> collection{};
+    std::size_t count=0,expected=0,index=0;
+    if(collecting){
+      if(!collection_stream_enabled(caps)||request.payload.empty()||request.payload.size()%16||
+         request.payload.size()/16>collection.size())return IoStatus::invalid_frame;
+      count=request.payload.size()/16;
+      for(std::size_t i=0;i<count;++i)
+        collection[i]={memory_wire::get(request.payload,i*16),memory_wire::get(request.payload,i*16+8)};
+      expected=download_collect_reply_size(std::span(collection).first(count),caps.frame_limit);
+      if(!expected)return IoStatus::invalid_frame;
+    }
+    const auto request_id=request.header.request_id;
     if(!lane.begin(std::move(request)))return IoStatus::error;
     std::size_t remaining=0;
+    bool started=false;
     for(;;){
       std::optional<Frame> response;ResponsePiece kind=ResponsePiece::frame;
       status=lane.next(response,deadline,&kind);
       if(status!=IoStatus::ok)return status;
-      if(!response){if(remaining)return IoStatus::invalid_frame;break;}
+      if(!response){if(remaining||(collecting&&started&&index!=count))return IoStatus::invalid_frame;break;}
       // Only the network owner writes TLS. Streamed pieces form exactly
       // one ordinary wire frame; never interleave any other response.
-      if(kind==ResponsePiece::begin){
+      if(kind==ResponsePiece::begin||kind==ResponsePiece::collection_begin){
         auto& f=*response;
-        if(remaining||f.header.opcode!=memory_reply_opcode||f.payload.size()!=4||
+        if(started||remaining||f.header.opcode!=memory_reply_opcode||f.header.request_id!=request_id||f.payload.size()!=4||
            f.header.payload_size<=4||f.header.payload_size>caps.frame_limit||
-           (f.header.payload_size-4)%submission_result_bytes)return IoStatus::invalid_frame;
+           (collecting?(kind!=ResponsePiece::collection_begin||f.header.payload_size!=expected):
+             (kind!=ResponsePiece::begin||(f.header.payload_size-4)%submission_result_bytes)))return IoStatus::invalid_frame;
+        started=true;
         auto header=encode(f.header);if(!header)return IoStatus::invalid_frame;
         status=stream.write_exact(*header);
         if(status==IoStatus::ok)status=stream.write_exact(f.payload);
         remaining=f.header.payload_size-4;
-      }else if(kind==ResponsePiece::body){
-        if(response->payload.size()!=submission_result_bytes||remaining<submission_result_bytes)return IoStatus::invalid_frame;
-        status=stream.write_exact(response->payload);remaining-=submission_result_bytes;
+      }else if(kind==ResponsePiece::body||kind==ResponsePiece::collection_body){
+        if(!started)return IoStatus::invalid_frame;
+        std::size_t n=submission_result_bytes;
+        if(collecting){
+          if(kind!=ResponsePiece::collection_body||index>=count)return IoStatus::invalid_frame;
+          n=4+static_cast<std::size_t>(collection[index++].bytes);
+        }else if(kind!=ResponsePiece::body)return IoStatus::invalid_frame;
+        if(response->payload.size()!=n||remaining<n)return IoStatus::invalid_frame;
+        status=stream.write_exact(response->payload);remaining-=n;
       }else{
-        if(remaining)return IoStatus::invalid_frame;
+        if(started||remaining)return IoStatus::invalid_frame;
         status=write_frame(stream,*response,caps.frame_limit);
       }
       if(status!=IoStatus::ok)return status;

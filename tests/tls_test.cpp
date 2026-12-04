@@ -982,37 +982,97 @@ bool staged_scatter_roundtrip(const TlsConfig& client,const TlsConfig& server,bo
   }
   return worker.get()&&ok&&trace.checked_uploads==1;
 }
-bool direct_collection_fault(const TlsConfig& client,const TlsConfig& server,unsigned mode){
+bool collection_stream_roundtrip(const TlsConfig& client,const TlsConfig& server,bool direct){
   auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
-  constexpr auto features=feature_memory|download_collect_batch_features;
-  auto deadline=std::chrono::steady_clock::now()+5s;
+  constexpr auto features=feature_memory|feature_legacy_stream|download_collect_batch_features|feature_capability_extensions;
+  constexpr std::uint32_t chunk=64*1024,frame=4*chunk;
+  auto deadline=std::chrono::steady_clock::now()+10s;
+  StagingTrace trace;
   auto worker=std::async(std::launch::async,[&]{
     IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.server),server,deadline,io);
-    if(!stream||negotiate_server(*stream,{1,features,1024},features,deadline).status!=IoStatus::ok)return false;
-    Frame request{};
-    if(read_frame(*stream,request,1024)!=IoStatus::ok||request.header.opcode!=static_cast<unsigned>(MemoryOp::download_collect_batch)||request.payload.size()!=32)return false;
-    // Two eight-byte downloads: first success, second not_ready.
-    Frame response{{memory_reply_opcode,request.header.request_id,28},std::vector<std::uint8_t>(28)};
-    std::fill_n(response.payload.begin()+8,8,0x23);
-    response.payload[19]=static_cast<std::uint8_t>(MemoryStatus::not_ready);
-    if(mode==0)response.payload[20]=1; // nonzero padding
-    if(mode==1){
-      auto hdr=encode(response.header);return hdr&&stream->write_exact(*hdr)==IoStatus::ok&&
-        stream->write_exact(std::span(response.payload).first(16))==IoStatus::ok;
-    }
-    if(mode==2){response.header.payload_size=4;response.payload.resize(4);response.payload[3]=static_cast<std::uint8_t>(MemoryStatus::invalid);}
-    if(mode==3)response.header.request_id++;
-    return write_frame(*stream,response,1024)==IoStatus::ok;
+    if(!stream)return false;
+    auto n=negotiate_server(*stream,{1,features,frame,memory_extensions(true)},features,deadline);
+    if(n.status!=IoStatus::ok||!collection_stream_enabled(n.agreed))return false;
+    return serve_memory_session(std::move(stream),n.agreed,[&](std::uint32_t,MemoryStatus& status){
+      status=MemoryStatus::ok;return std::make_unique<StagingBackend>(trace);
+    },4*chunk,8,10s)==IoStatus::ok;
   });
   bool ok=false;
   {
     IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);
     if(stream){
-      auto n=negotiate_client(*stream,{1,features,1024},features,deadline);
+      auto n=negotiate_client(*stream,{1,features,frame,memory_extensions(true)},features,deadline);
+      if(n.status==IoStatus::ok){
+        RemoteMemory remote(std::move(stream),n.agreed);remote.enable_tls_exchange(direct);
+        auto is=[](const MemoryReply& r,MemoryStatus status=MemoryStatus::ok){return r.io==IoStatus::ok&&r.status==status;};
+        if(is(remote.open(0,deadline))){
+          auto a=remote.allocate(3*chunk,deadline);
+          if(is(a)){
+            auto d1=remote.download_async(a.handle,0,chunk,0,deadline);
+            auto d2=remote.download_async(a.handle,chunk,chunk,0,deadline);
+            auto d3=remote.download_async(a.handle,2*chunk,chunk,0,deadline);
+            std::array requests{DownloadRequest{d1.handle,chunk},DownloadRequest{d2.handle,chunk},DownloadRequest{d3.handle,chunk}};
+            std::vector<std::uint8_t> scratch(3*chunk,0xcc);
+            remote.reset_metrics();
+            auto duplicate=requests;duplicate[1]=duplicate[0];
+            auto bad=remote.collect_download_batch(duplicate,scratch,deadline);
+            auto prefix=remote.collect_download_batch(requests,scratch,deadline);
+            ok=is(d1)&&is(d2)&&is(d3)&&bad.status==MemoryStatus::invalid&&bad.io==IoStatus::ok&&!bad.completed&&
+              prefix.io==IoStatus::ok&&prefix.status==MemoryStatus::not_ready&&prefix.completed==chunk&&
+              std::all_of(scratch.begin(),scratch.begin()+chunk,[](auto b){return b==1;})&&
+              std::all_of(scratch.begin()+chunk,scratch.end(),[](auto b){return b==0xcc;});
+            auto suffix=remote.collect_download_batch(std::span(requests).subspan(1),std::span(scratch).subspan(chunk),deadline);
+            auto metrics=remote.metrics();
+            ok=ok&&suffix.io==IoStatus::ok&&suffix.status==MemoryStatus::ok&&suffix.completed==2*chunk&&
+              std::all_of(scratch.begin()+chunk,scratch.begin()+2*chunk,[](auto b){return b==2;})&&
+              std::all_of(scratch.begin()+2*chunk,scratch.end(),[](auto b){return b==3;})&&
+              metrics.collection_stream_batches==2&&metrics.requests==2&&metrics.rx_frames==2&&
+              metrics.collection_direct_batches==(direct?2u:0u)&&metrics.collection_bytes==3*chunk&&
+              metrics.rx_bytes==5*chunk+2*(header_size+4)+5*4;
+            ok=is(remote.collect_download(d1.handle,chunk,deadline),MemoryStatus::invalid)&&ok;
+            ok=is(remote.free(a.handle,deadline))&&ok;
+          }
+          ok=is(remote.close(deadline))&&ok;
+        }
+      }
+    }
+  }
+  return worker.get()&&ok;
+}
+bool direct_collection_fault(const TlsConfig& client,const TlsConfig& server,unsigned mode,bool streaming=false){
+  auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
+  const auto features=feature_memory|download_collect_batch_features|(streaming?feature_capability_extensions:0u);
+  const std::uint32_t nbytes=streaming?64*1024:8,frame=streaming?4*nbytes:1024;
+  const auto extensions=streaming?memory_extensions(true):CapabilityExtensions{};
+  auto deadline=std::chrono::steady_clock::now()+5s;
+  auto worker=std::async(std::launch::async,[&]{
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.server),server,deadline,io);
+    if(!stream||negotiate_server(*stream,{1,features,frame,extensions},features,deadline).status!=IoStatus::ok)return false;
+    Frame request{};
+    if(read_frame(*stream,request,frame)!=IoStatus::ok||request.header.opcode!=static_cast<unsigned>(streaming?MemoryOp::collection_stream:MemoryOp::download_collect_batch)||request.payload.size()!=32)return false;
+    // Two eight-byte downloads: first success, second not_ready.
+    const auto size=12+2*nbytes;
+    Frame response{{memory_reply_opcode,request.header.request_id,size},std::vector<std::uint8_t>(size)};
+    std::fill_n(response.payload.begin()+8,nbytes,0x23);
+    response.payload[11+nbytes]=static_cast<std::uint8_t>(MemoryStatus::not_ready);
+    if(mode==0)response.payload[12+nbytes]=1; // nonzero padding
+    if(mode==1){
+      auto hdr=encode(response.header);return hdr&&stream->write_exact(*hdr)==IoStatus::ok&&
+        stream->write_exact(std::span(response.payload).first(8+nbytes))==IoStatus::ok;
+    }
+    if(mode==2){response.header.payload_size=4;response.payload.resize(4);response.payload[3]=static_cast<std::uint8_t>(MemoryStatus::invalid);}
+    if(mode==3)response.header.request_id++;
+    return write_frame(*stream,response,frame)==IoStatus::ok;
+  });
+  bool ok=false;
+  {
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);
+    if(stream){
+      auto n=negotiate_client(*stream,{1,features,frame,extensions},features,deadline);
       if(n.status==IoStatus::ok){
         RemoteMemory remote(std::move(stream),n.agreed);remote.enable_tls_exchange();
-        std::array requests{DownloadRequest{1,8},DownloadRequest{2,8}};
-        std::array<std::uint8_t,16> scratch{};scratch.fill(0xff);
+        std::array requests{DownloadRequest{1,nbytes},DownloadRequest{2,nbytes}};
+        std::vector<std::uint8_t> scratch(2*nbytes,0xff);
         auto r=remote.collect_download_batch(requests,scratch,deadline);
         ok=r.io!=IoStatus::ok&&!r.completed&&std::all_of(scratch.begin(),scratch.end(),[](auto b){return b==0xff;})&&
           remote.collect_download_batch(requests,scratch,deadline).io==IoStatus::invalid_frame&&remote.metrics().requests==1;
@@ -1082,6 +1142,11 @@ int main(int argc,char** argv){
     }
     if(mode=="--bulk-window"){
       for(unsigned i=0;i<3;++i)if(!bulk_window_roundtrip(client,server,i))return 41+i;
+      return 0;
+    }
+    if(mode=="--collection-stream"){
+      if(!collection_stream_roundtrip(client,server,true)||!collection_stream_roundtrip(client,server,false))return 60;
+      for(unsigned i=0;i<4;++i)if(!direct_collection_fault(client,server,i,true))return 61+i;
       return 0;
     }
     if(mode=="--submission-stream"){

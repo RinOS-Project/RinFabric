@@ -39,6 +39,7 @@ std::string RpcMetrics::json()const{
   field("staged_scatter_batches",staged_scatter_batches);field("staged_scatter_upload_bytes",staged_scatter_upload_bytes);
   field("submission_stream_batches",submission_stream_batches);
   field("collection_direct_batches",collection_direct_batches);field("collection_direct_bytes",collection_direct_bytes);
+  field("collection_stream_batches",collection_stream_batches);
   field("bulk_windows",bulk_windows);field("bulk_upload_bytes",bulk_upload_bytes);field("bulk_download_bytes",bulk_download_bytes);
   field("bulk_skipped",bulk_skipped);field("bulk_tx_peak",bulk_tx_peak);field("bulk_rx_peak",bulk_rx_peak);
   out<<",\"latency_bins\":[";
@@ -58,6 +59,7 @@ RemoteMemory::RemoteMemory(std::unique_ptr<TlsStream> s,Capabilities c,std::uint
   prefer_read_scheduler_=optimization_enabled("RINFABRIC_RPC_READ_SCHEDULER");
   prefer_tls_exchange_=optimization_enabled("RINFABRIC_RPC_TLS_EXCHANGE");
   prefer_submission_stream_=optimization_enabled("RINFABRIC_RPC_SUBMISSION_STREAM");
+  prefer_collection_stream_=optimization_enabled("RINFABRIC_RPC_COLLECTION_STREAM");
   prefer_bulk_window_=optimization_enabled("RINFABRIC_RPC_BULK_WINDOW");
   force_bulk_window_=optimization_enabled("RINFABRIC_RPC_BULK_WINDOW",false);
 }
@@ -77,6 +79,7 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
   if((op==MemoryOp::staging_reserve||op==MemoryOp::staging_cancel)&&(!(caps_.features&feature_staging_reserve)||!(caps_.features&feature_transfer_credits)||!(caps_.features&feature_sync_query)||!(caps_.features&feature_async_d2d))){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if(op==MemoryOp::transfer_credits&&(!(caps_.features&feature_transfer_credits)||!(caps_.features&feature_sync_query)||!(caps_.features&feature_async_d2d)||!(caps_.features&(feature_async_h2d|feature_async_d2h)))){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if(op==MemoryOp::upload_async&&(!(caps_.features&feature_async_h2d)||!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query))){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
+  if(op==MemoryOp::collection_stream&&!collection_stream_enabled(caps_)){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if(op==MemoryOp::download_collect_batch&&(caps_.features&download_collect_batch_features)!=download_collect_batch_features){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if(op==MemoryOp::transfer_query_batch&&!(caps_.features&feature_transfer_query_batch)){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
   if(op==MemoryOp::submission_stream&&!submission_stream_enabled(caps_)){r.io=IoStatus::ok;r.status=MemoryStatus::unavailable;return r;}
@@ -91,7 +94,8 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
   ++metrics_.requests;
   if(op==MemoryOp::submission_batch||op==MemoryOp::submission_batch_v2||op==MemoryOp::submission_stream){++metrics_.submission_batches;metrics_.submission_records+=records;}
   if(op==MemoryOp::submission_stream)++metrics_.submission_stream_batches;
-  if(op==MemoryOp::download_collect_batch){++metrics_.collection_batches;metrics_.collection_records+=records;}
+  if(op==MemoryOp::download_collect_batch||op==MemoryOp::collection_stream){++metrics_.collection_batches;metrics_.collection_records+=records;}
+  if(op==MemoryOp::collection_stream)++metrics_.collection_stream_batches;
   struct Sample {
     RpcMetrics& m;MemoryReply& r;
     std::chrono::steady_clock::time_point start=std::chrono::steady_clock::now();
@@ -124,7 +128,7 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
       r.handle=get(f.payload,4);
       if(op==MemoryOp::upload_async&&!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}
     }else if(op==MemoryOp::download_async||op==MemoryOp::allocate||op==MemoryOp::stream_create||op==MemoryOp::event_create||op==MemoryOp::module_load||op==MemoryOp::function_get||op==MemoryOp::module_image_load){r.handle=get(f.payload,4);if(!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}}
-    else if(op==MemoryOp::download_collect_batch||op==MemoryOp::download_collect||op==MemoryOp::download||op==MemoryOp::function_param_info||op==MemoryOp::memory_info||op==MemoryOp::transfer_credits||op==MemoryOp::transfer_query_batch||op==MemoryOp::submission_batch||op==MemoryOp::submission_batch_v2||op==MemoryOp::submission_stream)r.data.assign(f.payload.begin()+4,f.payload.end());
+    else if(op==MemoryOp::collection_stream||op==MemoryOp::download_collect_batch||op==MemoryOp::download_collect||op==MemoryOp::download||op==MemoryOp::function_param_info||op==MemoryOp::memory_info||op==MemoryOp::transfer_credits||op==MemoryOp::transfer_query_batch||op==MemoryOp::submission_batch||op==MemoryOp::submission_batch_v2||op==MemoryOp::submission_stream)r.data.assign(f.payload.begin()+4,f.payload.end());
   }
   return r;
 }
@@ -705,6 +709,9 @@ TransferResult RemoteMemory::collect_download_batch(std::span<const DownloadRequ
   if((caps_.features&download_collect_batch_features)!=download_collect_batch_features)return {IoStatus::ok,MemoryStatus::unavailable,0};
   auto size=download_collect_reply_size(requests,caps_.frame_limit);
   if(!size||scratch.size()!=size-4-4*requests.size())return {IoStatus::ok,MemoryStatus::invalid,0};
+  const bool streaming=prefer_collection_stream_&&collection_stream_enabled(caps_)&&
+    requests.size()>1&&scratch.size()>=collection_stream_threshold;
+  const auto op=streaming?MemoryOp::collection_stream:MemoryOp::download_collect_batch;
   std::vector<std::uint8_t> payload;payload.reserve(requests.size()*16);
   for(auto req:requests){put(payload,req.id);put(payload,req.bytes);}
   std::vector<std::uint8_t> body;
@@ -731,12 +738,13 @@ TransferResult RemoteMemory::collect_download_batch(std::span<const DownloadRequ
     try{
       body.resize(size);
       const auto id=next_;
-      auto hdr=encode({static_cast<std::uint32_t>(MemoryOp::download_collect_batch),id,static_cast<std::uint32_t>(payload.size())});
+      auto hdr=encode({static_cast<std::uint32_t>(op),id,static_cast<std::uint32_t>(payload.size())});
       if(!hdr)return fail(IoStatus::invalid_frame);
       std::array<std::span<const std::uint8_t>,2> parts{*hdr,payload};
       WireHeader reply_header{};
       stream_->set_deadline(d);++next_;++metrics_.requests;++metrics_.collection_batches;
       metrics_.collection_records+=requests.size();++metrics_.collection_direct_batches;++metrics_.tls_exchange_windows;
+      if(streaming)++metrics_.collection_stream_batches;
       Sample sample{metrics_,received};
       auto x=stream_->exchange_exact(parts,reply_header);
       if(x.status!=IoStatus::ok){++metrics_.tls_exchange_failures;return fail(x.status);}
@@ -761,7 +769,7 @@ TransferResult RemoteMemory::collect_download_batch(std::span<const DownloadRequ
       metrics_.collection_direct_bytes+=size-4-4*requests.size();
     }catch(...){return fail(IoStatus::error);}
   }else{
-    auto r=call(MemoryOp::download_collect_batch,std::move(payload),size-4,d,requests.size());
+    auto r=call(op,std::move(payload),size-4,d,requests.size());
     if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok){
       // Outer rejection is also ambiguous to the destructive caller.
       stream_.reset();return {r.io==IoStatus::ok?IoStatus::invalid_frame:r.io,r.status,0};
