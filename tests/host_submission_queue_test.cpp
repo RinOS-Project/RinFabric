@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/host_submission_queue.hpp>
 #include <rinfabric/queued_upload.hpp>
+#include <rinfabric/queued_download.hpp>
 #include <atomic>
 #include <stdexcept>
 #include <vector>
@@ -109,6 +110,38 @@ int main(){
    const auto expected=result.io==IoStatus::ok&&result.status==MemoryStatus::limit&&!result.completed?
      Q::Dispatch::rejected:Q::Dispatch::uncertain;
    if(outcome!=expected)return 15;
+ }
+ // Reservation failure never issues DMA; partial/ambiguous replies
+ // retain only known metadata and stop the suffix.
+ for(unsigned mode=0;mode<7;++mode){
+   QueuedDownload download;
+   unsigned sends=0,reserves=0;
+   auto outcome=download.dispatch(10,4,Q::Clock::now()+5s,[&](auto n){
+     ++reserves;
+     return MemoryReply{IoStatus::ok,(n!=3||mode==1)?MemoryStatus::limit:MemoryStatus::ok};
+   },[&](auto offset,auto n)->MemoryReply{
+     ++sends;
+     if(offset!=4*(sends-1)||n!=(sends==3?2u:4u))return {IoStatus::error};
+     if(mode==6)return {IoStatus::ok,MemoryStatus::invalid};
+     if(sends==2){
+       if(mode==2)return {IoStatus::ok,MemoryStatus::limit};
+       if(mode==3)return {IoStatus::error};
+       if(mode==4)return {IoStatus::ok,MemoryStatus::ok,1};
+       if(mode==5)throw std::runtime_error("lost response");
+     }
+     return {IoStatus::ok,MemoryStatus::ok,sends};
+   });
+   if(reserves!=1)return 16;
+   if(mode==0){
+     if(outcome!=Q::Dispatch::submitted||sends!=3||download.count!=3||download.acknowledged!=10||
+        download.segments[2].offset!=8||download.segments[2].bytes!=2)return 17;
+   }else if(mode==1||mode==6){
+     if(outcome!=Q::Dispatch::rejected||sends!=(mode==6?1u:0u)||download.count)return 18;
+   }else{
+     if(outcome!=Q::Dispatch::uncertain||sends!=2||download.acknowledged!=4||
+        download.count!=(mode==2?1u:2u)||download.segments[0].remote!=1||
+        (mode!=2&&download.segments[1].remote))return 19;
+   }
  }
  return 0;
 }

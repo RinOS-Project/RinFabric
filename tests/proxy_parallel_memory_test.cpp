@@ -32,6 +32,15 @@ int main(){
             cuCtxSynchronize()!=CUDA_SUCCESS||cuMemFreeHost(pinned)!=CUDA_SUCCESS){ok=false;break;}
          if(cuMemcpyDtoH(output.data(),q,output.size())!=CUDA_SUCCESS||output!=input){ok=false;break;}
        }
+       if(std::getenv("RINFABRIC_HOST_ASYNC_D2H")){
+         void* pinned=nullptr;
+         if(cuMemAllocHost(&pinned,input.size())!=CUDA_SUCCESS){ok=false;break;}
+         std::memset(pinned,0,input.size());
+         if(cuMemcpyDtoDAsync(q,p,input.size(),CU_STREAM_LEGACY)!=CUDA_SUCCESS||
+            cuMemcpyDtoHAsync(pinned,q,input.size(),CU_STREAM_LEGACY)!=CUDA_SUCCESS||
+            cuCtxSynchronize()!=CUDA_SUCCESS||std::memcmp(pinned,input.data(),input.size())!=0||
+            cuMemFreeHost(pinned)!=CUDA_SUCCESS){ok=false;break;}
+       }
        // Warm the emulated PTDS before admission, then alternate with the
        // legacy stream. Its blocking edges order the dependent copies.
        CUstream explicit_stream=nullptr;

@@ -90,6 +90,7 @@ private:
    Resources resources{};
    void* writeback=nullptr;
    std::size_t writeback_bytes=0;
+   bool writeback_blocked=false;
    struct Segment {std::size_t offset=0,bytes=0;std::uint64_t remote=0;};
    std::array<Segment,8> segments{};
    std::size_t segment_count=0;
@@ -248,6 +249,10 @@ public:
    for(std::size_t i=0;i<s->segment_count;++i)if(!s->segments[i].remote)return false;
    s->segments[s->segment_count++]={offset,bytes,remote};return true;
  }
+ // Internal metadata corruption is not proof of a complete writeback.
+ void block_writeback(Ticket t)noexcept{
+   auto s=find(t);if(s&&s->writeback)s->writeback_blocked=true;
+ }
  bool set_remote_ticket(Ticket t,std::uint64_t remote)noexcept{
    auto s=find(t);return s&&remote&&!s->segment_count&&append_writeback(t,0,s->writeback_bytes,remote);
  }
@@ -261,7 +266,7 @@ public:
  }
 private:
  template<class Collect> static bool collect_slot(Slot& s,Collect& collect){
-   if(!s.segment_count&&!s.staged_prefix)return false;
+   if(s.writeback_blocked||(!s.segment_count&&!s.staged_prefix))return false;
    if(s.staged_prefix){std::memcpy(s.writeback,s.staged.data(),s.staged_prefix);s.staged_prefix=0;}
    for(std::size_t i=0;i<s.segment_count;++i){
      auto& part=s.segments[i];

@@ -14,6 +14,7 @@
 #include <rinfabric/idle_progress.hpp>
 #include <rinfabric/host_submission_queue.hpp>
 #include <rinfabric/queued_upload.hpp>
+#include <rinfabric/queued_download.hpp>
 #include <rinfabric/host_allocations.hpp>
 #include <rinfabric/locked_host.hpp>
 #include <rinfabric/device_leases.hpp>
@@ -94,12 +95,13 @@ struct Context {
     std::span<std::uint64_t> receipts;
     std::shared_ptr<MemoryReply> reply;
     std::shared_ptr<QueuedUpload> upload;
+    std::shared_ptr<QueuedDownload> download;
     std::future<HostSubmissionQueue::Outcome> outcome;
   };
   static constexpr std::size_t copy_pipeline_capacity=16;
   std::array<std::optional<PendingCopy>,copy_pipeline_capacity> pending_copies{};
   static constexpr std::size_t upload_snapshot_limit=16u*1024u*1024u;
-  bool queued_upload_enabled=false;
+  bool queued_upload_enabled=false,queued_download_enabled=false;
   std::size_t copy_head=0,copy_count=0,pending_upload_bytes=0;
   bool pending_copy()const noexcept{return copy_count!=0;}
   PendingCopy& first_copy()noexcept{return *pending_copies[copy_head];}
@@ -190,22 +192,27 @@ void finish_queued_copy(State& s,Context& c,bool wait){
   {
     std::lock_guard lock(s.host_lease_mutex);
     if(outcome==Outcome::submitted&&p.reply->io==IoStatus::ok&&p.reply->status==MemoryStatus::ok){
-      if(!p.upload&&!p.receipts.empty()&&!p.reply->handle){
+      if(!p.upload&&!p.download&&!p.receipts.empty()&&!p.reply->handle){
         // RemoteMemory accepts a zero receipt only for a true no-op copy.
         c.transfers.cancel_unsubmitted(p.ticket);rc=CUDA_SUCCESS;
       }else{
         if(p.upload)std::copy(p.upload->receipts.begin(),p.upload->receipts.end(),p.receipts.begin());
         else if(!p.receipts.empty())p.receipts[0]=p.reply->handle;
+        const bool imported=!p.download||p.download->import(c.transfers,p.ticket);
         auto plan=c.transfers.prepare_queued_command(p.dependency_index,p.stream);
-        if(plan&&c.transfers.submitted(p.ticket)){
+        if(imported&&plan&&c.transfers.submitted(p.ticket)){
           c.transfers.publish_command(p.stream,*plan);rc=CUDA_SUCCESS;
-        }else{c.transfers.uncertain(p.ticket);c.writeback_order_uncertain=true;}
+        }else{
+          if(p.download)c.transfers.block_writeback(p.ticket);
+          c.transfers.uncertain(p.ticket);c.writeback_order_uncertain=true;
+        }
       }
     }else if(outcome==Outcome::cancelled||outcome==Outcome::expired||outcome==Outcome::rejected){
       c.transfers.cancel_unsubmitted(p.ticket);
       rc=outcome==Outcome::rejected?status(p.reply->io,p.reply->status):CUDA_ERROR_NOT_READY;
       if(rc==CUDA_SUCCESS)rc=CUDA_ERROR_UNKNOWN;
     }else{
+      if(p.download&&!p.download->import(c.transfers,p.ticket))c.transfers.block_writeback(p.ticket);
       c.transfers.uncertain(p.ticket);c.writeback_order_uncertain=true;
       rc=status(p.reply->io,p.reply->status);if(rc==CUDA_SUCCESS)rc=CUDA_ERROR_UNKNOWN;
     }
@@ -523,6 +530,8 @@ CUresult open_context(State& s,CUdevice dev,std::uintptr_t& id,bool primary=fals
   if(queued&&std::strcmp(queued,"1")==0&&(candidate->features&async_features)==async_features){
     const auto* upload=env("RINFABRIC_HOST_ASYNC_H2D");
     candidate->queued_upload_enabled=upload&&std::strcmp(upload,"1")==0&&(candidate->features&feature_async_h2d);
+    const auto* download=env("RINFABRIC_HOST_ASYNC_D2H");
+    candidate->queued_download_enabled=download&&std::strcmp(download,"1")==0&&(candidate->features&feature_async_d2h);
     candidate->submission_lane=std::make_unique<HostSubmissionQueue>(
         candidate->queued_upload_enabled?Context::upload_snapshot_limit:0,true);
   }
@@ -1142,7 +1151,9 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
   auto c=bound(s);
   auto can_queue=[&]{
     return !c->native&&c->submission_lane&&
-      (kind==AsyncCopyKind::device||(kind==AsyncCopyKind::upload&&c->queued_upload_enabled&&bytes<=Context::upload_snapshot_limit));
+      (kind==AsyncCopyKind::device||
+       (kind==AsyncCopyKind::upload&&c->queued_upload_enabled&&bytes<=Context::upload_snapshot_limit)||
+       (kind==AsyncCopyKind::download&&c->queued_download_enabled&&async_upload_fits(bytes,async_download_chunk_limit(c->frame_limit))));
   };
   if(c->pending_copy()){
     // Explicit and legacy streams resolve locally. A new PTDS stream
@@ -1234,7 +1245,7 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
   if(streamed_download&&!c->transfers.prepare_streaming_writeback(*ticket)){
     std::lock_guard lock(s.host_lease_mutex);c->transfers.cancel_unsubmitted(*ticket);return CUDA_ERROR_OUT_OF_MEMORY;
   }
-  if(!streamed_download&&!c->native&&kind==AsyncCopyKind::download&&(c->features&reservation_features)==reservation_features){
+  if(!queued_copy&&!streamed_download&&!c->native&&kind==AsyncCopyKind::download&&(c->features&reservation_features)==reservation_features){
     auto chunk=kind==AsyncCopyKind::download?async_download_chunk_limit(c->frame_limit):async_upload_chunk_limit(c->frame_limit);
     auto count=async_chunk_count(bytes,chunk);
     auto reservation=c->pointers->reserve_staging(kind==AsyncCopyKind::download,count,transfer_deadline);
@@ -1257,6 +1268,8 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
       try{
         auto reply=std::make_shared<MemoryReply>();
         std::shared_ptr<QueuedUpload> upload;
+        std::shared_ptr<QueuedDownload> download;
+        if(kind==AsyncCopyKind::download)download=std::make_shared<QueuedDownload>();
         const auto charge=kind==AsyncCopyKind::upload?bytes:std::size_t{0};
         if(charge){
           // The conservative context budget includes ready-but-unfinalized
@@ -1270,7 +1283,18 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
             std::span<const std::uint8_t>(static_cast<const std::uint8_t*>(host_src),bytes),receipts.size());
         }
         auto* pointers=c->pointers.get();
-        auto queued=c->submission_lane->enqueue(charge,transfer_deadline,[pointers,reply,upload,dst,src,bytes,handle,transfer_deadline]{
+        const auto download_chunk=async_download_chunk_limit(c->frame_limit);
+        const bool reserve_download=(c->features&reservation_features)==reservation_features;
+        auto queued=c->submission_lane->enqueue(charge,transfer_deadline,[pointers,reply,upload,download,dst,src,bytes,handle,transfer_deadline,download_chunk,reserve_download]{
+          if(download){
+            auto outcome=download->dispatch(bytes,download_chunk,transfer_deadline,[&](auto count){
+              return reserve_download?pointers->reserve_staging(true,count,transfer_deadline):MemoryReply{IoStatus::ok,MemoryStatus::ok};
+            },[&](auto offset,auto n){
+              return pointers->download_async(src+offset,n,handle,transfer_deadline);
+            });
+            reply->io=download->reply.io;reply->status=download->reply.status;
+            return outcome;
+          }
           if(upload){
             auto outcome=upload->dispatch([&](auto data,auto ids){
               return pointers->upload_async_all(dst,data,handle,transfer_deadline,ids);
@@ -1288,7 +1312,7 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
         if(queued.admission==HostSubmissionQueue::Admission::accepted){
           // All fields are non-allocating moves/copies after acceptance.
           const auto tail=(c->copy_head+c->copy_count)%Context::copy_pipeline_capacity;
-          c->pending_copies[tail].emplace(Context::PendingCopy{*ticket,identity,*dependency,receipts,std::move(reply),std::move(upload),std::move(queued.result)});
+          c->pending_copies[tail].emplace(Context::PendingCopy{*ticket,identity,*dependency,receipts,std::move(reply),std::move(upload),std::move(download),std::move(queued.result)});
           c->pending_upload_bytes+=charge;++c->copy_count;
           return CUDA_SUCCESS;
         }
@@ -1498,7 +1522,7 @@ RF_EXPORT CUresult CUDAAPI cuMemcpyHtoDAsync_v2(CUdeviceptr dst,const void* src,
   return guarded_context([&](State& s){return submit_native_copy(s,AsyncCopyKind::upload,dst,0,nullptr,src,bytes,stream);},true);
 }
 RF_EXPORT CUresult CUDAAPI cuMemcpyDtoHAsync_v2(void* dst,CUdeviceptr src,std::size_t bytes,CUstream stream){
-  return guarded_context([&](State& s){return submit_native_copy(s,AsyncCopyKind::download,0,src,dst,nullptr,bytes,stream);});
+  return guarded_context([&](State& s){return submit_native_copy(s,AsyncCopyKind::download,0,src,dst,nullptr,bytes,stream);},true);
 }
 RF_EXPORT CUresult CUDAAPI cuMemcpyDtoDAsync_v2(CUdeviceptr dst,CUdeviceptr src,std::size_t bytes,CUstream stream){
   return guarded_context([&](State& s){return submit_native_copy(s,AsyncCopyKind::device,dst,src,nullptr,nullptr,bytes,stream);},true);

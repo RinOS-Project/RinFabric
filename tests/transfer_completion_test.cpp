@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/transfer_completion.hpp>
+#include <rinfabric/queued_download.hpp>
 #include <rinfabric/native_completion_events.hpp>
 #include <thread>
 #include <barrier>
@@ -259,6 +260,27 @@ int main(){
    ledger.release_queued_command(indices[0],CompletionStream::object(1000));
    auto reused=ledger.reserve_queued_command(CompletionStream::object(9999));
    if(!reused||*reused!=indices[0])return 120;
+ }
+ // Queued metadata alone does not write host bytes. Only a positive
+ // fence may collect segments; unknown IDs and blocked imports retain leases.
+ for(unsigned mode=0;mode<3;++mode){
+   HostAllocations hosts;DeviceLeases leases;
+   unsigned char output[16]{};
+   auto storage=std::make_unique<TransferCompletion>();auto& ledger=*storage;
+   auto entry=hosts.reserve(1,sizeof(output));if(!entry)return 121;entry->pointer=output;
+   TransferCompletion::Resources res;res.host=hosts.acquire(1,output,sizeof(output));res.source=leases.acquire(4096,1,resolve);
+   auto t=ledger.reserve(CompletionStream::legacy(),std::move(res));
+   if(!t||!ledger.prepare_writeback(*t,output,sizeof(output)))return 122;
+   QueuedDownload job;job.segments[0]={0,8,41};job.segments[1]={8,8,mode==1?0u:42u};job.count=2;
+   if(!job.import(ledger,*t))return 123;
+   if(mode==2)ledger.block_writeback(*t);
+   if(!(mode?ledger.uncertain(*t):ledger.submitted(*t))||output[0]||output[8]||ledger.confirm_context())return 124;
+   auto collected=ledger.collect_writebacks(std::nullopt,[](auto id,void* dst,auto n){
+      std::memset(dst,static_cast<int>(id),n);return true;
+   });
+   if(!mode){
+     if(!collected||output[0]!=41||output[8]!=42||ledger.confirm_context()!=1||!leases.empty()||entry->leases)return 125;
+   }else if(collected||output[0]!=(mode==1?41:0)||output[8]||ledger.confirm_context()||leases.empty()||entry->leases!=1)return 126;
  }
  // The dedicated CTest environment supplies a small deterministic budget.
  if(DeferredDownload::used_bytes()!=0)return 73;
