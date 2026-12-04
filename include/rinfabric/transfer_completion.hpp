@@ -101,7 +101,8 @@ private:
    CompletionStream stream{};
    Phase phase=Phase::reserved;
    Resources resources{};
-   bool unknown_kernel=false;
+   bool kernel=false,unknown_kernel=false;
+   std::uint64_t kernel_src=0,kernel_dst=0;
    void* writeback=nullptr;
    std::size_t writeback_bytes=0;
    bool writeback_blocked=false;
@@ -154,9 +155,31 @@ public:
    if(!stream.valid()||next_==std::numeric_limits<std::uint64_t>::max())return {};
    for(auto& slot:slots_)if(!slot.ticket.value){
      slot.ticket={next_++};slot.stream=stream;slot.phase=Phase::reserved;
-     slot.unknown_kernel=true;return slot.ticket;
+     slot.kernel=slot.unknown_kernel=true;return slot.ticket;
    }
    return {};
+ }
+ // Server-proven bounded kernel: retain whole-allocation leases even
+ // when the actual validated byte interval is smaller. No wire receipt.
+ std::optional<Ticket> reserve_bounded_kernel(CompletionStream stream,Resources&& resources,
+     std::uint64_t src,std::uint64_t dst)noexcept{
+   if(!src||!dst||!resources.source||!resources.destination)return {};
+   auto ticket=reserve(stream,std::move(resources));if(!ticket)return {};
+   auto* slot=find(*ticket);slot->kernel=true;slot->kernel_src=src;slot->kernel_dst=dst;return ticket;
+ }
+ bool has_kernel()const noexcept{
+   for(const auto& slot:slots_)if(slot.ticket.value&&slot.kernel)return true;
+   return false;
+ }
+ bool has_kernel(CompletionStream stream)const noexcept{
+   for(const auto& slot:slots_)if(slot.ticket.value&&slot.kernel&&slot.stream==stream)return true;
+   return false;
+ }
+ bool bounded_kernel_uses(std::uint64_t handle)const noexcept{
+   if(!handle)return false;
+   for(const auto& slot:slots_)if(slot.ticket.value&&slot.kernel&&!slot.unknown_kernel&&
+       (slot.kernel_src==handle||slot.kernel_dst==handle))return true;
+   return false;
  }
  bool has_unknown_kernel()const noexcept{
    for(const auto& slot:slots_)if(slot.ticket.value&&slot.unknown_kernel)return true;
@@ -166,7 +189,7 @@ public:
    for(const auto& slot:slots_)if(slot.ticket.value&&slot.unknown_kernel&&slot.stream==stream)return true;
    return false;
  }
- // A bounded rotating snapshot of streams containing submitted opaque
+ // A bounded rotating snapshot of streams containing submitted tracked
  // kernels. Never query a reserved or uncertain marker as proof.
  static constexpr std::size_t kernel_poll_limit=4;
  std::array<CompletionStream,kernel_poll_limit> pollable_kernel_streams()noexcept{
@@ -174,7 +197,7 @@ public:
    std::size_t n=0;
    for(std::size_t visited=0;visited<capacity&&n<result.size();++visited){
      const auto& slot=slots_[kernel_poll_cursor_++%capacity];
-     if(!slot.ticket.value||!slot.unknown_kernel||slot.phase!=Phase::submitted)continue;
+     if(!slot.ticket.value||!slot.kernel||slot.phase!=Phase::submitted)continue;
      bool duplicate=false;
      for(std::size_t i=0;i<n;++i)if(result[i]==slot.stream){duplicate=true;break;}
      if(!duplicate)result[n++]=slot.stream;

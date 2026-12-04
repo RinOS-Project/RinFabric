@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/memory.hpp>
+#include <rinfabric/bounded_kernel.hpp>
 #include <limits>
 #include <algorithm>
 #include <utility>
@@ -68,7 +69,7 @@ MemorySession::~MemorySession(){
       if(synchronize_context()!=MemoryStatus::ok){if(gdr_charge_)(void)backend_.release();return;} // retain context on uncertain NIC registration
     }
     (void)reclaim_collective_cache();
-    for(auto& [id,m]:modules_)backend_->unload_module(m);
+    for(auto& [id,m]:modules_)backend_->unload_module(m.native);
     for(auto& [id,o]:sync_)backend_->destroy_sync(o.kind,o.native);
     for(auto& [id,a]:allocations_){
       if(a.uncertain)continue; // never retry an ambiguous allocation/free
@@ -208,7 +209,10 @@ MemoryStatus MemorySession::free(std::uint64_t id){
   if(peer_quarantined_)return MemoryStatus::driver_error;
   auto i=allocations_.find(id);if(i==allocations_.end())return MemoryStatus::invalid;
   if(i->second.uncertain)return MemoryStatus::driver_error;
-  if(auto rc=poll_unknown_kernels();rc!=MemoryStatus::ok)return rc;
+  if(auto rc=poll_kernels();rc!=MemoryStatus::ok)return rc;
+  // Preserve synchronous free for user kernels; ordinary transfer
+  // leases retain their preexisting NOT_READY contract.
+  if(async_transfers_.bounded_kernel_uses(id)&&synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
   if(async_leases_.busy(id))return MemoryStatus::not_ready;
   if((ordering_uncertain_||unknown_kernel_pending())&&synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
   auto status=i->second.ordered?backend_->free_ordered(i->second.address):backend_->free(i->second.address);
@@ -253,12 +257,12 @@ MemoryStatus MemorySession::reduce_add_f32(std::uint64_t dst,std::uint64_t d,std
   if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return rc;}
   return synchronize_context();
 }
-MemoryStatus MemorySession::poll_unknown_kernels(){
-  if(!dependency_retire_||ordering_uncertain_||!async_transfers_.has_unknown_kernel())return MemoryStatus::ok;
+MemoryStatus MemorySession::poll_kernels(){
+  if(!dependency_retire_||ordering_uncertain_||!async_transfers_.has_kernel())return MemoryStatus::ok;
   if(!backend_||peer_quarantined_)return MemoryStatus::driver_error;
   const auto streams=async_transfers_.pollable_kernel_streams();
   for(auto identity:streams){
-    if(!identity.valid()||!async_transfers_.has_unknown_kernel(identity))continue;
+    if(!identity.valid()||!async_transfers_.has_kernel(identity))continue;
     auto native=operation_stream(identity.id);
     if(!native){ordering_uncertain_=true;async_transfers_.mark_uncertain();return MemoryStatus::driver_error;}
     auto rc=backend_->query(SyncKind::stream,*native);
@@ -275,7 +279,7 @@ MemoryStatus MemorySession::poll_unknown_kernels(){
 MemoryStatus MemorySession::collective_preflight(std::uint64_t dst,std::uint64_t src){
   if(peer_quarantined_||!backend_)return MemoryStatus::driver_error;
   if(!dependency_retire_||ordering_uncertain_||!backend_->scoped_peer_supported())return MemoryStatus::unavailable;
-  if(auto rc=poll_unknown_kernels();rc!=MemoryStatus::ok)return rc;
+  if(auto rc=poll_kernels();rc!=MemoryStatus::ok)return rc;
   if(unknown_kernel_pending())return MemoryStatus::unavailable;
   auto rc=reap_uploads();if(rc!=MemoryStatus::ok)return rc==MemoryStatus::unavailable?MemoryStatus::driver_error:rc;
   rc=reap_copies();if(rc!=MemoryStatus::ok)return rc==MemoryStatus::unavailable?MemoryStatus::driver_error:rc;
@@ -331,7 +335,7 @@ MemoryStatus MemorySession::reduce_add_f32_async(std::uint64_t dst,std::uint64_t
 MemoryStatus MemorySession::peer_preflight(std::uint64_t handle){
   if(!dependency_retire_||!backend_->scoped_peer_supported()||ordering_uncertain_)
     return synchronize_context();
-  if(auto rc=poll_unknown_kernels();rc!=MemoryStatus::ok)return rc;
+  if(auto rc=poll_kernels();rc!=MemoryStatus::ok)return rc;
   if(unknown_kernel_pending())return synchronize_context();
   auto rc=reap_uploads();if(rc!=MemoryStatus::ok)return rc;
   rc=reap_copies();if(rc!=MemoryStatus::ok)return rc;
@@ -906,7 +910,7 @@ MemoryStatus MemorySession::destroy_sync(SyncKind kind,std::uint64_t id){
     // A destroyed stream must not lose the only proof path for its
     // opaque kernel markers. Preserve ordinary destroy behavior by
     // positively fencing the stream before retiring those markers.
-    if(async_transfers_.has_unknown_kernel(stream_identity(id))){
+    if(async_transfers_.has_kernel(stream_identity(id))){
       auto rc=synchronize(kind,id);if(rc!=MemoryStatus::ok)return rc;
     }
     if(async_transfers_.pending_stream(stream_identity(id)))return MemoryStatus::not_ready;
@@ -965,9 +969,9 @@ AllocationResult MemorySession::load_ptx(std::string_view text){
   // assumption; retire the cache before loading any module.
   if(reclaim_collective_cache()!=MemoryStatus::ok||reclaim_receive_scratch()!=MemoryStatus::ok)return {MemoryStatus::driver_error};
   auto id=ledger_.reserve(text.size());if(!id)return {MemoryStatus::limit};
-  try{modules_.emplace(*id,0);}catch(...){ledger_.release(*id);throw;}
-  auto& m=modules_.at(*id);auto s=backend_->load_ptx(text,m);
-  if(s!=MemoryStatus::ok||!m){if(m)backend_->unload_module(m);modules_.erase(*id);ledger_.release(*id);return {s==MemoryStatus::ok?MemoryStatus::driver_error:s};}
+  try{modules_.emplace(*id,Module{0,is_bounded_add_f32_module(text)});}catch(...){ledger_.release(*id);throw;}
+  auto& m=modules_.at(*id);auto s=backend_->load_ptx(text,m.native);
+  if(s!=MemoryStatus::ok||!m.native){if(m.native)backend_->unload_module(m.native);modules_.erase(*id);ledger_.release(*id);return {s==MemoryStatus::ok?MemoryStatus::driver_error:s};}
   return {MemoryStatus::ok,*id};
 }
 AllocationResult MemorySession::load_image(ImageKind kind,std::span<const std::uint8_t> image){
@@ -975,24 +979,24 @@ AllocationResult MemorySession::load_image(ImageKind kind,std::span<const std::u
   if(!valid_module_image(kind,image))return {MemoryStatus::invalid};
   if(reclaim_collective_cache()!=MemoryStatus::ok||reclaim_receive_scratch()!=MemoryStatus::ok)return {MemoryStatus::driver_error};
   auto id=ledger_.reserve(image.size());if(!id)return {MemoryStatus::limit};
-  try{modules_.emplace(*id,0);}catch(...){ledger_.release(*id);throw;}
-  auto& m=modules_.at(*id);auto s=backend_->load_image(kind,image,m);
-  if(s!=MemoryStatus::ok||!m){if(m)backend_->unload_module(m);modules_.erase(*id);ledger_.release(*id);return {s==MemoryStatus::ok?MemoryStatus::driver_error:s};}
+  try{modules_.emplace(*id,Module{});}catch(...){ledger_.release(*id);throw;}
+  auto& m=modules_.at(*id);auto s=backend_->load_image(kind,image,m.native);
+  if(s!=MemoryStatus::ok||!m.native){if(m.native)backend_->unload_module(m.native);modules_.erase(*id);ledger_.release(*id);return {s==MemoryStatus::ok?MemoryStatus::driver_error:s};}
   return {MemoryStatus::ok,*id};
 }
 MemoryStatus MemorySession::unload_module(std::uint64_t id){
   auto i=modules_.find(id);if(i==modules_.end())return MemoryStatus::invalid;
   for(const auto& [h,f]:functions_)if(f.module==id)return MemoryStatus::invalid;
   if(synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
-  auto s=backend_->unload_module(i->second);if(s==MemoryStatus::ok){modules_.erase(i);ledger_.release(id);}return s;
+  auto s=backend_->unload_module(i->second.native);if(s==MemoryStatus::ok){modules_.erase(i);ledger_.release(id);}return s;
 }
 AllocationResult MemorySession::get_function(std::uint64_t module,std::string_view name){
   auto i=modules_.find(module);
   if(i==modules_.end()||name.empty()||name.size()>255||name.find('\0')!=std::string_view::npos)return {MemoryStatus::invalid};
   if(reclaim_receive_pressure(0)!=MemoryStatus::ok)return {MemoryStatus::driver_error};
   auto id=ledger_.reserve_object();if(!id)return {MemoryStatus::limit};
-  try{functions_.emplace(*id,Function{0,module});}catch(...){ledger_.release(*id);throw;}
-  auto& f=functions_.at(*id);auto s=backend_->get_function(i->second,name,f.native);
+  try{functions_.emplace(*id,Function{0,module,i->second.bounded_add&&name=="rf_add_f32"});}catch(...){ledger_.release(*id);throw;}
+  auto& f=functions_.at(*id);auto s=backend_->get_function(i->second.native,name,f.native);
   if(s!=MemoryStatus::ok||!f.native){functions_.erase(*id);ledger_.release(*id);return {s==MemoryStatus::ok?MemoryStatus::driver_error:s};}
   return {MemoryStatus::ok,*id};
 }
@@ -1032,10 +1036,30 @@ MemoryStatus MemorySession::launch(std::uint64_t fn,std::uint64_t stream,LaunchS
     if(!async_transfers_.available()){
       auto rc=reap_uploads();if(rc!=MemoryStatus::ok)return rc;
       rc=reap_copies();if(rc!=MemoryStatus::ok)return rc;
-      rc=poll_unknown_kernels();if(rc!=MemoryStatus::ok)return rc;
+      rc=poll_kernels();if(rc!=MemoryStatus::ok)return rc;
       if(!async_transfers_.available()&&synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
     }
-    marker=async_transfers_.reserve_unknown_kernel(identity);
+    // The complete PTX and entry point were matched at load/get_function.
+    // Verify this launch's 1D indexing, no 32-bit index wrap and the
+    // actual full buffer intervals. Any unproven case remains opaque.
+    bool bounded=false;
+    if(f->second.bounded_add&&args.size()==3&&args[0].kind==ArgKind::buffer&&
+       args[1].kind==ArgKind::buffer&&args[2].kind==ArgKind::u32&&args[2].value&&
+       shape.grid[1]==1&&shape.grid[2]==1&&shape.block[1]==1&&shape.block[2]==1&&
+       std::uint64_t(shape.grid[0])*shape.block[0]<=(std::uint64_t{1}<<32)){
+      const auto bytes=args[2].value*4;
+      auto dst=resolve(args[0].value,args[0].offset,bytes),src=resolve(args[1].value,args[1].offset,bytes);
+      bounded=dst&&src&&(*dst%4==0)&&(*src%4==0)&&(*dst>*src?*dst-*src:*src-*dst)>=bytes;
+      if(bounded){
+        TransferCompletion::Resources resources;
+        auto allocation=[](std::uint64_t id,std::uint64_t)->std::optional<std::uint64_t>{return id;};
+        resources.source=async_leases_.acquire(args[1].value,1,allocation);
+        resources.destination=async_leases_.acquire(args[0].value,1,allocation);
+        if(!resources.source||!resources.destination)return MemoryStatus::limit;
+        marker=async_transfers_.reserve_bounded_kernel(identity,std::move(resources),args[1].value,args[0].value);
+      }
+    }
+    if(!bounded)marker=async_transfers_.reserve_unknown_kernel(identity);
     if(!marker)return MemoryStatus::limit;
   }
   auto plan=async_transfers_.prepare_command(identity);

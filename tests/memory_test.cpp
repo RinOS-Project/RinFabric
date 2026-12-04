@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/memory.hpp>
+#include <rinfabric/bounded_kernel.hpp>
+#include <string>
 #include <array>
 #include <algorithm>
 #include <vector>
@@ -467,6 +469,35 @@ int main(){
     raw->fence_fail=true;
     if(m.free(e.handle)!=MemoryStatus::driver_error)return 117;
     raw->fence_fail=false;
+  }
+  {
+    auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->scoped=true;raw->next=4;
+    MemorySession m(std::move(f),4096,24,true,true);
+    auto mod=m.load_ptx(bounded_add_f32_ptx),fn=m.get_function(mod.handle,"rf_add_f32");
+    auto a=m.allocate(8),b=m.allocate(8),c=m.allocate(8),d=m.allocate(8),st=m.create_sync(SyncKind::stream);
+    const LaunchShape shape{{1,1,1},{2,1,1},0};
+    const std::array<KernelArg,3> args{{{ArgKind::buffer,a.handle,0},{ArgKind::buffer,b.handle,0},{ArgKind::u32,2,0}}};
+    auto base=raw->context_fences;
+    if(fn.status!=MemoryStatus::ok||m.launch(fn.handle,st.handle,shape,args)!=MemoryStatus::ok||
+       m.collective_copy(c.handle,0,d.handle,0,8)!=MemoryStatus::ok||raw->scoped_copies!=1||raw->context_fences!=base)return 118;
+    // The proven kernel still owns its two allocations. A conflicting
+    // collective must use the original fence; unrelated work did not.
+    if(m.collective_copy(a.handle,0,c.handle,0,8)!=MemoryStatus::ok||raw->scoped_copies!=1||raw->context_fences!=base+2)return 119;
+    if(m.launch(fn.handle,st.handle,shape,args)!=MemoryStatus::ok||m.synchronize(SyncKind::stream,st.handle)!=MemoryStatus::ok||
+       m.collective_copy(a.handle,0,c.handle,0,8)!=MemoryStatus::ok||raw->scoped_copies!=2||raw->context_fences!=base+2)return 120;
+    auto bad=args;bad[2].value=3; // full interval cannot be proven
+    if(m.launch(fn.handle,st.handle,shape,bad)!=MemoryStatus::ok||
+       m.collective_copy(c.handle,0,d.handle,0,8)!=MemoryStatus::ok||raw->scoped_copies!=2||raw->context_fences!=base+4)return 121;
+    auto multidim=shape;multidim.grid[1]=2;
+    if(m.launch(fn.handle,st.handle,multidim,args)!=MemoryStatus::ok||
+       m.collective_copy(c.handle,0,d.handle,0,8)!=MemoryStatus::ok||raw->scoped_copies!=2||raw->context_fences!=base+6)return 122;
+    // A same-named entry in even a one-byte-modified module is opaque.
+    std::string altered=std::string(bounded_add_f32_ptx)+"\n";
+    auto other=m.load_ptx(altered),other_fn=m.get_function(other.handle,"rf_add_f32");
+    if(other_fn.status!=MemoryStatus::ok||m.launch(other_fn.handle,st.handle,shape,args)!=MemoryStatus::ok||
+       m.collective_copy(c.handle,0,d.handle,0,8)!=MemoryStatus::ok||raw->scoped_copies!=2||raw->context_fences!=base+8)return 123;
+    if(m.launch(fn.handle,st.handle,shape,args)!=MemoryStatus::ok||m.free(a.handle)!=MemoryStatus::ok||
+       raw->context_fences!=base+9)return 124;
   }
   auto usage=ipc_scratch_usage();
   if(usage.charged_bytes!=2*ipc_scratch_bytes||usage.quarantined_bytes!=usage.charged_bytes)return 25;

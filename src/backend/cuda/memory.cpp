@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/memory.hpp>
+#include <rinfabric/bounded_kernel.hpp>
 #include "loader.hpp"
 #include "nvml_topology.hpp"
 #include "vmm_ipc.hpp"
@@ -269,38 +270,8 @@ public:
     if(!module_load||!module_unload||!function_get||!kernel_launch||!context_sync)return MemoryStatus::unavailable;
     // Fixed bounded kernel; the remote peer cannot supply PTX or select
     // launch dimensions. Cached for the lifetime of this private context.
-    static constexpr char ptx[]=R"ptx(
-.version 6.0
-.target sm_50
-.address_size 64
-.visible .entry rf_add_f32(
- .param .u64 dst, .param .u64 src, .param .u32 count
-){
- .reg .pred %p;
- .reg .b32 %r<6>;
- .reg .b64 %rd<6>;
- .reg .f32 %f<4>;
- ld.param.u64 %rd1,[dst];
- ld.param.u64 %rd2,[src];
- ld.param.u32 %r1,[count];
- mov.u32 %r2,%ctaid.x;
- mov.u32 %r3,%ntid.x;
- mov.u32 %r4,%tid.x;
- mad.lo.u32 %r5,%r2,%r3,%r4;
- setp.ge.u32 %p,%r5,%r1;
- @%p bra DONE;
- mul.wide.u32 %rd3,%r5,4;
- add.u64 %rd4,%rd1,%rd3;
- add.u64 %rd5,%rd2,%rd3;
- ld.global.f32 %f1,[%rd4];
- ld.global.f32 %f2,[%rd5];
- add.rn.f32 %f3,%f1,%f2;
- st.global.f32 [%rd4],%f3;
-DONE:
- ret;
-}
-)ptx";
-    auto status=invoke([&]{return module_load(&reduction_module,ptx);});
+    // Shared exact source with the server-side footprint classifier.
+    auto status=invoke([&]{return module_load(&reduction_module,bounded_add_f32_ptx);});
     if(status!=MemoryStatus::ok||!reduction_module){poisoned=true;return MemoryStatus::driver_error;}
     status=invoke([&]{return function_get(&reduction_fn,reduction_module,"rf_add_f32");});
     if(status!=MemoryStatus::ok||!reduction_fn){poisoned=true;return MemoryStatus::driver_error;}
