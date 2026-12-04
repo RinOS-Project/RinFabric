@@ -111,6 +111,9 @@ public:
   // Fixed, server-owned FP32 addition; no client code or launch parameters.
   virtual MemoryStatus prepare_reduce_f32(){return MemoryStatus::unavailable;}
   virtual MemoryStatus reduce_add_f32(DeviceAddress,DeviceAddress,std::size_t){return MemoryStatus::unavailable;}
+  // Same completion event pool as tracked copies. Unsupported must be
+  // returned before kernel submission; ambiguous submission is driver_error.
+  virtual MemoryStatus reduce_add_f32_tracked(DeviceAddress,DeviceAddress,std::size_t,NativeObject,std::uint64_t){return MemoryStatus::unavailable;}
 };
 // Dedicated CUDA context; create, use and destroy on the same worker thread.
 // Driver symbol probe only; no CUDA context or pinned allocation is created.
@@ -190,6 +193,7 @@ public:
   MemoryStatus synchronize_context();
   MemoryStatus prepare_reduce_f32(){return backend_?backend_->prepare_reduce_f32():MemoryStatus::unavailable;}
   MemoryStatus reduce_add_f32(std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes);
+  MemoryStatus reduce_add_f32_async(std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes,std::uint64_t stream,std::uint64_t* receipt);
   AllocationResult load_ptx(std::string_view);
   AllocationResult load_image(ImageKind,std::span<const std::uint8_t>);
   MemoryStatus unload_module(std::uint64_t);

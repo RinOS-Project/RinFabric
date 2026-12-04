@@ -128,9 +128,9 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
   if(r.status==MemoryStatus::not_ready&&(!(caps_.features&feature_sync_query)||(op!=MemoryOp::stream_query&&op!=MemoryOp::event_query&&!(op==MemoryOp::transfer_query&&(caps_.features&feature_transfer_receipts))&&!(op==MemoryOp::download_collect&&(caps_.features&feature_async_d2h))&&(!(caps_.features&feature_async_d2d)||(op!=MemoryOp::free&&op!=MemoryOp::stream_destroy))))){r.io=IoStatus::invalid_frame;stream_.reset();return r;}
   if(f.payload.size()!=4+(r.status==MemoryStatus::ok?expected:0)){r.io=IoStatus::invalid_frame;stream_.reset();return r;}
   if(r.status==MemoryStatus::ok){
-    if((op==MemoryOp::upload_async||op==MemoryOp::copy_async)&&(caps_.features&feature_transfer_receipts)){
+    if((op==MemoryOp::upload_async||op==MemoryOp::copy_async||op==MemoryOp::reduce_f32_async)&&(caps_.features&feature_transfer_receipts)){
       r.handle=get(f.payload,4);
-      if(op==MemoryOp::upload_async&&!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}
+      if(op!=MemoryOp::copy_async&&!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}
     }else if(op==MemoryOp::download_async||op==MemoryOp::allocate||op==MemoryOp::stream_create||op==MemoryOp::event_create||op==MemoryOp::module_load||op==MemoryOp::function_get||op==MemoryOp::module_image_load){r.handle=get(f.payload,4);if(!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}}
     else if(op==MemoryOp::peer_route_stats_v2||op==MemoryOp::peer_route_stats||op==MemoryOp::peer_ipc_stats||op==MemoryOp::peer_locality||op==MemoryOp::nvlink_topology||op==MemoryOp::gpu_topology||op==MemoryOp::gpu_location||op==MemoryOp::peer_link_samples||op==MemoryOp::peer_stats||op==MemoryOp::peer_prepare_reuse||op==MemoryOp::peer_directory||op==MemoryOp::peer_prepare_from||op==MemoryOp::peer_prepare||op==MemoryOp::submission_graph||op==MemoryOp::copy_graph||op==MemoryOp::collection_stream||op==MemoryOp::download_collect_batch||op==MemoryOp::download_collect||op==MemoryOp::download||op==MemoryOp::function_param_info||op==MemoryOp::memory_info||op==MemoryOp::transfer_credits||op==MemoryOp::transfer_query_batch||op==MemoryOp::submission_batch||op==MemoryOp::submission_batch_v2||op==MemoryOp::submission_stream)r.data.assign(f.payload.begin()+4,f.payload.end());
   }
@@ -1451,6 +1451,15 @@ MemoryReply RemoteMemory::peer_cancel(TcpDeadline d){
 MemoryReply RemoteMemory::prepare_reduce_f32(TcpDeadline d){
   if(!supports_reduce_f32())return {IoStatus::ok,MemoryStatus::unavailable};
   return call(MemoryOp::reduce_f32_prepare,{},0,d);
+}
+MemoryReply RemoteMemory::reduce_add_f32_async(std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t n,std::uint64_t stream,TcpDeadline d){
+  if(!supports_reduce_f32_async())return {IoStatus::ok,MemoryStatus::unavailable};
+  if(!stream||!dst||!src||!n||n>reduction_max_bytes||n%4||doff%4||soff%4||
+     n>std::numeric_limits<std::uint64_t>::max()-doff||n>std::numeric_limits<std::uint64_t>::max()-soff||
+     copy_graph_overlap(dst,doff,n,src,soff,n))return {IoStatus::ok,MemoryStatus::invalid};
+  auto r=call(MemoryOp::reduce_f32_async,words({dst,doff,src,soff,n,stream}),8,d);
+  if(r.io!=IoStatus::ok||r.status==MemoryStatus::driver_error)stream_.reset();
+  return r;
 }
 MemoryReply RemoteMemory::reduce_add_f32(std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t n,TcpDeadline d){
   if(!supports_reduce_f32())return {IoStatus::ok,MemoryStatus::unavailable};

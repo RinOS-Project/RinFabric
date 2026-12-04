@@ -677,9 +677,9 @@ struct TreeOverlapGate {
   bool enter_copy(){return copies.fetch_add(1)!=1||reduced.wait_for(3s)==std::future_status::ready;}
   bool enter_reduce(){if(reductions.fetch_add(1)==0){promise.set_value();return !fail;}return true;}
 };
-struct ReduceTrace{TreeOverlapGate* overlap=nullptr;unsigned prepares=0,adds=0,peer_copies=0;std::size_t live=0;bool supported=true,native_peer=false,ipc=false;};
+struct ReduceTrace{TreeOverlapGate* overlap=nullptr;unsigned prepares=0,adds=0,peer_copies=0,context_fences=0,stream_fences=0;std::size_t live=0;bool supported=true,native_peer=false,ipc=false;};
 struct ReduceBackend final:MemoryBackend{
-  ReduceTrace& trace;DeviceAddress next=4096;
+  ReduceTrace& trace;DeviceAddress next=4096;NativeObject next_sync=1;
   std::map<DeviceAddress,std::vector<std::uint8_t>> buffers;
   explicit ReduceBackend(ReduceTrace& t):trace(t){}
   MemoryStatus allocate(std::size_t n,DeviceAddress& out)override{
@@ -731,7 +731,15 @@ struct ReduceBackend final:MemoryBackend{
     return MemoryStatus::unavailable;
 #endif
   }
-  MemoryStatus synchronize_context()override{return MemoryStatus::ok;}
+  MemoryStatus synchronize_context()override{++trace.context_fences;return MemoryStatus::ok;}
+  MemoryStatus create_sync(SyncKind,NativeObject& out)override{out=next_sync++;return MemoryStatus::ok;}
+  MemoryStatus destroy_sync(SyncKind,NativeObject)override{return MemoryStatus::ok;}
+  MemoryStatus synchronize(SyncKind,NativeObject)override{++trace.stream_fences;return MemoryStatus::ok;}
+  MemoryStatus query(SyncKind,NativeObject)override{return MemoryStatus::not_ready;}
+  MemoryStatus record(NativeObject,NativeObject)override{return MemoryStatus::ok;}
+  MemoryStatus wait_event(NativeObject,NativeObject)override{return MemoryStatus::ok;}
+  MemoryStatus copy_async(DeviceAddress dst,DeviceAddress src,std::size_t n,NativeObject)override{return copy(dst,src,n);}
+  MemoryStatus reduce_add_f32_tracked(DeviceAddress dst,DeviceAddress src,std::size_t n,NativeObject,std::uint64_t)override{return reduce_add_f32(dst,src,n);}
   MemoryStatus gpu_location(GpuLocation& out)override{out={};out.uuid[0]=1;constexpr char bus[]="0000:01:00.0";std::copy_n(bus,sizeof(bus),out.pci_bus_id.begin());return MemoryStatus::ok;}
   MemoryStatus gpu_topology(const DeviceUuid& peer,GpuTopology& out)override{out={};out.numa=0;out.pcie_width=16;out.pcie_mgtps=16000;if(peer[0]==2){out.peer_access=1;out.performance_rank=3;out.native_atomics=0;}return MemoryStatus::ok;}
   MemoryStatus nvlink_topology(const DeviceUuid& peer,NvlinkTopology& out)override{out={7,3,3,2,peer[0]==2?1u:0u,peer[0]==2};return MemoryStatus::ok;}
@@ -748,6 +756,58 @@ struct ReduceBackend final:MemoryBackend{
     return MemoryStatus::ok;
   }
 };
+bool async_reduce_roundtrip(const TlsConfig& client,const TlsConfig& server,bool enabled){
+  constexpr auto features=feature_memory|feature_sync|feature_capability_extensions|feature_dependency_retire|feature_transfer_receipts|feature_sync_query|feature_async_d2d;
+  auto deadline=std::chrono::steady_clock::now()+12s;
+  ReduceTrace trace{};
+  auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
+  auto ext=memory_extensions(true);
+  auto server_ext=ext;if(!enabled)server_ext.words[0]&=~(std::uint32_t{1}<<extension_reduce_f32_async);
+  auto worker=std::async(std::launch::async,[&,tcp=std::move(pair.server)]()mutable{
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(tcp),server,deadline,io);if(!stream)return false;
+    auto n=negotiate_server(*stream,{1,features,1024,server_ext},features,deadline);
+    if(n.status!=IoStatus::ok)return false;
+    return serve_memory_session(std::move(stream),n.agreed,[&](std::uint32_t,MemoryStatus& status){
+      status=MemoryStatus::ok;return std::make_unique<ReduceBackend>(trace);
+    },1024,16,12s)==IoStatus::ok;
+  });
+  IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);
+  if(!stream)return false;
+  auto n=negotiate_client(*stream,{1,features,1024,ext},features,deadline);
+  if(n.status!=IoStatus::ok)return false;
+  RemoteMemory remote(std::move(stream),n.agreed);
+  auto good=[](const MemoryReply& r){return r.io==IoStatus::ok&&r.status==MemoryStatus::ok;};
+  auto status=[](const MemoryReply& r,MemoryStatus expected){return r.io==IoStatus::ok&&r.status==expected;};
+  bool ok=good(remote.open(0,deadline));
+  auto a=remote.allocate(4,deadline),b=remote.allocate(4,deadline),c=remote.allocate(4,deadline),d=remote.allocate(4,deadline);
+  auto s=remote.stream_create(deadline),other=remote.stream_create(deadline),event=remote.event_create(deadline);
+  ok=ok&&good(a)&&good(b)&&good(c)&&good(d)&&good(s)&&good(other)&&good(event)&&remote.supports_reduce_f32_async()==enabled;
+  std::array<std::uint8_t,4> one{0,0,0x80,0x3f},two{0,0,0,0x40},out{};
+  if(ok){
+    ok=good(remote.upload(a.handle,0,one,deadline))&&good(remote.upload(b.handle,0,two,deadline))&&
+       good(remote.upload(c.handle,0,one,deadline))&&good(remote.upload(d.handle,0,two,deadline));
+    auto r=remote.reduce_add_f32_async(a.handle,0,b.handle,0,4,s.handle,deadline);
+    if(enabled){
+      ok=ok&&good(r)&&r.handle&&status(remote.query_transfer(r.handle,deadline),MemoryStatus::not_ready)&&
+        status(remote.free(a.handle,deadline),MemoryStatus::not_ready)&&status(remote.free(b.handle,deadline),MemoryStatus::not_ready);
+      auto copy=remote.copy_async(c.handle,0,d.handle,0,4,other.handle,deadline);
+      ok=ok&&good(copy)&&copy.handle&&good(remote.stream_sync(other.handle,deadline))&&good(remote.query_transfer(copy.handle,deadline))&&
+        status(remote.query_transfer(r.handle,deadline),MemoryStatus::not_ready)&&
+        status(remote.stream_destroy(s.handle,deadline),MemoryStatus::not_ready);
+      // A cross-stream event wait confirms precisely the earlier reduction.
+      ok=ok&&good(remote.event_record(event.handle,s.handle,deadline))&&good(remote.stream_wait_event(other.handle,event.handle,deadline))&&
+        good(remote.stream_sync(other.handle,deadline))&&good(remote.query_transfer(r.handle,deadline));
+      ok=ok&&status(remote.reduce_add_f32_async(a.handle,0,a.handle,0,4,s.handle,deadline),MemoryStatus::invalid)&&
+        status(remote.reduce_add_f32_async(a.handle,0,b.handle,0,4,0,deadline),MemoryStatus::invalid);
+      auto read=remote.download_all(a.handle,0,out,deadline);
+      ok=ok&&read.io==IoStatus::ok&&read.status==MemoryStatus::ok&&read.completed==4&&out==std::array<std::uint8_t,4>{0,0,0x40,0x40};
+    }else ok=ok&&status(r,MemoryStatus::unavailable)&&!r.handle;
+    for(auto h:{a.handle,b.handle,c.handle,d.handle})ok=good(remote.free(h,deadline))&&ok;
+    ok=good(remote.event_destroy(event.handle,deadline))&&good(remote.stream_destroy(s.handle,deadline))&&good(remote.stream_destroy(other.handle,deadline))&&ok;
+  }
+  ok=good(remote.close(deadline))&&ok;
+  return worker.get()&&ok&&trace.adds==(enabled?1u:0u)&&trace.stream_fences==(enabled?2u:0u)&&!trace.live;
+}
 bool gpu_collective_roundtrip(const TlsConfig& client,const TlsConfig& server,bool supported){
   constexpr auto features=feature_memory|feature_sync|feature_capability_extensions|feature_read_pipeline|feature_write_pipeline|feature_dependency_retire;
   constexpr std::size_t bytes=64*1024+4;
@@ -1982,6 +2042,7 @@ int main(int argc,char** argv){
     }
     if(mode=="--tree-collective")return ring_collective_roundtrip(client,server,true,true)&&ring_collective_roundtrip(client,server,false,true)?0:71;
     if(mode=="--ring-collective")return ring_collective_roundtrip(client,server,true)&&ring_collective_roundtrip(client,server,false)?0:70;
+    if(mode=="--async-reduce")return async_reduce_roundtrip(client,server,true)&&async_reduce_roundtrip(client,server,false)?0:77;
     if(mode=="--gpu-collective")return gpu_collective_roundtrip(client,server,true)&&gpu_collective_roundtrip(client,server,false)?0:69;
     if(mode=="--collective"){
       return collective_roundtrip(client,server,false)&&collective_roundtrip(client,server,true)?0:68;

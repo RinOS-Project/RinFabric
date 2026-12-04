@@ -420,6 +420,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
   if(op>=MemoryOp::peer_directory&&op<=MemoryOp::peer_stats&&!peer_directory_enabled(caps_))return {};
   if(op>=MemoryOp::peer_prepare_reuse&&op<=MemoryOp::peer_stats&&!peer_reuse_enabled(caps_))return {};
   if((op==MemoryOp::reduce_f32_prepare||op==MemoryOp::reduce_f32_add)&&!reduce_f32_enabled(caps_))return {};
+  if(op==MemoryOp::reduce_f32_async&&!reduce_f32_async_enabled(caps_))return {};
   if((op==MemoryOp::peer_channel_probe||op==MemoryOp::peer_channel_reset)&&(!peer_||!peer_reuse_enabled(caps_)||!caps_.extensions.has(extension_peer_recovery)))return {};
   if(op==MemoryOp::peer_route_stats&&(!peer_||!peer_route_stats_enabled(caps_)))return {};
   if(op==MemoryOp::peer_route_stats_v2&&(!peer_||!peer_route_stats_v2_enabled(caps_)))return {};
@@ -540,7 +541,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
       if(b.empty()||b.size()%8||b.size()/8>MemorySession::transfer_query_batch_limit||4+b.size()/2>caps_.frame_limit)return {};
       for(std::size_t i=0;i<b.size();i+=8)if(!get(b,i))return {};
       break;
-    case MemoryOp::copy_async:if(b.size()!=48)return {};break;
+    case MemoryOp::reduce_f32_async:case MemoryOp::copy_async:if(b.size()!=48)return {};break;
     case MemoryOp::download_async:if(b.size()!=32||!get(b,16)||get(b,16)>caps_.frame_limit-4||get(b,16)>1024*1024)return {};break;
     case MemoryOp::download_collect:if(b.size()!=16||!get(b,8)||get(b,8)>caps_.frame_limit-4||get(b,8)>1024*1024)return {};break;
     case MemoryOp::upload_async:if(b.size()<=24||b.size()-24>1024*1024)return {};break;
@@ -832,6 +833,12 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     case MemoryOp::peer_cancel:peer_->cancel();return reply(id,MemoryStatus::ok);
     case MemoryOp::reduce_f32_prepare:return reply(id,session_->prepare_reduce_f32());
     case MemoryOp::reduce_f32_add:return reply(id,session_->reduce_add_f32(get(b,0),get(b,8),get(b,16),get(b,24),get(b,32)));
+    case MemoryOp::reduce_f32_async:{
+      std::uint64_t receipt=0;
+      auto rc=session_->reduce_add_f32_async(get(b,0),get(b,8),get(b,16),get(b,24),get(b,32),get(b,40),&receipt);
+      if(rc==MemoryStatus::ok&&!receipt)return {};
+      return reply(id,rc,words({receipt}));
+    }
     case MemoryOp::module_image_load:{
       auto a=session_->load_image(static_cast<ImageKind>(get(b,0,4)),std::span<const std::uint8_t>(b).subspan(4));return reply(id,a.status,words({a.handle}));
     }

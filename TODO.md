@@ -442,3 +442,5 @@
 - [ ] Same-GPU independent-stream transfer/compute overlap (requires range/stream-specific dependencies in place of global context fences), Ring pipelining and mixed direct/relay wave scheduling; GPU/NIC timeline validation.
 
 - [x] Pipeline Ring direct and relay receive/reduce on disjoint matching lanes, accumulate from original local input into the incoming private buffer without extra DtoD copies, preserve outgoing storage until step join and stripe publication rules. Add four-rank gated Ring success/refusal test; correct Tree failure fixture to inspect data over an acknowledged non-fatal refusal. GPU hardware timing not measured.
+
+- [x] Expose explicit-stream tracked FP32 reduction (extension 29/opcode 102), CUDA stream dispatch without context-wide fence, bounded shared completion-event pool, per-allocation leases, receipt/event dependency retirement and legacy fallback. Add GPU-free TLS independent-stream/event regression. Existing synchronous collectives unchanged; GPU hardware overlap and stream-scoped peer transfer still pending.

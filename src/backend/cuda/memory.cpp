@@ -255,12 +255,20 @@ DONE:
     if(status!=MemoryStatus::ok||!reduction_fn){poisoned=true;return MemoryStatus::driver_error;}
     return MemoryStatus::ok;
   }
-  MemoryStatus reduce_add_f32(DeviceAddress dst,DeviceAddress src,std::size_t bytes)override{
+  MemoryStatus reduce_on_stream(DeviceAddress dst,DeviceAddress src,std::size_t bytes,NativeObject stream){
     if(!bytes||bytes>reduction_max_bytes||bytes%4||dst%4||src%4)return MemoryStatus::invalid;
     auto status=prepare_reduce_f32();if(status!=MemoryStatus::ok)return status;
     auto count=static_cast<std::uint32_t>(bytes/4);
     void* params[]{&dst,&src,&count};
-    return invoke([&]{return kernel_launch(reduction_fn,(count+255)/256,1,1,256,1,1,0,nullptr,params,nullptr);});
+    return invoke([&]{return kernel_launch(reduction_fn,(count+255)/256,1,1,256,1,1,0,reinterpret_cast<void*>(stream),params,nullptr);});
+  }
+  MemoryStatus reduce_add_f32(DeviceAddress dst,DeviceAddress src,std::size_t bytes)override{
+    return reduce_on_stream(dst,src,bytes,0);
+  }
+  MemoryStatus reduce_add_f32_tracked(DeviceAddress dst,DeviceAddress src,std::size_t bytes,NativeObject stream,std::uint64_t ticket)override{
+    if(!stream||!ticket||!bytes||bytes>reduction_max_bytes||bytes%4||dst%4||src%4)return MemoryStatus::invalid;
+    auto rc=prepare_reduce_f32();if(rc!=MemoryStatus::ok)return rc;
+    return track_device_work(stream,ticket,[&]{return reduce_on_stream(dst,src,bytes,stream);});
   }
   MemoryStatus load_ptx(std::string_view text,NativeObject& out) override{
     if(!module_load||!module_unload||!function_get||!param_info||!kernel_launch)return MemoryStatus::unavailable;
@@ -900,11 +908,11 @@ DONE:
   MemoryStatus copy_async(DeviceAddress d,DeviceAddress s,std::size_t n,NativeObject stream)override{
     return dtd_async?invoke([&]{return dtd_async(d,s,n,reinterpret_cast<void*>(stream));}):MemoryStatus::unavailable;
   }
-  MemoryStatus copy_tracked(DeviceAddress d,DeviceAddress s,std::size_t n,NativeObject stream,std::uint64_t ticket)override{
+  // Bounded private-event pool shared by copies and fixed reductions.
+  // When full, explicit stream/event fences still retire their leases.
+  template<class Submit> MemoryStatus track_device_work(NativeObject stream,std::uint64_t ticket,Submit&& submit){
     if(!ticket)return MemoryStatus::invalid;
-    if(!dtd_async)return MemoryStatus::unavailable;
-    // Preserve explicit-fence backend behavior when private events unavailable.
-    if(!event_create||!event_destroy||!event_record||!event_query)return copy_async(d,s,n,stream);
+    if(!event_create||!event_destroy||!event_record||!event_query)return submit();
     for(auto& slot:copies){
       if(slot.ticket||slot.quarantined)continue;
       if(!slot.event){
@@ -912,15 +920,18 @@ DONE:
         if(rc!=MemoryStatus::ok||!slot.event){slot.quarantined=true;return MemoryStatus::driver_error;}
       }
       slot.ticket=ticket;
-      auto rc=copy_async(d,s,n,stream);
-      if(rc!=MemoryStatus::ok){slot.quarantined=true;return rc;}
+      auto rc=submit();
+      if(rc!=MemoryStatus::ok){slot.quarantined=true;return MemoryStatus::driver_error;}
       rc=invoke([&]{return event_record(slot.event,reinterpret_cast<void*>(stream));});
       if(rc!=MemoryStatus::ok)slot.quarantined=true;
       return rc;
     }
-    // Full event pool: preserve the existing explicit-fence path rather than
-    // reduce the negotiated DtoD submission limit from 128 to 32.
-    return copy_async(d,s,n,stream);
+    // Full event pool: preserve explicit-fence completion.
+    return submit();
+  }
+  MemoryStatus copy_tracked(DeviceAddress d,DeviceAddress s,std::size_t n,NativeObject stream,std::uint64_t ticket)override{
+    if(!dtd_async)return MemoryStatus::unavailable;
+    return track_device_work(stream,ticket,[&]{return copy_async(d,s,n,stream);});
   }
 };
 }

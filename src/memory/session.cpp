@@ -134,6 +134,34 @@ MemoryStatus MemorySession::reduce_add_f32(std::uint64_t dst,std::uint64_t d,std
   if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return rc;}
   return synchronize_context();
 }
+MemoryStatus MemorySession::reduce_add_f32_async(std::uint64_t dst,std::uint64_t d,std::uint64_t src,std::uint64_t s,std::uint64_t n,std::uint64_t stream,std::uint64_t* receipt){
+  if(receipt)*receipt=0;
+  if(!dependency_retire_||!backend_)return MemoryStatus::unavailable;
+  // Explicit streams only. Caller orders dependencies using stream/event
+  // semantics; this is not a synchronous or automatic hazard-tracking API.
+  if(!stream||!n||n>reduction_max_bytes||n%4||d%4||s%4)return MemoryStatus::invalid;
+  auto a=resolve(dst,d,n),b=resolve(src,s,n),native=sync_object(SyncKind::stream,stream);
+  if(!a||!b||!native||*a%4||*b%4||(*a>*b?*a-*b:*b-*a)<n)return MemoryStatus::invalid;
+  if(ordering_uncertain_)return MemoryStatus::unavailable;
+  auto rc=reap_uploads();if(rc!=MemoryStatus::ok)return rc;
+  rc=reap_copies();if(rc!=MemoryStatus::ok)return rc;
+  rc=backend_->prepare_reduce_f32();if(rc!=MemoryStatus::ok)return rc;
+  const auto identity_stream=stream_identity(stream);
+  auto plan=async_transfers_.prepare_command(identity_stream);if(!plan)return MemoryStatus::limit;
+  TransferCompletion::Resources resources;
+  auto identity=[](std::uint64_t id,std::uint64_t)->std::optional<std::uint64_t>{return id;};
+  resources.source=async_leases_.acquire(src,1,identity);
+  resources.destination=async_leases_.acquire(dst,1,identity);
+  if(!resources.source||!resources.destination)return MemoryStatus::limit;
+  auto ticket=async_transfers_.reserve(identity_stream,std::move(resources));
+  if(!ticket)return MemoryStatus::limit;
+  rc=backend_->reduce_add_f32_tracked(*a,*b,static_cast<std::size_t>(n),*native,ticket->value);
+  if(rc==MemoryStatus::ok){
+    async_transfers_.submitted(*ticket);async_transfers_.publish_command(identity_stream,*plan);publish_receipt(*ticket,receipt);
+  }else if(rc==MemoryStatus::unavailable||rc==MemoryStatus::limit||rc==MemoryStatus::invalid)async_transfers_.cancel_unsubmitted(*ticket);
+  else{async_transfers_.uncertain(*ticket);ordering_uncertain_=true;}
+  return rc;
+}
 MemoryStatus MemorySession::gdr_prepare(std::uint64_t h,std::uint64_t o,std::uint64_t n,bool receive,GdrRegion& r,bool authenticated){
   auto user=resolve(h,o,n);
   if(!user||!n||n>gdr_scratch_bytes/2||r.address||r.fd>=0||r.uncertain)return MemoryStatus::invalid;
