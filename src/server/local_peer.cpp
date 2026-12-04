@@ -171,6 +171,14 @@ public:
   }
   std::uint64_t local_members()const noexcept override{return local_->local_members();}
   PeerTransportStats stats()const noexcept override{return external_->stats();}
+  MemoryStatus probe_channel(std::uint64_t id,bool outgoing)override{
+    if(pending())return MemoryStatus::invalid;
+    auto p=route(id);return p?p->probe_channel(id,outgoing):MemoryStatus::invalid;
+  }
+  MemoryStatus reset_channel(std::uint64_t id,bool outgoing)override{
+    if(pending())return MemoryStatus::invalid;
+    auto p=route(id);return p?p->reset_channel(id,outgoing):MemoryStatus::invalid;
+  }
   PeerLinkTable link_samples()const noexcept override{
     auto result=external_->link_samples(),local=local_->link_samples();
     for(std::size_t i=0;i<result.size();++i)if(local_members()&peer_bit(i+1))result[i]=local[i];

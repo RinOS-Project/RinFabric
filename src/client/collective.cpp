@@ -301,7 +301,7 @@ bool full_views(std::span<const TensorView> in,std::span<const TensorView> out)n
 }
 struct DirectTopology {
   std::array<PeerDirectory,collective_rank_limit> nodes{};
-  std::array<std::uint64_t,collective_rank_limit> locality{};
+  std::array<std::uint64_t,collective_rank_limit> locality{},checked_channels{};
   bool same_group(std::size_t a,std::size_t b)const noexcept{
     return a!=b&&locality[a]&&locality[a]==locality[b]&&linked(a,b)&&
       (locality[a]&peer_bit(nodes[a].id))&&(locality[a]&peer_bit(nodes[b].id));
@@ -345,11 +345,48 @@ bool reuse_edge(const TensorView& src,const TensorView& dst,PeerDirectory from,P
   return from.id&&to.id&&src.session->supports_peer_reuse()&&dst.session->supports_peer_reuse()&&
     optimization_enabled("RINFABRIC_COLLECTIVE_PEER_REUSE");
 }
+// Probe before the first rendezvous on this directed edge in an
+// operation. Both endpoints join before proceeding. There is no GPU
+// payload or pending ticket during probe/reset. A control RPC failure
+// is not recoverable; only acknowledged channel absence is recoverable.
+bool check_channel(RankTeam& team,TensorView src,TensorView dst,PeerDirectory from,PeerDirectory to,
+                   Execution& exec,std::size_t source_rank,std::size_t destination_rank){
+  if(!src.session->supports_peer_recovery()||!dst.session->supports_peer_recovery()||
+     !optimization_enabled("RINFABRIC_COLLECTIVE_PEER_RECOVERY"))return true;
+  std::array<Attempt,2> probes{};
+  team.run(2,[&](std::size_t i)noexcept{
+    probes[i]=attempt(exec.deadline,[&]{return rpc_result(i?src.session->peer_channel_probe(to.id,true,exec.deadline):
+      dst.session->peer_channel_probe(from.id,false,exec.deadline));});
+  });
+  ++exec.result.peer_channel_probes;
+  auto fail=[&](std::size_t rank,IoStatus io,MemoryStatus status){
+    if(!exec.result.failed_ranks){exec.result.failed_rank=rank;exec.result.io=io;exec.result.status=status;}
+    exec.result.failed_ranks|=rank_bit(rank);
+  };
+  bool good=true;
+  for(std::size_t i=0;i<2;++i){
+    const auto& p=probes[i].transfer;
+    if(p.io!=IoStatus::ok||(p.status!=MemoryStatus::ok&&p.status!=MemoryStatus::unavailable)){
+      fail(i?source_rank:destination_rank,p.io,p.status);good=false;
+    }
+  }
+  if(!good)return false;
+  if(probes[0].transfer.status==MemoryStatus::ok&&probes[1].transfer.status==MemoryStatus::ok)return true;
+  // At least one end has no usable channel. Confirm both caches empty
+  // before a fresh rendezvous; leave unrelated channels intact.
+  for(std::size_t i=0;i<2;++i){
+    auto p=attempt(exec.deadline,[&]{return rpc_result(i?src.session->peer_channel_reset(to.id,true,exec.deadline):
+      dst.session->peer_channel_reset(from.id,false,exec.deadline));}).transfer;
+    if(p.io!=IoStatus::ok||p.status!=MemoryStatus::ok){fail(i?source_rank:destination_rank,p.io,p.status);good=false;}
+  }
+  if(good)++exec.result.peer_channel_resets;
+  return good;
+}
 struct DirectEdge {std::size_t source=0,destination=0;TensorView src{},dst{};};
 // Each wave is a matching over control sessions. Two lanes per edge,
 // all prepared before starting payload RPCs, all in-flight results join.
 // Multi-chunk edges retain their matching until completed.
-bool direct_edges(RankTeam& team,std::span<const DirectEdge> edges,const DirectTopology& topology,Execution& exec){
+bool direct_edges(RankTeam& team,std::span<const DirectEdge> edges,DirectTopology& topology,Execution& exec){
   constexpr auto max_edges=collective_parallel_limit/2;
   std::uint64_t done=0;
   const auto all=edges.size()==64?~std::uint64_t{0}:(std::uint64_t{1}<<edges.size())-1;
@@ -368,6 +405,15 @@ bool direct_edges(RankTeam& team,std::span<const DirectEdge> edges,const DirectT
       occupied|=endpoints;selected[count++]=k;
     }
     if(!count){fail(0,IoStatus::error,MemoryStatus::driver_error);return false;}
+    for(std::size_t j=0;j<count;++j){
+      const auto& e=edges[selected[j]];
+      auto bit=rank_bit(e.destination);
+      if(!(topology.checked_channels[e.source]&bit)&&!topology.same_group(e.source,e.destination)&&
+         reuse_edge(e.src,e.dst,topology.nodes[e.source],topology.nodes[e.destination])){
+        if(!check_channel(team,e.src,e.dst,topology.nodes[e.source],topology.nodes[e.destination],exec,e.source,e.destination))return false;
+        topology.checked_channels[e.source]|=bit;
+      }
+    }
     for(;;){
       std::array<PeerTicket,max_edges> tickets{};
       std::array<std::uint64_t,max_edges> sizes{};
@@ -927,17 +973,18 @@ CollectiveResult Collective::copy_between(TensorView src,TensorView dst,TcpDeadl
   Execution exec{{},1,d};exec.result.phase=CollectivePhase::prepare;
   bool direct=src.session->supports_peer_transfer()&&dst.session->supports_peer_transfer()&&
     optimization_enabled("RINFABRIC_COLLECTIVE_PEER");
-  PeerDirectory from{},to{};
+  PeerDirectory from{},to{};bool local=false;
   try{
     if(direct&&(src.session->supports_peer_directory()||dst.session->supports_peer_directory())){
       std::array views{src,dst};DirectTopology topology{};
       if(!discover_direct(views,topology,exec)){exec.result.failed_rank=0;exec.result.failed_ranks=1;return exec.result;}
       from=topology.nodes[0];to=topology.nodes[1];
-      direct=topology.linked(0,1);
+      direct=topology.linked(0,1);local=topology.same_group(0,1);
     }
     const auto tile=static_cast<std::size_t>(std::min<std::uint64_t>(std::min(chunk_,peer_transfer_limit),src.bytes));
     const bool reuse=direct&&reuse_edge(src,dst,from,to);
     RankTeam team(direct?2:1);
+    if(reuse&&!local&&!check_channel(team,src,dst,from,to,exec,0,0))return exec.result;
     std::vector<std::uint8_t> relay;
     if(!direct)relay.resize(tile);
     for(std::uint64_t at=0;at<src.bytes;){

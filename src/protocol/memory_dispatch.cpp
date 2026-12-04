@@ -420,6 +420,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
   if(op>=MemoryOp::peer_directory&&op<=MemoryOp::peer_stats&&!peer_directory_enabled(caps_))return {};
   if(op>=MemoryOp::peer_prepare_reuse&&op<=MemoryOp::peer_stats&&!peer_reuse_enabled(caps_))return {};
   if((op==MemoryOp::reduce_f32_prepare||op==MemoryOp::reduce_f32_add)&&!reduce_f32_enabled(caps_))return {};
+  if((op==MemoryOp::peer_channel_probe||op==MemoryOp::peer_channel_reset)&&(!peer_||!peer_reuse_enabled(caps_)||!caps_.extensions.has(extension_peer_recovery)))return {};
   if(op==MemoryOp::peer_locality&&(!peer_||!peer_directory_enabled(caps_)||!caps_.extensions.has(extension_peer_locality)))return {};
   if(op==MemoryOp::peer_link_samples&&(!peer_||!peer_link_samples_enabled(caps_)))return {};
   if(op==MemoryOp::gpu_location&&!gpu_location_enabled(caps_))return {};
@@ -511,6 +512,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     case MemoryOp::upload:if(b.size()<16)return {};break;
     case MemoryOp::download:if(b.size()!=24||get(b,16)>caps_.frame_limit-4)return {};break;
     case MemoryOp::copy:case MemoryOp::reduce_f32_add:if(b.size()!=40)return {};break;
+    case MemoryOp::peer_channel_probe:case MemoryOp::peer_channel_reset:if(b.size()!=16||!peer_bit(get(b,0))||get(b,8)>1)return {};break;
     case MemoryOp::peer_prepare:if(b.size()!=24)return {};break;
     case MemoryOp::peer_prepare_reuse:case MemoryOp::peer_prepare_from:if(b.size()!=32||!peer_bit(get(b,24)))return {};break;
     case MemoryOp::peer_send:if(b.size()!=58)return {};break;
@@ -749,6 +751,8 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     case MemoryOp::event_record:return reply(id,session_->record(get(b,0),get(b,8)));
     case MemoryOp::stream_wait_event:return reply(id,session_->wait_event(get(b,0),get(b,8)));
     case MemoryOp::context_sync:return reply(id,session_->synchronize_context());
+    case MemoryOp::peer_channel_probe:return reply(id,peer_->probe_channel(get(b,0),get(b,8)==1));
+    case MemoryOp::peer_channel_reset:return reply(id,peer_->reset_channel(get(b,0),get(b,8)==1));
     case MemoryOp::peer_locality:return reply(id,MemoryStatus::ok,words({peer_->local_members()}));
     case MemoryOp::peer_directory:{auto dir=peer_->directory();return reply(id,MemoryStatus::ok,words({dir.id,dir.allowed}));}
     case MemoryOp::peer_stats:{auto s=peer_->stats();return reply(id,MemoryStatus::ok,words({s.handshakes,s.reuses,s.bytes}));}

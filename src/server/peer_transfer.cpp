@@ -46,6 +46,32 @@ public:
   }
   PeerTransportStats stats()const noexcept override{return stats_;}
   PeerLinkTable link_samples()const noexcept override{return samples_;}
+  MemoryStatus reset_channel(std::uint64_t id,bool outgoing)override{
+    if(pending()||!endpoint(id))return MemoryStatus::invalid;
+    auto& cache=outgoing?outgoing_[id]:incoming_[id];cache.reset();
+    return MemoryStatus::ok;
+  }
+  MemoryStatus probe_channel(std::uint64_t id,bool outgoing)override{
+    if(pending()||!endpoint(id))return MemoryStatus::invalid;
+    auto& cache=outgoing?outgoing_[id]:incoming_[id];
+    if(!cache)return MemoryStatus::unavailable;
+    // Move ownership out until a complete authenticated round trip.
+    // Failure discards the channel, never retries a memory operation.
+    auto peer=std::move(cache);peer->set_deadline(Clock::now()+1s);
+    constexpr std::array<std::uint8_t,8> magic{'R','F','P','R','O','B','E',1};
+    std::array<std::uint8_t,40> challenge{},response{};
+    if(outgoing){
+      std::copy(magic.begin(),magic.end(),challenge.begin());
+      if(RAND_bytes(challenge.data()+magic.size(),32)!=1)return MemoryStatus::driver_error;
+      if(peer->write_exact(challenge)!=IoStatus::ok||peer->read_exact(response)!=IoStatus::ok||
+         CRYPTO_memcmp(challenge.data(),response.data(),challenge.size())!=0)return MemoryStatus::unavailable;
+    }else{
+      if(peer->read_exact(challenge)!=IoStatus::ok||
+         CRYPTO_memcmp(challenge.data(),magic.data(),magic.size())!=0||
+         peer->write_exact(challenge)!=IoStatus::ok)return MemoryStatus::unavailable;
+    }
+    cache=std::move(peer);return MemoryStatus::ok;
+  }
   bool pending()noexcept override{
     if(active_&&Clock::now()>=expiry_)cancel();
     return active_;

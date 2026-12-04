@@ -1355,6 +1355,16 @@ MemoryReply RemoteMemory::peer_stats(PeerTransportStats& out,TcpDeadline d){
   if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok)out={get(r.data,0),get(r.data,8),get(r.data,16)};
   return r;
 }
+MemoryReply RemoteMemory::peer_channel_probe(std::uint64_t peer,bool outgoing,TcpDeadline d){
+  if(!supports_peer_recovery())return {IoStatus::ok,MemoryStatus::unavailable};
+  if(!peer_bit(peer))return {IoStatus::ok,MemoryStatus::invalid};
+  return call(MemoryOp::peer_channel_probe,words({peer,outgoing?1u:0u}),0,d);
+}
+MemoryReply RemoteMemory::peer_channel_reset(std::uint64_t peer,bool outgoing,TcpDeadline d){
+  if(!supports_peer_recovery())return {IoStatus::ok,MemoryStatus::unavailable};
+  if(!peer_bit(peer))return {IoStatus::ok,MemoryStatus::invalid};
+  return call(MemoryOp::peer_channel_reset,words({peer,outgoing?1u:0u}),0,d);
+}
 MemoryReply RemoteMemory::peer_locality(std::uint64_t& out,TcpDeadline d){
   out=0;if(!supports_peer_locality())return {IoStatus::ok,MemoryStatus::unavailable};
   auto r=call(MemoryOp::peer_locality,{},8,d);

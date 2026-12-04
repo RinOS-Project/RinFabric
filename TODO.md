@@ -392,3 +392,6 @@
 - [ ] Verify CI backlog, mixed multi-host hierarchy with unequal groups and real native/external transfers, leader selection based on actual intergroup reachability, coordinated recovery and RDMA/GPUDirect/PyTorch. Dedicated trust domain only.
 
 - [x] Prefer intergroup-reachable representatives in hierarchical tree and add mixed local/native-hook + real external mTLS three-session execution regression with both transfer directions, tile tail, persistent channel reuse and exact outputs (not yet run).
+
+- [x] Coordinated pre-transfer peer channel recovery (bit 19/opcodes 97–98): memory-free challenge probe, direction-specific reset on both endpoints, once per operation/edge, automatic selection, counters and one-sided stale-cache mTLS regression (not yet run). Preserve no replay after payload starts.
+- [ ] CUDA IPC cross-process GPU copy: restricted same-host trust/identity, export only dedicated isolated scratch allocations (CUDA IPC may expose larger underlying allocations), owner lifetime leases, importer close acknowledgment and quarantine on uncertain completion. Do not export raw user allocations or IPC handles to the control client. Actual IPC data path not implemented.

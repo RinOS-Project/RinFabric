@@ -24,6 +24,10 @@ public:
   virtual std::uint64_t local_members()const noexcept{return 0;}
   virtual PeerTransportStats stats()const noexcept{return {};}
   virtual PeerLinkTable link_samples()const noexcept{return {};}
+  // No memory operation or new connection. unavailable means no usable
+  // cached channel remains in this direction. Other errors are final.
+  virtual MemoryStatus probe_channel(std::uint64_t,bool){return MemoryStatus::unavailable;}
+  virtual MemoryStatus reset_channel(std::uint64_t,bool){return MemoryStatus::unavailable;}
   virtual bool pending()noexcept=0;
   virtual void cancel()noexcept=0;
   virtual MemoryStatus prepare(MemorySession&,std::uint64_t,std::uint64_t,std::uint64_t,PeerTicket&,std::uint64_t source=0,bool reuse=false)=0;

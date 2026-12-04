@@ -820,11 +820,18 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
     if(directory){
       for(auto& remote:remotes){PeerTransportStats stats{};ok=ok&&ok_reply(remote->peer_stats(stats,deadline))&&stats.handshakes==1&&stats.reuses==2&&stats.bytes==data.size();}
       auto second=group.copy_between(views[0],views[1],deadline);
-      ok=ok&&second.io==IoStatus::ok&&second.status==MemoryStatus::ok&&second.direct_bytes==data.size();
+      ok=ok&&second.io==IoStatus::ok&&second.status==MemoryStatus::ok&&second.direct_bytes==data.size()&&second.peer_channel_probes==1&&!second.peer_channel_resets;
       for(auto& remote:remotes){PeerTransportStats stats{};ok=ok&&ok_reply(remote->peer_stats(stats,deadline))&&stats.handshakes==1&&stats.reuses==5&&stats.bytes==2*data.size();}
       PeerLinkTable links{};
       ok=ok&&ok_reply(remotes[0]->peer_link_samples(links,deadline))&&links[1].samples==6&&links[1].bytes==2*data.size()&&links[1].admission_ns>=6&&links[1].payload_ns>=6&&!links[2].samples;
       ok=ok&&ok_reply(remotes[1]->peer_link_samples(links,deadline))&&!links[0].samples;
+      // Drop just the outgoing cache. The next copy must probe the stale
+      // incoming socket, coordinate both resets, then authenticate anew.
+      ok=ok&&ok_reply(remotes[0]->peer_channel_reset(2,true,deadline));
+      auto third=group.copy_between(views[0],views[1],deadline);
+      ok=ok&&third.io==IoStatus::ok&&third.status==MemoryStatus::ok&&third.direct_bytes==data.size()&&third.peer_channel_probes==1&&third.peer_channel_resets==1;
+      for(auto& remote:remotes){PeerTransportStats stats{};ok=ok&&ok_reply(remote->peer_stats(stats,deadline))&&stats.handshakes==2&&stats.reuses==7&&stats.bytes==3*data.size();}
+      ok=ok&&ok_reply(remotes[0]->peer_link_samples(links,deadline))&&links[1].samples==9&&links[1].bytes==3*data.size();
       GpuLocation location{};ok=ok&&ok_reply(remotes[0]->gpu_location(location,deadline))&&location.uuid[0]==1&&location.pci_bus_id[5]=='0';
       GpuTopology gpu{};DeviceUuid target{};target[0]=2;
       ok=ok&&ok_reply(remotes[0]->gpu_topology(target,gpu,deadline))&&gpu.numa==0&&gpu.pcie_width==16&&gpu.pcie_mgtps==16000&&gpu.peer_access==1&&gpu.performance_rank==3&&gpu.native_atomics==0;
