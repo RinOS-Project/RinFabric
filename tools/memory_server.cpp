@@ -37,7 +37,7 @@ IoStatus serve(std::unique_ptr<TcpStream> tcp,const Config& cfg){
  IoStatus status;
  auto tls=TlsStream::authenticate(std::move(tcp),cfg.tls,deadline,status);
  if(!tls)return status;
- const auto features=feature_device_list|feature_device_uuid|feature_uuid_open|feature_memory|feature_memory_info|feature_context_reset|feature_sync|feature_legacy_stream|feature_thread_streams|feature_sync_query|feature_async_d2d|feature_dependency_retire|feature_transfer_receipts|feature_transfer_query_batch|feature_submission_batch|feature_submission_batch_v2|(cfg.pinned_staging?(feature_async_h2d|feature_async_d2h|feature_transfer_credits|feature_staging_reserve|feature_staging_control):0u)|(cfg.kernels?(feature_kernel|feature_binary_module|feature_small_scalar|feature_param_info):0u);
+ const auto features=feature_device_list|feature_device_uuid|feature_uuid_open|feature_memory|feature_memory_info|feature_context_reset|feature_sync|feature_legacy_stream|feature_thread_streams|feature_sync_query|feature_async_d2d|feature_dependency_retire|feature_transfer_receipts|feature_transfer_query_batch|feature_submission_batch|feature_submission_batch_v2|(cfg.pinned_staging?(feature_async_h2d|feature_async_d2h|feature_transfer_credits|feature_staging_reserve|feature_staging_control|feature_submission_batch_staging):0u)|(cfg.kernels?(feature_kernel|feature_binary_module|feature_small_scalar|feature_param_info):0u);
  auto n=negotiate_server(*tls,{1,features,1024*1024},feature_memory,deadline);
  if(n.status!=IoStatus::ok)return n.status;
  if(n.agreed.frame_limit<memory_min_frame)return IoStatus::invalid_frame;

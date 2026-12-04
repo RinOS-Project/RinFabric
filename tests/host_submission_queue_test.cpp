@@ -240,5 +240,33 @@ int main(){
    if(head.result.get()!=Q::Outcome::submitted||k.result.get()!=Q::Outcome::submitted||
       e.result.get()!=Q::Outcome::submitted||w.result.get()!=Q::Outcome::submitted||calls!=1||singles!=1)return 33;
  }
+ // Staged commands share a batch, but download collection IDs occupy
+ // a separate namespace from exact copy/upload completion receipts.
+ {
+   std::promise<void> entered,release;auto started=entered.get_future();auto go=release.get_future();
+   auto end=Q::Clock::now()+5s;unsigned sends=0;
+   Q lane(16,true,16,[&](auto cmds,auto out,auto)->MemoryReply{
+     ++sends;
+     if(cmds.size()!=3||!cmds[0].upload_data||cmds[0].upload_data->at(0)!=7||
+        !cmds[1].download_id()||cmds[2].op!=MemoryOp::copy_async)return {IoStatus::error};
+     out[0]={true,MemoryStatus::ok,9};out[1]={true,MemoryStatus::ok,1};out[2]={true,MemoryStatus::ok,10};
+     return {IoStatus::ok,MemoryStatus::ok};
+   },256,true);
+   auto head=lane.enqueue(0,end,[&]{entered.set_value();go.wait();return Q::Dispatch::submitted;});
+   if(head.admission!=Q::Admission::accepted||started.wait_for(2s)!=std::future_status::ready){release.set_value();return 34;}
+   auto bytes=std::make_shared<const std::vector<std::uint8_t>>(8,7);
+   auto u=std::make_shared<MemoryReply>(),d=std::make_shared<MemoryReply>(),c=std::make_shared<MemoryReply>();
+   auto never=[](){return Q::Dispatch::uncertain;};
+   auto a=lane.enqueue(8,end,never,Q::BatchItem{SubmissionCommand::upload(1,0,0,bytes),u});
+   auto b=lane.enqueue(0,end,never,Q::BatchItem{SubmissionCommand::download(1,0,8,0),d});
+   auto t=lane.enqueue(0,end,never,Q::BatchItem{SubmissionCommand::copy(2,0,1,0,8,0),c});
+   bytes.reset();release.set_value();
+   if(head.result.get()!=Q::Outcome::submitted||a.result.get()!=Q::Outcome::submitted||
+      b.result.get()!=Q::Outcome::submitted||t.result.get()!=Q::Outcome::submitted||
+      sends!=1||u->handle!=9||d->handle!=1||c->handle!=10)return 35;
+   QueuedDownload download;download.batch_bytes=8;
+   if(!download.accept_batch(d->handle)||download.count!=1||download.segments[0].remote!=1||
+      download.segments[0].bytes!=8||download.accept_batch(2))return 36;
+ }
  return 0;
 }

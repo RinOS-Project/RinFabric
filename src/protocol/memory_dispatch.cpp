@@ -42,7 +42,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
         auto pos=i*submission_command_bytes;
         auto& command=commands[i];command.op=static_cast<MemoryOp>(get(b,pos,4));
         for(std::size_t j=0;j<command.words.size();++j)command.words[j]=get(b,pos+4+j*8);
-        if(command.op==MemoryOp::kernel_launch||!command.valid(caps_.features))return {};
+        if(command.op==MemoryOp::kernel_launch||command.staged()||!command.valid(caps_.features))return {};
       }
       break;
     }
@@ -52,8 +52,17 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
         if(command_count==submission_batch_limit||b.size()-pos<8)return {};
         auto& cmd=commands[command_count++];
         cmd.op=static_cast<MemoryOp>(get(b,pos,4));auto size=get(b,pos+4,4);pos+=8;
-        if(size<48||size>b.size()-pos)return {};
-        if(cmd.op==MemoryOp::kernel_launch){
+        if(size>b.size()-pos)return {};
+        if(cmd.op==MemoryOp::upload_async){
+          if((caps_.features&(submission_staging_features|feature_async_h2d))!=(submission_staging_features|feature_async_h2d)||size<=24||size-24>1024*1024)return {};
+          for(std::size_t i=0;i<3;++i)cmd.words[i]=get(b,pos+8*i);
+          cmd.upload_data=std::make_shared<const std::vector<std::uint8_t>>(b.begin()+pos+24,b.begin()+pos+size);
+        }else if(cmd.op==MemoryOp::download_async){
+          if(size!=32)return {};
+          for(std::size_t i=0;i<4;++i)cmd.words[i]=get(b,pos+8*i);
+          if(cmd.words[2]>caps_.frame_limit-4)return {};
+        }else if(cmd.op==MemoryOp::kernel_launch){
+          if(size<48)return {};
           auto n=get(b,pos+44,4);
           if(n>max_kernel_args||size!=48+20*n)return {};
           cmd.words[0]=get(b,pos);cmd.words[1]=get(b,pos+8);
@@ -126,7 +135,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
       auto& data=result.payload;data.reserve(4+command_count*submission_result_bytes);
       put(data,static_cast<std::uint32_t>(MemoryStatus::ok),4);
       bool stopped=false;
-      std::uint64_t last_receipt=0;
+      std::uint64_t last_receipt=0,last_download=0;
       for(std::size_t i=0;i<command_count;++i){
         if(stopped){put(data,submission_skipped,4);put(data,0);continue;}
         const auto& cmd=commands[i];const auto& w=cmd.words;
@@ -135,13 +144,28 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
           case MemoryOp::copy_async:status=session_->copy_async(w[0],w[1],w[2],w[3],w[4],w[5],&receipt);break;
           case MemoryOp::event_record:status=session_->record(w[0],w[1]);break;
           case MemoryOp::stream_wait_event:status=session_->wait_event(w[0],w[1]);break;
+          case MemoryOp::upload_async:case MemoryOp::download_async:{
+            // A single nonblocking reservation per staged command. Never
+            // sleep on the session owner or bypass shared staging admission.
+            status=session_->reserve_staging(cmd.download_id(),1);
+            if(status!=MemoryStatus::ok){
+              session_->cancel_staging_wait();
+              if(status==MemoryStatus::staging_busy)status=MemoryStatus::limit;
+              break;
+            }
+            if(cmd.download_id()){
+              auto result=session_->download_async(w[0],w[1],w[2],w[3]);status=result.status;receipt=result.handle;
+            }else status=session_->upload_async(w[0],w[1],*cmd.upload_data,w[2],&receipt);
+            break;
+          }
           case MemoryOp::kernel_launch:status=session_->launch(w[0],w[1],cmd.shape,std::span(cmd.args).first(cmd.arg_count));break;
           default:return {};
         }
         if(status>MemoryStatus::limit)status=MemoryStatus::driver_error;
-        if(status==MemoryStatus::ok&&(bool(receipt)!=cmd.needs_receipt()||(receipt&&receipt<=last_receipt)))return {};
+        auto& last=cmd.download_id()?last_download:last_receipt;
+        if(status==MemoryStatus::ok&&(bool(receipt)!=cmd.needs_receipt()||(receipt&&receipt<=last)))return {};
         if(status!=MemoryStatus::ok){receipt=0;stopped=true;}
-        if(receipt)last_receipt=receipt;
+        if(receipt)last=receipt;
         put(data,static_cast<std::uint32_t>(status),4);put(data,receipt);
       }
       result.header.payload_size=static_cast<std::uint32_t>(data.size());return result;

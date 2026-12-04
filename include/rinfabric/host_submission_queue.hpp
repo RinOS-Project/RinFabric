@@ -88,12 +88,13 @@ private:
    }else try{
      auto reply=batch_send_(std::span(commands).first(jobs.size()),std::span(results).first(jobs.size()),deadline);
      if(reply.io==IoStatus::ok&&reply.status==MemoryStatus::ok){
-       bool stopped=false,valid=true;std::uint64_t last=0;
+       bool stopped=false,valid=true;std::uint64_t last_receipt=0,last_download=0;
        for(std::size_t i=0;i<jobs.size();++i){
          const auto& r=results[i];
          if(stopped){if(r.attempted||r.receipt)valid=false;continue;}
          if(!r.attempted||r.status>MemoryStatus::limit){valid=false;break;}
          if(r.status==MemoryStatus::ok){
+           auto& last=commands[i].download_id()?last_download:last_receipt;
            if(bool(r.receipt)!=commands[i].needs_receipt()||(r.receipt&&r.receipt<=last)){valid=false;break;}
            if(r.receipt)last=r.receipt;
          }else{if(r.receipt){valid=false;break;}stopped=true;}
@@ -103,7 +104,7 @@ private:
          if(!r.attempted){outcomes[i]=Outcome::cancelled;continue;}
          *jobs[i]->batch->reply=MemoryReply{IoStatus::ok,r.status,r.receipt};
          if(r.status==MemoryStatus::ok)outcomes[i]=Outcome::submitted;
-         else if(commands[i].op==MemoryOp::copy_async&&
+         else if((commands[i].op==MemoryOp::copy_async||commands[i].staged())&&
                  (r.status==MemoryStatus::invalid||r.status==MemoryStatus::limit||r.status==MemoryStatus::unavailable))
            outcomes[i]=Outcome::rejected;
          else outcomes[i]=Outcome::uncertain;

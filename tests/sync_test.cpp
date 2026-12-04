@@ -344,5 +344,49 @@ int main(){
     if(!noop||noop->payload.size()!=16||get(noop->payload,4,4)||get(noop->payload,8))return 116;
     if(!send(MemoryOp::context_sync)||!send(MemoryOp::close))return 117;
   }
+  // Mixed single-chunk staged batch: validate all records, reserve each
+  // chunk before DMA, keep download IDs separate, stop on staging contention.
+  {
+    Fake* fake=nullptr;
+    constexpr auto features=feature_memory|feature_legacy_stream|submission_staging_features|feature_async_h2d|feature_async_d2h;
+    MemoryDispatcher dispatcher({1,features,1024},[&](auto,MemoryStatus& s){
+      s=MemoryStatus::ok;auto b=std::make_unique<Fake>(destroyed);fake=b.get();return b;
+    },64,8);
+    unsigned id=2;
+    auto send=[&](MemoryOp op,std::vector<std::uint8_t> payload={}){
+      return dispatcher.dispatch({{static_cast<std::uint32_t>(op),id++,static_cast<std::uint32_t>(payload.size())},std::move(payload)});
+    };
+    if(!send(MemoryOp::open,{0,0,0,0}))return 118;
+    auto a=send(MemoryOp::allocate,words({16})),b=send(MemoryOp::allocate,words({16}));
+    if(!a||!b||a->payload.size()!=12||b->payload.size()!=12)return 119;
+    auto ah=get(a->payload,4),bh=get(b->payload,4);
+    std::vector<std::uint8_t> upload,download,copy;
+    put(upload,static_cast<unsigned>(MemoryOp::upload_async),4);put(upload,32,4);
+    for(auto w:{ah,std::uint64_t{0},std::uint64_t{0}})put(upload,w);
+    upload.insert(upload.end(),8,7);
+    put(download,static_cast<unsigned>(MemoryOp::download_async),4);put(download,32,4);
+    for(auto w:{ah,std::uint64_t{0},std::uint64_t{8},std::uint64_t{0}})put(download,w);
+    put(copy,static_cast<unsigned>(MemoryOp::copy_async),4);put(copy,48,4);
+    for(auto w:{bh,std::uint64_t{0},ah,std::uint64_t{0},std::uint64_t{8},std::uint64_t{0}})put(copy,w);
+    auto malformed=upload;malformed.push_back(0);
+    if(send(MemoryOp::submission_batch_v2,malformed)||fake->reserved_upload)return 120;
+    auto mixed=upload;mixed.insert(mixed.end(),download.begin(),download.end());mixed.insert(mixed.end(),copy.begin(),copy.end());
+    auto batch=send(MemoryOp::submission_batch_v2,mixed);
+    if(!batch||batch->payload.size()!=40||get(batch->payload,4,4)||!get(batch->payload,8)||
+       get(batch->payload,16,4)||!get(batch->payload,20)||get(batch->payload,28,4)||get(batch->payload,32)<=get(batch->payload,8)||
+       fake->reserved_upload!=1||fake->reserved_download!=1)return 121;
+    auto download_id=get(batch->payload,20);
+    if(!send(MemoryOp::context_sync))return 122;
+    auto pending=send(MemoryOp::download_collect,words({download_id,8}));
+    auto collected=send(MemoryOp::download_collect,words({download_id,8}));
+    if(!pending||get(pending->payload,0,4)!=static_cast<unsigned>(MemoryStatus::not_ready)||
+       !collected||collected->payload.size()!=12||collected->payload[4]!=0x5a)return 123;
+    fake->reservation_status=MemoryStatus::staging_busy;
+    auto stopped=send(MemoryOp::submission_batch_v2,mixed);
+    if(!stopped||stopped->payload.size()!=40||get(stopped->payload,4,4)!=static_cast<unsigned>(MemoryStatus::limit)||
+       get(stopped->payload,8)||get(stopped->payload,16,4)!=submission_skipped||
+       get(stopped->payload,28,4)!=submission_skipped||!fake->cancel_calls||fake->pending_download)return 124;
+    if(!send(MemoryOp::close))return 125;
+  }
   return 0;
 }

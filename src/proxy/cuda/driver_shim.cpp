@@ -227,9 +227,12 @@ void finish_queued_copy(State& s,Context& c,bool wait){
         // RemoteMemory accepts a zero receipt only for a true no-op copy.
         c.transfers.cancel_unsubmitted(p.ticket);rc=CUDA_SUCCESS;
       }else{
-        if(p.upload)std::copy(p.upload->receipts.begin(),p.upload->receipts.end(),p.receipts.begin());
+        if(p.upload){
+          if(p.reply->handle&&p.upload->receipts.size()==1)p.upload->receipts[0]=p.reply->handle;
+          std::copy(p.upload->receipts.begin(),p.upload->receipts.end(),p.receipts.begin());
+        }
         else if(!p.receipts.empty())p.receipts[0]=p.reply->handle;
-        const bool imported=!p.download||p.download->import(c.transfers,p.ticket);
+        const bool imported=!p.download||((!p.reply->handle||p.download->accept_batch(p.reply->handle))&&p.download->import(c.transfers,p.ticket));
         auto plan=c.transfers.prepare_queued_command(p.dependency_index,p.stream);
         if(imported&&plan&&c.transfers.submitted(p.ticket)){
           c.transfers.publish_command(p.stream,*plan);rc=CUDA_SUCCESS;
@@ -404,7 +407,7 @@ RF_EXPORT CUresult CUDAAPI cuInit(unsigned int flags){
       reservation=NativeVaReservation::reserve(*va_bytes);
       if(!reservation)return CUDA_ERROR_NOT_SUPPORTED;
     }
-    s.requested_features=feature_memory|feature_device_list|feature_device_uuid|feature_uuid_open|feature_memory_info|feature_context_reset|feature_sync|feature_legacy_stream|feature_thread_streams|feature_sync_query|feature_async_d2d|feature_async_h2d|feature_async_d2h|feature_dependency_retire|feature_transfer_credits|feature_staging_reserve|feature_staging_control|feature_transfer_receipts|feature_transfer_query_batch|feature_submission_batch|feature_submission_batch_v2|
+    s.requested_features=feature_memory|feature_device_list|feature_device_uuid|feature_uuid_open|feature_memory_info|feature_context_reset|feature_sync|feature_legacy_stream|feature_thread_streams|feature_sync_query|feature_async_d2d|feature_async_h2d|feature_async_d2h|feature_dependency_retire|feature_transfer_credits|feature_staging_reserve|feature_staging_control|feature_transfer_receipts|feature_transfer_query_batch|feature_submission_batch|feature_submission_batch_v2|feature_submission_batch_staging|
       (env("RINFABRIC_TRUSTED_KERNEL")&&std::strcmp(env("RINFABRIC_TRUSTED_KERNEL"),"1")==0?(feature_kernel|feature_small_scalar|feature_param_info|feature_binary_module):0u);
     std::vector<RemoteDevice> candidates;candidates.reserve(endpoints->size());
     auto d=deadline();
@@ -1341,6 +1344,30 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
           }
           batch_item=HostSubmissionQueue::BatchItem{
             SubmissionCommand::copy(a->handle,a->offset,b->handle,b->offset,bytes,handle),reply};
+        }
+        // Only a single chunk maps one logical transfer to one batch result.
+        // Alias the immutable upload snapshot, without a second byte allocation.
+        const auto* staged_batch=env("RINFABRIC_HOST_ASYNC_BATCH_STAGING");
+        if(c->submission_lane->batching_kernels()&&staged_batch&&std::strcmp(staged_batch,"1")==0&&
+           (c->features&submission_staging_features)==submission_staging_features){
+          if(upload&&receipts.size()==1){
+            auto a=s.addresses.resolve(c->id,dst,bytes);
+            if(a){
+              auto data=std::shared_ptr<const std::vector<std::uint8_t>>(upload,&upload->data);
+              auto cmd=SubmissionCommand::upload(a->handle,a->offset,handle,std::move(data));
+              if(cmd.valid(c->features)&&cmd.wire_bytes(true)<=c->frame_limit)
+                batch_item=HostSubmissionQueue::BatchItem{std::move(cmd),reply};
+            }
+          }else if(download&&bytes<=download_chunk){
+            auto a=s.addresses.resolve(c->id,src,bytes);
+            if(a){
+              auto cmd=SubmissionCommand::download(a->handle,a->offset,bytes,handle);
+              if(cmd.valid(c->features)&&cmd.wire_bytes(true)<=c->frame_limit){
+                download->batch_bytes=bytes;
+                batch_item=HostSubmissionQueue::BatchItem{std::move(cmd),reply};
+              }
+            }
+          }
         }
         auto queued=c->submission_lane->enqueue(charge,transfer_deadline,[pointers,reply,upload,download,dst,src,bytes,handle,transfer_deadline,download_chunk,reserve_download]{
           if(download){

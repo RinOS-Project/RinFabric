@@ -11,6 +11,14 @@ struct QueuedDownload {
  std::size_t count=0,acknowledged=0;
  MemoryReply reply;
  bool started=false;
+ std::size_t batch_bytes=0;
+ // A positive batch acknowledgement is one segment. The singleton fallback
+ // already populated segments using dispatch; never overwrite that evidence.
+ bool accept_batch(std::uint64_t id)noexcept{
+   if(count||started)return false;
+   if(!batch_bytes||!id)return false;
+   segments[0]={0,batch_bytes,id};count=1;acknowledged=batch_bytes;started=true;return true;
+ }
  template<class Reserve,class Send>
  HostSubmissionQueue::Dispatch dispatch(std::size_t bytes,std::size_t chunk,
     HostSubmissionQueue::Clock::time_point deadline,Reserve&& reserve,Send&& send){

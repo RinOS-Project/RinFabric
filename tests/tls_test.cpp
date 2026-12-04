@@ -120,7 +120,7 @@ bool receipt_chunks_roundtrip(const TlsConfig& client,const TlsConfig& server,bo
   auto pair=make_loopback_pair();
   if(!pair.client||!pair.server)return false;
   const auto features=feature_memory|feature_sync|feature_sync_query|feature_async_d2d|
-                          feature_async_h2d|feature_legacy_stream|feature_transfer_receipts|feature_transfer_query_batch|feature_dependency_retire|feature_submission_batch|(v2?feature_submission_batch_v2:0u);
+                          feature_async_h2d|feature_legacy_stream|feature_transfer_receipts|feature_transfer_query_batch|feature_dependency_retire|feature_submission_batch|(v2?(feature_submission_batch_v2|feature_submission_batch_staging|feature_transfer_credits|feature_staging_reserve|feature_staging_control):0u);
   auto deadline=std::chrono::steady_clock::now()+8s;
   StagingTrace trace;
   auto worker=std::async(std::launch::async,[&]{
@@ -173,6 +173,17 @@ bool receipt_chunks_roundtrip(const TlsConfig& client,const TlsConfig& server,bo
               ok=ok&&is(remote.context_sync(deadline),MemoryStatus::ok)&&
                  is(remote.query_transfer(results[0].receipt,deadline),MemoryStatus::ok)&&is(remote.free(b.handle,deadline),MemoryStatus::ok);
             }else ok=false;
+            if(v2){
+              auto payload=std::make_shared<const std::vector<std::uint8_t>>(8,0x45);
+              std::array commands{SubmissionCommand::upload(a.handle,0,0,payload),
+                SubmissionCommand::upload(a.handle,8,0,payload)};
+              std::array<SubmissionResult,2> results{};
+              ok=ok&&is(remote.submit_batch(commands,results,deadline),MemoryStatus::ok)&&
+                 results[0].attempted&&results[0].status==MemoryStatus::ok&&results[0].receipt&&
+                 results[1].attempted&&results[1].status==MemoryStatus::ok&&results[1].receipt>results[0].receipt;
+              ok=ok&&is(remote.context_sync(deadline),MemoryStatus::ok)&&
+                 is(remote.query_transfer(results[1].receipt,deadline),MemoryStatus::ok);
+            }
             ok=ok&&is(remote.free(a.handle,deadline),MemoryStatus::ok);
           }
           const auto closed=remote.close(deadline);ok=ok&&is(closed,MemoryStatus::ok);

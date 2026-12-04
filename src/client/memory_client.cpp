@@ -86,7 +86,8 @@ MemoryReply RemoteMemory::submit_batch(std::span<const SubmissionCommand> comman
      4+commands.size()*submission_result_bytes>caps_.frame_limit)return {IoStatus::ok,MemoryStatus::invalid};
   std::size_t size=0;
   for(const auto& cmd:commands){
-    if(!cmd.valid(caps_.features)||(!v2&&cmd.op==MemoryOp::kernel_launch)||
+    if(!cmd.valid(caps_.features)||(!v2&&(cmd.op==MemoryOp::kernel_launch||cmd.staged()))||
+       (cmd.download_id()&&cmd.words[2]>caps_.frame_limit-4)||
        cmd.wire_bytes(v2)>caps_.frame_limit-size)return {IoStatus::ok,MemoryStatus::invalid};
     size+=cmd.wire_bytes(v2);
   }
@@ -94,7 +95,12 @@ MemoryReply RemoteMemory::submit_batch(std::span<const SubmissionCommand> comman
   for(const auto& cmd:commands){
     put(payload,static_cast<std::uint32_t>(cmd.op),4);
     if(v2)put(payload,cmd.wire_bytes(true)-8,4);
-    if(cmd.op==MemoryOp::kernel_launch){
+    if(cmd.op==MemoryOp::upload_async){
+      for(std::size_t i=0;i<3;++i)put(payload,cmd.words[i]);
+      payload.insert(payload.end(),cmd.upload_data->begin(),cmd.upload_data->end());
+    }else if(cmd.op==MemoryOp::download_async){
+      for(std::size_t i=0;i<4;++i)put(payload,cmd.words[i]);
+    }else if(cmd.op==MemoryOp::kernel_launch){
       put(payload,cmd.words[0]);put(payload,cmd.words[1]);
       for(auto x:cmd.shape.grid)put(payload,x,4);
       for(auto x:cmd.shape.block)put(payload,x,4);
@@ -105,7 +111,7 @@ MemoryReply RemoteMemory::submit_batch(std::span<const SubmissionCommand> comman
   auto r=call(v2?MemoryOp::submission_batch_v2:MemoryOp::submission_batch,std::move(payload),commands.size()*submission_result_bytes,d);
   if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok)return r;
   bool stopped=false;
-  std::uint64_t last_receipt=0;
+  std::uint64_t last_receipt=0,last_download=0;
   std::array<SubmissionResult,submission_batch_limit> parsed{};
   for(std::size_t i=0;i<commands.size();++i){
     auto pos=i*submission_result_bytes;
@@ -115,8 +121,9 @@ MemoryReply RemoteMemory::submit_batch(std::span<const SubmissionCommand> comman
     else if(status>static_cast<unsigned>(MemoryStatus::limit))valid=false;
     else{
       const bool success=status==static_cast<unsigned>(MemoryStatus::ok);
-      valid=success?(bool(receipt)==commands[i].needs_receipt()&&(!receipt||receipt>last_receipt)):!receipt;
-      if(receipt)last_receipt=receipt;
+      auto& last=commands[i].download_id()?last_download:last_receipt;
+      valid=success?(bool(receipt)==commands[i].needs_receipt()&&(!receipt||receipt>last)):!receipt;
+      if(receipt)last=receipt;
       parsed[i]={true,static_cast<MemoryStatus>(status),receipt};
       stopped=!success;
     }
