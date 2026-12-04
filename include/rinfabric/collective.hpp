@@ -42,6 +42,8 @@ struct CollectiveResult {
   // Ring gather may acknowledge disjoint ranges beyond written[].
   std::uint64_t nonprefix_ranks=0;
   std::uint64_t direct_bytes=0;
+  // Receiver-local private reductions started without a round-wide receive barrier.
+  std::uint64_t pipelined_reductions=0;
   std::size_t peer_channel_probes=0,peer_channel_resets=0;
   bool hierarchical=false;
   std::size_t local_groups=0,intergroup_tree_edges=0;

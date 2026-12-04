@@ -669,7 +669,15 @@ struct WriteBackend final:MemoryBackend{
 };
 // Two independently authenticated sessions. A rank-local allocation
 // handle can have the same numeric value in both sessions.
-struct ReduceTrace{unsigned prepares=0,adds=0,peer_copies=0;std::size_t live=0;bool supported=true,native_peer=false,ipc=false;};
+struct TreeOverlapGate {
+  std::atomic<unsigned> copies{0},reductions{0};
+  std::promise<void> promise;
+  std::shared_future<void> reduced=promise.get_future().share();
+  bool fail=false;
+  bool enter_copy(){return copies.fetch_add(1)!=1||reduced.wait_for(3s)==std::future_status::ready;}
+  bool enter_reduce(){if(reductions.fetch_add(1)==0){promise.set_value();return !fail;}return true;}
+};
+struct ReduceTrace{TreeOverlapGate* overlap=nullptr;unsigned prepares=0,adds=0,peer_copies=0;std::size_t live=0;bool supported=true,native_peer=false,ipc=false;};
 struct ReduceBackend final:MemoryBackend{
   ReduceTrace& trace;DeviceAddress next=4096;
   std::map<DeviceAddress,std::vector<std::uint8_t>> buffers;
@@ -694,6 +702,7 @@ struct ReduceBackend final:MemoryBackend{
   }
   MemoryStatus copy_peer_from(const MemoryBackend& source,DeviceAddress dst,DeviceAddress src,std::size_t n)override{
     if(!trace.native_peer)return MemoryStatus::unavailable;
+    if(trace.overlap&&!trace.overlap->enter_copy())return MemoryStatus::driver_error;
     auto other=dynamic_cast<const ReduceBackend*>(&source);if(!other)return MemoryStatus::unavailable;
     auto i=other->buffers.upper_bound(src);if(i==other->buffers.begin())return MemoryStatus::invalid;--i;
     auto offset=src-i->first;if(offset>i->second.size()||n>i->second.size()-offset)return MemoryStatus::invalid;
@@ -730,6 +739,7 @@ struct ReduceBackend final:MemoryBackend{
   MemoryStatus reduce_add_f32(DeviceAddress dst,DeviceAddress src,std::size_t n)override{
     auto a=range(dst,n),b=range(src,n);if(a.size()!=n||b.size()!=n||n%4)return MemoryStatus::invalid;
     ++trace.adds;
+    if(trace.overlap&&!trace.overlap->enter_reduce())return MemoryStatus::driver_error;
     auto load=[](std::span<const std::uint8_t> x){std::uint32_t v=0;for(unsigned j=0;j<4;++j)v|=std::uint32_t(x[j])<<(8*j);return std::bit_cast<float>(v);};
     for(std::size_t i=0;i<n;i+=4){auto bits=std::bit_cast<std::uint32_t>(load(a.subspan(i,4))+load(b.subspan(i,4)));
       for(unsigned j=0;j<4;++j)a[i+j]=static_cast<std::uint8_t>(bits>>(8*j));}
@@ -946,6 +956,70 @@ bool local_peer_roundtrip(const TlsConfig& client,const TlsConfig& server,bool n
   for(auto& remote:remotes)if(remote){ok=good(remote->close(deadline))&&ok;remote.reset();}
   for(auto& worker:workers)if(worker.valid())ok=worker.get()&&ok;
   return ok&&!traces[0].live&&!traces[1].live&&traces[1].peer_copies==(native?2u:0u);
+}
+// Deterministic dependency gate: the second first-round peer copy
+// cannot complete until the first receiver starts reduction. A global
+// receive barrier deadlocks until the gate's bounded timeout.
+bool tree_overlap_roundtrip(const TlsConfig& client,const TlsConfig& server,bool fail){
+  constexpr std::size_t ranks=4,bytes=64*1024;
+  constexpr std::array<std::uint16_t,ranks> ports{30201,30202,30203,30204};
+  auto group=make_local_peer_group(ports);if(!group)return false;
+  constexpr auto features=feature_memory|feature_sync|feature_capability_extensions|feature_dependency_retire|feature_read_pipeline|feature_write_pipeline;
+  auto deadline=std::chrono::steady_clock::now()+15s;
+  TreeOverlapGate gate;gate.fail=fail;
+  std::array<ReduceTrace,ranks> traces{};
+  std::array<std::future<bool>,ranks> workers{};
+  std::array<std::unique_ptr<RemoteMemory>,ranks> remotes{};
+  std::array<TensorView,ranks> views{};
+  auto good=[](const MemoryReply& r){return r.io==IoStatus::ok&&r.status==MemoryStatus::ok;};
+  auto make_data=[](float value){
+    std::vector<std::uint8_t> data(bytes);
+    auto bits=std::bit_cast<std::uint32_t>(value);
+    for(std::size_t j=0;j<data.size();j+=4)for(unsigned k=0;k<4;++k)data[j+k]=static_cast<std::uint8_t>(bits>>(8*k));
+    return data;
+  };
+  bool ok=true;
+  for(std::size_t i=0;i<ranks;++i){
+    traces[i].native_peer=true;traces[i].overlap=&gate;
+    auto peer=make_local_peer(group,i+1);
+    auto pair=make_loopback_pair();if(!peer||!pair.client||!pair.server){ok=false;break;}
+    workers[i]=std::async(std::launch::async,[&,i,tcp=std::move(pair.server),peer=std::move(peer)]()mutable{
+      IoStatus io;auto stream=TlsStream::authenticate(std::move(tcp),server,deadline,io);if(!stream)return false;
+      auto n=negotiate_server(*stream,{1,features,256*1024,memory_extensions(true,true,true,false)},features,deadline);
+      if(n.status!=IoStatus::ok)return false;
+      return serve_memory_session(std::move(stream),n.agreed,[&](std::uint32_t,MemoryStatus& status){
+        status=MemoryStatus::ok;return std::make_unique<ReduceBackend>(traces[i]);
+      },4*bytes,16,15s,nullptr,std::move(peer))==IoStatus::ok;
+    });
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);
+    if(!stream){ok=false;break;}
+    auto n=negotiate_client(*stream,{1,features,256*1024,memory_extensions(true,true)},features,deadline);
+    if(n.status!=IoStatus::ok){ok=false;break;}
+    remotes[i]=std::make_unique<RemoteMemory>(std::move(stream),n.agreed);
+    if(!good(remotes[i]->open(0,deadline))){ok=false;break;}
+    auto a=remotes[i]->allocate(bytes,deadline);if(!good(a)){ok=false;break;}
+    views[i]={remotes[i].get(),a.handle,0,bytes};
+    auto data=make_data(static_cast<float>(i+1));
+    auto r=remotes[i]->upload_all(a.handle,0,data,deadline);
+    if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok||r.completed!=bytes){ok=false;break;}
+  }
+  if(ok){
+    Collective collective(bytes,4);
+    auto r=collective.allreduce_tree_sum_f32(views,views,deadline);
+    if(fail)ok=r.status==MemoryStatus::driver_error&&r.failed_ranks&&!r.common_prefix&&!r.write_uncertain&&r.pipelined_reductions==2&&r.direct_bytes==2*bytes;
+    else ok=r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.common_prefix==bytes&&r.pipelined_reductions==3&&r.direct_bytes==6*bytes;
+    for(std::size_t i=0;i<ranks;++i){
+      std::vector<std::uint8_t> out(bytes);
+      auto got=remotes[i]->download_all(views[i].handle,0,out,deadline);
+      ok=got.io==IoStatus::ok&&got.status==MemoryStatus::ok&&got.completed==bytes&&out==make_data(fail?static_cast<float>(i+1):10.0f)&&ok;
+      ok=good(remotes[i]->free(views[i].handle,deadline))&&ok;
+    }
+  }
+  for(auto& remote:remotes)if(remote){ok=good(remote->close(deadline))&&ok;remote.reset();}
+  for(auto& worker:workers)if(worker.valid())ok=worker.get()&&ok;
+  for(auto& trace:traces)ok=ok&&!trace.live;
+  if(!ok)std::cerr<<"tree overlap regression: fail="<<fail<<" copies="<<gate.copies<<" reductions="<<gate.reductions<<'\n';
+  return ok;
 }
 bool hybrid_tree_roundtrip(const TlsConfig& client,const TlsConfig& server){
   auto p0=TcpListener::bind_ipv4("127.0.0.1",0),p2=TcpListener::bind_ipv4("127.0.0.1",0);
@@ -1891,6 +1965,7 @@ int main(int argc,char** argv){
       for(unsigned i=0;i<3;++i)if(!bulk_window_roundtrip(client,server,i))return 41+i;
       return 0;
     }
+    if(mode=="--tree-overlap")return tree_overlap_roundtrip(client,server,false)&&tree_overlap_roundtrip(client,server,true)?0:75;
     if(mode=="--hybrid-tree")return hybrid_tree_roundtrip(client,server)?0:74;
     if(mode=="--local-peer")return local_peer_roundtrip(client,server,true)&&local_peer_roundtrip(client,server,false)&&local_peer_roundtrip(client,server,true,true)?0:73;
     if(mode=="--peer-transfer"){

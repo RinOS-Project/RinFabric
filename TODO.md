@@ -437,3 +437,6 @@
 
 - [x] Add GDR route statistics v2 (extension 28/opcode 101; preserve legacy 100), separate encrypted/plaintext and cold/warm costs, integrate receiver-side eligible-route learning across TLS, host RDMA and GDR with bounded exploration and no security downgrade. Preserve warm direct cache during alternate trials. Add policy/metrics regressions; hardware performance not measured.
 - [x] Fix missing grid-Z argument in parallel MAC final kernel launch (Core CI compile failure at 0a9d073); move large MemorySession locals in test onto heap to address suspected MSVC Debug stack overflow. CI retest pending.
+
+- [x] Remove Tree round-wide receive/reduce barrier for disjoint direct edges using receiver-local private reduction continuations, and pipeline disjoint host relay pairs. Preserve exclusive sessions, bounded lanes, deterministic tree arithmetic, join/fail-stop before publication, and endpoint failure attribution. Add four-rank dependency-gated overlap and no-publication-on-failure tests. No extra VRAM or protocol flags. Hardware timing not measured.
+- [ ] Same-GPU independent-stream transfer/compute overlap (requires range/stream-specific dependencies in place of global context fences), Ring pipelining and mixed direct/relay wave scheduling; GPU/NIC timeline validation.

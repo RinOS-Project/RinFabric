@@ -386,7 +386,13 @@ struct DirectEdge {std::size_t source=0,destination=0;TensorView src{},dst{};};
 // Each wave is a matching over control sessions. Two lanes per edge,
 // all prepared before starting payload RPCs, all in-flight results join.
 // Multi-chunk edges retain their matching until completed.
-bool direct_edges(RankTeam& team,std::span<const DirectEdge> edges,DirectTopology& topology,Execution& exec){
+// Optional receiver continuation runs only after the entire edge has
+// been acknowledged by the receiver, in that receiver's exclusive lane.
+// It touches private collective scratch only; a sender failure still
+// prevents publication. Join every lane before reporting any error.
+using EdgeContinuation=std::function<TransferResult(const DirectEdge&)>;
+bool direct_edges(RankTeam& team,std::span<const DirectEdge> edges,DirectTopology& topology,Execution& exec,
+                  const EdgeContinuation& complete_receive={}){
   constexpr auto max_edges=collective_parallel_limit/2;
   std::uint64_t done=0;
   const auto all=edges.size()==64?~std::uint64_t{0}:(std::uint64_t{1}<<edges.size())-1;
@@ -419,6 +425,7 @@ bool direct_edges(RankTeam& team,std::span<const DirectEdge> edges,DirectTopolog
       std::array<std::uint64_t,max_edges> sizes{};
       std::array<bool,max_edges> reuse{},prepared{};
       std::array<Attempt,max_edges*2> results{};
+      std::array<Attempt,max_edges> continuations{};
       bool any=false;
       for(std::size_t j=0;j<count;++j){
         const auto& e=edges[selected[j]];
@@ -446,6 +453,13 @@ bool direct_edges(RankTeam& team,std::span<const DirectEdge> edges,DirectTopolog
           results[lane]=attempt(exec.deadline,[&]{return rpc_result(lane%2?
             e.src.session->peer_send(e.src.handle,e.src.offset+offset[j],sizes[j],tickets[j],exec.deadline,topology.nodes[e.destination].id,reuse[j]):
             e.dst.session->peer_receive(exec.deadline));});
+          // No global receive barrier: a completed receiver can reduce
+          // while another disjoint pair is still transferring. The
+          // sender remains independent; neither lane borrows its session.
+          if(!(lane%2)&&complete_receive&&offset[j]+sizes[j]==e.src.bytes&&
+             results[lane].transfer.io==IoStatus::ok&&results[lane].transfer.status==MemoryStatus::ok){
+            continuations[j]=attempt(exec.deadline,[&]{return complete_receive(e);});
+          }
         });
       }catch(...){cancel();throw;}
       bool ok=true;
@@ -458,6 +472,12 @@ bool direct_edges(RankTeam& team,std::span<const DirectEdge> edges,DirectTopolog
           if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok){fail(lane?e.source:e.destination,r.io,r.status);edge_ok=false;ok=false;}
         }
         if(edge_ok){exec.result.direct_bytes+=sizes[j];offset[j]+=sizes[j];}
+        if(complete_receive&&results[2*j].transfer.io==IoStatus::ok&&results[2*j].transfer.status==MemoryStatus::ok&&
+           offset[j]+(edge_ok?0:sizes[j])==e.src.bytes){
+          const auto& post=continuations[j].transfer;
+          if(continuations[j].started)++exec.result.pipelined_reductions;
+          if(post.io!=IoStatus::ok||post.status!=MemoryStatus::ok){fail(e.destination,post.io,post.status);ok=false;}
+        }
       }
       cancel();
       if(!ok)return false;
@@ -707,7 +727,6 @@ std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::
       auto level=[&](std::size_t round,bool reducing){
         std::array<std::size_t,collective_rank_limit> from{};
         from.fill(collective_rank_limit);
-        std::uint64_t senders=0;
         std::array<DirectEdge,collective_rank_limit> edges{};std::size_t edge_count=0;
         for(std::size_t j=0;j<schedule.count;++j){
           const auto& step=schedule.steps[j];if(step.round!=round)continue;
@@ -716,20 +735,55 @@ std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::
           from[receiver]=sender;
           if(topology.linked(sender,receiver)){
             edges[edge_count++]={sender,receiver,{in[sender].session,acc[sender],0,n},{in[receiver].session,reducing?tmp[receiver]:acc[receiver],0,n}};
-          }else senders|=rank_bit(sender);
+          }
         }
-        if(edge_count&&!direct_edges(*edge_team,std::span(edges).first(edge_count),topology,exec))return false;
-        if(!rank_phase(team,exec,ranks,CollectivePhase::read,[&](std::size_t i){
-          if(!(senders&rank_bit(i)))return TransferResult{IoStatus::ok,MemoryStatus::ok,0};
-          return exact_transfer(in[i].session->download_all(acc[i],0,std::span(host).subspan(i*chunk,n),deadline),n);
-        }))return false;
-        return rank_phase(team,exec,ranks,CollectivePhase::reduce,[&](std::size_t i){
-          auto sender=from[i];if(sender==collective_rank_limit)return TransferResult{IoStatus::ok,MemoryStatus::ok,0};
-          auto& remote=*in[i].session;
-          auto r=topology.linked(sender,i)?TransferResult{IoStatus::ok,MemoryStatus::ok,n}:exact_transfer(remote.upload_all(reducing?tmp[i]:acc[i],0,std::span(host).subspan(sender*chunk,n),deadline),n);
-          if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok||!reducing)return r;
-          return rpc_result(remote.reduce_add_f32(acc[i],0,tmp[i],0,n,deadline));
-        });
+        // A tree round is a matching. A receiver-local continuation can
+        // consume its private tmp immediately after positive receive
+        // completion, even while other lanes are still in peer RPCs.
+        EdgeContinuation continuation;
+        if(reducing)continuation=[&](const DirectEdge& e){
+          auto i=e.destination;
+          return rpc_result(in[i].session->reduce_add_f32(acc[i],0,tmp[i],0,n,deadline));
+        };
+        exec.result.phase=CollectivePhase::reduce;
+        if(edge_count&&!direct_edges(*edge_team,std::span(edges).first(edge_count),topology,exec,continuation))return false;
+        // Relay pairs are likewise disjoint: one lane owns BOTH sessions
+        // for download -> upload -> reduce. Eliminate read-all and
+        // upload-all barriers without adding workers or device scratch.
+        // Failure attribution distinguishes the two endpoints.
+        std::array<std::size_t,collective_rank_limit> failed_at{};
+        std::array<Attempt,collective_rank_limit> relay{};
+        std::array<std::size_t,collective_rank_limit> receivers{};
+        std::size_t count=0;
+        for(std::size_t i=0;i<ranks;++i)
+          if(from[i]!=collective_rank_limit&&!topology.linked(from[i],i))receivers[count++]=i;
+        for(std::size_t first=0;first<count;){
+          auto width=std::min(team.width(),count-first);
+          team.run(width,[&](std::size_t lane)noexcept{
+            const auto i=receivers[first+lane],sender=from[i];
+            failed_at[i]=sender;
+            relay[i]=attempt(deadline,[&]{
+              auto data=std::span(host).subspan(sender*chunk,n);
+              auto r=exact_transfer(in[sender].session->download_all(acc[sender],0,data,deadline),n);
+              if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok)return r;
+              failed_at[i]=i;
+              auto& remote=*in[i].session;
+              r=exact_transfer(remote.upload_all(reducing?tmp[i]:acc[i],0,data,deadline),n);
+              if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok||!reducing)return r;
+              return rpc_result(remote.reduce_add_f32(acc[i],0,tmp[i],0,n,deadline));
+            });
+          });
+          bool ok=true;
+          for(std::size_t lane=0;lane<width;++lane){
+            auto i=receivers[first+lane];const auto& r=relay[i].transfer;
+            if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok)continue;
+            if(ok){exec.result.failed_rank=failed_at[i];exec.result.io=r.io;exec.result.status=r.status;}
+            exec.result.failed_ranks|=rank_bit(failed_at[i]);ok=false;
+          }
+          if(!ok)return false;
+          first+=width;
+        }
+        return true;
       };
       bool ok=true;
       for(std::size_t round=0;round<schedule.rounds;++round)if(!level(round,true)){ok=false;break;}
