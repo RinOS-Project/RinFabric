@@ -923,6 +923,76 @@ ret;
        m.collective_copy(c.handle,0,d.handle,0,8)!=MemoryStatus::ok||
        raw->scoped_copies!=1||raw->context_fences!=base+2)return 158;
   }
+  {
+    // Count refers to access units. For v4.b32 each unit is 16 bytes,
+    // not four. All accesses and the address scale must agree.
+    const std::string base_ptx=R"ptx(
+.version 8.4
+.target sm_80
+.address_size 64
+.visible .entry width_elementwise(.param .u64 output,.param .u64 input,.param .u32 length){
+.reg .b32 %r<6>;
+.reg .b64 %rd<6>;
+.reg .pred %p<2>;
+DECL
+mov.u32 %r1,%ctaid.x;
+mov.u32 %r2,%ntid.x;
+mov.u32 %r3,%tid.x;
+mad.lo.u32 %r4,%r1,%r2,%r3;
+ld.param.u32 %r5,[length];
+setp.ge.u32 %p1,%r4,%r5;
+@%p1 ret;
+ld.param.u64 %rd1,[input];
+ld.param.u64 %rd2,[output];
+mad.wide.u32 %rd3,%r4,WIDTH,%rd1;
+mad.wide.u32 %rd4,%r4,WIDTH,%rd2;
+LOAD
+STORE
+ret;
+}
+)ptx";
+    auto substitute=[](std::string& text,std::string_view from,std::string_view to){
+      std::size_t pos=0;
+      while((pos=text.find(from,pos))!=std::string::npos){text.replace(pos,from.size(),to);pos+=to.size();}
+    };
+    struct Case {unsigned width;const char* decl;const char* load;const char* store;};
+    const std::array<Case,5> cases{{
+      {2,".reg .b16 %rs<2>;","ld.global.b16 %rs1,[%rd3];","st.global.b16 [%rd4],%rs1;"},
+      {8,".reg .f64 %fd<2>;","ld.global.f64 %fd1,[%rd3];","st.global.f64 [%rd4],%fd1;"},
+      {4,".reg .b16 %rs<3>;","ld.global.v2.b16 {%rs1,%rs2},[%rd3];","st.global.v2.b16 [%rd4],{%rs1,%rs2};"},
+      {16,".reg .b32 %r<10>;","ld.global.v4.b32 {%r6,%r7,%r8,%r9},[%rd3];","st.global.v4.b32 [%rd4],{%r6,%r7,%r8,%r9};"},
+      {16,".reg .b64 %rf_bits<2>;","ld.global.v2.b64 {%rf_bits0,%rf_bits1},[%rd3];","st.global.v2.b64 [%rd4],{%rf_bits0,%rf_bits1};"}
+    }};
+    for(const auto& test:cases){
+      auto text=base_ptx;
+      if(test.width==16&&std::string_view(test.decl).starts_with(".reg .b32"))substitute(text,".reg .b32 %r<6>;\n","");
+      substitute(text,"DECL",test.decl);substitute(text,"WIDTH",std::to_string(test.width));
+      substitute(text,"LOAD",test.load);substitute(text,"STORE",test.store);
+      unsigned width=0;
+      if(prove_bounded_elementwise_ptx(text,nullptr,nullptr,&width)!=std::optional<std::string_view>{"width_elementwise"}||width!=test.width)return 159;
+      auto bad=text;substitute(bad,"mad.wide.u32 %rd4,%r4,"+std::to_string(test.width),"mad.wide.u32 %rd4,%r4,"+std::to_string(test.width==2?4:2));
+      if(prove_bounded_elementwise_ptx(bad))return 160;
+      auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->scoped=true;raw->next=16;
+      auto m_owner=std::make_unique<MemorySession>(std::move(f),8192,24,true,true);auto& m=*m_owner;
+      auto mod=m.load_ptx(text),fn=m.get_function(mod.handle,"width_elementwise");
+      auto a=m.allocate(2*test.width),b=m.allocate(2*test.width),c=m.allocate(8),d=m.allocate(8),st=m.create_sync(SyncKind::stream);
+      const LaunchShape shape{{1,1,1},{2,1,1},0};
+      std::array<KernelArg,3> args{{{ArgKind::buffer,a.handle,0},{ArgKind::buffer,b.handle,0},{ArgKind::u32,2,0}}};
+      auto base=raw->context_fences;
+      if(fn.status!=MemoryStatus::ok||m.launch(fn.handle,st.handle,shape,args)!=MemoryStatus::ok||
+         m.collective_copy(c.handle,0,d.handle,0,8)!=MemoryStatus::ok||
+         raw->scoped_copies!=1||raw->context_fences!=base||m.synchronize(SyncKind::stream,st.handle)!=MemoryStatus::ok)return 161;
+      // The original four-byte footprint would undercount a vector.
+      args[2].value=3;
+      if(m.launch(fn.handle,st.handle,shape,args)!=MemoryStatus::ok||
+         m.collective_copy(c.handle,0,d.handle,0,8)!=MemoryStatus::ok||
+         raw->scoped_copies!=1||raw->context_fences!=base+2)return 162;
+      args[2].value=1;args[0].offset=1;
+      if(m.launch(fn.handle,st.handle,shape,args)!=MemoryStatus::ok||
+         m.collective_copy(c.handle,0,d.handle,0,8)!=MemoryStatus::ok||
+         raw->scoped_copies!=1||raw->context_fences!=base+4)return 163;
+    }
+  }
   auto usage=ipc_scratch_usage();
   if(usage.charged_bytes!=2*ipc_scratch_bytes||usage.quarantined_bytes!=usage.charged_bytes)return 25;
   return 0;

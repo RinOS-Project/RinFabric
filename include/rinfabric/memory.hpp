@@ -315,9 +315,9 @@ private:
   bool ipc_import_started_=false;
   std::unordered_map<std::uint64_t,Allocation> allocations_;
   std::unordered_map<std::uint64_t,SyncObject> sync_;
-  struct Module {NativeObject native=0;BoundedKernelProfile profile=BoundedKernelProfile::opaque;std::string proved_entry;};
+  struct Module {NativeObject native=0;BoundedKernelProfile profile=BoundedKernelProfile::opaque;std::string proved_entry;unsigned element_bytes=4;};
   std::unordered_map<std::uint64_t,Module> modules_;
-  struct Function {NativeObject native;std::uint64_t module;BoundedKernelProfile profile=BoundedKernelProfile::opaque;};
+  struct Function {NativeObject native;std::uint64_t module;BoundedKernelProfile profile=BoundedKernelProfile::opaque;unsigned element_bytes=4;};
   std::unordered_map<std::uint64_t,Function> functions_;
 };
 }

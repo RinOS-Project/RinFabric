@@ -5,7 +5,7 @@
 #include <cstdint>
 namespace rinfabric {
 namespace ptx_proof_detail {
-enum class Type {none,u32,u64,f32,pred};
+enum class Type {none,u16,u32,u64,f32,f64,pred};
 enum class Value {none,block,width,thread,grid_width,grid_stride,block_base,index,next_index,count,dst,src,
                   wide_index,offset,dst_address,src_address,guard,in_bounds,next_in_bounds,data_pred,float_data,bit_data};
 struct Register {std::string_view name;Type type=Type::none;Value value=Value::none;};
@@ -20,6 +20,7 @@ class Proof {
   std::string_view entry_,exit_;
   bool guarded_=false,early_return_=false,read_src_=false,wrote_dst_=false;
   bool signed_bounds_=false,grid_stride_bounds_=false;
+  unsigned element_bytes_=0;
   std::string_view take(){return bounded_detail::token(text_);}
   std::string_view peek()const{auto t=text_;return bounded_detail::token(t);}
   bool expect(std::string_view t){return take()==t;}
@@ -32,7 +33,7 @@ class Proof {
     // Register spellings are deliberately restricted to ordinary
     // compiler-style numbered registers or the private rf namespace.
     if(reg&&!s.starts_with("rf_")){
-      auto p=s.starts_with("rd")?2u:1u;
+      auto p=s.starts_with("rd")||s.starts_with("rs")||s.starts_with("fd")?2u:1u;
       if(s[0]!='r'&&s[0]!='f'&&s[0]!='p')return false;
       if(s.size()<=p)return false;
       for(char c:s.substr(p))if(c<'0'||c>'9')return false;
@@ -65,6 +66,19 @@ class Proof {
     // count, and cannot be promoted into one by any transfer rule.
     return guarded_&&u32_literal(n)?Value::bit_data:v;
   }
+  bool width(unsigned bytes){
+    if(bytes!=2&&bytes!=4&&bytes!=8&&bytes!=16)return false;
+    if(!element_bytes_)element_bytes_=bytes;
+    return element_bytes_==bytes;
+  }
+  bool stride_literal(){
+    auto n=take();
+    return width(n=="2"?2:n=="4"?4:n=="8"?8:n=="16"?16:0);
+  }
+  bool shift_literal(){
+    auto n=take();
+    return width(n=="1"?2:n=="2"?4:n=="3"?8:n=="4"?16:0);
+  }
   bool finish(){return expect(";");}
   bool parameter(std::size_t i,std::string_view type){
     if(!expect(".param"))return false;
@@ -77,9 +91,11 @@ class Proof {
   bool declaration(){
     if(!expect(".reg"))return false;
     auto t=take();Type ty=Type::none;
-    if(t==".b32"||t==".u32"||t==".s32")ty=Type::u32;
+    if(t==".b16"||t==".u16"||t==".s16"||t==".f16"||t==".bf16")ty=Type::u16;
+    else if(t==".b32"||t==".u32"||t==".s32")ty=Type::u32;
     else if(t==".b64"||t==".u64"||t==".s64")ty=Type::u64;
     else if(t==".f32")ty=Type::f32;
+    else if(t==".f64")ty=Type::f64;
     else if(t==".pred")ty=Type::pred;
     else return false;
     for(;;){
@@ -88,7 +104,7 @@ class Proof {
         // Expand PTX family names exactly (zero-based decimal suffix).
         // Never permit an explicit declaration or another family to
         // alias a generated register.
-        bool prefix=n=="%r"||n=="%rd"||n=="%f"||n=="%p";
+        bool prefix=n=="%r"||n=="%rd"||n=="%rs"||n=="%f"||n=="%fd"||n=="%p";
         if(!prefix&&n.starts_with("%rf_")&&n.size()>4&&n.size()<=60){
           prefix=true;for(char c:n.substr(4))if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||c=='_'))prefix=false;
         }
@@ -171,12 +187,12 @@ class Proof {
     }
     if(op=="shl.b64"){
       auto d=take();if(!expect(","))return false;
-      return value(take(),Type::u64)==Value::wide_index&&expect(",")&&expect("2")&&finish()&&put(d,Type::u64,Value::offset);
+      return value(take(),Type::u64)==Value::wide_index&&expect(",")&&shift_literal()&&finish()&&put(d,Type::u64,Value::offset);
     }
     if(op=="mad.wide.u32"||op=="mad.wide.s32"){
       if(op=="mad.wide.s32")signed_bounds_=true;
       auto d=take();if(!expect(","))return false;
-      if(value(take(),Type::u32)!=Value::index||!expect(",")||!expect("4")||!expect(","))return false;
+      if(value(take(),Type::u32)!=Value::index||!expect(",")||!stride_literal()||!expect(","))return false;
       auto b=value(take(),Type::u64);
       return finish()&&put(d,Type::u64,b==Value::dst?Value::dst_address:b==Value::src?Value::src_address:Value::none);
     }
@@ -227,7 +243,7 @@ class Proof {
     if(op=="mul.wide.u32"||op=="mul.wide.s32"){
       if(op=="mul.wide.s32")signed_bounds_=true;
       auto d=take();if(!expect(","))return false;
-      auto a=value(take(),Type::u32);if(!expect(",")||!expect("4")||!finish())return false;
+      auto a=value(take(),Type::u32);if(!expect(",")||!stride_literal()||!finish())return false;
       return a==Value::index&&put(d,Type::u64,Value::offset);
     }
     if(op=="add.u64"||op=="add.s64"){
@@ -238,26 +254,58 @@ class Proof {
              pair(a,b,Value::src,Value::offset)?Value::src_address:Value::none;
       return finish()&&put(d,Type::u64,v);
     }
-    if(op=="ld.global.f32"||op=="ld.global.b32"||op=="ld.global.u32"){
+    if(op.starts_with("ld.global.")||op.starts_with("st.global.")){
       if(!guarded_)return false;
-      auto d=take();if(!expect(",")||!expect("["))return false;
-      auto a=value(take(),Type::u64);
-      if((a!=Value::src_address&&a!=Value::dst_address)||!expect("]")||!finish())return false;
-      if(a==Value::src_address)read_src_=true;
-      return op=="ld.global.f32"?put(d,Type::f32,Value::float_data):put(d,Type::u32,Value::bit_data);
+      const bool load=op.starts_with("ld.");
+      auto suffix=op.substr(10);
+      unsigned lanes=1;
+      if(suffix.starts_with("v2.")){lanes=2;suffix.remove_prefix(3);}
+      else if(suffix.starts_with("v4.")){lanes=4;suffix.remove_prefix(3);}
+      unsigned scalar_bytes=0;Type type=Type::none;Value data=Value::bit_data;
+      if(suffix=="b16"||suffix=="u16"||suffix=="s16"||suffix=="f16"||suffix=="bf16"){scalar_bytes=2;type=Type::u16;}
+      else if(suffix=="b32"||suffix=="u32"||suffix=="s32"){scalar_bytes=4;type=Type::u32;}
+      else if(suffix=="b64"||suffix=="u64"||suffix=="s64"){scalar_bytes=8;type=Type::u64;}
+      else if(suffix=="f32"){scalar_bytes=4;type=Type::f32;data=Value::float_data;}
+      else if(suffix=="f64"){scalar_bytes=8;type=Type::f64;data=Value::float_data;}
+      else return false;
+      // Count is in complete access units (not scalar lanes).
+      // All scale operations and all memory instructions must agree.
+      if(!width(scalar_bytes*lanes))return false;
+      std::array<std::string_view,4> operands{};
+      auto registers=[&](){
+        if(lanes>1&&!expect("{"))return false;
+        for(unsigned i=0;i<lanes;++i){
+          if(i&&!expect(","))return false;
+          operands[i]=take();
+          auto* r=lookup(operands[i]);
+          if(!r||r->type!=type)return false;
+          for(unsigned j=0;j<i;++j)if(operands[j]==operands[i])return false;
+        }
+        return lanes==1||expect("}");
+      };
+      if(load&&(!registers()||!expect(",")))return false;
+      if(!expect("["))return false;
+      const auto address=value(take(),Type::u64);
+      if(!expect("]")||(address!=Value::dst_address&&address!=Value::src_address))return false;
+      if(!load&&(address!=Value::dst_address||!expect(",")||!registers()))return false;
+      if(!finish())return false;
+      if(load){
+        for(unsigned i=0;i<lanes;++i)if(!put(operands[i],type,data))return false;
+        if(address==Value::src_address)read_src_=true;
+      }else{
+        for(unsigned i=0;i<lanes;++i)if(value(operands[i],type)!=data)return false;
+        wrote_dst_=true;
+      }
+      return true;
     }
-    if(op=="add.rn.f32"||op=="mul.rn.f32"){
+    if(op=="add.rn.f32"||op=="mul.rn.f32"||op=="add.rn.f64"||op=="mul.rn.f64"||
+       op=="add.rn.f16"||op=="mul.rn.f16"||op=="add.rn.bf16"||op=="mul.rn.bf16"){
+      auto type=op.ends_with(".f32")?Type::f32:op.ends_with(".f64")?Type::f64:Type::u16;
+      auto data=type==Type::u16?Value::bit_data:Value::float_data;
       auto d=take();if(!expect(","))return false;
-      auto a=value(take(),Type::f32);if(!expect(","))return false;
-      auto b=value(take(),Type::f32);
-      return finish()&&a==Value::float_data&&b==Value::float_data&&put(d,Type::f32,Value::float_data);
-    }
-    if(op=="st.global.f32"||op=="st.global.b32"||op=="st.global.u32"){
-      if(!guarded_||!expect("["))return false;
-      auto a=value(take(),Type::u64);if(a!=Value::dst_address||!expect("]")||!expect(","))return false;
-      auto v=op=="st.global.f32"?value(take(),Type::f32):value(take(),Type::u32);
-      if(v!=(op=="st.global.f32"?Value::float_data:Value::bit_data)||!finish())return false;
-      wrote_dst_=true;return true;
+      auto a=value(take(),type);if(!expect(","))return false;
+      auto b=value(take(),type);
+      return finish()&&a==data&&b==data&&put(d,type,data);
     }
     return false;
   }
@@ -295,11 +343,14 @@ class Proof {
         take();labels[label_count++]={first,count};continue;
       }
       if(count>=budget||count==nodes.size())return false;
-      auto t=first;
+      auto t=first;bool vector_list=false;
       while(t!=";"){
-        if(t.empty()||t=="{"||t=="}"||t==":")return false;
+        if(t.empty()||t==":")return false;
+        if(t=="{"){if(vector_list)return false;vector_list=true;}
+        if(t=="}"){if(!vector_list)return false;vector_list=false;}
         t=take();
       }
+      if(vector_list)return false;
       nodes[count++].text=start.substr(0,start.size()-text_.size());
     }
     if(!expect("}")||!take().empty()||!count)return false;
@@ -385,12 +436,13 @@ class Proof {
       if(outside&&i==*outside){returned=true;continue;}
       return false;
     }
-    return returned&&read_src_&&wrote_dst_;
+    return returned&&read_src_&&wrote_dst_&&element_bytes_;
   }
 public:
   explicit Proof(std::string_view text):text_(text){}
   bool requires_signed_bounds()const noexcept{return signed_bounds_;}
   bool requires_grid_stride_bounds()const noexcept{return grid_stride_bounds_;}
+  unsigned element_bytes()const noexcept{return element_bytes_;}
   std::optional<std::string_view> run(){
     if(text_.size()>8192||!expect(".version"))return {};
     // Explicit ISA/target allowlists; the driver still validates actual
@@ -420,11 +472,12 @@ public:
 }
 // Returns the single proved entry name, borrowed from the supplied source.
 // The proof assumes the same launch/interval checks as the fixed profiles.
-inline std::optional<std::string_view> prove_bounded_elementwise_ptx(std::string_view text,bool* signed_bounds=nullptr,bool* grid_stride_bounds=nullptr){
+inline std::optional<std::string_view> prove_bounded_elementwise_ptx(std::string_view text,bool* signed_bounds=nullptr,bool* grid_stride_bounds=nullptr,unsigned* element_bytes=nullptr){
   ptx_proof_detail::Proof proof(text);
   auto entry=proof.run();
   if(signed_bounds)*signed_bounds=entry.has_value()&&proof.requires_signed_bounds();
   if(grid_stride_bounds)*grid_stride_bounds=entry.has_value()&&proof.requires_grid_stride_bounds();
+  if(element_bytes)*element_bytes=entry?proof.element_bytes():0;
   return entry;
 }
 }
