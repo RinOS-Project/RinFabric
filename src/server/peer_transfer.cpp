@@ -15,7 +15,10 @@ using namespace std::chrono_literals;
 struct DirectScratch {
   MemorySession& session;GdrRegion region{};bool active=false;
   ~DirectScratch(){if(active)(void)session.gdr_release(region);}
-  MemoryStatus close(){if(!active)return MemoryStatus::ok;active=false;return session.gdr_release(region);}
+  MemoryStatus close(bool recycle=false){
+    if(!active)return MemoryStatus::ok;
+    active=false;return recycle?session.gdr_recycle(region):session.gdr_release(region);
+  }
 };
 class DirectPeer final:public PeerTransfer {
   PeerConfig cfg_;
@@ -196,7 +199,7 @@ public:
           }else gdr_in_failed_[source]=true;
         }else gdr_in_failed_[source]=true;
         direct.reset();
-        if(scratch.close()!=MemoryStatus::ok)return MemoryStatus::driver_error;
+        if(scratch.close(gdr_received)!=MemoryStatus::ok)return MemoryStatus::driver_error;
       }
       if(!gdr_offered){
       const auto wire_bytes=static_cast<std::size_t>(n)+rdma_tag_bytes;
@@ -289,7 +292,7 @@ public:
       if(both){
         if(!direct->send(deadline))return MemoryStatus::driver_error;
         direct.reset();
-        if(scratch.close()!=MemoryStatus::ok||!ack(*peer))return MemoryStatus::driver_error;
+        if(scratch.region.uncertain||!ack(*peer)||scratch.close(true)!=MemoryStatus::ok)return MemoryStatus::driver_error;
         gdr_sent=true;
       }else gdr_out_failed_[destination]=true;
       direct.reset();

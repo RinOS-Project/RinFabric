@@ -8,9 +8,9 @@ struct Fake final:MemoryBackend{
   std::array<std::uint8_t,128> data{};unsigned& frees;bool fail=false;DeviceAddress next=1;
   explicit Fake(unsigned& f):frees(f){}
   bool ipc_enabled=false,fence_fail=false;unsigned ipc_calls=0;
-  bool gdr_enabled=false;unsigned gdr_flushes=0,gdr_releases=0;
+  bool gdr_enabled=false;unsigned gdr_flushes=0,gdr_releases=0,gdr_allocations=0;
   bool gdr_supported()const noexcept override{return gdr_enabled;}
-  MemoryStatus gdr_allocate(GdrRegion& r)override{r.address=64;r.capacity=gdr_scratch_bytes;r.fd=0;return MemoryStatus::ok;}
+  MemoryStatus gdr_allocate(GdrRegion& r)override{++gdr_allocations;r.address=64;r.capacity=gdr_scratch_bytes;r.fd=0;return MemoryStatus::ok;}
   MemoryStatus gdr_flush()override{++gdr_flushes;return MemoryStatus::ok;}
   MemoryStatus gdr_release(GdrRegion& r)override{++gdr_releases;r.address=0;r.capacity=0;r.fd=-1;return MemoryStatus::ok;}
   MemoryStatus export_result=MemoryStatus::unavailable,import_result=MemoryStatus::unavailable;
@@ -98,7 +98,12 @@ int main(){
     std::array<std::uint8_t,4> in{5,6,7,8},out{};
     if(m.upload(a.handle,0,in)!=MemoryStatus::ok||m.gdr_prepare(a.handle,0,4,false,r)!=MemoryStatus::ok||m.used_bytes()!=gdr_scratch_bytes+16)return 26;
     if(m.reset_context()!=MemoryStatus::not_ready||m.gdr_commit(a.handle,4,4,r)!=MemoryStatus::ok||raw->gdr_flushes!=1)return 27;
-    if(m.gdr_release(r)!=MemoryStatus::ok||m.used_bytes()!=16||raw->gdr_releases!=1||m.download(a.handle,4,out)!=MemoryStatus::ok||out!=in)return 28;
+    if(m.gdr_recycle(r)!=MemoryStatus::ok||r.address||r.fd>=0||m.used_bytes()!=gdr_scratch_bytes+16||raw->gdr_releases)return 28;
+    r.token[0]=9;
+    if(m.gdr_prepare(a.handle,4,4,false,r)!=MemoryStatus::ok||raw->gdr_allocations!=1||r.token[0]!=9)return 29;
+    if(m.gdr_recycle(r)!=MemoryStatus::ok||m.download(a.handle,4,out)!=MemoryStatus::ok||out!=in)return 30;
+    // Quota/object pressure can reclaim idle scratch rather than refusing a user allocation.
+    auto b=m.allocate(8);if(b.status!=MemoryStatus::ok||raw->gdr_releases!=1||m.used_bytes()!=24)return 31;
   }
   auto usage=ipc_scratch_usage();
   if(usage.charged_bytes!=2*ipc_scratch_bytes||usage.quarantined_bytes!=usage.charged_bytes)return 25;

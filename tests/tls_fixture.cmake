@@ -14,3 +14,11 @@ foreach(role IN ITEMS client server)
   run(req -new -newkey rsa:2048 -nodes -keyout ${role}.key -out ${role}.csr -subj /CN=${role})
   run(x509 -req -in ${role}.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out ${role}.pem -days 1 -extfile ${role}.ext)
 endforeach()
+
+# Peer nodes initiate AND accept TLS independently of the control role.
+# Keep the role-specific control fixtures unchanged.
+foreach(peer IN ITEMS peer-a peer-b)
+  file(WRITE "${DIR}/${peer}.ext" "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth,serverAuth\nsubjectAltName=DNS:${peer}.rinfabric.test\n")
+  run(req -new -newkey rsa:2048 -nodes -keyout ${peer}.key -out ${peer}.csr -subj /CN=${peer})
+  run(x509 -req -in ${peer}.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out ${peer}.pem -days 1 -extfile ${peer}.ext)
+endforeach()

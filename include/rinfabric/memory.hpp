@@ -137,6 +137,8 @@ public:
   MemoryStatus gdr_prepare(std::uint64_t,std::uint64_t,std::uint64_t,bool receive,GdrRegion&);
   MemoryStatus gdr_commit(std::uint64_t,std::uint64_t,std::uint64_t,GdrRegion&);
   MemoryStatus gdr_release(GdrRegion&);
+  // Only after CQ completion and confirmed MR deregistration, never on error.
+  MemoryStatus gdr_recycle(GdrRegion&);
   bool ipc_supported()const noexcept{return backend_&&backend_->ipc_supported();}
   bool ipc_scratch_available()const noexcept;
   // Reserve admission before announcing an IPC offer. Unused reservations
@@ -154,6 +156,9 @@ public:
   void end_staging_wave() noexcept{if(backend_)backend_->end_staging_wave();}
   MemoryStatus maintain_idle_staging(){
     if(!backend_)return MemoryStatus::unavailable;
+    if(gdr_idle_.address&&std::chrono::steady_clock::now()-gdr_idle_since_>=std::chrono::seconds(30)){
+      auto rc=reclaim_gdr_idle();if(rc!=MemoryStatus::ok)return rc;
+    }
     auto rc=reap_uploads();if(rc!=MemoryStatus::ok)return rc;
     rc=reap_copies();if(rc!=MemoryStatus::ok)return rc;
     return backend_->maintain_idle_staging();
@@ -208,6 +213,11 @@ private:
   std::unique_ptr<MemoryBackend> backend_;
   ResourceLedger ledger_;
   std::uint64_t ipc_export_charge_=0,ipc_import_charge_=0,gdr_charge_=0;
+  GdrRegion gdr_idle_{};
+  std::chrono::steady_clock::time_point gdr_idle_since_{};
+  DeviceAddress gdr_active_address_=0;
+  int gdr_active_fd_=-1;
+  MemoryStatus reclaim_gdr_idle();
   bool ipc_import_started_=false;
   std::unordered_map<std::uint64_t,Allocation> allocations_;
   std::unordered_map<std::uint64_t,SyncObject> sync_;

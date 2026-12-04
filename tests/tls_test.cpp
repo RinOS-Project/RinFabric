@@ -12,6 +12,7 @@
 #include <utility>
 #include <iostream>
 #include <limits>
+#include <filesystem>
 #ifdef __linux__
 #include <unistd.h>
 #include <cstdio>
@@ -962,9 +963,13 @@ bool hybrid_tree_roundtrip(const TlsConfig& client,const TlsConfig& server){
   for(std::size_t i=0;i<ranks;++i){
     auto peer=i<2?make_local_peer(group,i+5):nullptr;
     if(i==0||i==2){
-      // Same peer credentials as the existing authenticated two-node
-      // fixture. GPU 1 has no external link, so GPU 0 must be leader.
-      PeerConfig cfg{"127.0.0.1","",i==0?external0:external2,0,i==0?client:server};
+      // External tree edges reverse direction; both certificates need
+      // clientAuth and serverAuth. Preserve the control-only EKUs.
+      // GPU 1 has no external link, so GPU 0 must be leader.
+      auto dir=std::filesystem::path(client.ca_file).parent_path();
+      const std::string name=i==0?"peer-a":"peer-b";
+      TlsConfig credentials{TlsRole::server,client.ca_file,(dir/(name+".pem")).string(),(dir/(name+".key")).string(),i==0?"peer-b.rinfabric.test":"peer-a.rinfabric.test"};
+      PeerConfig cfg{"127.0.0.1","",i==0?external0:external2,0,std::move(credentials)};
       cfg.local_id=i==0?5:9;cfg.peers.push_back({i==0?9u:5u,"127.0.0.1",i==0?external2:external0,cfg.tls.peer_dns_name});
       auto external=make_peer_transfer(std::move(cfg));
       peer=i==0?make_hybrid_peer(std::move(peer),std::move(external)):std::move(external);
@@ -997,7 +1002,10 @@ bool hybrid_tree_roundtrip(const TlsConfig& client,const TlsConfig& server){
   if(ok){
     Collective collective(chunk);CollectivePlan plan{};
     ok=good(collective.plan_allreduce_observed(views,plan,deadline))&&plan.hierarchical&&plan.local_groups==2&&plan.intergroup_tree_edges==1&&plan.tree_direct_edges==2&&plan.preferred==ReductionPath::tree;
+    if(!ok)std::cerr<<"hybrid plan: groups="<<plan.local_groups<<" intergroup="<<plan.intergroup_tree_edges<<" direct="<<plan.tree_direct_edges<<" hierarchical="<<plan.hierarchical<<'\n';
     auto r=collective.allreduce_sum_f32(views,views,deadline);
+    if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok||r.common_prefix!=bytes||r.direct_bytes!=4*bytes)
+      std::cerr<<"hybrid transfer: io="<<static_cast<int>(r.io)<<" status="<<static_cast<int>(r.status)<<" failed="<<r.failed_ranks<<" prefix="<<r.common_prefix<<" direct="<<r.direct_bytes<<'\n';
     ok=ok&&r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.reduction==ReductionPath::tree&&r.hierarchical&&
       r.local_groups==2&&r.intergroup_tree_edges==1&&r.common_prefix==bytes&&r.direct_bytes==4*bytes;
     for(auto v:views){

@@ -32,6 +32,8 @@ IpcScratchUsage ipc_scratch_usage() noexcept{
 }
 MemorySession::MemorySession(std::unique_ptr<MemoryBackend> b,std::uint64_t bytes,std::size_t objects,bool legacy_stream,bool dependency_retire):legacy_stream_(legacy_stream),dependency_retire_(dependency_retire),backend_(std::move(b)),ledger_(bytes,objects){}
 MemorySession::~MemorySession(){
+  // Idle GDR memory has no NIC registration; return it on owner teardown.
+  (void)reclaim_gdr_idle();
   // No positive peer ACK can arrive after this session is destroyed.
   if(ipc_export_charge_)quarantine_ipc_slot();
   if(ipc_import_charge_){
@@ -51,7 +53,8 @@ MemorySession::~MemorySession(){
 }
 MemoryStatus MemorySession::reset_context(){
   if(!backend_)return MemoryStatus::unavailable;
-  if(ipc_export_charge_||ipc_import_charge_||gdr_charge_)return MemoryStatus::not_ready;
+  if(ipc_export_charge_||ipc_import_charge_||(gdr_charge_&&!gdr_idle_.address))return MemoryStatus::not_ready;
+  if(reclaim_gdr_idle()!=MemoryStatus::ok)return MemoryStatus::driver_error;
   if(!async_leases_.empty()&&synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
   backend_->cancel_staging_wait();
   auto status=backend_->reset_context();
@@ -75,7 +78,9 @@ MemoryStatus MemorySession::memory_info(MemoryInfo& out){
 AllocationResult MemorySession::allocate(std::uint64_t n){
   if(!backend_)return {MemoryStatus::unavailable};
   if(!n||n>std::numeric_limits<std::size_t>::max())return {MemoryStatus::invalid};
-  auto id=ledger_.reserve(n);if(!id)return {MemoryStatus::limit};
+  auto id=ledger_.reserve(n);
+  if(!id&&gdr_idle_.address){if(reclaim_gdr_idle()!=MemoryStatus::ok)return {MemoryStatus::driver_error};id=ledger_.reserve(n);}
+  if(!id)return {MemoryStatus::limit};
   try {allocations_.emplace(*id,Allocation{0,n});}
   catch(...){ledger_.release(*id);throw;}
   auto& a=allocations_.at(*id);
@@ -133,18 +138,24 @@ MemoryStatus MemorySession::gdr_prepare(std::uint64_t h,std::uint64_t o,std::uin
   auto user=resolve(h,o,n);
   if(!user||!n||n>gdr_scratch_bytes/2||r.address||r.fd>=0||r.uncertain)return MemoryStatus::invalid;
   if(!gdr_supported())return MemoryStatus::unavailable;
-  if(gdr_charge_)return MemoryStatus::limit;
-  auto charge=ledger_.reserve(gdr_scratch_bytes);if(!charge)return MemoryStatus::limit;
-  if(!acquire_gdr_slot()){ledger_.release(*charge);return MemoryStatus::limit;}
-  gdr_charge_=*charge;
-  auto rc=synchronize_context();
-  if(rc!=MemoryStatus::ok){ledger_.release(std::exchange(gdr_charge_,0));gdr_slots.fetch_sub(1);return rc;}
-  rc=backend_->gdr_allocate(r);
-  if(rc!=MemoryStatus::ok){
-    if(!r.uncertain&&!r.address&&r.fd<0){ledger_.release(std::exchange(gdr_charge_,0));gdr_slots.fetch_sub(1);}
-    else{r.uncertain=true;ordering_uncertain_=true;}
-    return rc;
+  if(gdr_charge_&&!gdr_idle_.address)return MemoryStatus::limit;
+  auto rc=synchronize_context();if(rc!=MemoryStatus::ok)return rc;
+  if(gdr_idle_.address){
+    // New transfer uses its own token; only local allocation/FD are reused.
+    auto token=r.token;r=std::exchange(gdr_idle_,GdrRegion{});r.token=token;gdr_idle_since_={};
+  }else{
+    auto charge=ledger_.reserve(gdr_scratch_bytes);if(!charge)return MemoryStatus::limit;
+    if(!acquire_gdr_slot()){ledger_.release(*charge);return MemoryStatus::limit;}
+    gdr_charge_=*charge;
+    rc=backend_->gdr_allocate(r);
+    if(rc!=MemoryStatus::ok){
+      if(!r.uncertain&&!r.address&&r.fd<0){ledger_.release(std::exchange(gdr_charge_,0));gdr_slots.fetch_sub(1);}
+      else{r.uncertain=true;ordering_uncertain_=true;}
+      return rc;
+    }
+    if(!r.address||r.fd<0||r.capacity!=gdr_scratch_bytes){r.uncertain=true;ordering_uncertain_=true;return MemoryStatus::driver_error;}
   }
+  gdr_active_address_=r.address;gdr_active_fd_=r.fd;
   if(!receive){
     rc=backend_->copy(r.address,*user,static_cast<std::size_t>(n));
     if(rc==MemoryStatus::ok)rc=synchronize_context();
@@ -154,7 +165,7 @@ MemoryStatus MemorySession::gdr_prepare(std::uint64_t h,std::uint64_t o,std::uin
 }
 MemoryStatus MemorySession::gdr_commit(std::uint64_t h,std::uint64_t o,std::uint64_t n,GdrRegion& r){
   auto dst=resolve(h,o,n);
-  if(!gdr_charge_||!dst||!n||n>r.capacity||r.uncertain||!r.address)return MemoryStatus::invalid;
+  if(!gdr_charge_||!dst||!n||n>gdr_scratch_bytes/2||n>r.capacity||r.uncertain||!r.address||r.address!=gdr_active_address_||r.fd!=gdr_active_fd_)return MemoryStatus::invalid;
   auto rc=backend_->gdr_flush();
   if(rc==MemoryStatus::ok)rc=backend_->copy(*dst,r.address,static_cast<std::size_t>(n));
   if(rc==MemoryStatus::ok)rc=synchronize_context();
@@ -164,10 +175,24 @@ MemoryStatus MemorySession::gdr_commit(std::uint64_t h,std::uint64_t o,std::uint
 MemoryStatus MemorySession::gdr_release(GdrRegion& r){
   if(!gdr_charge_)return r.uncertain?MemoryStatus::driver_error:MemoryStatus::ok;
   if(r.uncertain||!r.address){ordering_uncertain_=true;return MemoryStatus::driver_error;}
+  if(r.address!=gdr_active_address_||r.fd!=gdr_active_fd_)return MemoryStatus::invalid;
   auto rc=backend_->gdr_release(r);
-  if(rc==MemoryStatus::ok){ledger_.release(std::exchange(gdr_charge_,0));gdr_slots.fetch_sub(1);}
+  if(rc==MemoryStatus::ok){ledger_.release(std::exchange(gdr_charge_,0));gdr_slots.fetch_sub(1);gdr_active_address_=0;gdr_active_fd_=-1;}
   else{r.uncertain=true;ordering_uncertain_=true;}
   return rc;
+}
+MemoryStatus MemorySession::gdr_recycle(GdrRegion& r){
+  if(!gdr_charge_||gdr_idle_.address||r.uncertain||!r.address||r.address!=gdr_active_address_||r.fd!=gdr_active_fd_)return MemoryStatus::invalid;
+  // Caller has destroyed the RDMA record and confirmed GPU copy completion.
+  r.token={};gdr_idle_=std::exchange(r,GdrRegion{});gdr_idle_since_=std::chrono::steady_clock::now();
+  gdr_active_address_=0;gdr_active_fd_=-1;
+  return MemoryStatus::ok;
+}
+MemoryStatus MemorySession::reclaim_gdr_idle(){
+  if(!gdr_idle_.address)return MemoryStatus::ok;
+  auto r=std::exchange(gdr_idle_,GdrRegion{});gdr_idle_since_={};
+  gdr_active_address_=r.address;gdr_active_fd_=r.fd;
+  return gdr_release(r);
 }
 bool MemorySession::ipc_scratch_available()const noexcept{
   return ipc_supported()&&ledger_.object_available()&&

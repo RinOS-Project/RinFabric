@@ -421,3 +421,6 @@
 
 - [x] Implement initial Linux GPUDirect DMA-BUF registered scratch route (extension 25/admission 6), CUDA device/flush capability checks, dedicated VRAM quota, ticket-bound CM, NIC CQ/deregistration and CUDA visibility fence before destination copy. Integrate named-peer collective route with explicit trusted-fabric authorization on both ends; preserve encrypted RDMA/TLS on ordinary links. Do not claim authenticated direct payload or hardware support validation (not run).
 - [ ] GPUDirect GPU-side authenticated encryption, persistent MR/QP reuse and dedicated counters; actual NIC/GPU hardware and fault testing. Quarantined context cleanup may require process/device recovery.
+
+- [x] Correct hybrid-tree loopback credentials: independent named peer certificates with both TLS EKUs, leaving role-only control fixtures and production verification intact. CI history first failed when the bidirectional test was introduced (e1617b7); new CI verification pending.
+- [x] Cache one completed, deregistered GPUDirect scratch allocation/DMA-BUF FD per owner session, reuse fresh token with bounded quota, reclaim idle on user allocation pressure/30s maintenance/reset/teardown. Never cache uncertain NIC/driver work. Fake-backend cache/pressure regression added. Persistent registered GPU MR/QP reuse and hardware validation remain pending.
