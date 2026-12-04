@@ -308,6 +308,29 @@ int main(){
        raw->legacy_down!=1||raw->host_down!=1)return 74;
     raw->fence_fail=false;
   }
+  {
+    auto f=std::make_unique<Fake>(frees);auto* raw=f.get();
+    MemorySession m(std::move(f),32,8,false,true);
+    const auto before=frees;
+    auto a=m.collective_acquire(8);auto b=m.collective_acquire(8);
+    if(a.status!=MemoryStatus::ok||b.status!=MemoryStatus::ok)return 75;
+    auto cursor=raw->next;
+    if(m.collective_release(a.handle)!=MemoryStatus::ok||m.collective_release(b.handle)!=MemoryStatus::ok||
+       m.used_bytes()!=16||frees!=before||m.valid_transfer_range(a.handle,0,1)||
+       m.free(a.handle)!=MemoryStatus::invalid)return 76;
+    auto c=m.collective_acquire(8),d=m.collective_acquire(8);
+    if(c.status!=MemoryStatus::ok||d.status!=MemoryStatus::ok||c.handle==a.handle||d.handle==b.handle||
+       c.handle==d.handle||raw->next!=cursor||m.used_bytes()!=16)return 77;
+    auto st=m.create_sync(SyncKind::stream);std::uint64_t receipt=0;
+    if(st.status!=MemoryStatus::ok||m.copy_async(c.handle,0,d.handle,0,4,st.handle,&receipt)!=MemoryStatus::ok||
+       m.collective_release(c.handle)!=MemoryStatus::not_ready)return 78;
+    if(m.synchronize(SyncKind::stream,st.handle)!=MemoryStatus::ok||
+       m.collective_release(c.handle)!=MemoryStatus::ok||m.collective_release(d.handle)!=MemoryStatus::ok)return 79;
+    auto user=m.allocate(32);
+    if(user.status!=MemoryStatus::ok||m.used_bytes()!=32||frees!=before+2||
+       m.collective_release(user.handle)!=MemoryStatus::invalid)return 80;
+    if(m.free(user.handle)!=MemoryStatus::ok)return 81;
+  }
   auto usage=ipc_scratch_usage();
   if(usage.charged_bytes!=2*ipc_scratch_bytes||usage.quarantined_bytes!=usage.charged_bytes)return 25;
   return 0;

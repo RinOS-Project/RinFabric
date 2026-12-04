@@ -4,6 +4,7 @@
 #include <rinfabric/tls.hpp>
 #include <unordered_map>
 #include <array>
+#include <utility>
 namespace rinfabric {
 inline constexpr std::uint32_t hello_opcode=1, welcome_opcode=2;
 inline constexpr std::uint32_t protocol_version=1;
@@ -58,6 +59,14 @@ public:
   std::optional<std::uint64_t> reserve(std::uint64_t bytes);
   std::optional<std::uint64_t> reserve_object();
   bool release(std::uint64_t handle);
+  // Rotate a private cached allocation's identity without changing its
+  // byte or object charge. The extracted node retains its allocation.
+  std::optional<std::uint64_t> reissue(std::uint64_t handle){
+    if(!next_)return {};
+    auto node=entries_.extract(handle);if(node.empty())return {};
+    const auto id=next_++;node.key()=id;
+    entries_.insert(std::move(node));return id;
+  }
   void clear() noexcept{entries_.clear();used_=0;} // preserve monotonic handle sequence
   bool owns(std::uint64_t handle) const;
   std::uint64_t used_bytes() const noexcept {return used_;}

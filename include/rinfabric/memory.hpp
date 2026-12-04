@@ -156,6 +156,8 @@ public:
   MemoryStatus memory_info(MemoryInfo&);
   AllocationResult allocate(std::uint64_t bytes);
   MemoryStatus free(std::uint64_t handle);
+  AllocationResult collective_acquire(std::uint64_t bytes);
+  MemoryStatus collective_release(std::uint64_t handle);
   MemoryStatus upload(std::uint64_t handle,std::uint64_t offset,std::span<const std::uint8_t>);
   bool valid_transfer_range(std::uint64_t handle,std::uint64_t offset,std::uint64_t bytes)const{return resolve(handle,offset,bytes).has_value();}
   bool valid_explicit_stream(std::uint64_t stream)const{return stream&&sync_object(SyncKind::stream,stream).has_value();}
@@ -212,7 +214,8 @@ public:
     if(gdr_idle_.address&&std::chrono::steady_clock::now()-gdr_idle_since_>=std::chrono::seconds(30)){
       auto rc=reclaim_gdr_idle();if(rc!=MemoryStatus::ok)return rc;
     }
-    auto rc=reap_uploads();if(rc!=MemoryStatus::ok)return rc;
+    auto rc=reclaim_collective_cache(true);if(rc!=MemoryStatus::ok)return rc;
+    rc=reap_uploads();if(rc!=MemoryStatus::ok)return rc;
     rc=reap_copies();if(rc!=MemoryStatus::ok)return rc;
     return backend_->maintain_idle_staging();
   }
@@ -244,7 +247,10 @@ public:
   MemoryStatus launch(std::uint64_t function,std::uint64_t stream,LaunchShape,std::span<const KernelArg>);
   std::uint64_t used_bytes() const noexcept {return ledger_.used_bytes();}
 private:
-  struct Allocation {DeviceAddress address;std::uint64_t bytes;};
+  struct Allocation {DeviceAddress address;std::uint64_t bytes;bool collective=false;};
+  struct CachedScratch {DeviceAddress address=0;std::uint64_t bytes=0,charge=0;std::chrono::steady_clock::time_point idle{};bool uncertain=false;};
+  std::array<CachedScratch,3> collective_cache_{};
+  MemoryStatus reclaim_collective_cache(bool expired_only=false);
   std::optional<DeviceAddress> resolve(std::uint64_t,std::uint64_t,std::uint64_t) const;
   struct SyncObject {SyncKind kind;NativeObject native;std::optional<TransferCompletion::EventFence> fence{};TransferCompletion::TicketSet dependencies{};bool record_uncertain=false;};
   struct Download {std::uint64_t id=0,bytes=0,stream=0;DeviceLeases::Lease source;};

@@ -442,6 +442,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
   if((op==MemoryOp::collective_copy||op==MemoryOp::collective_add_f32)&&!collective_scoped_enabled(caps_))return {};
   if(op==MemoryOp::collective_add_f32&&!reduce_f32_enabled(caps_))return {};
   if((op==MemoryOp::collective_upload||op==MemoryOp::collective_download)&&!collective_host_enabled(caps_))return {};
+  if((op==MemoryOp::collective_acquire||op==MemoryOp::collective_release)&&!collective_scratch_enabled(caps_))return {};
   if((op==MemoryOp::peer_channel_probe||op==MemoryOp::peer_channel_reset)&&(!peer_||!peer_reuse_enabled(caps_)||!caps_.extensions.has(extension_peer_recovery)))return {};
   if(op==MemoryOp::peer_route_stats&&(!peer_||!peer_route_stats_enabled(caps_)))return {};
   if(op==MemoryOp::peer_route_stats_v2&&(!peer_||!peer_route_stats_v2_enabled(caps_)))return {};
@@ -533,7 +534,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     case MemoryOp::module_image_load:if(b.size()<=4||b.size()-4>max_module_bytes)return {};break;
     case MemoryOp::open:if(b.size()!=((caps_.features&feature_uuid_open)?20u:4u))return {};break;
     case MemoryOp::nvlink_topology:case MemoryOp::gpu_topology:if(b.size()!=16)return {};break;
-    case MemoryOp::allocate:case MemoryOp::free:if(b.size()!=8)return {};break;
+    case MemoryOp::collective_acquire:case MemoryOp::collective_release:case MemoryOp::allocate:case MemoryOp::free:if(b.size()!=8)return {};break;
     case MemoryOp::collective_upload:case MemoryOp::upload:if(b.size()<16)return {};break;
     case MemoryOp::collective_download:case MemoryOp::download:if(b.size()!=24||get(b,16)>caps_.frame_limit-4)return {};break;
     case MemoryOp::copy:case MemoryOp::reduce_f32_add:case MemoryOp::collective_copy:case MemoryOp::collective_add_f32:if(b.size()!=40)return {};break;
@@ -742,6 +743,10 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
       if(peer_&&session_->allocation_pressure(get(b,0))){auto rc=peer_->reclaim_direct(true);if(rc!=MemoryStatus::ok)return reply(id,rc);}
       auto a=session_->allocate(get(b,0));return reply(id,a.status,words({a.handle}));
     }
+    case MemoryOp::collective_acquire:{
+      auto a=session_->collective_acquire(get(b,0));return reply(id,a.status,words({a.handle}));
+    }
+    case MemoryOp::collective_release:return reply(id,session_->collective_release(get(b,0)));
     case MemoryOp::free:return reply(id,session_->free(get(b,0)));
     case MemoryOp::upload:return reply(id,session_->upload(get(b,0),get(b,8),std::span<const std::uint8_t>(b).subspan(16)));
     case MemoryOp::collective_upload:return reply(id,session_->collective_upload(get(b,0),get(b,8),std::span<const std::uint8_t>(b).subspan(16)));

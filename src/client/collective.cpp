@@ -184,7 +184,7 @@ std::optional<CollectiveResult> gpu_reduce(std::span<const TensorView> in,std::s
   auto cleanup=[&]()noexcept{
     bool clean=true;
     for(auto id:{acc,tmp})if(id){
-      try{auto r=root.free(id,d);if(!ok(r))clean=false;}catch(...){clean=false;}
+      try{auto r=root.collective_release(id,d);if(!ok(r))clean=false;}catch(...){clean=false;}
     }
     acc=tmp=0;
     if(!clean&&exec.result.failed_ranks==0)fail(CollectivePhase::cleanup,0,IoStatus::error,MemoryStatus::driver_error);
@@ -197,13 +197,13 @@ std::optional<CollectiveResult> gpu_reduce(std::span<const TensorView> in,std::s
     if(!ok(probe)){fail(CollectivePhase::prepare,0,probe.io,probe.status);return exec.result;}
     RankTeam team(std::min(parallel,in.size()));
     std::vector<std::uint8_t> scratch(chunk*team.width());
-    auto a=root.allocate(chunk,d);
+    auto a=root.collective_acquire(chunk,d);
     if(ok(a)&&a.handle)acc=a.handle;
     else{
       if(a.io==IoStatus::ok&&a.status==MemoryStatus::limit)return {};
       fail(CollectivePhase::prepare,0,a.io,ok(a)?MemoryStatus::driver_error:a.status);return exec.result;
     }
-    auto b=root.allocate(chunk,d);
+    auto b=root.collective_acquire(chunk,d);
     if(ok(b)&&b.handle)tmp=b.handle;
     else{
       const bool fallback=b.io==IoStatus::ok&&b.status==MemoryStatus::limit;
@@ -830,7 +830,7 @@ public:
       exec.result.failed_rank=i;exec.result.failed_ranks|=rank_bit(i);exec.result.io=r.io;
       exec.result.status=r.status==MemoryStatus::ok?MemoryStatus::driver_error:r.status;return false;
     };
-    p.enabled=acquire(remote.allocate(bytes,deadline_),p.buffer)&&acquire(remote.stream_create(deadline_),p.peer_stream)&&
+    p.enabled=acquire(remote.collective_acquire(bytes,deadline_),p.buffer)&&acquire(remote.stream_create(deadline_),p.peer_stream)&&
       acquire(remote.event_create(deadline_),p.event)&&acquire(remote.stream_create(deadline_),p.copy_stream);
     // Do not hold a partially reserved optional slot for the operation.
     if(!p.enabled&&!exec.result.failed_ranks&&!close(i)){
@@ -891,7 +891,7 @@ public:
       if(p.prepared){if(!good(remote.stream_sync(p.copy_stream,deadline_)))return false;p.prepared=0;}
       if(p.event){if(!good(remote.event_destroy(p.event,deadline_)))return false;p.event=0;}
       for(auto* h:{&p.peer_stream,&p.copy_stream})if(*h){if(!good(remote.stream_destroy(*h,deadline_)))return false;*h=0;}
-      if(p.buffer){if(!good(remote.free(p.buffer,deadline_)))return false;p.buffer=0;}
+      if(p.buffer){if(!good(remote.collective_release(p.buffer,deadline_)))return false;p.buffer=0;}
       p.enabled=false;return true;
     }catch(...){return false;}
   }
@@ -912,7 +912,7 @@ ScratchAdmission reserve_reduction_scratch(RankTeam& team,Execution& exec,std::s
         for(auto* slot:{&acc[i],&tmp[i]}){
           if(slot==&tmp[i]&&!second[i])continue;
           if(std::chrono::steady_clock::now()>=exec.deadline)return {IoStatus::timeout,MemoryStatus::driver_error,0};
-          auto r=in[i].session->allocate(bytes,exec.deadline);
+          auto r=in[i].session->collective_acquire(bytes,exec.deadline);
           if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.handle){*slot=r.handle;continue;}
           return {r.io,r.status==MemoryStatus::ok?MemoryStatus::driver_error:r.status,0};
         }
@@ -955,7 +955,7 @@ std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::
       }
       for(auto id:{acc[i],tmp[i]})if(id){
       bool freed=false;
-      try{auto r=in[i].session->free(id,deadline);freed=r.io==IoStatus::ok&&r.status==MemoryStatus::ok;}catch(...){}
+      try{auto r=in[i].session->collective_release(id,deadline);freed=r.io==IoStatus::ok&&r.status==MemoryStatus::ok;}catch(...){}
       if(!freed){
         clean=false;
         if(!exec.result.failed_ranks){exec.result.phase=CollectivePhase::cleanup;exec.result.failed_rank=i;exec.result.io=IoStatus::error;exec.result.status=MemoryStatus::driver_error;}
@@ -1123,7 +1123,7 @@ std::optional<CollectiveResult> ring_reduce(std::span<const TensorView> in,std::
         exec.result.failed_ranks|=rank_bit(i);continue;
       }
       for(auto id:{acc[i],tmp[i]})if(id){
-      bool freed=false;try{auto r=in[i].session->free(id,deadline);freed=r.io==IoStatus::ok&&r.status==MemoryStatus::ok;}catch(...){}
+      bool freed=false;try{auto r=in[i].session->collective_release(id,deadline);freed=r.io==IoStatus::ok&&r.status==MemoryStatus::ok;}catch(...){}
       if(!freed){
         clean=false;
         if(!exec.result.failed_ranks){exec.result.phase=CollectivePhase::cleanup;exec.result.failed_rank=i;

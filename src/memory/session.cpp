@@ -15,6 +15,12 @@ std::atomic<unsigned> gdr_slots{0};
 // One private receive scratch per session, 32 process-wide slots;
 // each slot holds <= 1 MiB. Uncertain reservations stay charged.
 std::atomic<unsigned> rx_slots{0};
+// Idle collective scratch: at most 64 slots of at most 2 MiB process-wide.
+// Failed frees retain the charge and are never retried speculatively.
+std::atomic<unsigned> collective_slots{0};
+bool acquire_collective_slot()noexcept{
+  auto n=collective_slots.load();while(n<64){if(collective_slots.compare_exchange_weak(n,n+1))return true;}return false;
+}
 bool acquire_rx_slot()noexcept{
   auto n=rx_slots.load();while(n<32){if(rx_slots.compare_exchange_weak(n,n+1))return true;}return false;
 }
@@ -61,6 +67,7 @@ MemorySession::~MemorySession(){
     if(ordering_uncertain_||!async_transfers_.empty()||!async_leases_.empty()||!sync_.empty()||!modules_.empty()){
       if(synchronize_context()!=MemoryStatus::ok){if(gdr_charge_)(void)backend_.release();return;} // retain context on uncertain NIC registration
     }
+    (void)reclaim_collective_cache();
     for(auto& [id,m]:modules_)backend_->unload_module(m);
     for(auto& [id,o]:sync_)backend_->destroy_sync(o.kind,o.native);
     for(auto& [id,a]:allocations_)backend_->free(a.address);
@@ -79,6 +86,7 @@ MemoryStatus MemorySession::reset_context(){
   if(status==MemoryStatus::ok){
     completion_receipts_={};
     for(auto& download:downloads_)download=Download{};
+    for(auto& slot:collective_cache_)if(slot.charge){collective_slots.fetch_sub(1);slot={};}
     allocations_.clear();sync_.clear();modules_.clear();functions_.clear();ledger_.clear();
   }
   return status;
@@ -96,6 +104,7 @@ MemoryStatus MemorySession::memory_info(MemoryInfo& out){
 AllocationResult MemorySession::allocate(std::uint64_t n){
   if(!backend_)return {MemoryStatus::unavailable};
   if(!n||n>std::numeric_limits<std::size_t>::max())return {MemoryStatus::invalid};
+  if(peer_quarantined_||reclaim_collective_cache()!=MemoryStatus::ok)return {MemoryStatus::driver_error};
   if(reclaim_receive_pressure(n)!=MemoryStatus::ok)return {MemoryStatus::driver_error};
   auto id=ledger_.reserve(n);
   if(!id&&gdr_idle_.address){if(reclaim_gdr_idle()!=MemoryStatus::ok)return {MemoryStatus::driver_error};id=ledger_.reserve(n);}
@@ -109,6 +118,57 @@ AllocationResult MemorySession::allocate(std::uint64_t n){
     allocations_.erase(*id);ledger_.release(*id);return {status};
   }
   return {MemoryStatus::ok,*id};
+}
+MemoryStatus MemorySession::reclaim_collective_cache(bool expired_only){
+  const auto now=std::chrono::steady_clock::now();
+  for(auto& slot:collective_cache_){
+    if(!slot.charge)continue;
+    if(slot.uncertain||peer_quarantined_)return MemoryStatus::driver_error;
+    if(expired_only&&now-slot.idle<std::chrono::seconds(30))continue;
+    if((ordering_uncertain_||!modules_.empty())&&synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
+    if(backend_->free(slot.address)!=MemoryStatus::ok){
+      slot.uncertain=true;ordering_uncertain_=true;return MemoryStatus::driver_error;
+    }
+    ledger_.release(slot.charge);slot={};collective_slots.fetch_sub(1);
+  }
+  return MemoryStatus::ok;
+}
+AllocationResult MemorySession::collective_acquire(std::uint64_t n){
+  if(!backend_)return {MemoryStatus::unavailable};
+  if(!n||n>std::numeric_limits<std::size_t>::max())return {MemoryStatus::invalid};
+  if(peer_quarantined_||reclaim_collective_cache(true)!=MemoryStatus::ok)return {MemoryStatus::driver_error};
+  if(peer_independent_work_allowed()&&n<=reduction_max_bytes){
+    for(auto& slot:collective_cache_)if(slot.charge&&slot.bytes==n){
+      auto id=ledger_.reissue(slot.charge);if(!id)return {MemoryStatus::limit};
+      // On map allocation failure the private cache still owns its
+      // fresh ledger identity, and teardown can reclaim it normally.
+      slot.charge=*id;
+      allocations_.emplace(*id,Allocation{slot.address,n,true});
+      slot={};collective_slots.fetch_sub(1);
+      return {MemoryStatus::ok,*id};
+    }
+  }
+  auto r=allocate(n);
+  if(r.status==MemoryStatus::ok)allocations_.at(r.handle).collective=true;
+  return r;
+}
+MemoryStatus MemorySession::collective_release(std::uint64_t id){
+  if(peer_quarantined_)return MemoryStatus::driver_error;
+  auto it=allocations_.find(id);
+  if(it==allocations_.end()||!it->second.collective)return MemoryStatus::invalid;
+  if(peer_independent_work_allowed()&&it->second.bytes<=reduction_max_bytes){
+    auto rc=reap_uploads();if(rc!=MemoryStatus::ok)return MemoryStatus::driver_error;
+    rc=reap_copies();if(rc!=MemoryStatus::ok)return MemoryStatus::driver_error;
+    if(async_leases_.busy(id))return MemoryStatus::not_ready;
+    for(auto& slot:collective_cache_)if(!slot.charge){
+      if(!acquire_collective_slot())break;
+      // No untracked kernel footprint or unresolved lease. The wire
+      // handle disappears immediately; only a private charged slot remains.
+      slot={it->second.address,it->second.bytes,id,std::chrono::steady_clock::now(),false};
+      allocations_.erase(it);return MemoryStatus::ok;
+    }
+  }
+  return free(id);
 }
 MemoryStatus MemorySession::free(std::uint64_t id){
   if(peer_quarantined_)return MemoryStatus::driver_error;
@@ -270,6 +330,9 @@ MemoryStatus MemorySession::peer_download_to(std::uint64_t h,std::uint64_t o,std
   return MemoryStatus::ok;
 }
 MemoryStatus MemorySession::reclaim_receive_pressure(std::uint64_t n){
+  if(!ledger_.object_available()||n>ledger_.byte_limit()-ledger_.used_bytes()){
+    auto rc=reclaim_collective_cache();if(rc!=MemoryStatus::ok)return rc;
+  }
   if(rx_charge_&&(!ledger_.object_available()||n>ledger_.byte_limit()-ledger_.used_bytes()))
     return reclaim_receive_scratch();
   return MemoryStatus::ok;
@@ -824,7 +887,7 @@ AllocationResult MemorySession::load_ptx(std::string_view text){
   if(text.empty()||text.size()>max_ptx_bytes||text.find('\0')!=std::string_view::npos)return {MemoryStatus::invalid};
   // Arbitrary loaded modules invalidate the private-scratch footprint
   // assumption; retire the cache before loading any module.
-  if(reclaim_receive_scratch()!=MemoryStatus::ok)return {MemoryStatus::driver_error};
+  if(reclaim_collective_cache()!=MemoryStatus::ok||reclaim_receive_scratch()!=MemoryStatus::ok)return {MemoryStatus::driver_error};
   auto id=ledger_.reserve(text.size());if(!id)return {MemoryStatus::limit};
   try{modules_.emplace(*id,0);}catch(...){ledger_.release(*id);throw;}
   auto& m=modules_.at(*id);auto s=backend_->load_ptx(text,m);
@@ -834,7 +897,7 @@ AllocationResult MemorySession::load_ptx(std::string_view text){
 AllocationResult MemorySession::load_image(ImageKind kind,std::span<const std::uint8_t> image){
   if(!backend_)return {MemoryStatus::unavailable};
   if(!valid_module_image(kind,image))return {MemoryStatus::invalid};
-  if(reclaim_receive_scratch()!=MemoryStatus::ok)return {MemoryStatus::driver_error};
+  if(reclaim_collective_cache()!=MemoryStatus::ok||reclaim_receive_scratch()!=MemoryStatus::ok)return {MemoryStatus::driver_error};
   auto id=ledger_.reserve(image.size());if(!id)return {MemoryStatus::limit};
   try{modules_.emplace(*id,0);}catch(...){ledger_.release(*id);throw;}
   auto& m=modules_.at(*id);auto s=backend_->load_image(kind,image,m);
