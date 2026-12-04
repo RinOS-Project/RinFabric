@@ -36,6 +36,8 @@ public:
   void set_read_maintenance(std::function<bool()>,std::chrono::milliseconds interval);
   IoStatus read_exact(std::span<std::uint8_t>) override;
   IoStatus write_exact(std::span<const std::uint8_t>) override;
+  // Scoped idle-write progress; the callback is never retained on return.
+  IoStatus write_exact(std::span<const std::uint8_t>,const std::function<bool()>&,std::chrono::milliseconds);
   // Exchange known-length plaintext in both directions on the same owner.
   // Nonoverlapping immutable send spans and writable receive span must stay
   // valid for the call. On failure the TLS stream is permanently unusable.
@@ -43,7 +45,7 @@ public:
   TlsExchangeResult exchange_exact(std::span<const std::span<const std::uint8_t>>,std::span<std::uint8_t>);
   // Consumes TCP ownership even on failure. No plaintext fallback.
   static std::unique_ptr<TlsStream> authenticate(std::unique_ptr<TcpStream>,const TlsConfig&,TcpDeadline,IoStatus&);
-  // Owner-only progress on handshake read stalls, never on writes. The
+  // Owner-only progress on handshake read/write stalls. The
   // callback is removed before a successfully authenticated stream returns.
   static std::unique_ptr<TlsStream> authenticate(std::unique_ptr<TcpStream>,const TlsConfig&,TcpDeadline,IoStatus&,std::function<bool()>,std::chrono::milliseconds interval);
 private:

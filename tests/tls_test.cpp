@@ -2296,6 +2296,39 @@ bool handshake_progress_roundtrip(const TlsConfig& client,const TlsConfig& serve
   }
   return true;
 }
+// A stalled receiver forces TCP backpressure. Resume only once the
+// writer callback has run, then verify every plaintext byte exactly once.
+bool tls_write_progress_roundtrip(const TlsConfig& client,const TlsConfig& server){
+  for(unsigned mode=0;mode<2;++mode){
+    auto pair=make_loopback_pair();
+    if(!pair.client||!pair.server)return false;
+    auto deadline=std::chrono::steady_clock::now()+10s;
+    std::promise<void> entered;auto ready=entered.get_future();
+    std::vector<std::uint8_t> data(16*1024*1024);
+    for(std::size_t i=0;i<data.size();++i)data[i]=static_cast<std::uint8_t>(i^(i>>8));
+    auto worker=std::async(std::launch::async,[&]{
+      IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.server),server,deadline,io);
+      if(!stream||ready.wait_until(deadline)!=std::future_status::ready)return false;
+      if(mode)return true;
+      std::vector<std::uint8_t> actual(data.size());
+      return stream->read_exact(actual)==IoStatus::ok&&actual==data;
+    });
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);
+    unsigned calls=0;bool ok=false;
+    if(stream){
+      auto owner=std::this_thread::get_id();
+      auto result=stream->write_exact(data,[&]{
+        if(std::this_thread::get_id()!=owner)return false;
+        if(++calls==1)entered.set_value();
+        return mode==0;
+      },2ms);
+      ok=calls&&(mode?result==IoStatus::error&&stream->write_exact(std::span<const std::uint8_t>(data).first(1))==IoStatus::error:result==IoStatus::ok);
+    }
+    stream.reset();
+    if(!worker.get()||!ok)return false;
+  }
+  return true;
+}
 }
 int main(int argc,char** argv){
   if(argc!=7&&argc!=8)return 1;
@@ -2306,6 +2339,7 @@ int main(int argc,char** argv){
     if(mode=="--rpc-benchmark")return rpc_batch_benchmark(client,server)?0:11;
     if(mode=="--tls-duplex"){
       if(!handshake_progress_roundtrip(client,server))return 78;
+      if(!tls_write_progress_roundtrip(client,server))return 79;
       if(!tls_duplex_roundtrip(client,server))return 38;
       if(!tls_duplex_timeout(client,server))return 39;
       return command_window_roundtrip(client,server,true,true)?0:40;

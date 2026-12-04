@@ -406,6 +406,8 @@ public:
     auto port=p?p->port:cfg_.peer_port;
     if(pending()||ticket.port!=port||!valid(s,h,o,n))return MemoryStatus::invalid;
     auto deadline=Clock::now()+15s;
+    RdmaRecord::WaitProgress socket_progress;
+    if(progress)socket_progress=[&]{return progress(h);};
     std::unique_ptr<TlsStream> peer;
     if(reuse)peer=std::move(outgoing_[destination]);
     auto cached_rdma=std::move(rdma_out_[destination]);
@@ -414,7 +416,7 @@ public:
     if(!peer)cached_rdma.reset();
     if(peer){++stats_.reuses;peer->set_deadline(deadline);}
     else{
-      auto tcp=connect_tcp(p?p->ip:cfg_.peer_ip,port,deadline);
+      auto tcp=connect_tcp(p?p->ip:cfg_.peer_ip,port,deadline,socket_progress,2ms);
       if(tcp.status!=IoStatus::ok)return MemoryStatus::driver_error;
       auto cfg=cfg_.tls;cfg.role=TlsRole::client;if(p)cfg.peer_dns_name=p->dns;
       IoStatus io;
@@ -435,7 +437,7 @@ public:
       return io==IoStatus::ok;
     };
     std::array<std::uint8_t,1> admission{};
-    if(peer->write_exact(hello)!=IoStatus::ok||!read_progress(admission)||
+    if(peer->write_exact(hello,socket_progress,2ms)!=IoStatus::ok||!read_progress(admission)||
        (admission[0]<1||admission[0]>14))return MemoryStatus::driver_error;
     const auto admission_end=Clock::now();
     const auto payload_start=Clock::now();
@@ -549,7 +551,11 @@ public:
       // authenticates the whole logical record before publishing to GPU.
       // Only the sender's internal DtoH/network schedule changes.
       auto status=s.peer_download_to(h,o,static_cast<std::size_t>(n),
-        [&](std::span<const std::uint8_t> chunk){return peer->write_exact(chunk)==IoStatus::ok;});
+        [&](std::span<const std::uint8_t> chunk){
+          // The pipeline sink is outside the driver invocation; a later
+          // DtoH may be in flight on private staging, never side handles.
+          return peer->write_exact(chunk,socket_progress,2ms)==IoStatus::ok;
+        });
       if(status!=MemoryStatus::ok)return MemoryStatus::driver_error;
       std::array<std::uint8_t,1> final_ack{};
       if(!read_progress(final_ack)||final_ack[0]!=1)return MemoryStatus::driver_error;

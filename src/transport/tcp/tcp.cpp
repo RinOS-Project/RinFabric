@@ -62,6 +62,16 @@ IoStatus wait_ready(Sock s,bool writing,Clock::time_point deadline) {
     if(n<0 && !retry()) return IoStatus::error;
   }
 }
+IoStatus wait_progress(Sock s,bool writing,TcpDeadline deadline,const std::function<bool()>& progress,std::chrono::milliseconds interval){
+  if(!progress)return wait_ready(s,writing,deadline);
+  interval=std::clamp(interval,std::chrono::milliseconds(1),std::chrono::milliseconds(1000));
+  for(;;){
+    const auto now=Clock::now();if(now>=deadline)return IoStatus::timeout;
+    auto status=wait_ready(s,writing,std::min(deadline,now+interval));
+    if(status!=IoStatus::timeout||Clock::now()>=deadline)return status;
+    try{if(!progress())return IoStatus::error;}catch(...){return IoStatus::error;}
+  }
+}
 }
 struct TcpStream::Impl {
   std::shared_ptr<Network> network;
@@ -137,9 +147,10 @@ IoStatus TcpStream::read_exact(std::span<std::uint8_t> b){
   }
   return IoStatus::ok;
 }
-IoStatus TcpStream::write_exact(std::span<const std::uint8_t> b){
+IoStatus TcpStream::write_exact(std::span<const std::uint8_t> b){return write_exact(b,{},std::chrono::seconds(1));}
+IoStatus TcpStream::write_exact(std::span<const std::uint8_t> b,const std::function<bool()>& progress,std::chrono::milliseconds interval){
   while(!b.empty()){
-    auto status=wait_ready(impl_->handle.s,true,impl_->deadline);
+    auto status=wait_progress(impl_->handle.s,true,impl_->deadline,progress,interval);
     if(status!=IoStatus::ok) return status;
 #ifdef _WIN32
     constexpr int flags=0;
@@ -208,7 +219,8 @@ TcpConnectResult TcpListener::accept_until(TcpDeadline deadline) {
     return {IoStatus::ok,wrap_socket(h,impl_->network,deadline)};
   }
 }
-TcpConnectResult connect_tcp(std::string_view address,std::uint16_t port,TcpDeadline deadline){
+TcpConnectResult connect_tcp(std::string_view address,std::uint16_t port,TcpDeadline deadline){return connect_tcp(address,port,deadline,{},std::chrono::seconds(1));}
+TcpConnectResult connect_tcp(std::string_view address,std::uint16_t port,TcpDeadline deadline,const std::function<bool()>& progress,std::chrono::milliseconds interval){
   auto net=std::make_shared<Network>();
   sockaddr_in addr{};
   if(!net->ok || !port || !parse_address(address,port,addr)) return {IoStatus::error,{}};
@@ -217,7 +229,7 @@ TcpConnectResult connect_tcp(std::string_view address,std::uint16_t port,TcpDead
   if(h.s==invalid || !nonblock(h.s)) return {IoStatus::error,{}};
   if(connect(h.s,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))!=0){
     if(!connecting()) return {IoStatus::error,{}};
-    auto status=wait_ready(h.s,true,deadline);
+    auto status=wait_progress(h.s,true,deadline,progress,interval);
     if(status!=IoStatus::ok) return {status,{}};
     int error=0;
 #ifdef _WIN32

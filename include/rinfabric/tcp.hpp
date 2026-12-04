@@ -2,6 +2,7 @@
 #pragma once
 #include <rinfabric/frame.hpp>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <string_view>
 namespace rinfabric {
@@ -24,6 +25,8 @@ public:
   void set_deadline(std::chrono::steady_clock::time_point);
   IoStatus read_exact(std::span<std::uint8_t>) override;
   IoStatus write_exact(std::span<const std::uint8_t>) override;
+  // Owner-only idle progress; retain the partial write cursor and deadline.
+  IoStatus write_exact(std::span<const std::uint8_t>,const std::function<bool()>&,std::chrono::milliseconds);
 private:
   std::unique_ptr<Impl> impl_;
 };
@@ -34,6 +37,7 @@ struct TcpConnectResult {
 using TcpDeadline = std::chrono::steady_clock::time_point;
 // Numeric IPv4 only; no DNS blocking. Port zero is invalid for connect.
 TcpConnectResult connect_tcp(std::string_view address, std::uint16_t port, TcpDeadline deadline);
+TcpConnectResult connect_tcp(std::string_view address,std::uint16_t port,TcpDeadline deadline,const std::function<bool()>&,std::chrono::milliseconds);
 class TcpListener {
 public:
   struct Impl;

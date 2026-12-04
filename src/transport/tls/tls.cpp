@@ -26,6 +26,8 @@ struct TlsStream::Impl {
   TcpDeadline deadline;
   bool failed=false;
   std::function<bool()> read_maintenance;
+  const std::function<bool()>* write_progress=nullptr;
+  std::chrono::milliseconds write_interval{1000};
   std::chrono::milliseconds maintenance_interval{1000};
   IoStatus flush(){
     std::array<std::uint8_t,16384> buf{};
@@ -33,7 +35,8 @@ struct TlsStream::Impl {
     while(BIO_ctrl_pending(bio)){
       int n=BIO_read(bio,buf.data(),static_cast<int>(buf.size()));
       if(n<=0) return IoStatus::error;
-      auto status=tcp->write_exact(std::span<const std::uint8_t>(buf.data(),static_cast<std::size_t>(n)));
+      auto bytes=std::span<const std::uint8_t>(buf.data(),static_cast<std::size_t>(n));
+      auto status=write_progress?tcp->write_exact(bytes,*write_progress,write_interval):tcp->write_exact(bytes);
       if(status!=IoStatus::ok) return status;
     }
     return IoStatus::ok;
@@ -138,7 +141,9 @@ std::unique_ptr<TlsStream> TlsStream::authenticate(std::unique_ptr<TcpStream> tc
   }else SSL_set_accept_state(p->ssl.get());
   p->maintenance_interval=std::clamp(interval,std::chrono::milliseconds(1),std::chrono::milliseconds(1000));
   p->read_maintenance=std::move(progress);
+  if(p->read_maintenance){p->write_progress=&p->read_maintenance;p->write_interval=p->maintenance_interval;}
   status=p->run([&]{return SSL_do_handshake(p->ssl.get());});
+  p->write_progress=nullptr;
   p->read_maintenance={};
   p->maintenance_interval=std::chrono::seconds(1);
   if(status!=IoStatus::ok) return {};
@@ -238,6 +243,12 @@ IoStatus TlsStream::read_exact(std::span<std::uint8_t> b){
     b=b.subspan(n);
   }
   return IoStatus::ok;
+}
+IoStatus TlsStream::write_exact(std::span<const std::uint8_t> bytes,const std::function<bool()>& progress,std::chrono::milliseconds interval){
+  // Stack guard also removes the borrowed callback on exceptional exit.
+  struct Clear {Impl& p;~Clear(){p.write_progress=nullptr;}} clear{*impl_};
+  impl_->write_progress=&progress;impl_->write_interval=interval;
+  return write_exact(bytes);
 }
 IoStatus TlsStream::write_exact(std::span<const std::uint8_t> b){
   while(!b.empty()){
