@@ -242,3 +242,7 @@
 
 - [x] Add opt-in Linux queued DtoH (`RINFABRIC_HOST_ASYNC_D2H=1` with DtoD flag): up to eight chunks, worker-private bounded receipt segments, reservation before DMA on lane, pinned destination/device leases and overlap checks before admission. Finalizer imports metadata in FIFO order; only public positive fences collect bytes. Partial/unknown replies stop suffix and keep leases; ambiguous segments use zero IDs. Larger streaming downloads retain direct path. Add GPU-free reservation/partial/duplicate/exception and deferred publication tests plus hardware smoke.
 - [ ] Confirm queued DtoH CI and real GPU/TLS; extend to streamed DtoH with independently owned scratch, add kernel/event queue integration, Windows lifecycle, and wire multiplexing.
+
+- [x] Core and CUDA proxy GPU-free CI passed for 9d39ea8 (bounded DtoH integration).
+- [x] Integrate experimental Linux kernel launch into the shared 16-entry host FIFO (`RINFABRIC_HOST_ASYNC_KERNEL=1` with DtoD and trusted-kernel flags). Own fixed-size marshalled argument values, validate wire/shape before admission, pin dependency destinations, publish only acknowledged prefix, stop on any backend error. No transfer receipt for kernels; existing server free/unload GPU fences and client drain guard lifetime. Add GPU-free argument snapshot/validation and optional repeated kernel hardware smoke.
+- [ ] Verify queued kernel CI and real GPU/TLS; add event record/wait FIFO integration and per-kernel GPU completion tracking if required. Streaming DtoH, Windows worker lifecycle and wire multiplexing remain pending.

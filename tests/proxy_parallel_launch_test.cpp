@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
+#include <cstdlib>
 int main(){
  if(cuInit(0)!=CUDA_SUCCESS)return 1;
  int count=0;if(cuDeviceGetCount(&count)!=CUDA_SUCCESS||count<2)return 77;
@@ -36,9 +37,19 @@ ret;
      ++value;void* params[]={&w.ptr,&value};
      if(cuStreamCreate(&stream,CU_STREAM_DEFAULT)!=CUDA_SUCCESS||
         cuEventCreate(&event,CU_EVENT_DISABLE_TIMING)!=CUDA_SUCCESS||
-        cuLaunchKernel(w.fn,1,1,1,1,1,1,0,stream,params,nullptr)!=CUDA_SUCCESS||
-        cuEventRecord(event,stream)!=CUDA_SUCCESS||cuEventSynchronize(event)!=CUDA_SUCCESS||
-        cuMemcpyDtoH(&output,w.ptr,4)!=CUDA_SUCCESS||output!=value||
+        cuLaunchKernel(w.fn,1,1,1,1,1,1,0,stream,params,nullptr)!=CUDA_SUCCESS){ok=false;break;}
+     if(std::getenv("RINFABRIC_HOST_ASYNC_KERNEL")){
+       // Queue independent argument snapshots on the same stream. The
+       // final scalar is modified immediately after the API returns.
+       for(unsigned j=0;j<17;++j){
+         ++value;
+         if(cuLaunchKernel(w.fn,1,1,1,1,1,1,0,stream,params,nullptr)!=CUDA_SUCCESS){ok=false;break;}
+       }
+       if(!ok)break;
+     }
+     auto expected=value;++value;
+     if(cuEventRecord(event,stream)!=CUDA_SUCCESS||cuEventSynchronize(event)!=CUDA_SUCCESS||
+        cuMemcpyDtoH(&output,w.ptr,4)!=CUDA_SUCCESS||output!=expected||
         cuEventDestroy(event)!=CUDA_SUCCESS||cuStreamDestroy(stream)!=CUDA_SUCCESS||cuModuleUnload(w.mod)!=CUDA_SUCCESS){ok=false;break;}
      if(cuLaunchKernel(w.fn,1,1,1,1,1,1,0,nullptr,params,nullptr)!=CUDA_ERROR_INVALID_HANDLE){ok=false;break;}
      w.mod=nullptr;w.fn=nullptr;

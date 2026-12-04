@@ -2,6 +2,7 @@
 #include <rinfabric/host_submission_queue.hpp>
 #include <rinfabric/queued_upload.hpp>
 #include <rinfabric/queued_download.hpp>
+#include <rinfabric/queued_kernel.hpp>
 #include <atomic>
 #include <stdexcept>
 #include <vector>
@@ -142,6 +143,26 @@ int main(){
         download.count!=(mode==2?1u:2u)||download.segments[0].remote!=1||
         (mode!=2&&download.segments[1].remote))return 19;
    }
+ }
+ // Launch arguments are owned by value and validated before dispatch.
+ {
+   QueuedKernel job;
+   constexpr auto features=feature_sync|feature_kernel|feature_legacy_stream;
+   LaunchShape shape{{1,1,1},{32,1,1},0};
+   std::array<KernelArg,2> args{{{ArgKind::buffer,7,4},{ArgKind::u32,42,0}}};
+   if(job.prepare(8,0,shape,args,features,87)||!job.prepare(8,0,shape,args,features,88))return 20;
+   args[0].value=0;args[1].value=99;
+   auto outcome=job.dispatch([](auto fn,auto stream,auto launch,auto owned)->MemoryReply{
+     if(fn!=8||stream||launch.block[0]!=32||owned.size()!=2||owned[0].value!=7||
+        owned[0].offset!=4||owned[1].value!=42)return {IoStatus::error};
+     return {IoStatus::ok,MemoryStatus::ok};
+   });
+   if(outcome!=Q::Dispatch::submitted)return 21;
+   if(job.dispatch([](auto,auto,auto,auto){return MemoryReply{IoStatus::ok,MemoryStatus::driver_error};})!=Q::Dispatch::uncertain)return 22;
+   shape.block={1024,2,1};
+   if(job.prepare(8,0,shape,args,features,1024))return 23;
+   shape.block={1,1,1};args[0]={ArgKind::u8,1,0};
+   if(job.prepare(8,0,shape,args,features,1024))return 24;
  }
  return 0;
 }

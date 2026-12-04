@@ -15,6 +15,7 @@
 #include <rinfabric/host_submission_queue.hpp>
 #include <rinfabric/queued_upload.hpp>
 #include <rinfabric/queued_download.hpp>
+#include <rinfabric/queued_kernel.hpp>
 #include <rinfabric/host_allocations.hpp>
 #include <rinfabric/locked_host.hpp>
 #include <rinfabric/device_leases.hpp>
@@ -96,12 +97,13 @@ struct Context {
     std::shared_ptr<MemoryReply> reply;
     std::shared_ptr<QueuedUpload> upload;
     std::shared_ptr<QueuedDownload> download;
+    bool kernel=false;
     std::future<HostSubmissionQueue::Outcome> outcome;
   };
   static constexpr std::size_t copy_pipeline_capacity=16;
   std::array<std::optional<PendingCopy>,copy_pipeline_capacity> pending_copies{};
   static constexpr std::size_t upload_snapshot_limit=16u*1024u*1024u;
-  bool queued_upload_enabled=false,queued_download_enabled=false;
+  bool queued_upload_enabled=false,queued_download_enabled=false,queued_kernel_enabled=false;
   std::size_t copy_head=0,copy_count=0,pending_upload_bytes=0;
   bool pending_copy()const noexcept{return copy_count!=0;}
   PendingCopy& first_copy()noexcept{return *pending_copies[copy_head];}
@@ -191,7 +193,20 @@ void finish_queued_copy(State& s,Context& c,bool wait){
   CUresult rc=CUDA_ERROR_UNKNOWN;
   {
     std::lock_guard lock(s.host_lease_mutex);
-    if(outcome==Outcome::submitted&&p.reply->io==IoStatus::ok&&p.reply->status==MemoryStatus::ok){
+    if(p.kernel){
+      // Kernels have no transfer ticket or receipt. The server fences before
+      // memory free/module unload, and every such client operation drains.
+      if(outcome==Outcome::submitted&&p.reply->io==IoStatus::ok&&p.reply->status==MemoryStatus::ok){
+        auto plan=c.transfers.prepare_queued_command(p.dependency_index,p.stream);
+        if(plan){c.transfers.publish_command(p.stream,*plan);rc=CUDA_SUCCESS;}
+        else c.writeback_order_uncertain=true;
+      }else if(outcome==Outcome::cancelled||outcome==Outcome::expired){
+        rc=CUDA_ERROR_NOT_READY;
+      }else{
+        c.writeback_order_uncertain=true;
+        rc=status(p.reply->io,p.reply->status);if(rc==CUDA_SUCCESS)rc=CUDA_ERROR_UNKNOWN;
+      }
+    }else if(outcome==Outcome::submitted&&p.reply->io==IoStatus::ok&&p.reply->status==MemoryStatus::ok){
       if(!p.upload&&!p.download&&!p.receipts.empty()&&!p.reply->handle){
         // RemoteMemory accepts a zero receipt only for a true no-op copy.
         c.transfers.cancel_unsubmitted(p.ticket);rc=CUDA_SUCCESS;
@@ -260,7 +275,7 @@ template<class F> CUresult guarded_context(F&& f,bool copy_pipeline=false) noexc
         if(c->pending_copy_error!=CUDA_SUCCESS)finish_queued_copy(s,*c,true);
         if(auto rc=take_copy_error(*c);rc!=CUDA_SUCCESS)return rc;
         // While the lane owns the connection, do not read RemotePointers::active.
-        // Only DtoD admission may access the local ledger/stream registry.
+        // Only bounded transfer/kernel admission may use the local registry.
         if(c->pending_copy()||live(c))return f(s);
       }
       context_stack.pop_back();
@@ -532,6 +547,9 @@ CUresult open_context(State& s,CUdevice dev,std::uintptr_t& id,bool primary=fals
     candidate->queued_upload_enabled=upload&&std::strcmp(upload,"1")==0&&(candidate->features&feature_async_h2d);
     const auto* download=env("RINFABRIC_HOST_ASYNC_D2H");
     candidate->queued_download_enabled=download&&std::strcmp(download,"1")==0&&(candidate->features&feature_async_d2h);
+    const auto* kernel=env("RINFABRIC_HOST_ASYNC_KERNEL");
+    candidate->queued_kernel_enabled=kernel&&std::strcmp(kernel,"1")==0&&
+      (candidate->features&(feature_kernel|feature_sync))==(feature_kernel|feature_sync);
     candidate->submission_lane=std::make_unique<HostSubmissionQueue>(
         candidate->queued_upload_enabled?Context::upload_snapshot_limit:0,true);
   }
@@ -1312,7 +1330,7 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
         if(queued.admission==HostSubmissionQueue::Admission::accepted){
           // All fields are non-allocating moves/copies after acceptance.
           const auto tail=(c->copy_head+c->copy_count)%Context::copy_pipeline_capacity;
-          c->pending_copies[tail].emplace(Context::PendingCopy{*ticket,identity,*dependency,receipts,std::move(reply),std::move(upload),std::move(download),std::move(queued.result)});
+          c->pending_copies[tail].emplace(Context::PendingCopy{*ticket,identity,*dependency,receipts,std::move(reply),std::move(upload),std::move(download),false,std::move(queued.result)});
           c->pending_upload_bytes+=charge;++c->copy_count;
           return CUDA_SUCCESS;
         }
@@ -1910,7 +1928,18 @@ RF_EXPORT CUresult CUDAAPI rinfabricRegisterKernelParams(CUfunction fn,const uns
 }
 RF_EXPORT CUresult CUDAAPI cuLaunchKernel(CUfunction fn,unsigned int gx,unsigned int gy,unsigned int gz,unsigned int bx,unsigned int by,unsigned int bz,unsigned int shared,CUstream stream,void** params,void** extra){
   return guarded_context([&](State& s){
-    if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
+    auto context=bound(s);
+    if(context->pending_copy()){
+      const bool uncached_ptds=stream_token_kind(reinterpret_cast<std::uintptr_t>(stream))==StreamTokenKind::per_thread&&
+          (!client_thread||!context->thread_streams.find(client_thread));
+      if(!context->queued_kernel_enabled||!context->submission_lane||uncached_ptds||
+         context->copy_count==Context::copy_pipeline_capacity){
+        finish_queued_copy(s,*context,true);
+        if(auto delayed=take_copy_error(*context);delayed!=CUDA_SUCCESS)return delayed;
+      }
+    }
+    // RemotePointers::active is not safe to inspect during a worker handoff.
+    if(!context->pending_copy()&&!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
     auto i=bound(s)->functions.find(reinterpret_cast<std::uintptr_t>(fn));
     if(i==bound(s)->functions.end())return CUDA_ERROR_INVALID_HANDLE;
     if(!i->second.registered)return CUDA_ERROR_NOT_SUPPORTED;
@@ -1954,11 +1983,45 @@ RF_EXPORT CUresult CUDAAPI cuLaunchKernel(CUfunction fn,unsigned int gx,unsigned
       });
     }
     if(!args)return CUDA_ERROR_INVALID_VALUE;
-    auto c=bound(s);auto plan=c->transfers.prepare_command(identity);if(!plan)return CUDA_ERROR_OUT_OF_MEMORY;
+    auto c=bound(s);
+    if(c->queued_kernel_enabled&&c->submission_lane){
+      auto job=std::make_shared<QueuedKernel>();
+      if(!job->prepare(i->second.remote,st,{{gx,gy,gz},{bx,by,bz},shared},*args,c->features,c->frame_limit))
+        return CUDA_ERROR_INVALID_VALUE;
+      auto reply=std::make_shared<MemoryReply>();
+      auto dependency=c->transfers.reserve_queued_command(identity);
+      if(!dependency)return CUDA_ERROR_OUT_OF_MEMORY;
+      auto* pointers=c->pointers.get();auto d=deadline();
+      HostSubmissionQueue::Receipt queued;
+      try{
+        queued=c->submission_lane->enqueue(0,d,[pointers,job,reply,d]{
+          auto outcome=job->dispatch([&](auto fn,auto stream,auto shape,auto args){
+            return pointers->launch(fn,stream,shape,args,d);
+          });
+          reply->io=job->reply.io;reply->status=job->reply.status;
+          return outcome;
+        });
+      }catch(...){
+        c->transfers.release_queued_command(*dependency,identity);throw;
+      }
+      if(queued.admission==HostSubmissionQueue::Admission::accepted){
+        const auto tail=(c->copy_head+c->copy_count)%Context::copy_pipeline_capacity;
+        c->pending_copies[tail].emplace(Context::PendingCopy{{},identity,*dependency,{},std::move(reply),{},{},true,std::move(queued.result)});
+        ++c->copy_count;return CUDA_SUCCESS;
+      }
+      c->transfers.release_queued_command(*dependency,identity);
+      if(queued.admission==HostSubmissionQueue::Admission::closed){
+        finish_queued_copy(s,*c,true);
+        if(auto delayed=take_copy_error(*c);delayed!=CUDA_SUCCESS)return delayed;
+        return CUDA_ERROR_NOT_READY;
+      }
+      return queued.admission==HostSubmissionQueue::Admission::expired?CUDA_ERROR_NOT_READY:CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    auto plan=c->transfers.prepare_command(identity);if(!plan)return CUDA_ERROR_OUT_OF_MEMORY;
     auto r=c->pointers->launch(i->second.remote,st,{{gx,gy,gz},{bx,by,bz},shared},*args,deadline());auto rc=status(r.io,r.status);
     if(rc==CUDA_SUCCESS)c->transfers.publish_command(identity,*plan);else c->writeback_order_uncertain=true;
     return rc;
-  });
+  },true);
 }
 
 // Conservative resolver: only ABI versions explicitly represented in this table.
