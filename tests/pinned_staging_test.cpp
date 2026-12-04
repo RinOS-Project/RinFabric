@@ -30,7 +30,7 @@ int main(){
    if(!quota.reserve(cap-1)||quota.reserve(2)||quota.used()!=(cap-1)*PinnedBudget::chunk)return 31;
    if(!quota.reserve()||quota.used()!=cap*PinnedBudget::chunk)return 32;
    for(std::size_t i=0;i<cap;++i)quota.release();
-   if(b.used())return 33;
+   if(b.used()||quota.peak()!=cap*PinnedBudget::chunk||b.peak()!=PinnedBudget::limit)return 33;
  }
  // Distinguish local quota denial from shared pressure; cancellation is idempotent
  // and does not return any bytes that were already admitted.
@@ -130,6 +130,6 @@ int main(){
  valid=valid&&total==64&&b.used()==PinnedBudget::limit;
  phase.arrive_and_wait();
  for(auto& worker:workers)worker.join();
- if(!valid||b.used())return 18;
+ if(!valid||b.used()||b.peak()!=PinnedBudget::limit)return 18;
  return 0;
 }

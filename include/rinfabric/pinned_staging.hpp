@@ -18,7 +18,7 @@ inline bool pinned_idle_reclaimable(std::chrono::steady_clock::duration age,bool
  return age>=timeout||(pressure&&(!reserved||age>=std::chrono::seconds(2)));
 }
 class PinnedBudget {
- std::atomic<std::size_t> used_{0},sessions_{0};
+ std::atomic<std::size_t> used_{0},sessions_{0},peak_{0};
  using Clock=std::chrono::steady_clock;
  struct Waiter {const void* owner=nullptr;std::size_t key=0;Clock::time_point expires{};};
  std::mutex admission_;
@@ -44,7 +44,10 @@ private:
    if(chunks>limit/chunk)return false;
    const auto bytes=chunks*chunk;
    auto n=used_.load();
-   while(n<=limit-bytes){if(used_.compare_exchange_weak(n,n+bytes))return true;}
+   while(n<=limit-bytes){if(used_.compare_exchange_weak(n,n+bytes)){
+     auto high=peak_.load();while(high<n+bytes&&!peak_.compare_exchange_weak(high,n+bytes)){}
+     return true;
+   }}
    return false;
  }
 public:
@@ -75,12 +78,13 @@ public:
  }
  void release()noexcept{used_.fetch_sub(chunk);}
  std::size_t used()const noexcept{return used_.load();}
+ std::size_t peak()const noexcept{return peak_.load();}
 };
 enum class PinnedAdmission { admitted, quota_limit, contended };
 // Owner-thread quota layered over the process-wide atomic budget.
 class PinnedSessionBudget {
  PinnedBudget& global_;
- std::size_t used_=0;
+ std::size_t used_=0,peak_=0;
 public:
  static constexpr std::size_t limit=16*PinnedBudget::chunk;
  static std::size_t configured_limit()noexcept{
@@ -109,12 +113,12 @@ public:
  bool reserve(std::size_t chunks=1)noexcept{
    if(chunks>available()/PinnedBudget::chunk){cancel_wait();return false;}
    if(!global_.reserve(chunks,this))return false;
-   used_+=chunks*PinnedBudget::chunk;return true;
+   used_+=chunks*PinnedBudget::chunk;peak_=std::max(peak_,used_);return true;
  }
  PinnedAdmission reserve_ordered_result(std::size_t chunks,std::size_t key)noexcept{
    if(chunks>available()/PinnedBudget::chunk){cancel_wait();return PinnedAdmission::quota_limit;}
    if(!global_.reserve_ordered(this,key,chunks))return PinnedAdmission::contended;
-   used_+=chunks*PinnedBudget::chunk;return PinnedAdmission::admitted;
+   used_+=chunks*PinnedBudget::chunk;peak_=std::max(peak_,used_);return PinnedAdmission::admitted;
  }
  bool reserve_ordered(std::size_t chunks,std::size_t key)noexcept{
    return reserve_ordered_result(chunks,key)==PinnedAdmission::admitted;
@@ -122,6 +126,7 @@ public:
  void cancel_wait()noexcept{global_.cancel(this);}
  void release()noexcept{used_-=PinnedBudget::chunk;global_.release();}
  std::size_t used()const noexcept{return used_;}
+ std::size_t peak()const noexcept{return peak_;}
 };
 // Single worker-owned staging buffer. Allocation and release callbacks report
 // positively confirmed success; failures with a nonnull pointer are retained.

@@ -5,6 +5,7 @@
 #include <string>
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <rinfabric/pinned_staging.hpp>
 namespace rinfabric {
 namespace {
@@ -131,6 +132,10 @@ public:
       if(synchronize_context()==MemoryStatus::ok){release_copies();if(use_staging){release_downloads();release_uploads();release_staging();}}
       destroy(ctx);
     }
+    const auto* report=std::getenv("RINFABRIC_RPC_METRICS");
+    if(report&&std::strcmp(report,"1")==0)
+      std::fprintf(stderr,"RINFABRIC_PINNED_METRICS {\"schema\":1,\"session_peak_bytes\":%zu,\"session_remaining_bytes\":%zu,\"process_peak_bytes\":%zu,\"process_current_bytes\":%zu,\"process_limit_bytes\":%zu}\n",
+        session_budget.peak(),session_budget.used(),staging_budget.peak(),staging_budget.used(),PinnedBudget::limit);
   }
   bool release_staging(){
     sync_idle_since={};

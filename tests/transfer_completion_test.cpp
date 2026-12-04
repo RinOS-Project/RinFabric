@@ -501,7 +501,7 @@ int main(){
    }
    unsigned count=0;
    for(auto ok:accepted)if(ok)++count;
-   if(count!=4||DeferredDownload::used_bytes()!=4096)return 74;
+   if(count!=4||DeferredDownload::used_bytes()!=4096||DeferredDownload::peak_bytes()!=4096)return 74;
    DeferredDownload blocked;
    if(blocked.allocate(1))return 75;
    for(std::size_t i=0;i<accepted.size();++i)if(accepted[i]){
@@ -513,7 +513,7 @@ int main(){
    }
    for(auto& allocation:allocations)allocation.reset();
    blocked.reset();
-   if(DeferredDownload::used_bytes()!=0)return 78;
+   if(DeferredDownload::used_bytes()!=0||DeferredDownload::peak_bytes()!=4096)return 78;
  }
  return 0;
 }

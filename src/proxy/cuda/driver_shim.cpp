@@ -29,6 +29,7 @@
 #include <cuda.h>
 #include <rinfabric/proxy_launch.hpp>
 #include <fstream>
+#include <cstdio>
 #include <rinfabric/module_format.hpp>
 #include <rinfabric/ptx_schema.hpp>
 #include <cstdlib>
@@ -107,12 +108,20 @@ struct Context {
   std::array<std::optional<PendingCopy>,copy_pipeline_capacity> pending_copies{};
   static constexpr std::size_t upload_snapshot_limit=16u*1024u*1024u;
   bool queued_upload_enabled=false,queued_download_enabled=false,queued_kernel_enabled=false,queued_event_enabled=false;
-  std::size_t copy_head=0,copy_count=0,pending_upload_bytes=0;
+  std::size_t copy_head=0,copy_count=0,pending_upload_bytes=0,peak_pending_upload_bytes=0;
   bool pending_copy()const noexcept{return copy_count!=0;}
   PendingCopy& first_copy()noexcept{return *pending_copies[copy_head];}
   CUresult pending_copy_error=CUDA_SUCCESS;
   // Last member: join before destroying the pending reply, connection or leases.
   std::unique_ptr<HostSubmissionQueue> submission_lane;
+  ~Context(){
+    // Join the lane before sampling shared scratch usage or destroying leases.
+    submission_lane.reset();
+    const auto* report=std::getenv("RINFABRIC_RPC_METRICS");
+    if(!native&&report&&std::strcmp(report,"1")==0)
+      std::fprintf(stderr,"RINFABRIC_TRANSFER_MEMORY_METRICS {\"schema\":1,\"upload_snapshot_peak_bytes\":%zu,\"upload_snapshot_current_bytes\":%zu,\"upload_snapshot_limit_bytes\":%zu,\"process_download_peak_bytes\":%zu,\"process_download_current_bytes\":%zu,\"process_download_limit_bytes\":%zu}\n",
+        peak_pending_upload_bytes,pending_upload_bytes,upload_snapshot_limit,DeferredDownload::peak_bytes(),DeferredDownload::used_bytes(),DeferredDownload::configured_limit());
+  }
 };
 struct RemoteDevice {
   Endpoint endpoint;
@@ -1504,7 +1513,7 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
           // All fields are non-allocating moves/copies after acceptance.
           const auto tail=(c->copy_head+c->copy_count)%Context::copy_pipeline_capacity;
           c->pending_copies[tail].emplace(Context::PendingCopy{*ticket,identity,*dependency,receipts,std::move(reply),std::move(upload),std::move(download),false,std::move(queued.result)});
-          c->pending_upload_bytes+=charge;++c->copy_count;
+          c->pending_upload_bytes+=charge;c->peak_pending_upload_bytes=std::max(c->peak_pending_upload_bytes,c->pending_upload_bytes);++c->copy_count;
           return CUDA_SUCCESS;
         }
         c->transfers.release_queued_command(*dependency,identity);

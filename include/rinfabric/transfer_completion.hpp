@@ -30,7 +30,7 @@ struct CompletionStream {
 // Shared process-wide budget for early-collected download bytes. Allocation
 // happens before any DMA is submitted; move-only ownership releases on retirement.
 class DeferredDownload {
- static inline std::atomic<std::size_t> used_{0};
+ static inline std::atomic<std::size_t> used_{0},peak_{0};
  std::unique_ptr<unsigned char[]> data_;
  std::size_t size_=0;
 public:
@@ -41,6 +41,8 @@ public:
    return value;
  }
  static std::size_t used_bytes()noexcept{return used_.load();}
+ // Charged high-water includes in-progress allocations, even if new fails.
+ static std::size_t peak_bytes()noexcept{return peak_.load();}
  DeferredDownload()=default;
  DeferredDownload(const DeferredDownload&)=delete;
  DeferredDownload& operator=(const DeferredDownload&)=delete;
@@ -56,6 +58,7 @@ public:
    auto used=used_.load();
    while(used<=budget-n){
      if(used_.compare_exchange_weak(used,used+n)){
+       auto high=peak_.load();while(high<used+n&&!peak_.compare_exchange_weak(high,used+n)){}
        data_.reset(new(std::nothrow) unsigned char[n]);
        if(!data_){used_.fetch_sub(n);return false;}
        size_=n;return true;

@@ -12,6 +12,11 @@
 #include <utility>
 #include <cstddef>
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <sstream>
+#include <locale>
 #include <rinfabric/memory_rpc.hpp>
 namespace rinfabric {
 // Single execution lane; the owner must join it before releasing any context
@@ -36,16 +41,33 @@ public:
    std::future<Outcome> result;
  };
  static constexpr std::size_t capacity=64;
+ struct Metrics {
+   std::uint64_t accepted=0,claimed=0,eligible_dispatched=0,batch_groups=0,batch_jobs=0,single_jobs=0;
+   std::array<std::uint64_t,5> admissions{},outcomes{};
+   std::uint64_t wait_total_ns=0,wait_max_ns=0,busy_ns=0,lifetime_ns=0;
+   std::size_t outstanding=0,peak_outstanding=0,charged_bytes=0,peak_charged_bytes=0,byte_limit=0;
+   std::string json()const{
+     std::ostringstream out;out.imbue(std::locale::classic());out<<"{\"schema\":1";
+     auto field=[&](const char* name,std::uint64_t value){out<<",\""<<name<<"\":"<<value;};
+     field("accepted",accepted);field("claimed",claimed);field("eligible_dispatched",eligible_dispatched);
+     field("batch_groups",batch_groups);field("batch_jobs",batch_jobs);field("single_jobs",single_jobs);
+     field("wait_total_ns",wait_total_ns);field("wait_max_ns",wait_max_ns);field("busy_ns",busy_ns);field("lifetime_ns",lifetime_ns);
+     field("outstanding",outstanding);field("peak_outstanding",peak_outstanding);field("capacity",capacity);
+     field("charged_bytes",charged_bytes);field("peak_charged_bytes",peak_charged_bytes);field("byte_limit",byte_limit);
+     auto vector=[&](const char* name,const auto& values){out<<",\""<<name<<"\":[";for(std::size_t i=0;i<values.size();++i){if(i)out<<',';out<<values[i];}out<<']';};
+     vector("admissions",admissions);vector("outcomes",outcomes);out<<'}';return out.str();
+   }
+ };
 private:
  struct Job {
    std::uint64_t id=0;
    std::size_t bytes=0;
-   Clock::time_point deadline{};
+   Clock::time_point deadline{},enqueued{};
    Task task;
    std::optional<BatchItem> batch;
    std::promise<Outcome> promise;
  };
- std::mutex mutex_;
+ mutable std::mutex mutex_;
  std::condition_variable ready_;
  std::array<std::optional<Job>,capacity> queued_{};
  std::size_t bytes_=0, outstanding_=0;
@@ -57,7 +79,27 @@ private:
  const bool batch_v2_;
  std::uint64_t next_=1;
  bool closing_=false;
+ Metrics metrics_{};
+ const Clock::time_point created_=Clock::now();
+ const bool report_metrics_=[] {const auto* v=std::getenv("RINFABRIC_RPC_METRICS");return v&&std::strcmp(v,"1")==0;}();
  std::thread worker_;
+ static std::uint64_t elapsed(Clock::time_point start)noexcept{
+   return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count());
+ }
+ // Called under mutex, once per claimed job (including expired/cancelled).
+ void record_claim(const Job& job){
+   auto ns=elapsed(job.enqueued);++metrics_.claimed;metrics_.wait_total_ns+=ns;
+   metrics_.wait_max_ns=std::max(metrics_.wait_max_ns,ns);
+ }
+ void record_dispatch(std::size_t count,bool eligible){
+   std::lock_guard lock(mutex_);
+   if(eligible)metrics_.eligible_dispatched+=count;
+   if(count>1){++metrics_.batch_groups;metrics_.batch_jobs+=count;}
+   else ++metrics_.single_jobs;
+ }
+ void record_busy(Clock::time_point start){
+   auto ns=elapsed(start);std::lock_guard lock(mutex_);metrics_.busy_ns+=ns;
+ }
  // Called under mutex. Monotonic IDs preserve FIFO even across holes.
  std::optional<Job>* oldest(){
    auto* first=static_cast<std::optional<Job>*>(nullptr);
@@ -67,7 +109,7 @@ private:
  std::optional<Job> take_oldest(){
    auto* first=oldest();
    if(!first)return {};
-   auto job=std::move(*first);first->reset();return job;
+   auto job=std::move(*first);first->reset();record_claim(*job);return job;
  }
  // Only invoked with a claimed contiguous prefix of at least two jobs.
  // The transport validates the complete result vector before returning ok.
@@ -85,7 +127,9 @@ private:
      // No bytes were sent. Conservatively expire the group at its earliest
      // deadline; no later job may run past the failed prefix.
      outcomes.fill(Outcome::cancelled);outcomes[0]=Outcome::expired;
-   }else try{
+   }else{
+     record_dispatch(jobs.size(),true);const auto start=Clock::now();
+     try{
      auto reply=batch_send_(std::span(commands).first(jobs.size()),std::span(results).first(jobs.size()),deadline);
      if(reply.io==IoStatus::ok&&reply.status==MemoryStatus::ok){
        bool stopped=false,valid=true;std::uint64_t last_receipt=0,last_download=0;
@@ -110,7 +154,9 @@ private:
          else outcomes[i]=Outcome::uncertain;
        }
      }else for(auto& job:jobs){job->batch->reply->io=reply.io;job->batch->reply->status=reply.status;}
-   }catch(...){outcomes.fill(Outcome::uncertain);}
+     }catch(...){outcomes.fill(Outcome::uncertain);}
+     record_busy(start);
+   }
    // Close admission before exposing any result, even the successful prefix.
    for(std::size_t i=0;i<jobs.size();++i)if(outcomes[i]!=Outcome::submitted){request_stop();break;}
    for(std::size_t i=0;i<jobs.size();++i)finish(*jobs[i],outcomes[i]);
@@ -125,7 +171,7 @@ private:
    job.task={};job.batch.reset();
    {
      std::lock_guard lock(mutex_);
-     bytes_-=job.bytes;--outstanding_;
+     bytes_-=job.bytes;--outstanding_;++metrics_.outcomes[static_cast<std::size_t>(outcome)];
    }
    job.promise.set_value(outcome);
  }
@@ -167,6 +213,7 @@ private:
          // Once claimed for execution, cancel/stop cannot revoke this job.
          // Exceptions are ambiguous delivery, never permission to retry.
          outcome=Outcome::uncertain;
+         record_dispatch(1,bool(job->batch));const auto start=Clock::now();
          try{
            switch(job->task()){
              case Dispatch::submitted:outcome=Outcome::submitted;break;
@@ -174,6 +221,7 @@ private:
              case Dispatch::uncertain:break;
            }
          }catch(...){}
+         record_busy(start);
        }
      }
      // Close admission before publishing the first failure; the single
@@ -191,21 +239,27 @@ public:
  bool batching_kernels()const noexcept{return batching()&&batch_v2_;}
  HostSubmissionQueue(const HostSubmissionQueue&)=delete;
  HostSubmissionQueue& operator=(const HostSubmissionQueue&)=delete;
- ~HostSubmissionQueue(){stop();}
+ ~HostSubmissionQueue(){stop();if(report_metrics_)try{auto json=metrics().json();std::fprintf(stderr,"RINFABRIC_QUEUE_METRICS %s\n",json.c_str());}catch(...){} }
+ Metrics metrics()const{
+   std::lock_guard lock(mutex_);auto copy=metrics_;copy.outstanding=outstanding_;copy.charged_bytes=bytes_;copy.byte_limit=byte_limit_;copy.lifetime_ns=elapsed(created_);return copy;
+ }
  Receipt enqueue(std::size_t bytes,Clock::time_point deadline,Task task,std::optional<BatchItem> batch={}){
-   if(!task||bytes>byte_limit_||(batch&&!batch->reply))return {Admission::invalid};
    std::lock_guard lock(mutex_);
-   if(closing_||!next_)return {Admission::closed};
-   if(Clock::now()>=deadline)return {Admission::expired};
-   if(outstanding_==capacity||bytes>byte_limit_-bytes_)return {Admission::full};
+   auto reject=[&](Admission reason)->Receipt{++metrics_.admissions[static_cast<std::size_t>(reason)];return {reason};};
+   if(!task||bytes>byte_limit_||(batch&&!batch->reply))return reject(Admission::invalid);
+   if(closing_||!next_)return reject(Admission::closed);
+   if(Clock::now()>=deadline)return reject(Admission::expired);
+   if(outstanding_==capacity||bytes>byte_limit_-bytes_)return reject(Admission::full);
    for(auto& slot:queued_)if(!slot){
-     Job job;job.id=next_;job.bytes=bytes;job.deadline=deadline;job.task=std::move(task);job.batch=std::move(batch);
+     Job job;job.id=next_;job.bytes=bytes;job.deadline=deadline;job.enqueued=Clock::now();job.task=std::move(task);job.batch=std::move(batch);
      auto future=job.promise.get_future();
      auto id=next_++;slot.emplace(std::move(job));
-     bytes_+=bytes;++outstanding_;
+     bytes_+=bytes;++outstanding_;++metrics_.accepted;++metrics_.admissions[0];
+     metrics_.peak_outstanding=std::max(metrics_.peak_outstanding,outstanding_);
+     metrics_.peak_charged_bytes=std::max(metrics_.peak_charged_bytes,bytes_);
      ready_.notify_one();return {Admission::accepted,id,std::move(future)};
    }
-   return {Admission::full};
+   return reject(Admission::full);
  }
  // Only queued work is cancellable. The executing task owns its result.
  bool cancel(std::uint64_t id){

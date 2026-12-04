@@ -303,5 +303,38 @@ int main(){
  }
  if(!staged_wave_fits(20,4,72,false)||staged_wave_fits(20,4,71,false)||
     !staged_wave_fits(12,4,80,true)||staged_wave_fits(12,4,79,true))return 41;
+ // Deterministic queue metrics: hold the worker, fill quota, cancel a job,
+ // form one batch, then dispatch a singleton past a nonbatch barrier.
+ {
+   std::promise<void> entered,release;auto started=entered.get_future();auto go=release.get_future();
+   auto end=Q::Clock::now()+5s;
+   Q lane(16,true,16,[](auto cmds,auto out,auto)->MemoryReply{
+     if(cmds.size()!=2)return {IoStatus::error};
+     for(auto& result:out)result={true,MemoryStatus::ok,0};
+     return {IoStatus::ok,MemoryStatus::ok};
+   });
+   auto head=lane.enqueue(4,end,[&]{entered.set_value();go.wait();return Q::Dispatch::submitted;});
+   if(head.admission!=Q::Admission::accepted||started.wait_for(2s)!=std::future_status::ready){release.set_value();return 42;}
+   auto task=[](){return Q::Dispatch::submitted;};
+   auto put=[&](std::uint64_t event){return lane.enqueue(4,end,task,Q::BatchItem{SubmissionCommand::record(event,0),std::make_shared<MemoryReply>()});};
+   auto a=put(1),b=put(2),cancelled=put(3);
+   auto full=lane.enqueue(1,end,task);
+   auto before=lane.metrics();
+   auto cancelled_ok=lane.cancel(cancelled.id);
+   auto barrier=lane.enqueue(0,end,task),single=put(4);
+   release.set_value();
+   if(a.admission!=Q::Admission::accepted||b.admission!=Q::Admission::accepted||
+      cancelled.admission!=Q::Admission::accepted||!cancelled_ok||full.admission!=Q::Admission::full||
+      barrier.admission!=Q::Admission::accepted||single.admission!=Q::Admission::accepted||
+      before.accepted!=4||before.outstanding!=4||before.charged_bytes!=16||before.peak_charged_bytes!=16)return 43;
+   if(head.result.get()!=Q::Outcome::submitted||a.result.get()!=Q::Outcome::submitted||b.result.get()!=Q::Outcome::submitted||
+      cancelled.result.get()!=Q::Outcome::cancelled||barrier.result.get()!=Q::Outcome::submitted||single.result.get()!=Q::Outcome::submitted)return 44;
+   lane.stop();
+   auto m=lane.metrics();
+   if(m.accepted!=6||m.claimed!=5||m.batch_groups!=1||m.batch_jobs!=2||m.eligible_dispatched!=3||
+      m.single_jobs!=3||m.outstanding||m.charged_bytes||m.peak_outstanding!=5||m.peak_charged_bytes!=16||
+      m.admissions[0]!=6||m.admissions[2]!=1||m.outcomes[0]!=5||m.outcomes[3]!=1||
+      m.wait_max_ns>m.wait_total_ns||m.busy_ns>m.lifetime_ns)return 45;
+ }
  return 0;
 }
