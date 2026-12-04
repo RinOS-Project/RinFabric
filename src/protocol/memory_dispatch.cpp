@@ -744,7 +744,8 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
       auto a=session_->allocate(get(b,0));return reply(id,a.status,words({a.handle}));
     }
     case MemoryOp::collective_acquire:{
-      auto a=session_->collective_acquire(get(b,0));return reply(id,a.status,words({a.handle}));
+      if(peer_&&session_->allocation_pressure(get(b,0))){auto rc=peer_->reclaim_direct(true);if(rc!=MemoryStatus::ok)return reply(id,rc);}
+      auto a=session_->collective_acquire(get(b,0),!peer_);return reply(id,a.status,words({a.handle}));
     }
     case MemoryOp::collective_release:return reply(id,session_->collective_release(get(b,0)));
     case MemoryOp::free:return reply(id,session_->free(get(b,0)));

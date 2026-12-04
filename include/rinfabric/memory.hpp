@@ -63,6 +63,11 @@ public:
   virtual MemoryStatus memory_info(MemoryInfo&) {return MemoryStatus::unavailable;}
   virtual MemoryStatus allocate(std::size_t,DeviceAddress&)=0;
   virtual MemoryStatus free(DeviceAddress)=0;
+  // Positively completed stream-ordered allocation/free. Only unavailable
+  // or limit with no allocation means definite pre-submission refusal.
+  virtual bool ordered_allocator_supported()const noexcept{return false;}
+  virtual MemoryStatus allocate_ordered(std::size_t,DeviceAddress&){return MemoryStatus::unavailable;}
+  virtual MemoryStatus free_ordered(DeviceAddress){return MemoryStatus::unavailable;}
   virtual MemoryStatus upload(DeviceAddress,std::span<const std::uint8_t>)=0;
   virtual MemoryStatus download(DeviceAddress,std::span<std::uint8_t>)=0;
   virtual MemoryStatus copy(DeviceAddress dst,DeviceAddress src,std::size_t)=0;
@@ -156,7 +161,7 @@ public:
   MemoryStatus memory_info(MemoryInfo&);
   AllocationResult allocate(std::uint64_t bytes);
   MemoryStatus free(std::uint64_t handle);
-  AllocationResult collective_acquire(std::uint64_t bytes);
+  AllocationResult collective_acquire(std::uint64_t bytes,bool allow_ordered=false);
   MemoryStatus collective_release(std::uint64_t handle);
   MemoryStatus upload(std::uint64_t handle,std::uint64_t offset,std::span<const std::uint8_t>);
   bool valid_transfer_range(std::uint64_t handle,std::uint64_t offset,std::uint64_t bytes)const{return resolve(handle,offset,bytes).has_value();}
@@ -247,7 +252,8 @@ public:
   MemoryStatus launch(std::uint64_t function,std::uint64_t stream,LaunchShape,std::span<const KernelArg>);
   std::uint64_t used_bytes() const noexcept {return ledger_.used_bytes();}
 private:
-  struct Allocation {DeviceAddress address;std::uint64_t bytes;bool collective=false;};
+  struct Allocation {DeviceAddress address;std::uint64_t bytes;bool collective=false,ordered=false,uncertain=false;};
+  AllocationResult allocate_impl(std::uint64_t,bool ordered);
   struct CachedScratch {DeviceAddress address=0;std::uint64_t bytes=0,charge=0;std::chrono::steady_clock::time_point idle{};bool uncertain=false;};
   std::array<CachedScratch,3> collective_cache_{};
   MemoryStatus reclaim_collective_cache(bool expired_only=false);

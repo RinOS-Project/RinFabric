@@ -70,7 +70,11 @@ MemorySession::~MemorySession(){
     (void)reclaim_collective_cache();
     for(auto& [id,m]:modules_)backend_->unload_module(m);
     for(auto& [id,o]:sync_)backend_->destroy_sync(o.kind,o.native);
-    for(auto& [id,a]:allocations_)backend_->free(a.address);
+    for(auto& [id,a]:allocations_){
+      if(a.uncertain)continue; // never retry an ambiguous allocation/free
+      if(a.ordered)backend_->free_ordered(a.address);
+      else backend_->free(a.address);
+    }
     // A live/uncertain NIC mapping must never outlive its CUDA context.
     if(gdr_charge_)(void)backend_.release();
   }
@@ -81,6 +85,18 @@ MemoryStatus MemorySession::reset_context(){
   if(ipc_export_charge_||ipc_import_charge_||(gdr_charge_&&!gdr_idle_.address))return MemoryStatus::not_ready;
   if(reclaim_gdr_idle()!=MemoryStatus::ok||reclaim_receive_scratch()!=MemoryStatus::ok)return MemoryStatus::driver_error;
   if(!async_leases_.empty()&&synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
+  // Pool allocations are explicitly retired before context destruction.
+  // Do not assume a device-wide pool is destroyed with this context.
+  if(std::any_of(allocations_.begin(),allocations_.end(),[](const auto& e){return e.second.ordered;})){
+    if(synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
+    for(auto it=allocations_.begin();it!=allocations_.end();){
+      auto& a=it->second;
+      if(!a.ordered){++it;continue;}
+      if(a.uncertain)return MemoryStatus::driver_error;
+      if(backend_->free_ordered(a.address)!=MemoryStatus::ok){a.uncertain=true;ordering_uncertain_=true;return MemoryStatus::driver_error;}
+      ledger_.release(it->first);it=allocations_.erase(it);
+    }
+  }
   backend_->cancel_staging_wait();
   auto status=backend_->reset_context();
   if(status==MemoryStatus::ok){
@@ -101,7 +117,8 @@ MemoryStatus MemorySession::memory_info(MemoryInfo& out){
   out={ledger_.object_available()?std::min({physical.free_bytes,remaining,total}):0,total};
   return MemoryStatus::ok;
 }
-AllocationResult MemorySession::allocate(std::uint64_t n){
+AllocationResult MemorySession::allocate(std::uint64_t n){return allocate_impl(n,false);}
+AllocationResult MemorySession::allocate_impl(std::uint64_t n,bool ordered){
   if(!backend_)return {MemoryStatus::unavailable};
   if(!n||n>std::numeric_limits<std::size_t>::max())return {MemoryStatus::invalid};
   if(peer_quarantined_||reclaim_collective_cache()!=MemoryStatus::ok)return {MemoryStatus::driver_error};
@@ -112,7 +129,21 @@ AllocationResult MemorySession::allocate(std::uint64_t n){
   try {allocations_.emplace(*id,Allocation{0,n});}
   catch(...){ledger_.release(*id);throw;}
   auto& a=allocations_.at(*id);
-  auto status=backend_->allocate(static_cast<std::size_t>(n),a.address);
+  MemoryStatus status=MemoryStatus::unavailable;
+  if(ordered&&backend_->ordered_allocator_supported()){
+    a.ordered=true;
+    status=backend_->allocate_ordered(static_cast<std::size_t>(n),a.address);
+    if(status==MemoryStatus::ok&&a.address)return {MemoryStatus::ok,*id};
+    if(status==MemoryStatus::unavailable&&!a.address)a.ordered=false;
+    else if(status==MemoryStatus::limit&&!a.address){
+      allocations_.erase(*id);ledger_.release(*id);return {status};
+    }else{
+      // Keep the charge until session teardown. Never publish a pointer
+      // or issue a legacy free after an uncertain pool allocation.
+      a.uncertain=true;ordering_uncertain_=true;return {MemoryStatus::driver_error};
+    }
+  }
+  status=backend_->allocate(static_cast<std::size_t>(n),a.address);
   if(status!=MemoryStatus::ok){
     if(a.address)backend_->free(a.address);
     allocations_.erase(*id);ledger_.release(*id);return {status};
@@ -133,7 +164,7 @@ MemoryStatus MemorySession::reclaim_collective_cache(bool expired_only){
   }
   return MemoryStatus::ok;
 }
-AllocationResult MemorySession::collective_acquire(std::uint64_t n){
+AllocationResult MemorySession::collective_acquire(std::uint64_t n,bool allow_ordered){
   if(!backend_)return {MemoryStatus::unavailable};
   if(!n||n>std::numeric_limits<std::size_t>::max())return {MemoryStatus::invalid};
   if(peer_quarantined_||reclaim_collective_cache(true)!=MemoryStatus::ok)return {MemoryStatus::driver_error};
@@ -148,7 +179,10 @@ AllocationResult MemorySession::collective_acquire(std::uint64_t n){
       return {MemoryStatus::ok,*id};
     }
   }
-  auto r=allocate(n);
+  // Pool visibility differs from ordinary allocations. Only a dispatcher
+  // with no direct-peer transport can admit these scratch allocations.
+  // Keep the existing charged cache for module-free sessions.
+  auto r=allocate_impl(n,allow_ordered&&dependency_retire_&&!ordering_uncertain_&&!modules_.empty());
   if(r.status==MemoryStatus::ok)allocations_.at(r.handle).collective=true;
   return r;
 }
@@ -156,7 +190,7 @@ MemoryStatus MemorySession::collective_release(std::uint64_t id){
   if(peer_quarantined_)return MemoryStatus::driver_error;
   auto it=allocations_.find(id);
   if(it==allocations_.end()||!it->second.collective)return MemoryStatus::invalid;
-  if(peer_independent_work_allowed()&&it->second.bytes<=reduction_max_bytes){
+  if(peer_independent_work_allowed()&&!it->second.ordered&&it->second.bytes<=reduction_max_bytes){
     auto rc=reap_uploads();if(rc!=MemoryStatus::ok)return MemoryStatus::driver_error;
     rc=reap_copies();if(rc!=MemoryStatus::ok)return MemoryStatus::driver_error;
     if(async_leases_.busy(id))return MemoryStatus::not_ready;
@@ -173,15 +207,19 @@ MemoryStatus MemorySession::collective_release(std::uint64_t id){
 MemoryStatus MemorySession::free(std::uint64_t id){
   if(peer_quarantined_)return MemoryStatus::driver_error;
   auto i=allocations_.find(id);if(i==allocations_.end())return MemoryStatus::invalid;
+  if(i->second.uncertain)return MemoryStatus::driver_error;
   if(async_leases_.busy(id))return MemoryStatus::not_ready;
   if((ordering_uncertain_||!modules_.empty())&&synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
-  auto status=backend_->free(i->second.address);
+  auto status=i->second.ordered?backend_->free_ordered(i->second.address):backend_->free(i->second.address);
+  if(i->second.ordered&&status!=MemoryStatus::ok){
+    i->second.uncertain=true;ordering_uncertain_=true;return MemoryStatus::driver_error;
+  }
   if(status==MemoryStatus::ok){allocations_.erase(i);ledger_.release(id);}
   return status;
 }
 std::optional<DeviceAddress> MemorySession::resolve(std::uint64_t id,std::uint64_t offset,std::uint64_t n) const{
   auto i=allocations_.find(id);
-  if(i==allocations_.end()||offset>i->second.bytes||n>i->second.bytes-offset||offset>std::numeric_limits<DeviceAddress>::max()-i->second.address)return {};
+  if(i==allocations_.end()||i->second.uncertain||offset>i->second.bytes||n>i->second.bytes-offset||offset>std::numeric_limits<DeviceAddress>::max()-i->second.address)return {};
   auto start=i->second.address+offset;
   if(n && n-1>std::numeric_limits<DeviceAddress>::max()-start)return {};
   return start;

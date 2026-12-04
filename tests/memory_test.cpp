@@ -8,6 +8,14 @@ using namespace rinfabric;
 struct Fake final:MemoryBackend{
   std::array<std::uint8_t,128> data{};unsigned& frees;bool fail=false;DeviceAddress next=1;
   explicit Fake(unsigned& f):frees(f){}
+  bool ordered_supported=false,ordered_free_fail=false;
+  MemoryStatus ordered_alloc_status=MemoryStatus::ok;
+  unsigned ordered_allocs=0,ordered_frees=0;
+  bool ordered_allocator_supported()const noexcept override{return ordered_supported;}
+  MemoryStatus allocate_ordered(std::size_t n,DeviceAddress& p)override{++ordered_allocs;if(ordered_alloc_status!=MemoryStatus::ok)return ordered_alloc_status;return allocate(n,p);}
+  MemoryStatus free_ordered(DeviceAddress p)override{++ordered_frees;return ordered_free_fail?MemoryStatus::driver_error:free(p);}
+  MemoryStatus load_ptx(std::string_view,NativeObject& out)override{out=99;return MemoryStatus::ok;}
+  MemoryStatus unload_module(NativeObject)override{return MemoryStatus::ok;}
   bool ipc_enabled=false,fence_fail=false;unsigned ipc_calls=0;
   bool gdr_enabled=false,scoped=false;unsigned gdr_flushes=0,gdr_releases=0,gdr_allocations=0,scoped_copies=0,context_fences=0;
   bool scoped_peer_supported()const noexcept override{return scoped;}
@@ -330,6 +338,27 @@ int main(){
     if(user.status!=MemoryStatus::ok||m.used_bytes()!=32||frees!=before+2||
        m.collective_release(user.handle)!=MemoryStatus::invalid)return 80;
     if(m.free(user.handle)!=MemoryStatus::ok)return 81;
+  }
+  {
+    auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->ordered_supported=true;
+    MemorySession m(std::move(f),64,8,false,true);
+    auto mod=m.load_ptx("test");if(mod.status!=MemoryStatus::ok)return 82;
+    auto a=m.collective_acquire(8,true),b=m.collective_acquire(8,false);
+    if(a.status!=MemoryStatus::ok||b.status!=MemoryStatus::ok||raw->ordered_allocs!=1)return 83;
+    auto before=raw->context_fences;
+    if(m.collective_release(a.handle)!=MemoryStatus::ok||raw->ordered_frees!=1||raw->context_fences!=before+1||
+       m.collective_release(b.handle)!=MemoryStatus::ok||raw->ordered_frees!=1)return 84;
+    raw->ordered_alloc_status=MemoryStatus::limit;
+    auto refused=m.collective_acquire(8,true);
+    if(refused.status!=MemoryStatus::limit||refused.handle||m.used_bytes()!=4)return 85;
+    raw->ordered_alloc_status=MemoryStatus::unavailable;
+    auto fallback=m.collective_acquire(8,true);
+    if(fallback.status!=MemoryStatus::ok||m.collective_release(fallback.handle)!=MemoryStatus::ok||raw->ordered_frees!=1)return 86;
+    raw->ordered_alloc_status=MemoryStatus::ok;
+    auto c=m.collective_acquire(8,true);if(c.status!=MemoryStatus::ok)return 87;
+    raw->ordered_free_fail=true;
+    if(m.collective_release(c.handle)!=MemoryStatus::driver_error||m.valid_transfer_range(c.handle,0,1)||
+       m.free(c.handle)!=MemoryStatus::driver_error||raw->ordered_frees!=2||m.used_bytes()!=12)return 88;
   }
   auto usage=ipc_scratch_usage();
   if(usage.charged_bytes!=2*ipc_scratch_bytes||usage.quarantined_bytes!=usage.charged_bytes)return 25;

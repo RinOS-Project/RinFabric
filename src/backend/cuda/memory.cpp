@@ -36,6 +36,9 @@ using P2PAttribute=int(RF_CUDA_CALL*)(int*,int,int,int);
 using MemInfo=int(RF_CUDA_CALL*)(std::size_t*,std::size_t*);
 using Alloc=int(RF_CUDA_CALL*)(DeviceAddress*,std::size_t);
 using Free=int(RF_CUDA_CALL*)(DeviceAddress);
+using AllocAsync=int(RF_CUDA_CALL*)(DeviceAddress*,std::size_t,void*);
+using FreeAsync=int(RF_CUDA_CALL*)(DeviceAddress,void*);
+using DeviceAttribute=int(RF_CUDA_CALL*)(int*,int,int);
 using HtoD=int(RF_CUDA_CALL*)(DeviceAddress,const void*,std::size_t);
 using DtoH=int(RF_CUDA_CALL*)(void*,DeviceAddress,std::size_t);
 using DtoD=int(RF_CUDA_CALL*)(DeviceAddress,DeviceAddress,std::size_t);
@@ -84,6 +87,8 @@ public:
   CanAccessPeer can_access_peer=nullptr;P2PAttribute p2p_attribute=nullptr;
   MemInfo mem_info=nullptr;
   Alloc alloc=nullptr; Free release=nullptr; HtoD htd=nullptr; DtoH dth=nullptr; DtoD dtd=nullptr;
+  AllocAsync alloc_async=nullptr;FreeAsync free_async=nullptr;
+  bool memory_pools_supported=false;
   PeerCopy peer_copy=nullptr;
   PeerCopyAsync peer_copy_async=nullptr;
 #ifdef __linux__
@@ -473,6 +478,35 @@ DONE:
   }
   MemoryStatus allocate(std::size_t n,DeviceAddress& out) override{return invoke([&]{return alloc(&out,n);});}
   MemoryStatus free(DeviceAddress p) override{return invoke([&]{return release(p);});}
+  bool ordered_allocator_supported()const noexcept override{
+    return memory_pools_supported&&alloc_async&&free_async&&scoped_peer_supported();
+  }
+  MemoryStatus allocate_ordered(std::size_t n,DeviceAddress& out)override{
+    out=0;
+    if(poisoned)return MemoryStatus::driver_error;
+    if(!ordered_allocator_supported())return MemoryStatus::unavailable;
+    auto rc=prepare_peer_stream();if(rc!=MemoryStatus::ok)return rc;
+    int raw=-1;
+    // Preserve the CUDA result separately from context push/pop success.
+    rc=invoke([&]{raw=alloc_async(&out,n,peer_stream);return 0;});
+    if(rc==MemoryStatus::ok&&!out){
+      if(raw==2)return MemoryStatus::limit; // CUDA_ERROR_OUT_OF_MEMORY
+      if(raw==801){memory_pools_supported=false;return MemoryStatus::unavailable;} // CUDA_ERROR_NOT_SUPPORTED
+    }
+    if(rc!=MemoryStatus::ok||raw!=0||!out){poisoned=true;return MemoryStatus::driver_error;}
+    // The wire handle can be used from any later stream, so wait for
+    // positive allocation completion before publishing it.
+    rc=invoke([&]{return stream_sync(peer_stream);});
+    if(rc!=MemoryStatus::ok)poisoned=true;
+    return rc;
+  }
+  MemoryStatus free_ordered(DeviceAddress p)override{
+    if(poisoned||!p||!free_async)return MemoryStatus::driver_error;
+    auto rc=prepare_peer_stream();if(rc!=MemoryStatus::ok)return MemoryStatus::driver_error;
+    rc=invoke([&]{auto result=free_async(p,peer_stream);return result?result:stream_sync(peer_stream);});
+    if(rc!=MemoryStatus::ok)poisoned=true;
+    return rc;
+  }
   MemoryStatus peer_upload_completed(DeviceAddress p,std::span<const std::uint8_t> b)override{
     if(b.empty())return MemoryStatus::ok;
     if(poisoned)return MemoryStatus::driver_error;
@@ -1120,6 +1154,7 @@ std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStat
   b->p2p_attribute=b->lib.symbol<P2PAttribute>("cuDeviceGetP2PAttribute");
   b->mem_info=b->lib.symbol<MemInfo>("cuMemGetInfo_v2");
   b->alloc=b->lib.symbol<Alloc>("cuMemAlloc_v2");b->release=b->lib.symbol<Free>("cuMemFree_v2");
+  b->alloc_async=b->lib.symbol<AllocAsync>("cuMemAllocAsync");b->free_async=b->lib.symbol<FreeAsync>("cuMemFreeAsync");
   b->htd=b->lib.symbol<HtoD>("cuMemcpyHtoD_v2");b->dth=b->lib.symbol<DtoH>("cuMemcpyDtoH_v2");b->dtd=b->lib.symbol<DtoD>("cuMemcpyDtoD_v2");
   b->dtd_async=b->lib.symbol<DtoDAsync>("cuMemcpyDtoDAsync_v2");
   b->clear_async=b->lib.symbol<CudaMemory::ClearAsync>("cuMemsetD8Async");
@@ -1146,6 +1181,9 @@ std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStat
   if(ordinal>static_cast<std::uint32_t>(std::numeric_limits<int>::max())){status=MemoryStatus::invalid;return {};}
   status=MemoryStatus::driver_error;int dev=0;
   if(init(0)!=0||get(&dev,static_cast<int>(ordinal))!=0||create(&b->ctx,0,dev)!=0)return {};
+  // CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED = 115, CUDA 11.2+.
+  auto pool_attribute=b->lib.symbol<DeviceAttribute>("cuDeviceGetAttribute");int pools=0;
+  b->memory_pools_supported=b->alloc_async&&b->free_async&&pool_attribute&&pool_attribute(&pools,115,dev)==0&&pools==1;
 #ifdef __linux__
   // A driver exposing VMM symbols does not imply support on this GPU.
   // Probe while the new context is current, before admitting any peer IPC.
