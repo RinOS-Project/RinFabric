@@ -85,6 +85,8 @@ using DistributedWrite=std::function<bool(std::uint64_t,std::span<const std::uin
 // the positive applied receipt. Must positively fence deferred writes.
 using DistributedFinish=std::function<bool()>;
 inline constexpr std::size_t distributed_batch_limit=16;
+inline constexpr std::size_t distributed_batch_parallelism=4;
+inline constexpr std::size_t distributed_batch_tile_budget=distributed_round_budget/distributed_batch_parallelism;
 struct DistributedPeerMessage {
   bool send=false;
   std::size_t peer=0;

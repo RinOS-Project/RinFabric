@@ -2936,6 +2936,66 @@ bool distributed_batch_roundtrip(const TlsConfig& client,const TlsConfig& server
   auto r0=rank(0),r1=a.get(),r2=b.get(),r3=c.get();auto status=service.get();
   return r0&&r1&&r2&&r3&&status==(mismatch?IoStatus::invalid_frame:IoStatus::ok);
 }
+bool distributed_batch_overlap(const TlsConfig& client,const TlsConfig& server,bool fault){
+  auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
+  std::array<DistributedTicket,4> tickets{};for(std::size_t i=0;i<4;++i)tickets[i].fill(static_cast<std::uint8_t>(111+i));
+  auto deadline=std::chrono::steady_clock::now()+15s;
+  auto service=std::async(std::launch::async,[&]{return serve_distributed_group(*listener,server,tickets,deadline,10s);});
+  std::promise<void> receiver1,receiver3;
+  auto first=receiver1.get_future().share(),other=receiver3.get_future().share();
+  std::atomic<unsigned> fences{0};
+  auto rank=[&](std::size_t i){
+    IoStatus io;auto r=DistributedRank::connect("127.0.0.1",listener->port(),client,i,4,tickets[i],deadline,io);
+    if(!r)return false;
+    using T=DistributedType;
+    const auto large=distributed_batch_tile_budget+7;
+    // A connected graph with disjoint edges 0->1, 2->3, joined
+    // by 1->2. Repeated 0->1 messages must retain directed FIFO.
+    std::vector<DistributedPeerMessage> messages;
+    if(i==0)messages={{true,1,T::u8,large},{true,1,T::u8,1}};
+    if(i==1)messages={{false,0,T::u8,large},{false,0,T::u8,1},{true,2,T::u8,1}};
+    if(i==2)messages={{false,1,T::u8,1},{true,3,T::u8,large}};
+    if(i==3)messages={{false,2,T::u8,large}};
+    std::vector<std::vector<std::uint8_t>> buffers;
+    std::uint64_t total=0;
+    for(std::size_t j=0;j<messages.size();++j){
+      const auto m=messages[j];total+=m.bytes;
+      buffers.emplace_back(static_cast<std::size_t>(m.bytes),m.send?static_cast<std::uint8_t>(i*16+j+1):91);
+    }
+    auto result=r->submit_peer_batch(messages,[&](std::size_t j,std::uint64_t off,std::span<std::uint8_t> b){
+      // Repeated directed send must not start before the first
+      // message's final receiver fence has positively completed.
+      if(i==0&&j==1&&!(fences.load()&4))return false;
+      std::copy_n(buffers[j].begin()+static_cast<std::size_t>(off),b.size(),b.begin());return true;
+    },[&](std::size_t j,std::uint64_t off,std::span<const std::uint8_t> b){
+      std::copy(b.begin(),b.end(),buffers[j].begin()+static_cast<std::size_t>(off));return true;
+    },deadline,[&]{
+      if(i==1){
+        auto before=fences.fetch_or(1);
+        if(!(before&1)){
+          receiver1.set_value();
+          if(other.wait_until(deadline)!=std::future_status::ready)return false;
+          if(fault)return false;
+        }else fences.fetch_or(4);
+      }
+      if(i==3&&!(fences.fetch_or(2)&2)){
+        receiver3.set_value();
+        if(first.wait_until(deadline)!=std::future_status::ready)return false;
+      }
+      return true;
+    });
+    if(fault)return result.io!=IoStatus::ok&&(i!=1||result.write_uncertain);
+    if(result.io!=IoStatus::ok||result.completed!=total||result.write_uncertain)return false;
+    auto filled=[&](std::size_t j,std::uint8_t v){return std::all_of(buffers[j].begin(),buffers[j].end(),[&](auto b){return b==v;});};
+    if(i==1&&(!filled(0,1)||!filled(1,2)))return false;
+    if(i==2&&!filled(0,19))return false;
+    if(i==3&&!filled(0,34))return false;
+    return r->close(deadline)==IoStatus::ok;
+  };
+  auto a=std::async(std::launch::async,rank,1),b=std::async(std::launch::async,rank,2),c=std::async(std::launch::async,rank,3);
+  auto r0=rank(0),r1=a.get(),r2=b.get(),r3=c.get();auto status=service.get();
+  return r0&&r1&&r2&&r3&&(fault?status!=IoStatus::ok:status==IoStatus::ok);
+}
 int main(int argc,char** argv){
   if(argc!=7&&argc!=8)return 1;
   TlsConfig client{TlsRole::client,argv[1],argv[2],argv[3],"server.rinfabric.test"};
@@ -2962,6 +3022,8 @@ int main(int argc,char** argv){
       distributed_cycle_roundtrip(client,server,1)&&distributed_cycle_roundtrip(client,server,2)?0:103;
     if(mode=="--distributed-batch")return distributed_batch_roundtrip(client,server,false)&&
       distributed_batch_roundtrip(client,server,true)?0:104;
+    if(mode=="--distributed-batch-overlap")return distributed_batch_overlap(client,server,false)&&
+      distributed_batch_overlap(client,server,true)?0:105;
     if(mode=="--distributed-fp8")return distributed_fp8_roundtrip(client,server,false)&&
       distributed_fp8_roundtrip(client,server,true)?0:99;
     if(mode=="--rpc-benchmark")return rpc_batch_benchmark(client,server)?0:11;

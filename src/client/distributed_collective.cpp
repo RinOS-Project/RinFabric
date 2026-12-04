@@ -704,15 +704,17 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
     };
     struct BatchEdge {std::size_t from=0,to=0,send_index=0,recv_index=0;std::uint64_t bytes=0;};
     auto transfer_batch=[&](std::span<const std::size_t> members,std::span<const BatchEdge> edges)->IoStatus{
-      std::size_t capacity=0;
-      for(auto edge:edges)capacity=std::max(capacity,static_cast<std::size_t>(std::min<std::uint64_t>(edge.bytes,distributed_round_budget)));
-      std::vector<std::uint8_t> scratch(capacity);
-      for(auto rank:members){auto io=peers[rank]->write_exact(marker(ready_tag,sequences[rank]));if(io!=IoStatus::ok)return io;}
-      for(auto edge:edges){
+      // Each worker owns two distinct posted TLS streams. Independent
+      // edges can advance even while another receiver fences its GPU.
+      // The four private scratch buffers share the original 8 MiB budget.
+      auto transfer_edge=[&](BatchEdge edge)->IoStatus{
+        const auto capacity=static_cast<std::size_t>(std::min<std::uint64_t>(edge.bytes,distributed_batch_tile_budget));
+        std::vector<std::uint8_t> scratch(capacity);
         auto& src=*peers[edge.from];auto& dst=*peers[edge.to];
         const auto ss=sequences[edge.from],rs=sequences[edge.to];
         for(std::uint64_t off=0;off<edge.bytes;){
-          const auto count=static_cast<std::size_t>(std::min<std::uint64_t>(distributed_round_budget,edge.bytes-off));
+          if(stopped->load())return IoStatus::closed;
+          const auto count=static_cast<std::size_t>(std::min<std::uint64_t>(capacity,edge.bytes-off));
           auto data=std::span(scratch).first(count);
           auto io=src.write_exact(batch_command(batch_tile_tag,ss,edge.send_index,off,count));if(io!=IoStatus::ok)return io;
           io=dst.write_exact(batch_command(batch_tile_tag,rs,edge.recv_index,off,count));if(io!=IoStatus::ok)return io;
@@ -721,12 +723,86 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
           std::array<std::uint8_t,40> receipt{};
           io=dst.read_exact(receipt);if(io!=IoStatus::ok)return io;
           if(receipt!=batch_command(applied_tag,rs,edge.recv_index,off,count))return IoStatus::invalid_frame;
+          if(stopped->load())return IoStatus::closed;
           io=dst.write_exact(batch_command(confirmed_tag,rs,edge.recv_index,off,count));if(io!=IoStatus::ok)return io;
           io=src.write_exact(batch_command(confirmed_tag,ss,edge.send_index,off,count));if(io!=IoStatus::ok)return io;
           off+=count;
         }
+        return IoStatus::ok;
+      };
+      struct Slot {
+        std::size_t index=0;
+        bool done=false;
+        std::future<IoStatus> job;
+      };
+      // States and completion notifications are protected by the same
+      // mutex as the rank readers. Keep all referenced storage alive
+      // until every worker has returned, including on allocation errors.
+      std::array<std::uint8_t,collective_rank_limit*distributed_batch_limit> states{};
+      std::array<Slot,distributed_batch_parallelism> slots{};
+      struct Join {
+        std::array<Slot,distributed_batch_parallelism>& slots;
+        ~Join(){for(auto& slot:slots)if(slot.job.valid())slot.job.wait();}
+      } join{slots};
+      for(auto rank:members){auto io=peers[rank]->write_exact(marker(ready_tag,sequences[rank]));if(io!=IoStatus::ok)return io;}
+      {
+        std::unique_lock lock(mutex);
+        std::size_t completed=0;
+        while(completed<edges.size()){
+          if(stopped->load())return failure==IoStatus::ok?IoStatus::closed:failure;
+          std::array<bool,collective_rank_limit> busy{};
+          for(auto& slot:slots){
+            if(!slot.job.valid())continue;
+            if(slot.done){
+              // No more TLS or mutex access after publishing done.
+              auto io=slot.job.get();
+              if(io!=IoStatus::ok)return io;
+              states[slot.index]=2;slot.done=false;++completed;
+            }else{
+              const auto edge=edges[slot.index];
+              busy[edge.from]=busy[edge.to]=true;
+            }
+          }
+          if(completed==edges.size())break;
+          for(std::size_t i=0;i<edges.size();++i){
+            if(states[i])continue;
+            const auto edge=edges[i];
+            if(busy[edge.from]||busy[edge.to])continue;
+            // FIFO per directed pair, not a global barrier: an earlier
+            // unrelated or conflicting edge may remain parked.
+            bool fifo=true;
+            for(std::size_t j=0;j<i;++j)
+              if(states[j]!=2&&edges[j].from==edge.from&&edges[j].to==edge.to){fifo=false;break;}
+            if(!fifo)continue;
+            auto at=std::find_if(slots.begin(),slots.end(),[](auto& slot){return !slot.job.valid();});
+            if(at==slots.end())break;
+            auto* slot=&*at;slot->index=i;slot->done=false;
+            try{
+              slot->job=std::async(std::launch::async,[&,slot,edge]{
+                IoStatus io=IoStatus::error;
+                try{io=transfer_edge(edge);}catch(...){}
+                {
+                  std::lock_guard guard(mutex);
+                  slot->done=true;
+                  if(io!=IoStatus::ok)fail_locked(io);
+                  changed.notify_all();
+                }
+                return io;
+              });
+            }catch(...){
+              fail_locked(IoStatus::error);return IoStatus::error;
+            }
+            states[i]=1;busy[edge.from]=busy[edge.to]=true;
+          }
+          // Workers publish completion under mutex; no lost wakeup.
+          // Readers can also wake this wait on group failure.
+          changed.wait(lock,[&]{
+            return stopped->load()||std::any_of(slots.begin(),slots.end(),[](auto& slot){return slot.done;});
+          });
+        }
       }
-      // No member returns success before every edge has completed.
+      // The join/terminal marker is component-wide. Individual tile
+      // confirmations are not a successful group return.
       for(auto rank:members){auto io=peers[rank]->write_exact(batch_command(batch_end_tag,sequences[rank]));if(io!=IoStatus::ok)return io;}
       return IoStatus::ok;
     };
