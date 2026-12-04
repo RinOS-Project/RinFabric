@@ -548,3 +548,6 @@
 - [x] Add distributed V3 per-tile applied receipts and all-rank global confirmation after local writes and optional completion callback, wire CUDA proxy device fence before acknowledgement, preserve globally confirmed prefix and uncertainty on failures. TLS write/fence failure and success regressions added; CI/hardware pending.
 
 - [x] Add distributed explicit-stream host-asynchronous enqueue and shared bounded job lifecycle, validate stream ownership, use scoped dependency retirement when safe, retain V3 all-rank device completion fences and terminal globally confirmed shard progress. GPU-free refusal tests added; positive async integration/CI/hardware pending.
+
+- [x] Add explicitly linked partial NCCL C ABI library with provisioned bootstrap, remote communicator lifecycle, Broadcast/Bcast/AllGather and FP32 SUM AllReduce/ReduceScatter, explicit-stream asynchronous admission, terminal error status and bounded nested single-communicator staging. No vendor soname/version claim; GPU-free ABI regression added, CI and positive integration pending.
+- [ ] Extend NCCL bootstrap to automatic group identity/launch and wire datatype validation; add config ABI, additional reduction types/ops, multi-communicator grouping and P2P send/recv before PyTorch drop-in validation.
