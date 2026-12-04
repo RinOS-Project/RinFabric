@@ -99,7 +99,7 @@ DONE:
 // Match the complete token stream, never strip arbitrary characters or
 // concatenate tokens across whitespace. Restricted to ASCII spelling;
 // comments, extra declarations and unsupported syntax remain opaque.
-enum class BoundedKernelProfile {opaque,add_f32,mul_f32,copy_f32};
+enum class BoundedKernelProfile {opaque,add_f32,mul_f32,copy_f32,verified_elementwise};
 namespace bounded_detail {
 inline constexpr bool whitespace(char c)noexcept{
   return c==' '||c=='\t'||c=='\r'||c=='\n';

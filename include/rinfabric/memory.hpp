@@ -10,6 +10,7 @@
 #include <string_view>
 #include <rinfabric/transfer_completion.hpp>
 #include <rinfabric/bounded_kernel.hpp>
+#include <string>
 #include <rinfabric/gdr_region.hpp>
 namespace rinfabric {
 enum class MemoryStatus { ok, unavailable, driver_error, invalid, limit, not_ready, staging_busy };
@@ -314,7 +315,7 @@ private:
   bool ipc_import_started_=false;
   std::unordered_map<std::uint64_t,Allocation> allocations_;
   std::unordered_map<std::uint64_t,SyncObject> sync_;
-  struct Module {NativeObject native=0;BoundedKernelProfile profile=BoundedKernelProfile::opaque;};
+  struct Module {NativeObject native=0;BoundedKernelProfile profile=BoundedKernelProfile::opaque;std::string proved_entry;};
   std::unordered_map<std::uint64_t,Module> modules_;
   struct Function {NativeObject native;std::uint64_t module;BoundedKernelProfile profile=BoundedKernelProfile::opaque;};
   std::unordered_map<std::uint64_t,Function> functions_;

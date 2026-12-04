@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/memory.hpp>
 #include <rinfabric/bounded_kernel.hpp>
+#include <rinfabric/ptx_footprint.hpp>
 #include <string>
 #include <array>
 #include <algorithm>
@@ -563,6 +564,67 @@ int main(){
     if(fn.status!=MemoryStatus::ok||m.launch(fn.handle,st.handle,shape,args)!=MemoryStatus::ok||
        m.collective_copy(c.handle,0,d.handle,0,8)!=MemoryStatus::ok||
        raw->scoped_copies!=1||raw->context_fences!=base)return 134;
+  }
+  {
+    // Not a template: explicit register declarations, changed order,
+    // separate multiply/add for the index, and a different entry.
+    const std::string text=R"ptx(
+.version 6.0
+.target sm_50
+.address_size 64
+.visible .entry elementwise_test(.param .u64 output,.param .u64 input,.param .u32 length){
+.reg .b32 %r1,%r2,%r3,%r4,%r5,%r6;
+.reg .b64 %rd1,%rd2,%rd3,%rd4,%rd5;
+.reg .pred %p1;
+.reg .f32 %f1,%f2;
+mov.u32 %r1,%ctaid.x;
+mov.u32 %r2,%ntid.x;
+mul.lo.u32 %r3,%r1,%r2;
+mov.u32 %r4,%tid.x;
+add.u32 %r5,%r4,%r3;
+ld.param.u32 %r6,[length];
+setp.ge.u32 %p1,%r5,%r6;
+@%p1 bra exit;
+ld.param.u64 %rd2,[input];
+ld.param.u64 %rd1,[output];
+mul.wide.u32 %rd3,%r5,4;
+add.u64 %rd5,%rd3,%rd2;
+add.u64 %rd4,%rd1,%rd3;
+ld.global.f32 %f1,[%rd5];
+ld.global.f32 %f2,[%rd4];
+mul.rn.f32 %f1,%f1,%f2;
+st.global.f32 [%rd4],%f1;
+exit:
+ret;
+}
+)ptx";
+    if(prove_bounded_elementwise_ptx(text)!=std::optional<std::string_view>{"elementwise_test"}||
+       bounded_kernel_profile(text)!=BoundedKernelProfile::opaque)return 135;
+    auto changed=[&](std::string_view from,std::string_view to){
+      auto bad=text;auto at=bad.find(from);
+      if(at==std::string::npos)return false;
+      bad.replace(at,from.size(),to);return !prove_bounded_elementwise_ptx(bad);
+    };
+    if(!changed("setp.ge.u32","setp.gt.u32")||
+       !changed("mul.wide.u32 %rd3,%r5,4","mul.wide.u32 %rd3,%r5,8")||
+       !changed("add.u64 %rd5,%rd3,%rd2","add.u64 %rd5,%rd1,%rd2")||
+       !changed("st.global.f32 [%rd4]","st.global.f32 [%rd5]")||
+       !changed("@%p1 bra exit;","@%p1 bra exit; bra exit;")||
+       !changed("mul.rn.f32","atom.global.add.f32")||
+       !changed("ld.global.f32 %f1,[%rd5]","ld.global.f32 %f1,[%rd5+4]")||
+       !changed("ret;","ret; .global .u32 extra;"))return 136;
+    auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->scoped=true;raw->next=4;
+    auto m_owner=std::make_unique<MemorySession>(std::move(f),8192,24,true,true);auto& m=*m_owner;
+    auto mod=m.load_ptx(text),fn=m.get_function(mod.handle,"elementwise_test");
+    auto a=m.allocate(8),b=m.allocate(8),c=m.allocate(8),d=m.allocate(8),st=m.create_sync(SyncKind::stream);
+    const LaunchShape shape{{1,1,1},{2,1,1},0};
+    const std::array<KernelArg,3> args{{{ArgKind::buffer,a.handle,0},{ArgKind::buffer,b.handle,0},{ArgKind::u32,2,0}}};
+    auto base=raw->context_fences;
+    if(fn.status!=MemoryStatus::ok||m.launch(fn.handle,st.handle,shape,args)!=MemoryStatus::ok||
+       m.collective_copy(c.handle,0,d.handle,0,8)!=MemoryStatus::ok||
+       raw->scoped_copies!=1||raw->context_fences!=base)return 137;
+    if(m.collective_copy(a.handle,0,c.handle,0,8)!=MemoryStatus::ok||
+       raw->scoped_copies!=1||raw->context_fences!=base+2)return 138;
   }
   auto usage=ipc_scratch_usage();
   if(usage.charged_bytes!=2*ipc_scratch_bytes||usage.quarantined_bytes!=usage.charged_bytes)return 25;

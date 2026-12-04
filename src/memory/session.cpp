@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/memory.hpp>
 #include <rinfabric/bounded_kernel.hpp>
+#include <rinfabric/ptx_footprint.hpp>
 #include <limits>
 #include <algorithm>
 #include <utility>
@@ -969,7 +970,15 @@ AllocationResult MemorySession::load_ptx(std::string_view text){
   // assumption; retire the cache before loading any module.
   if(reclaim_collective_cache()!=MemoryStatus::ok||reclaim_receive_scratch()!=MemoryStatus::ok)return {MemoryStatus::driver_error};
   auto id=ledger_.reserve(text.size());if(!id)return {MemoryStatus::limit};
-  try{modules_.emplace(*id,Module{0,bounded_kernel_profile(text)});}catch(...){ledger_.release(*id);throw;}
+  try{
+    auto profile=bounded_kernel_profile(text);
+    std::string entry;
+    if(profile!=BoundedKernelProfile::opaque)entry=bounded_kernel_entry(profile);
+    else if(auto proved=prove_bounded_elementwise_ptx(text)){
+      profile=BoundedKernelProfile::verified_elementwise;entry=*proved;
+    }
+    modules_.emplace(*id,Module{0,profile,std::move(entry)});
+  }catch(...){ledger_.release(*id);throw;}
   auto& m=modules_.at(*id);auto s=backend_->load_ptx(text,m.native);
   if(s!=MemoryStatus::ok||!m.native){if(m.native)backend_->unload_module(m.native);modules_.erase(*id);ledger_.release(*id);return {s==MemoryStatus::ok?MemoryStatus::driver_error:s};}
   return {MemoryStatus::ok,*id};
@@ -995,7 +1004,7 @@ AllocationResult MemorySession::get_function(std::uint64_t module,std::string_vi
   if(i==modules_.end()||name.empty()||name.size()>255||name.find('\0')!=std::string_view::npos)return {MemoryStatus::invalid};
   if(reclaim_receive_pressure(0)!=MemoryStatus::ok)return {MemoryStatus::driver_error};
   auto id=ledger_.reserve_object();if(!id)return {MemoryStatus::limit};
-  try{functions_.emplace(*id,Function{0,module,name==bounded_kernel_entry(i->second.profile)?i->second.profile:BoundedKernelProfile::opaque});}catch(...){ledger_.release(*id);throw;}
+  try{functions_.emplace(*id,Function{0,module,name==i->second.proved_entry?i->second.profile:BoundedKernelProfile::opaque});}catch(...){ledger_.release(*id);throw;}
   auto& f=functions_.at(*id);auto s=backend_->get_function(i->second.native,name,f.native);
   if(s!=MemoryStatus::ok||!f.native){functions_.erase(*id);ledger_.release(*id);return {s==MemoryStatus::ok?MemoryStatus::driver_error:s};}
   return {MemoryStatus::ok,*id};
