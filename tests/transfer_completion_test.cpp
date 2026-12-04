@@ -427,6 +427,66 @@ int main(){
    }else if(outcome!=D::uncertain||sends!=3||singles||calls!=1||job.collected_prefix||
             job.count!=1||job.segments[0].remote)return 150;
  }
+ // Final public-fence collection: consume only covered logical slots.
+ // A not-ready prefix is not replayed; ambiguous and malformed replies
+ // permanently block the affected writeback until context teardown.
+ for(unsigned mode=0;mode<4;++mode){
+   HostAllocations hosts;DeviceLeases leases;
+   unsigned char output[24]{},other[8]{};
+   auto storage=std::make_unique<TransferCompletion>();auto& ledger=*storage;
+   auto entry=hosts.reserve(1,sizeof(output)),entry2=hosts.reserve(1,sizeof(other));
+   if(!entry||!entry2)return 151;
+   entry->pointer=output;entry2->pointer=other;
+   auto make=[&](void* dest,std::size_t bytes,std::uint64_t address,CompletionStream stream){
+     TransferCompletion::Resources r;r.host=hosts.acquire(1,dest,bytes);r.source=leases.acquire(address,1,resolve);
+     return ledger.reserve(stream,std::move(r));
+   };
+   auto t=make(output,sizeof(output),4096,CompletionStream::object(1));
+   auto u=make(other,sizeof(other),8192,CompletionStream::object(2));
+   if(!t||!u||!ledger.prepare_writeback(*t,output,sizeof(output))||
+      !ledger.prepare_writeback(*u,other,sizeof(other)))return 152;
+   for(unsigned i=0;i<3;++i)if(!ledger.append_writeback(*t,i*8,8,11+i))return 153;
+   if(!ledger.append_writeback(*u,0,8,21)||!ledger.submitted(*t)||!ledger.submitted(*u))return 154;
+   auto covered=ledger.snapshot_dependencies(CompletionStream::object(1));
+   using R=TransferCompletion::WritebackBatchResult;
+   unsigned calls=0,singles=0;
+   auto single=[&](auto id,void* dest,auto bytes){
+     ++singles;std::memset(dest,static_cast<int>(id),bytes);return true;
+   };
+   auto batch=[&](auto parts,unsigned char* dest)->std::optional<R>{
+     ++calls;
+     if(calls==1){
+       if(parts.size()!=3||parts[0].remote!=11||parts[2].remote!=13)return R{R::State::uncertain,0};
+       if(mode==1)return R{R::State::uncertain,0};
+       if(mode==2)return R{R::State::complete,5};
+       std::memset(dest,11,8);
+       return R{mode==0?R::State::not_ready:R::State::complete,8};
+     }
+     if(parts.size()!=2||parts[0].remote!=12||parts[1].remote!=13)return R{R::State::uncertain,0};
+     std::memset(dest,12,8);std::memset(dest+8,13,8);
+     return R{R::State::complete,16};
+   };
+   if(other[0]||output[0]||ledger.confirm_dependencies(covered))return 155;
+   auto first=ledger.collect_dependencies(covered,single,batch);
+   if(mode==3){
+     if(!first||calls!=2)return 156;
+   }else{
+     if(first||calls!=1||ledger.confirm_dependencies(covered))return 157;
+     auto second=ledger.collect_dependencies(covered,single,batch);
+     if(mode==0){if(!second||calls!=2)return 158;}
+     else if(second||calls!=1||output[0]||output[8]||output[16])return 159;
+   }
+   if(other[0]||singles||entry2->leases!=1)return 160;
+   if(mode==0||mode==3){
+     if(output[0]!=11||output[8]!=12||output[16]!=13||
+        ledger.confirm_dependencies(covered)!=1||entry->leases||!ledger.has_writebacks())return 161;
+   }else if(ledger.confirm_dependencies(covered)||entry->leases!=1||!ledger.has_writebacks())return 162;
+   if(mode==0||mode==3){
+     // Singleton fallback remains valid for a different positively fenced slot.
+     if(!ledger.collect_writebacks(TransferCompletion::EventFence{CompletionStream::object(2),u->value},single)||
+        other[0]!=21||singles!=1||ledger.confirm_context()!=1||!leases.empty())return 163;
+   }
+ }
  // The dedicated CTest environment supplies a small deterministic budget.
  if(DeferredDownload::used_bytes()!=0)return 73;
  const auto budget=DeferredDownload::configured_limit();

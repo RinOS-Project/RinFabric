@@ -69,6 +69,16 @@ public:
 class TransferCompletion {
 public:
  enum class Phase {reserved,submitted,uncertain};
+ // A collection callback can return a validated prefix and a retryable
+ // not-ready status, or an ambiguous/fatal failure that blocks writeback.
+ struct WritebackBatchResult {
+   enum class State {complete,not_ready,uncertain};
+   State state=State::uncertain;
+   std::size_t bytes=0;
+ };
+ struct NoWritebackBatch {
+   template<class Parts> std::optional<WritebackBatchResult> operator()(Parts,unsigned char*)const noexcept{return {};}
+ };
  struct Resources {
    HostAllocations::Lease host;
    DeviceLeases::Lease source,destination;
@@ -208,9 +218,9 @@ public:
  void publish_command(CompletionStream stream,const CommandPlan& plan)noexcept{
    if(plan.index)publish_wait(*plan.index,stream,plan.tickets);
  }
- template<class Collect> bool collect_dependencies(const TicketSet& tickets,Collect&& collect){
+ template<class Collect,class Batch=NoWritebackBatch> bool collect_dependencies(const TicketSet& tickets,Collect&& collect,Batch&& batch=NoWritebackBatch{}){
    for(auto& slot:slots_)if(slot.ticket.value&&slot.writeback&&tickets.contains(slot.ticket.value)){
-     if(!collect_slot(slot,collect))return false;
+     if(!collect_slot(slot,collect,batch))return false;
    }
    return true;
  }
@@ -279,14 +289,38 @@ public:
    return bytes==last.offset+last.bytes&&bytes<=s->writeback_bytes;
  }
 private:
- template<class Collect> static bool collect_slot(Slot& s,Collect& collect){
+ template<class Collect,class Batch> static bool collect_slot(Slot& s,Collect& collect,Batch& batch){
    if(s.writeback_blocked||(!s.segment_count&&!s.staged_prefix))return false;
    if(s.staged_prefix){std::memcpy(s.writeback,s.staged.data(),s.staged_prefix);s.staged_prefix=0;}
-   for(std::size_t i=0;i<s.segment_count;++i){
+   for(std::size_t i=0;i<s.segment_count;){
      auto& part=s.segments[i];
-     if(!part.bytes)continue; // already collected, never replay
-     if(!part.remote||!collect(part.remote,static_cast<unsigned char*>(s.writeback)+part.offset,part.bytes))return false;
-     part.bytes=0;
+     if(!part.bytes){++i;continue;} // already collected, never replay
+     if(!part.remote)return false;
+     auto* destination=static_cast<unsigned char*>(s.writeback)+part.offset;
+     // Only one logical writeback slot per batch; never cross a fence
+     // boundary or an unknown ID. The caller may choose a shorter prefix.
+     std::size_t end=i+1,offset=part.offset+part.bytes;
+     while(end<s.segment_count&&s.segments[end].remote&&s.segments[end].bytes&&s.segments[end].offset==offset){
+       offset+=s.segments[end].bytes;++end;
+     }
+     std::optional<WritebackBatchResult> result;
+     try{result=batch(std::span<const Slot::Segment>(s.segments).subspan(i,end-i),destination);}
+     catch(...){s.writeback_blocked=true;return false;}
+     if(result){
+       std::size_t bytes=0,next=i;
+       while(next<end&&bytes<result->bytes)bytes+=s.segments[next++].bytes;
+       if(bytes!=result->bytes||(result->state==WritebackBatchResult::State::complete&&next==i)){
+         s.writeback_blocked=true;return false;
+       }
+       for(;i<next;++i)s.segments[i].bytes=0;
+       if(result->state!=WritebackBatchResult::State::complete){
+         if(result->state==WritebackBatchResult::State::uncertain)s.writeback_blocked=true;
+         return false;
+       }
+       continue;
+     }
+     if(!collect(part.remote,destination,part.bytes))return false;
+     part.bytes=0;++i;
    }
    s.writeback=nullptr;s.writeback_bytes=0;s.segment_count=0;s.staged.reset();return true;
  }
@@ -294,9 +328,9 @@ public:
  // Called under context lock, NOT host ledger lock, after a positive GPU fence.
  // Successful collection clears the writeback marker, not the resource leases.
  // Retrying a consumed ticket is forbidden; failed slots remain protected.
- template<class Collect> bool collect_writebacks(std::optional<EventFence> fence,Collect&& collect){
+ template<class Collect,class Batch=NoWritebackBatch> bool collect_writebacks(std::optional<EventFence> fence,Collect&& collect,Batch&& batch=NoWritebackBatch{}){
    for(auto& s:slots_)if(s.ticket.value&&s.writeback&&(!fence||(s.stream==fence->stream&&s.ticket.value<=fence->through))){
-     if(!collect_slot(s,collect))return false;
+     if(!collect_slot(s,collect,batch))return false;
    }
    return true;
  }

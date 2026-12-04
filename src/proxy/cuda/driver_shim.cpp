@@ -918,6 +918,37 @@ DeviceLeases::Lease acquire_device_lease(State& s,Context& c,CUdeviceptr p,std::
 bool valid_range(State& s,Context& c,CUdeviceptr p,std::size_t bytes){
   return c.native?s.native_ranges.contains(c.id,p,bytes):s.addresses.resolve(c.id,p,bytes).has_value();
 }
+// Called only after a positive public fence, under the context lock.
+// The transport validates the entire response before touching destination.
+template<class Parts>
+std::optional<TransferCompletion::WritebackBatchResult> collect_fence_batch(Context& c,Parts parts,
+    unsigned char* destination,TcpDeadline d,CUresult& rc){
+  using Result=TransferCompletion::WritebackBatchResult;
+  const auto* enabled=env("RINFABRIC_HOST_ASYNC_BATCH_COLLECT");
+  if(!enabled||std::strcmp(enabled,"1")!=0||
+     (c.features&download_collect_batch_features)!=download_collect_batch_features)return {};
+  std::array<DownloadRequest,download_collect_batch_limit> requests{};
+  std::size_t count=0,bytes=0;
+  for(auto part:parts){
+    if(count==requests.size())break;
+    requests[count]={part.remote,part.bytes};
+    if(!download_collect_reply_size(std::span(requests).first(count+1),c.frame_limit))break;
+    ++count;bytes+=part.bytes;
+  }
+  if(count<2)return {}; // singleton or frame limit: existing collection path
+  auto result=c.pointers->collect_download_batch(std::span(requests).first(count),
+    std::span<std::uint8_t>(destination,bytes),d);
+  rc=status(result.io,result.status);
+  if(result.io!=IoStatus::ok||result.completed>bytes||
+     (result.status==MemoryStatus::ok&&result.completed!=bytes)||
+     (result.status!=MemoryStatus::ok&&result.completed==bytes)){
+    if(rc==CUDA_SUCCESS)rc=CUDA_ERROR_UNKNOWN;
+    return Result{Result::State::uncertain,0};
+  }
+  return Result{result.status==MemoryStatus::ok?Result::State::complete:
+    result.status==MemoryStatus::not_ready?Result::State::not_ready:Result::State::uncertain,
+    static_cast<std::size_t>(result.completed)};
+}
 CUresult collect_writebacks(Context& c,std::optional<TransferCompletion::EventFence> fence,TcpDeadline d){
   if(c.native)return CUDA_SUCCESS;
   CUresult rc=CUDA_SUCCESS;
@@ -927,7 +958,7 @@ CUresult collect_writebacks(Context& c,std::optional<TransferCompletion::EventFe
     if(rc!=CUDA_SUCCESS)return false;
     if(reply.data.size()!=bytes){rc=CUDA_ERROR_UNKNOWN;return false;}
     std::memcpy(dst,reply.data.data(),bytes);return true;
-  });
+  },[&](auto parts,auto* dst){return collect_fence_batch(c,parts,dst,d,rc);});
   return ok?CUDA_SUCCESS:rc==CUDA_SUCCESS?CUDA_ERROR_UNKNOWN:rc;
 }
 CUresult collect_dependencies(Context& c,const TransferCompletion::TicketSet& tickets,TcpDeadline d){
@@ -939,7 +970,7 @@ CUresult collect_dependencies(Context& c,const TransferCompletion::TicketSet& ti
     if(rc!=CUDA_SUCCESS)return false;
     if(reply.data.size()!=bytes){rc=CUDA_ERROR_UNKNOWN;return false;}
     std::memcpy(dst,reply.data.data(),bytes);return true;
-  });
+  },[&](auto parts,auto* dst){return collect_fence_batch(c,parts,dst,d,rc);});
   return ok?CUDA_SUCCESS:rc==CUDA_SUCCESS?CUDA_ERROR_UNKNOWN:rc;
 }
 CUresult sync_context(Context& c,TcpDeadline d){
