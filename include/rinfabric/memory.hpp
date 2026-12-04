@@ -32,12 +32,21 @@ struct GpuTopology {
   std::uint32_t numa=topology_unknown,pcie_width=topology_unknown,pcie_mgtps=topology_unknown;
   std::uint32_t peer_access=topology_unknown,performance_rank=topology_unknown,native_atomics=topology_unknown;
 };
+inline constexpr unsigned nvlink_scan_limit=18;
+inline constexpr std::uint32_t nvlink_scan_mask=(std::uint32_t{1}<<nvlink_scan_limit)-1;
+// Bit positions are local physical link indices, not rank IDs.
+// Masks represent positive observations; unqueried links are unknown.
+struct NvlinkTopology {
+  std::uint32_t inspected=0,active=0,classified=0,switch_links=0,peer_links=0;
+  bool target_present=false;
+};
 class MemoryBackend {
 public:
   virtual ~MemoryBackend()=default;
   virtual MemoryStatus context_uuid(DeviceUuid&) {return MemoryStatus::unavailable;}
   virtual MemoryStatus gpu_location(GpuLocation&){return MemoryStatus::unavailable;}
   virtual MemoryStatus gpu_topology(const DeviceUuid&,GpuTopology&){return MemoryStatus::unavailable;}
+  virtual MemoryStatus nvlink_topology(const DeviceUuid&,NvlinkTopology&){return MemoryStatus::unavailable;}
   virtual MemoryStatus reset_context() {return MemoryStatus::unavailable;}
   virtual MemoryStatus memory_info(MemoryInfo&) {return MemoryStatus::unavailable;}
   virtual MemoryStatus allocate(std::size_t,DeviceAddress&)=0;
@@ -94,6 +103,7 @@ public:
   MemoryStatus context_uuid(DeviceUuid& out){return backend_?backend_->context_uuid(out):MemoryStatus::unavailable;}
   MemoryStatus gpu_location(GpuLocation& out){return backend_?backend_->gpu_location(out):MemoryStatus::unavailable;}
   MemoryStatus gpu_topology(const DeviceUuid& peer,GpuTopology& out){return backend_?backend_->gpu_topology(peer,out):MemoryStatus::unavailable;}
+  MemoryStatus nvlink_topology(const DeviceUuid& peer,NvlinkTopology& out){return backend_?backend_->nvlink_topology(peer,out):MemoryStatus::unavailable;}
   MemoryStatus memory_info(MemoryInfo&);
   AllocationResult allocate(std::uint64_t bytes);
   MemoryStatus free(std::uint64_t handle);

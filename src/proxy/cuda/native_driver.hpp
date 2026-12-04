@@ -72,6 +72,10 @@ public:
  HtoD upload=nullptr;
  DtoH download=nullptr;
  DtoD copy=nullptr;
+ using PeerCopy=CUresult(CUDAAPI*)(CUdeviceptr,CUcontext,CUdeviceptr,CUcontext,std::size_t);
+ using CanAccessPeer=CUresult(CUDAAPI*)(int*,CUdevice,CUdevice);
+ PeerCopy copy_peer=nullptr;
+ CanAccessPeer can_access_peer=nullptr;
  using HtoDAsync=CUresult(CUDAAPI*)(CUdeviceptr,const void*,std::size_t,CUstream);
  using DtoHAsync=CUresult(CUDAAPI*)(void*,CUdeviceptr,std::size_t,CUstream);
  using DtoDAsync=CUresult(CUDAAPI*)(CUdeviceptr,CUdeviceptr,std::size_t,CUstream);

@@ -381,3 +381,6 @@
 
 - [x] Add local Linux PCIe current width/speed and NUMA plus directional CUDA UUID-target P2P capability/rank/atomics RPC (bit 16/opcode 94, explicit unknowns). Optimize logical directed ring from observed costs and use predecessor/successor mapping without changing shard ownership; expose chosen order and model costs. Add metadata/permutation regression (implementation only).
 - [ ] Actual NVLink topology via optional NVML, same-host identity and NUMA distance, nonidentity multi-node ring test, native peer DMA, coordinated channel recovery, RDMA/GPUDirect and NCCL/PyTorch. CI backlog and hardware validation remain outstanding.
+
+- [x] Add optional NVML NVLink state/type and direct GPU target matching RPC (bit 17/opcode 95), explicit inspected/active/classified/switch/peer masks. Use actual native CUDA cuMemcpyPeer for two local proxy contexts with device capability preflight, paired range guards/fences and no replay, safe staged fallback before submission (implementation only).
+- [ ] Verify CI backlog and native two-GPU route/NVML on hardware; add server-side same-process multi-GPU trusted ownership or restricted CUDA IPC export lifetime before remote GPU-native peer DMA. NVSwitch fabric reachability, host/NUMA distance, RDMA/GPUDirect and PyTorch/NCCL pending.

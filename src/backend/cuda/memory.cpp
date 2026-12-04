@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/memory.hpp>
 #include "loader.hpp"
+#include "nvml_topology.hpp"
 #include <limits>
 #include <string>
 #include <algorithm>
@@ -376,6 +377,11 @@ DONE:
       }
     }
     out=value;return MemoryStatus::ok;
+  }
+  MemoryStatus nvlink_topology(const DeviceUuid& target,NvlinkTopology& out)override{
+    DeviceUuid source{};
+    auto status=context_uuid(source);if(status!=MemoryStatus::ok)return status;
+    return cuda_detail::query_nvlink(source,target,out);
   }
   MemoryStatus reset_context() override{
     session_budget.cancel_wait();

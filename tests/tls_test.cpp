@@ -690,6 +690,7 @@ struct ReduceBackend final:MemoryBackend{
   MemoryStatus synchronize_context()override{return MemoryStatus::ok;}
   MemoryStatus gpu_location(GpuLocation& out)override{out={};out.uuid[0]=1;constexpr char bus[]="0000:01:00.0";std::copy_n(bus,sizeof(bus),out.pci_bus_id.begin());return MemoryStatus::ok;}
   MemoryStatus gpu_topology(const DeviceUuid& peer,GpuTopology& out)override{out={};out.numa=0;out.pcie_width=16;out.pcie_mgtps=16000;if(peer[0]==2){out.peer_access=1;out.performance_rank=3;out.native_atomics=0;}return MemoryStatus::ok;}
+  MemoryStatus nvlink_topology(const DeviceUuid& peer,NvlinkTopology& out)override{out={7,3,3,2,peer[0]==2?1u:0u,peer[0]==2};return MemoryStatus::ok;}
   MemoryStatus prepare_reduce_f32()override{++trace.prepares;return trace.supported?MemoryStatus::ok:MemoryStatus::unavailable;}
   MemoryStatus reduce_add_f32(DeviceAddress dst,DeviceAddress src,std::size_t n)override{
     auto a=range(dst,n),b=range(src,n);if(a.size()!=n||b.size()!=n||n%4)return MemoryStatus::invalid;
@@ -820,6 +821,9 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
       GpuTopology gpu{};DeviceUuid target{};target[0]=2;
       ok=ok&&ok_reply(remotes[0]->gpu_topology(target,gpu,deadline))&&gpu.numa==0&&gpu.pcie_width==16&&gpu.pcie_mgtps==16000&&gpu.peer_access==1&&gpu.performance_rank==3&&gpu.native_atomics==0;
       target[0]=9;ok=ok&&ok_reply(remotes[0]->gpu_topology(target,gpu,deadline))&&gpu.peer_access==topology_unknown&&gpu.performance_rank==topology_unknown;
+      NvlinkTopology links_info{};target[0]=2;
+      ok=ok&&ok_reply(remotes[0]->nvlink_topology(target,links_info,deadline))&&links_info.inspected==7&&links_info.active==3&&links_info.switch_links==2&&links_info.peer_links==1&&links_info.target_present;
+      target[0]=9;ok=ok&&ok_reply(remotes[0]->nvlink_topology(target,links_info,deadline))&&!links_info.target_present&&!links_info.peer_links;
     }
     auto read=remotes[1]->download_all(views[1].handle,0,out,deadline);
     ok=ok&&read.io==IoStatus::ok&&read.status==MemoryStatus::ok&&read.completed==out.size()&&out==data;

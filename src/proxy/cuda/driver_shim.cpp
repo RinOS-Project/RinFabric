@@ -1010,6 +1010,16 @@ RF_EXPORT CUresult CUDAAPI cuMemcpyPeer(CUdeviceptr dst,CUcontext dst_ctx,CUdevi
       if(a->native)return a->native->invoke([&](NativeDriver& driver){return driver.copy(dst,src,bytes);});
       auto reply=a->pointers->copy(dst,src,bytes,d);return status(reply.io,reply.status);
     }
+    if(a->native&&b->native&&optimization_enabled("RINFABRIC_NATIVE_PEER_COPY")){
+      auto native=a->native->try_peer_copy_from(*b->native,dst,src,bytes);
+      if(native){
+        if(*native!=CUDA_SUCCESS){a->writeback_order_uncertain=true;b->writeback_order_uncertain=true;return *native;}
+        rc=sync_context(*a,d);
+        if(rc==CUDA_SUCCESS)rc=sync_context(*b,d);
+        if(rc!=CUDA_SUCCESS){a->writeback_order_uncertain=true;b->writeback_order_uncertain=true;}
+        return rc;
+      }
+    }
     if(!a->native&&!b->native){
       auto reply=a->pointers->copy_from(*b->pointers,dst,src,bytes,d);
       rc=status(reply.io,reply.status);
