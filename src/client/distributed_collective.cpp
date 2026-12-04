@@ -8,8 +8,9 @@ namespace rinfabric {
 namespace {
 using Bytes=std::span<std::uint8_t>;
 using ConstBytes=std::span<const std::uint8_t>;
-// V2 deliberately rejects V1 peers before any payload exchange.
-constexpr std::string_view join_tag="RFJOIN02",joined_tag="RFJACK02",round_tag="RFROUND2",receipt_tag="RFRECV02",commit_tag="RFCOMM02",ready_tag="RFREADY2";
+// V3 deliberately rejects V1/V2 peers before any payload exchange.
+// Receipt -> permission to write -> applied -> global confirmation.
+constexpr std::string_view join_tag="RFJOIN03",joined_tag="RFJACK03",round_tag="RFROUND3",receipt_tag="RFRECV03",commit_tag="RFCOMM03",ready_tag="RFREADY3",applied_tag="RFAPPL03",confirmed_tag="RFCONF03";
 constexpr std::uint32_t close_op=4;
 void put(Bytes b,std::size_t off,std::uint64_t v,unsigned n){
   for(unsigned i=0;i<n;++i)b[off+i]=static_cast<std::uint8_t>(v>>(8*(n-1-i)));
@@ -103,7 +104,7 @@ DistributedProgress DistributedRank::submit_progress(RendezvousRequest req,Const
   }catch(...){stream_.reset();return {IoStatus::error};}
 }
 DistributedProgress DistributedRank::submit_tiles(RendezvousRequest req,const DistributedRead& read,
-    const DistributedWrite& write,TcpDeadline d){
+    const DistributedWrite& write,TcpDeadline d,const DistributedFinish& finish){
   DistributedProgress result{};
   auto fail=[&](IoStatus io){stream_.reset();result.io=io;return result;};
   if(!stream_)return {IoStatus::closed};
@@ -135,6 +136,11 @@ DistributedProgress DistributedRank::submit_tiles(RendezvousRequest req,const Di
       result.write_uncertain=true;
       for(std::size_t i=0;i<out_shards;++i)
         if(!write(i*req.bytes+off,staged.subspan(i*n,n)))return fail(IoStatus::error);
+      if(finish&&!finish())return fail(IoStatus::error);
+      // Never advance the visible prefix or start the next tile until
+      // every rank has positively completed its local write.
+      io=stream_->write_exact(tile_marker(applied_tag,sequence_,off));if(io!=IoStatus::ok)return fail(io);
+      io=expect_tile(*stream_,confirmed_tag,sequence_,off);if(io!=IoStatus::ok)return fail(io);
       result.write_uncertain=false;
       result.completed+=n;
     }
@@ -220,6 +226,10 @@ IoStatus serve_distributed_group(TcpListener& listener,const TlsConfig& tls,
         }
         for(std::size_t i=0;i<n;++i){auto io=expect_tile(*peers[i],receipt_tag,seq,off);if(io!=IoStatus::ok)return io;}
         for(std::size_t i=0;i<n;++i){auto io=peers[i]->write_exact(tile_marker(commit_tag,seq,off));if(io!=IoStatus::ok)return io;}
+        // No rank receives success before all actual output writes
+        // (and any device fence) have been acknowledged.
+        for(std::size_t i=0;i<n;++i){auto io=expect_tile(*peers[i],applied_tag,seq,off);if(io!=IoStatus::ok)return io;}
+        for(std::size_t i=0;i<n;++i){auto io=peers[i]->write_exact(tile_marker(confirmed_tag,seq,off));if(io!=IoStatus::ok)return io;}
         off+=bytes;
       }
     }

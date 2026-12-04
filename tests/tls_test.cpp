@@ -2370,16 +2370,23 @@ bool tls_write_progress_roundtrip(const TlsConfig& client,const TlsConfig& serve
 }
 // Independent authenticated rank connections; no shared rank buffer or
 // process-local pointer is used by the distributed coordinator.
-bool distributed_roundtrip(const TlsConfig& client,const TlsConfig& server,bool mismatch=false,bool bad_ticket=false,bool tiled=false,bool fault=false){
+bool distributed_roundtrip(const TlsConfig& client,const TlsConfig& server,bool mismatch=false,bool bad_ticket=false,bool tiled=false,bool fault=false,unsigned write_fault=0){
   auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
   std::array<DistributedTicket,2> tickets{};tickets[0].fill(13);tickets[1].fill(27);
   const auto deadline=std::chrono::steady_clock::now()+15s;
   auto service=std::async(std::launch::async,[&]{return serve_distributed_group(*listener,server,tickets,deadline,10s);});
+  // Only one invalid join is needed. Avoid racing a second TLS
+  // handshake against an already failed service.
+  if(bad_ticket){
+    auto ticket=tickets[1];ticket[0]^=1;
+    IoStatus io;auto r=DistributedRank::connect("127.0.0.1",listener->port(),client,1,2,ticket,deadline,io);
+    return !r&&service.get()==IoStatus::invalid_frame;
+  }
+  std::atomic<unsigned> finished_writes{0};
   auto rank=[&](std::size_t i){
-    auto ticket=tickets[i];if(bad_ticket&&i==1)ticket[0]^=1;
+    auto ticket=tickets[i];
     IoStatus io;auto r=DistributedRank::connect("127.0.0.1",listener->port(),client,i,2,ticket,deadline,io);
-    if(!r)return bad_ticket;
-    if(bad_ticket)return false;
+    if(!r)return false;
     auto word=[](float f){
       auto bits=std::bit_cast<std::uint32_t>(f);
       return std::array<std::uint8_t,4>{static_cast<std::uint8_t>(bits),static_cast<std::uint8_t>(bits>>8),
@@ -2390,6 +2397,27 @@ bool distributed_roundtrip(const TlsConfig& client,const TlsConfig& server,bool 
       auto op=i?0u:2u;
       auto in=i?std::span<const std::uint8_t>{}:std::span<const std::uint8_t>(input);
       return r->submit({op,4,0},in,out,deadline)!=IoStatus::ok&&out==std::array<std::uint8_t,4>{91,91,91,91};
+    }
+    if(write_fault){
+      // Both ranks must reach the local write phase. Fail either a
+      // write or its completion fence, or verify positive global ack.
+      bool wrote=false,fenced=false;
+      auto result=r->submit_tiles({2,4,0},[&](std::uint64_t off,std::span<std::uint8_t> b){
+        if(off||b.size()!=input.size())return false;
+        std::copy(input.begin(),input.end(),b.begin());return true;
+      },[&](std::uint64_t off,std::span<const std::uint8_t> b){
+        if(off||b.size()!=out.size())return false;
+        std::copy(b.begin(),b.end(),out.begin());wrote=true;
+        return !(write_fault==1&&i==1);
+      },deadline,[&]{
+        fenced=true;
+        if(write_fault==2&&i==1)return false;
+        ++finished_writes;return true;
+      });
+      if(write_fault<=2)return wrote&&out==word(3)&&result.io!=IoStatus::ok&&
+        !result.completed&&result.write_uncertain&&(fenced==(write_fault!=1||i!=1));
+      return wrote&&fenced&&out==word(3)&&result.io==IoStatus::ok&&result.completed==4&&
+        !result.write_uncertain&&finished_writes.load()==2&&r->close(deadline)==IoStatus::ok;
     }
     if(tiled){
       // Exceed the aggregate budget in all four operations, including
@@ -2449,7 +2477,7 @@ bool distributed_roundtrip(const TlsConfig& client,const TlsConfig& server,bool 
   auto r1=std::async(std::launch::async,rank,1);
   const bool r0=rank(0),other=r1.get();
   const auto status=service.get();
-  return r0&&other&&(fault?status!=IoStatus::ok:mismatch||bad_ticket?status==IoStatus::invalid_frame:status==IoStatus::ok);
+  return r0&&other&&((fault||(write_fault&&write_fault<=2))?status!=IoStatus::ok:mismatch?status==IoStatus::invalid_frame:status==IoStatus::ok);
 }
 int main(int argc,char** argv){
   if(argc!=7&&argc!=8)return 1;
@@ -2459,7 +2487,10 @@ int main(int argc,char** argv){
     const std::string_view mode=argv[7];
     if(mode=="--distributed-collective")return distributed_roundtrip(client,server)&&
       distributed_roundtrip(client,server,true)&&distributed_roundtrip(client,server,false,true)&&
-      distributed_roundtrip(client,server,false,false,true)&&distributed_roundtrip(client,server,false,false,true,true)?0:96;
+      distributed_roundtrip(client,server,false,false,true)&&distributed_roundtrip(client,server,false,false,true,true)&&
+      distributed_roundtrip(client,server,false,false,false,false,1)&&
+      distributed_roundtrip(client,server,false,false,false,false,2)&&
+      distributed_roundtrip(client,server,false,false,false,false,3)?0:96;
     if(mode=="--rpc-benchmark")return rpc_batch_benchmark(client,server)?0:11;
     if(mode=="--tls-duplex"){
       if(!handshake_progress_roundtrip(client,server))return 78;

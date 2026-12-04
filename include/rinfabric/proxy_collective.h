@@ -127,7 +127,9 @@ typedef struct RinFabricDistributedConfigV1 {
   const uint8_t* ticket; // exactly 32 bytes
 } RinFabricDistributedConfigV1;
 typedef struct RinFabricDistributedProgressV1 {
+  // All ranks positively completed GPU writes through this shard prefix.
   uint64_t completed_shard_bytes;
+  // Local output beyond that prefix may have changed without global confirmation.
   uint32_t write_uncertain;
 } RinFabricDistributedProgressV1;
 CUresult CUDAAPI rinfabricDistributedConnectV1(CUcontext context,size_t rank,size_t rank_count,
@@ -135,8 +137,9 @@ CUresult CUDAAPI rinfabricDistributedConnectV1(CUcontext context,size_t rank,siz
 // Uses the rank's bound remote context, positively fences prior work,
 // and streams bounded tiles through the authenticated coordinator.
 // Broadcast: only root send is used. Gather/scatter support exact own
-// shard alias. Any admitted validation/transport failure retires this
-// connection; previously confirmed tiles are not rolled back.
+// shard alias. Every tile is confirmed only after all ranks positively
+// fence GPU output. Any admitted validation/transport failure retires
+// this connection; writes are not rolled back, including uncertain tiles.
 // No native context, stream enqueue, NCCL ABI or GPU-direct transport.
 CUresult CUDAAPI rinfabricDistributedSubmitV1(uint64_t comm,RinFabricCollectiveOpV1 op,
   CUdeviceptr send,CUdeviceptr recv,uint64_t shard_bytes,size_t root,uint32_t timeout_ms,

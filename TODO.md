@@ -544,3 +544,5 @@
 - [x] Replace cross-process 8 MiB operation ceiling with automatically tiled V2 protocol, bounded per-peer scratch, whole-operation metadata admission, exact per-tile receipts, rank-major offsets and callback streaming/progress APIs. Large and partial-failure TLS regressions added; CI and GPU integration pending.
 
 - [x] Integrate V2 cross-process reference collective transport with remote CUDA proxy rank-local allocation ownership, bounded download/upload callbacks, full pre-context fence, progress/uncertainty and fail-stop connection lifecycle via exported distributed API. GPU-free refusal tests added; CI, positive separate-process CUDA integration and direct GPU/stream paths pending.
+
+- [x] Add distributed V3 per-tile applied receipts and all-rank global confirmation after local writes and optional completion callback, wire CUDA proxy device fence before acknowledgement, preserve globally confirmed prefix and uncertainty on failures. TLS write/fence failure and success regressions added; CI/hardware pending.

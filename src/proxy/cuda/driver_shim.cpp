@@ -1713,7 +1713,12 @@ RF_EXPORT CUresult CUDAAPI rinfabricDistributedSubmitV1(std::uint64_t comm,RinFa
       [&](std::uint64_t off,std::span<const std::uint8_t> data){
         if(off>out_bytes||data.size()>out_bytes-off){backend=CUDA_ERROR_INVALID_VALUE;return false;}
         return check(c->pointers->upload(recv+off,data,end),data.size());
-      },end);
+      },end,[&]{
+        // The final receipt certifies device completion, not merely
+        // network upload acceptance. Fence once per complete tile.
+        backend=sync_context(*c,end);
+        return backend==CUDA_SUCCESS;
+      });
     progress->completed_shard_bytes=result.completed;
     progress->write_uncertain=result.write_uncertain?1u:0u;
     if(result.io!=IoStatus::ok){

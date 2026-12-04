@@ -16,14 +16,19 @@ inline constexpr std::size_t distributed_round_budget=8*1024*1024;
 // All payloads use little-endian IEEE754 FP32 for sum, opaque bytes otherwise.
 struct DistributedProgress {
   IoStatus io=IoStatus::error;
-  // Confirmed bytes per shard, not contiguous total output bytes for
-  // AllGather. Every output shard has this confirmed prefix.
+  // Globally acknowledged bytes per shard, not contiguous total output
+  // bytes for AllGather. Every rank's write and completion callback
+  // succeeded before the coordinator acknowledged this prefix.
   std::uint64_t completed=0;
-  // A local write callback may have modified part of the next tile.
+  // The next tile may be locally modified but not globally confirmed,
+  // including when the final acknowledgement is lost.
   bool write_uncertain=false;
 };
 using DistributedRead=std::function<bool(std::uint64_t,std::span<std::uint8_t>)>;
 using DistributedWrite=std::function<bool(std::uint64_t,std::span<const std::uint8_t>)>;
+// Called once after all local shard writes for a tile, before sending
+// the positive applied receipt. Must positively fence deferred writes.
+using DistributedFinish=std::function<bool()>;
 class DistributedRank {
   std::unique_ptr<TlsStream> stream_;
   std::size_t rank_,ranks_;
@@ -33,9 +38,9 @@ class DistributedRank {
 public:
   static std::unique_ptr<DistributedRank> connect(std::string_view address,std::uint16_t port,
     const TlsConfig&,std::size_t rank,std::size_t ranks,const DistributedTicket&,TcpDeadline,IoStatus&);
-  // One caller owns this connection. Each tile is published only after
-  // positive group receipt. Earlier tiles remain on later failure; no
-  // replay. A single-tile operation is unchanged on transport failure.
+  // One caller owns this connection. Each tile is written only after
+  // all ranks receive it, and confirmed only after all rank writes
+  // succeed. Failed operations may have modified output; no replay.
   // Span input/output must be disjoint or an exact supported in-place
   // alias (broadcast/allreduce, own gather/scatter shard).
   IoStatus submit(RendezvousRequest,std::span<const std::uint8_t> input,
@@ -44,10 +49,12 @@ public:
     std::span<std::uint8_t> output,TcpDeadline);
   // Bounded streaming path for remote GPU staging. Callbacks use
   // logical rank-local tensor offsets and must preserve future input
-  // bytes. A false/throwing callback closes the connection. No callback
-  // may reenter this object; scratch is borrowed only during the call.
+  // bytes. Writes must be synchronous unless a finish callback positively
+  // completes all deferred writes before it returns. A false/throwing
+  // callback closes the connection. No callback may reenter this object;
+  // scratch is borrowed only during the call.
   DistributedProgress submit_tiles(RendezvousRequest,const DistributedRead&,
-    const DistributedWrite&,TcpDeadline);
+    const DistributedWrite&,TcpDeadline,const DistributedFinish& finish={});
   // Collective close: every rank must call in matching sequence.
   IoStatus close(TcpDeadline);
 };
