@@ -22,6 +22,11 @@ struct Fake final:MemoryBackend{
   MemoryStatus free_ordered(DeviceAddress p)override{++ordered_frees;return ordered_free_fail?MemoryStatus::driver_error:free(p);}
   MemoryStatus load_ptx(std::string_view,NativeObject& out)override{out=99;return MemoryStatus::ok;}
   MemoryStatus unload_module(NativeObject)override{return MemoryStatus::ok;}
+  unsigned launches=0;bool launch_fail=false;
+  MemoryStatus get_function(NativeObject,std::string_view,NativeObject& out)override{out=101;return MemoryStatus::ok;}
+  MemoryStatus launch(NativeObject,NativeObject,LaunchShape,std::span<const KernelArg>)override{++launches;return launch_fail?MemoryStatus::driver_error:MemoryStatus::ok;}
+  MemoryStatus record(NativeObject,NativeObject)override{return MemoryStatus::ok;}
+  MemoryStatus wait_event(NativeObject,NativeObject)override{return MemoryStatus::ok;}
   bool ipc_enabled=false,fence_fail=false;unsigned ipc_calls=0;
   bool gdr_enabled=false,scoped=false;unsigned gdr_flushes=0,gdr_releases=0,gdr_allocations=0,scoped_copies=0,context_fences=0;
   bool scoped_peer_supported()const noexcept override{return scoped;}
@@ -371,7 +376,7 @@ int main(){
     auto a=m.collective_acquire(8,true),b=m.collective_acquire(8,false);
     if(a.status!=MemoryStatus::ok||b.status!=MemoryStatus::ok||raw->ordered_allocs!=1)return 83;
     auto before=raw->context_fences;
-    if(m.collective_release(a.handle)!=MemoryStatus::ok||raw->ordered_frees!=1||raw->context_fences!=before+1||
+    if(m.collective_release(a.handle)!=MemoryStatus::ok||raw->ordered_frees!=1||raw->context_fences!=before||
        m.collective_release(b.handle)!=MemoryStatus::ok||raw->ordered_frees!=1)return 84;
     raw->ordered_alloc_status=MemoryStatus::limit;
     auto refused=m.collective_acquire(8,true);
@@ -384,6 +389,42 @@ int main(){
     raw->ordered_free_fail=true;
     if(m.collective_release(c.handle)!=MemoryStatus::driver_error||m.valid_transfer_range(c.handle,0,1)||
        m.free(c.handle)!=MemoryStatus::driver_error||raw->ordered_frees!=2||m.used_bytes()!=12)return 88;
+  }
+  {
+    auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->scoped=true;
+    MemorySession m(std::move(f),64,16,true,true);
+    auto mod=m.load_ptx("test"),fn=m.get_function(mod.handle,"kernel");
+    auto a=m.allocate(8),b=m.allocate(8),c=m.allocate(8),d=m.allocate(8);
+    auto st=m.create_sync(SyncKind::stream),other=m.create_sync(SyncKind::stream),event=m.create_sync(SyncKind::event);
+    const LaunchShape shape{{1,1,1},{1,1,1},0};
+    auto launch=[&](std::uint64_t stream){return m.launch(fn.handle,stream,shape,{});};
+    if(fn.status!=MemoryStatus::ok||event.status!=MemoryStatus::ok)return 97;
+    // Loaded but idle module: independent fixed copies stay scoped.
+    auto base=raw->context_fences;
+    if(m.collective_copy(a.handle,0,b.handle,0,4)!=MemoryStatus::ok||raw->scoped_copies!=1||raw->context_fences!=base)return 98;
+    if(launch(st.handle)!=MemoryStatus::ok||m.record(event.handle,st.handle)!=MemoryStatus::ok||
+       launch(st.handle)!=MemoryStatus::ok||m.synchronize(SyncKind::event,event.handle)!=MemoryStatus::ok||
+       m.synchronize(SyncKind::stream,other.handle)!=MemoryStatus::ok)return 99;
+    // Old event and unrelated stream do not cover the later launch.
+    if(m.collective_copy(a.handle,0,b.handle,0,4)!=MemoryStatus::ok||raw->scoped_copies!=1||raw->context_fences!=base+2)return 100;
+    if(launch(st.handle)!=MemoryStatus::ok||m.record(event.handle,st.handle)!=MemoryStatus::ok||
+       m.wait_event(other.handle,event.handle)!=MemoryStatus::ok||m.synchronize(SyncKind::stream,other.handle)!=MemoryStatus::ok)return 101;
+    base=raw->context_fences;
+    std::uint64_t receipt=0;
+    if(m.copy_async(c.handle,0,d.handle,0,4,st.handle,&receipt)!=MemoryStatus::ok||
+       m.collective_copy(a.handle,0,b.handle,0,4)!=MemoryStatus::ok||raw->scoped_copies!=2||
+       raw->context_fences!=base||m.query_transfer(receipt)!=MemoryStatus::not_ready)return 102;
+    // A legacy-stream command includes the previously issued blocking work.
+    if(launch(st.handle)!=MemoryStatus::ok||launch(0)!=MemoryStatus::ok||m.synchronize(SyncKind::stream,0)!=MemoryStatus::ok||
+       m.collective_copy(a.handle,0,b.handle,0,4)!=MemoryStatus::ok||raw->scoped_copies!=3||raw->context_fences!=base)return 103;
+    for(std::size_t i=0;i<TransferCompletion::capacity+1;++i)if(launch(st.handle)!=MemoryStatus::ok)return 104;
+    if(raw->context_fences!=base+1||m.destroy_sync(SyncKind::stream,st.handle)!=MemoryStatus::ok||
+       m.collective_copy(a.handle,0,b.handle,0,4)!=MemoryStatus::ok||raw->scoped_copies!=4||raw->context_fences!=base+1)return 105;
+    raw->launch_fail=true;
+    if(launch(other.handle)!=MemoryStatus::driver_error)return 106;
+    raw->fence_fail=true;
+    if(m.free(a.handle)!=MemoryStatus::driver_error||m.collective_copy(a.handle,0,b.handle,0,4)!=MemoryStatus::driver_error||raw->scoped_copies!=4)return 107;
+    raw->fence_fail=false;
   }
   auto usage=ipc_scratch_usage();
   if(usage.charged_bytes!=2*ipc_scratch_bytes||usage.quarantined_bytes!=usage.charged_bytes)return 25;

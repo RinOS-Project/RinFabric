@@ -101,6 +101,7 @@ private:
    CompletionStream stream{};
    Phase phase=Phase::reserved;
    Resources resources{};
+   bool unknown_kernel=false;
    void* writeback=nullptr;
    std::size_t writeback_bytes=0;
    bool writeback_blocked=false;
@@ -144,6 +145,26 @@ public:
      s.resources=std::move(resources);return s.ticket;
    }
    return {};
+ }
+ // Server-side opaque kernel marker. No buffer argument list is a
+ // proof of a kernel's footprint (globals/indirect pointers exist).
+ // It participates in the same exact stream/event dependency snapshots,
+ // but has no transfer receipt or speculative buffer lease.
+ std::optional<Ticket> reserve_unknown_kernel(CompletionStream stream)noexcept{
+   if(!stream.valid()||next_==std::numeric_limits<std::uint64_t>::max())return {};
+   for(auto& slot:slots_)if(!slot.ticket.value){
+     slot.ticket={next_++};slot.stream=stream;slot.phase=Phase::reserved;
+     slot.unknown_kernel=true;return slot.ticket;
+   }
+   return {};
+ }
+ bool has_unknown_kernel()const noexcept{
+   for(const auto& slot:slots_)if(slot.ticket.value&&slot.unknown_kernel)return true;
+   return false;
+ }
+ bool has_unknown_kernel(CompletionStream stream)const noexcept{
+   for(const auto& slot:slots_)if(slot.ticket.value&&slot.unknown_kernel&&slot.stream==stream)return true;
+   return false;
  }
  // Explicit wait dependencies only. Implicit legacy-stream edges require
  // submission-time ordering information and must not be inferred at query time.

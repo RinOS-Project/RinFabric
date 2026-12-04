@@ -304,6 +304,9 @@ private:
   MemoryStatus peer_preflight(std::uint64_t handle);
   // Return unavailable only for a definite safe fallback to legacy ordering.
   MemoryStatus collective_preflight(std::uint64_t dst,std::uint64_t src);
+  bool unknown_kernel_pending()const noexcept{
+    return dependency_retire_?async_transfers_.has_unknown_kernel():!modules_.empty();
+  }
   MemoryStatus copy_peer_scratch(DeviceAddress dst,DeviceAddress src,std::size_t n);
   bool ipc_import_started_=false;
   std::unordered_map<std::uint64_t,Allocation> allocations_;
