@@ -66,6 +66,17 @@ CUresult CUDAAPI rinfabricCommEnqueueGroupV1(uint64_t comm,RinFabricCollectiveOp
 CUresult CUDAAPI rinfabricCollectiveJobQueryV1(uint64_t job,CUresult* completion);
 CUresult CUDAAPI rinfabricCollectiveJobWaitV1(uint64_t job,uint32_t timeout_ms,CUresult* completion);
 CUresult CUDAAPI rinfabricCollectiveJobReleaseV1(uint64_t job);
+// Thread-local, synchronous multi-operation staging for ONE communicator.
+// Inside Start/End, CommSubmitV1 copies rank descriptors without GPU
+// execution. Per-rank call order must match across ranks. End validates
+// all rounds before admission, reserves the communicator through the
+// batch, and returns the positively completed operation prefix.
+// Maximum 16 operations per rank; no nesting, no stream enqueue.
+// Staged contexts and allocations remain caller-owned through End.
+// Abort discards staging without execution. End always clears staging.
+CUresult CUDAAPI rinfabricGroupStartV1(uint64_t comm,uint32_t timeout_ms);
+CUresult CUDAAPI rinfabricGroupEndV1(size_t* completed);
+CUresult CUDAAPI rinfabricGroupAbortV1(void);
 CUresult CUDAAPI rinfabricCommDestroyV1(uint64_t comm);
 #ifdef __cplusplus
 }

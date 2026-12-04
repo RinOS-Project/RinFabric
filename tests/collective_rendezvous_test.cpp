@@ -67,5 +67,36 @@ int main(){
   auto result=grouped_worker.get();
   if(!denied||result.code!=RendezvousCode::executed||result.backend_status!=23||executions!=5)return 12;
   if(grouped.submit_group(req,buffers,deadline(),execute).code!=RendezvousCode::closed||!grouped.close())return 13;
+  // Rank-major and operation-major staging match by per-rank ordinal.
+  CollectiveBatch batch(2);
+  const RendezvousRequest second_req{1,64,0};
+  if(!batch.add(0,req,{10,11})||!batch.add(0,second_req,{30,31})||
+     !batch.add(1,req,{20,21})||!batch.add(1,second_req,{40,41})||!batch.complete()||batch.size()!=2)return 14;
+  CollectiveRendezvous multi(2);
+  std::size_t completed=99;
+  unsigned calls=0;
+  auto batch_exec=[&](const RendezvousRequest& request,std::span<const RendezvousBuffers> b,TcpDeadline){
+    ++calls;
+    if(multi.close()||multi.submit_group(req,buffers,deadline(),execute).code!=RendezvousCode::busy)return 90;
+    return (calls==1&&request==req&&b[0].send==10&&b[1].send==20)||
+           (calls==2&&request==second_req&&b[0].send==30&&b[1].send==40)?0:91;
+  };
+  if(!good(multi.submit_batch(batch,deadline(),completed,batch_exec))||completed!=2||calls!=2)return 15;
+  CollectiveBatch incomplete(2);
+  incomplete.add(0,req,{10,11});
+  if(multi.submit_batch(incomplete,deadline(),completed,batch_exec).code!=RendezvousCode::invalid||completed||calls!=2)return 16;
+  CollectiveBatch wrong(2);wrong.add(0,req,{10,11});
+  if(wrong.add(1,second_req,{20,21})||wrong.complete()||
+     multi.submit_batch(wrong,deadline(),completed,batch_exec).code!=RendezvousCode::invalid||calls!=2)return 17;
+  CollectiveBatch capped(1);
+  for(std::size_t i=0;i<collective_batch_limit;++i)if(!capped.add(0,req,{10,11}))return 18;
+  if(capped.add(0,req,{10,11})||capped.complete())return 19;
+  CollectiveBatch empty(2);
+  if(!good(multi.submit_batch(empty,deadline(),completed,batch_exec))||completed||calls!=2)return 20;
+  if(multi.submit_batch(batch,std::chrono::steady_clock::now()-1ms,completed,batch_exec).code!=RendezvousCode::timeout||completed||calls!=2)return 21;
+  calls=0;
+  auto partial=multi.submit_batch(batch,deadline(),completed,[&](auto&&,auto&&,auto){return ++calls==2?27:0;});
+  if(partial.code!=RendezvousCode::executed||partial.backend_status!=27||completed!=1||calls!=2||
+     multi.submit_batch(batch,deadline(),completed,batch_exec).code!=RendezvousCode::closed)return 22;
   return 0;
 }
