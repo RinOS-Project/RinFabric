@@ -32,6 +32,7 @@ std::string RpcMetrics::json()const{
   field("upload_window_ok_bytes",upload_window_ok_bytes);field("upload_window_skipped",upload_window_skipped);
   field("read_scheduler_windows",read_scheduler_windows);field("read_scheduler_reordered",read_scheduler_reordered);
   field("read_scheduler_request_peak",read_scheduler_request_peak);field("read_scheduler_reply_peak",read_scheduler_reply_peak);
+  field("read_response_groups",read_response_groups);field("read_response_records",read_response_records);
   field("tls_exchange_windows",tls_exchange_windows);field("tls_exchange_failures",tls_exchange_failures);
   field("staged_scatter_batches",staged_scatter_batches);field("staged_scatter_upload_bytes",staged_scatter_upload_bytes);
   field("collection_direct_batches",collection_direct_batches);field("collection_direct_bytes",collection_direct_bytes);
@@ -160,8 +161,40 @@ MemoryReply RemoteMemory::read_credit_window(MemoryOp op,std::span<const ReadReq
       slot.request={{static_cast<std::uint32_t>(op),first+static_cast<std::uint32_t>(i),static_cast<std::uint32_t>(b.size())},std::move(b)};
     }
     stream_->set_deadline(d);++metrics_.pipeline_windows;++metrics_.read_scheduler_windows;
+    const bool grouped=read_response_window_enabled(caps_);
     while(published<reads.size()){
-      while(issued<reads.size()){
+      if(grouped&&awaiting==0){
+        if(issued!=published)return fail(IoStatus::invalid_frame);
+        const auto base=issued;
+        const std::size_t record=query?8:24;
+        std::size_t count=0,tx=0,rx=0;
+        while(base+count<reads.size()){
+          const auto& slot=slots[base+count];
+          if(slot.tx>read_scheduler_request_budget-tx||slot.rx>read_scheduler_reply_budget-rx||
+             read_response_window_header+(count+1)*record>caps_.frame_limit)break;
+          tx+=slot.tx;rx+=slot.rx;++count;
+        }
+        if(!count)return fail(IoStatus::invalid_frame);
+        std::vector<std::uint8_t> payload;payload.reserve(read_response_window_header+count*record);
+        put(payload,static_cast<std::uint32_t>(op),4);put(payload,count,4);
+        for(std::size_t i=base;i<base+count;++i)
+          payload.insert(payload.end(),slots[i].request.payload.begin(),slots[i].request.payload.end());
+        Frame envelope{{static_cast<std::uint32_t>(MemoryOp::read_response_window),
+          slots[base].request.header.request_id,static_cast<std::uint32_t>(payload.size())},std::move(payload)};
+        tx_charge+=tx;rx_charge+=rx;
+        metrics_.read_scheduler_request_peak=std::max(metrics_.read_scheduler_request_peak,static_cast<std::uint64_t>(tx_charge));
+        metrics_.read_scheduler_reply_peak=std::max(metrics_.read_scheduler_reply_peak,static_cast<std::uint64_t>(rx_charge));
+        const auto start=Clock::now();
+        for(std::size_t i=base;i<base+count;++i){slots[i].start=start;slots[i].sent=true;}
+        issued+=count;awaiting+=count;next_+=static_cast<std::uint32_t>(count);
+        ++metrics_.requests;metrics_.pipeline_requests+=count;
+        ++metrics_.read_response_groups;metrics_.read_response_records+=count;
+        auto io=write_frame(*stream_,envelope,caps_.frame_limit);
+        if(io!=IoStatus::ok)return fail(io);
+        ++metrics_.tx_frames;metrics_.tx_bytes+=header_size+envelope.payload.size();
+        metrics_.pipeline_peak_inflight=std::max(metrics_.pipeline_peak_inflight,static_cast<std::uint64_t>(awaiting));
+      }
+      while(!grouped&&issued<reads.size()){
         auto& slot=slots[issued];
         if(slot.tx>read_scheduler_request_budget-tx_charge||slot.rx>read_scheduler_reply_budget-rx_charge)break;
         tx_charge+=slot.tx;rx_charge+=slot.rx;

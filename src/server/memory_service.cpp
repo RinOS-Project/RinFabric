@@ -12,6 +12,15 @@ IoStatus serve_memory_session(std::unique_ptr<TlsStream> stream,Capabilities cap
       stream->set_deadline(std::chrono::steady_clock::now()+idle);
       Frame request{};auto status=read_frame(*stream,request,caps.frame_limit);
       if(status!=IoStatus::ok)return status;
+      if(request.header.opcode==static_cast<std::uint32_t>(MemoryOp::read_response_window)){
+        auto group=dispatcher.dispatch_read_response_window(request);
+        if(!group)return IoStatus::invalid_frame;
+        for(const auto& response:*group){
+          status=write_frame(*stream,response,caps.frame_limit);
+          if(status!=IoStatus::ok)return status;
+        }
+        continue;
+      }
       auto response=dispatcher.dispatch(request);
       if(!response)return IoStatus::invalid_frame;
       status=write_frame(*stream,*response,caps.frame_limit);

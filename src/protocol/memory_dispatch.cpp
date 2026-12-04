@@ -131,6 +131,54 @@ std::optional<Frame> MemoryDispatcher::dispatch_bulk_window(const Frame& f){
   last_id_=id;if(++w.index==w.count)w={};
   return response;
 }
+std::optional<std::vector<Frame>> MemoryDispatcher::dispatch_read_response_window(const Frame& f){
+  const auto& b=f.payload;const auto first=f.header.request_id;
+  if(closed_||!session_||!enabled(caps_)||!read_response_window_enabled(caps_)||
+     upload_window_.count||copy_window_.count||bulk_window_.count||first<=last_id_||
+     f.header.opcode!=static_cast<std::uint32_t>(MemoryOp::read_response_window)||
+     f.header.payload_size!=b.size()||b.size()>caps_.frame_limit||
+     b.size()<read_response_window_header)return {};
+  const auto op=static_cast<MemoryOp>(get(b,0,4));
+  const auto count=get(b,4,4);
+  const bool query=op==MemoryOp::transfer_query;
+  const std::size_t record=query?8:24;
+  const auto required=query?query_pipeline_features:feature_memory|feature_read_pipeline;
+  if((!query&&op!=MemoryOp::download)||(caps_.features&required)!=required||
+     !count||count>query_pipeline_window||count-1>std::numeric_limits<std::uint32_t>::max()-first||
+     b.size()!=read_response_window_header+count*record||
+     count*(header_size+record)>read_scheduler_request_budget)return {};
+  // Admit every record and its worst-case response before any backend
+  // operation. No destructive collection, mutation or lifecycle opcode.
+  std::size_t reply_budget=0;
+  for(std::size_t i=0;i<count;++i){
+    const auto pos=read_response_window_header+i*record;
+    if(!get(b,pos))return {};
+    const auto n=query?0:get(b,pos+16);
+    if(!query&&(!n||n>read_pipeline_chunk||n>caps_.frame_limit-4||
+       n>std::numeric_limits<std::uint64_t>::max()-get(b,pos+8)))return {};
+    const auto charge=header_size+4+static_cast<std::size_t>(n);
+    if(charge>read_scheduler_reply_budget-reply_budget)return {};
+    reply_budget+=charge;
+  }
+  std::vector<Frame> responses;responses.reserve(static_cast<std::size_t>(count));
+  // Query may retire receipts, and synchronous reads may synchronize
+  // dependencies. Keep exact logical order and the CUDA owner thread.
+  for(std::size_t i=0;i<count;++i){
+    const auto pos=read_response_window_header+i*record;
+    Frame req{{static_cast<std::uint32_t>(op),first+static_cast<std::uint32_t>(i),static_cast<std::uint32_t>(record)},
+      std::vector<std::uint8_t>(b.begin()+pos,b.begin()+pos+record)};
+    auto response=dispatch(req);
+    if(!response)return {};
+    responses.push_back(std::move(*response));
+  }
+  // Only response emission may reorder. Short replies first; ties retain
+  // the original request order. No later request enters until all drain.
+  std::sort(responses.begin(),responses.end(),[](const Frame& x,const Frame& y){
+    if(x.payload.size()!=y.payload.size())return x.payload.size()<y.payload.size();
+    return x.header.request_id<y.header.request_id;
+  });
+  return responses;
+}
 std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
   const auto& b=f.payload;const auto id=f.header.request_id;
   if(closed_||!enabled(caps_)||id<=last_id_||f.header.payload_size!=b.size()||b.size()>caps_.frame_limit)return {};
@@ -364,8 +412,15 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
     case MemoryOp::free:return reply(id,session_->free(get(b,0)));
     case MemoryOp::upload:return reply(id,session_->upload(get(b,0),get(b,8),std::span<const std::uint8_t>(b).subspan(16)));
     case MemoryOp::download:{
-      std::vector<std::uint8_t> data(static_cast<std::size_t>(get(b,16)));
-      auto status=session_->download(get(b,0),get(b,8),data);return reply(id,status,std::move(data));
+      // Allocate the final reply once, including status. This keeps a
+      // scheduled group within its reserved payload budget.
+      auto n=static_cast<std::size_t>(get(b,16));
+      Frame result{{memory_reply_opcode,id,static_cast<std::uint32_t>(4+n)},std::vector<std::uint8_t>(4+n)};
+      auto rc=session_->download(get(b,0),get(b,8),std::span(result.payload).subspan(4));
+      if(rc!=MemoryStatus::ok){result.payload.resize(4);result.header.payload_size=4;}
+      auto status=static_cast<std::uint32_t>(rc);
+      for(unsigned j=0;j<4;++j)result.payload[j]=static_cast<std::uint8_t>(status>>(24-8*j));
+      return result;
     }
     case MemoryOp::copy:return reply(id,session_->copy(get(b,0),get(b,8),get(b,16),get(b,24),get(b,32)));
     case MemoryOp::download_async:{auto a=session_->download_async(get(b,0),get(b,8),get(b,16),get(b,24));return reply(id,a.status,words({a.handle}));}

@@ -389,12 +389,13 @@ struct ReadBackend final:MemoryBackend{
     return MemoryStatus::ok;
   }
 };
-bool read_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,bool enabled,bool scheduler=false){
+bool read_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,bool enabled,bool scheduler=false,bool grouped=false){
   auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
   const auto marker=scheduler?feature_capability_extensions:0u;
   const auto requested=feature_memory|feature_read_pipeline|marker;
   auto offered=feature_memory|(enabled?feature_read_pipeline:0u)|marker;
-  const auto extensions=scheduler?memory_extensions():CapabilityExtensions{};
+  auto extensions=scheduler?memory_extensions():CapabilityExtensions{};
+  if(!grouped)extensions.words[0]&=~(std::uint32_t{1}<<extension_read_response_window);
   auto deadline=std::chrono::steady_clock::now()+5s;
   auto worker=std::async(std::launch::async,[&]{
     IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.server),server,deadline,io);
@@ -431,9 +432,11 @@ bool read_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
               auto m=remote.metrics();
               ok=baseline&&is(result)&&result.completed==output.size()&&serial==output&&
                 m.pipeline_windows==2&&m.pipeline_requests==10&&m.pipeline_peak_inflight==8&&
-                m.requests==10&&m.tx_frames==10&&m.rx_frames==10&&!m.pipeline_failures&&
+                m.requests==(grouped?2u:10u)&&m.tx_frames==(grouped?2u:10u)&&m.rx_frames==10&&!m.pipeline_failures&&
                 m.rx_bytes==output.size()+10*(header_size+4);
-              if(scheduler)ok=ok&&m.read_scheduler_windows==2&&!m.read_scheduler_reordered&&
+              if(grouped)ok=ok&&m.read_response_groups==2&&m.read_response_records==10&&
+                m.tx_bytes==2*(header_size+read_response_window_header)+10*24;
+              if(scheduler)ok=ok&&m.read_scheduler_windows==2&&m.read_scheduler_reordered==(grouped?1u:0u)&&
                 m.read_scheduler_request_peak<=read_scheduler_request_budget&&m.read_scheduler_reply_peak<=read_scheduler_reply_budget;
               for(std::size_t i=0;i<output.size();++i)ok=ok&&output[i]==(4096+7+i)%251;
             }else{
@@ -503,12 +506,14 @@ bool read_scheduler_fault(const TlsConfig& client,const TlsConfig& server,unsign
   auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
   constexpr auto features=feature_memory|feature_read_pipeline|feature_capability_extensions;
   constexpr auto frame=static_cast<std::uint32_t>(read_pipeline_chunk+4);
+  auto extensions=memory_extensions();
+  extensions.words[0]&=~(std::uint32_t{1}<<extension_read_response_window);
   auto deadline=std::chrono::steady_clock::now()+15s;
   auto worker=std::async(std::launch::async,[&]{
     IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.server),server,deadline,io);
     if(!stream)return false;
-    auto n=negotiate_server(*stream,{1,features,frame,memory_extensions()},features,deadline);
-    if(n.status!=IoStatus::ok||!read_scheduler_enabled(n.agreed))return false;
+    auto n=negotiate_server(*stream,{1,features,frame,extensions},features,deadline);
+    if(n.status!=IoStatus::ok||!read_scheduler_enabled(n.agreed)||read_response_window_enabled(n.agreed))return false;
     Frame a{},b{},c{};
     auto read=[&](Frame& f){return read_frame(*stream,f,frame)==IoStatus::ok&&f.header.opcode==static_cast<unsigned>(MemoryOp::download)&&f.payload.size()==24;};
     if(!read(a)||!read(b)||b.header.request_id!=a.header.request_id+1)return false;
@@ -533,7 +538,7 @@ bool read_scheduler_fault(const TlsConfig& client,const TlsConfig& server,unsign
   {
     IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);
     if(stream){
-      auto n=negotiate_client(*stream,{1,features,frame,memory_extensions()},features,deadline);
+      auto n=negotiate_client(*stream,{1,features,frame,extensions},features,deadline);
       if(n.status==IoStatus::ok){
         RemoteMemory remote(std::move(stream),n.agreed);remote.enable_read_scheduler();
         std::vector<std::uint8_t> out(2*read_pipeline_chunk+17,0xff);
@@ -1010,6 +1015,9 @@ int main(int argc,char** argv){
     if(mode=="--bulk-window"){
       for(unsigned i=0;i<3;++i)if(!bulk_window_roundtrip(client,server,i))return 41+i;
       return 0;
+    }
+    if(mode=="--read-response-window"){
+      return read_pipeline_roundtrip(client,server,true,true,true)?0:55;
     }
     if(mode=="--direct-collection"){
       if(!receipt_chunks_roundtrip(client,server,true,true))return 50;
