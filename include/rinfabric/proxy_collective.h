@@ -75,6 +75,12 @@ CUresult CUDAAPI rinfabricCollectiveJobReleaseV1(uint64_t job);
 // Staged contexts and allocations remain caller-owned through End.
 // Abort discards staging without execution. End always clears staging.
 CUresult CUDAAPI rinfabricGroupStartV1(uint64_t comm,uint32_t timeout_ms);
+// Multi-communicator variant: up to four communicators, 16 operations
+// per communicator. Execute in first-appearance order of collective
+// ordinals; conflicting order on a shared context rejects staging.
+// All communicator admissions must succeed before any execution.
+// No stream enqueue or nesting; GroupEnd/Abort are shared with V1.
+CUresult CUDAAPI rinfabricGroupStartMultiV1(uint32_t timeout_ms);
 CUresult CUDAAPI rinfabricGroupEndV1(size_t* completed);
 CUresult CUDAAPI rinfabricGroupAbortV1(void);
 CUresult CUDAAPI rinfabricCommDestroyV1(uint64_t comm);

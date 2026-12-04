@@ -5,6 +5,8 @@
 #include <condition_variable>
 #include <mutex>
 #include <memory>
+#include <optional>
+#include <functional>
 #include <stdexcept>
 namespace rinfabric {
 struct RendezvousRequest {
@@ -37,7 +39,7 @@ public:
     if(!ranks||ranks>collective_rank_limit)invalid_=true;
   }
   void reject()noexcept{invalid_=true;}
-  bool add(std::size_t rank,RendezvousRequest req,RendezvousBuffers buffers)noexcept{
+  bool add(std::size_t rank,RendezvousRequest req,RendezvousBuffers buffers,std::size_t* ordinal=nullptr)noexcept{
     if(invalid_||rank>=ranks_||next_[rank]>=collective_batch_limit||req.op>3||
        !req.bytes||req.bytes>~std::uint64_t{0}/ranks_||req.root>=ranks_||
        (req.op!=0&&req.root)||(req.op>=2&&req.bytes%4)||!buffers.recv||
@@ -47,6 +49,7 @@ public:
     auto& op=operations_[next_[rank]];
     if(op.arrived&&op.request!=req){reject();return false;}
     op.request=req;op.buffers[rank]=buffers;op.arrived|=std::uint64_t{1}<<rank;
+    if(ordinal)*ordinal=next_[rank];
     count_=std::max(count_,++next_[rank]);return true;
   }
   bool complete()const noexcept{
@@ -57,6 +60,47 @@ public:
   std::size_t ranks()const noexcept{return ranks_;}
   std::size_t size()const noexcept{return count_;}
   const Operation& operation(std::size_t i)const noexcept{return operations_[i];}
+};
+// One thread's bounded staging across several communicators. Order is
+// the first appearance of each (communicator, per-rank ordinal).
+inline constexpr std::size_t collective_multi_limit=4;
+class CollectiveMultiBatch {
+public:
+  struct Step {std::size_t slot=0,ordinal=0;};
+private:
+  struct Slot {std::uint64_t id=0;std::optional<CollectiveBatch> batch;};
+  std::array<Slot,collective_multi_limit> slots_{};
+  std::array<Step,collective_multi_limit*collective_batch_limit> order_{};
+  std::size_t groups_=0,count_=0;
+  bool invalid_=false;
+public:
+  void reject()noexcept{invalid_=true;}
+  bool add(std::uint64_t id,std::size_t ranks,std::size_t rank,RendezvousRequest req,
+           RendezvousBuffers buffers,std::size_t* sequence=nullptr)noexcept{
+    if(invalid_||!id){reject();return false;}
+    std::size_t slot=0;while(slot<groups_&&slots_[slot].id!=id)++slot;
+    if(slot==groups_){
+      if(groups_==slots_.size()){reject();return false;}
+      slots_[slot].id=id;slots_[slot].batch.emplace(ranks);++groups_;
+    }
+    auto& batch=*slots_[slot].batch;
+    std::size_t ordinal=0;
+    if(batch.ranks()!=ranks||!batch.add(rank,req,buffers,&ordinal)){reject();return false;}
+    std::size_t i=0;while(i<count_&&(order_[i].slot!=slot||order_[i].ordinal!=ordinal))++i;
+    if(i==count_){if(count_==order_.size()){reject();return false;}order_[count_++]={slot,ordinal};}
+    if(sequence)*sequence=i;
+    return true;
+  }
+  bool complete()const noexcept{
+    if(invalid_)return false;
+    for(std::size_t i=0;i<groups_;++i)if(!slots_[i].batch->complete())return false;
+    return true;
+  }
+  std::size_t groups()const noexcept{return groups_;}
+  std::size_t size()const noexcept{return count_;}
+  std::uint64_t id(std::size_t i)const noexcept{return slots_[i].id;}
+  const CollectiveBatch& batch(std::size_t i)const noexcept{return *slots_[i].batch;}
+  Step step(std::size_t i)const noexcept{return order_[i];}
 };
 // Only the final arriving rank executes; no callbacks under the mutex.
 // Each caller retains its round even after the next round starts.
@@ -74,7 +118,7 @@ class CollectiveRendezvous {
   std::mutex mutex_;
   std::condition_variable cv_;
   std::shared_ptr<Round> current_;
-  bool closed_=false,poisoned_=false;
+  bool closed_=false,poisoned_=false,reserved_=false;
   void finish(const std::shared_ptr<Round>& r,RendezvousResult result){
     r->result=result;r->done=true;r->executing=false;
     if(result.code!=RendezvousCode::executed||result.backend_status)poisoned_=true;
@@ -96,7 +140,7 @@ public:
   CollectiveRendezvous(const CollectiveRendezvous&)=delete;
   bool close(){
     std::lock_guard lock(mutex_);
-    if(current_&&current_->executing)return false;
+    if(reserved_||(current_&&current_->executing))return false;
     closed_=true;
     if(current_){auto r=current_;finish(r,{RendezvousCode::closed,0});}
     return true;
@@ -109,7 +153,7 @@ public:
     if(buffers.size()!=ranks_)return {RendezvousCode::invalid,0};
     std::unique_lock lock(mutex_);
     if(closed_||poisoned_)return {RendezvousCode::closed,0};
-    if(current_)return {RendezvousCode::busy,0};
+    if(reserved_||current_)return {RendezvousCode::busy,0};
     if(std::chrono::steady_clock::now()>=deadline)return {RendezvousCode::timeout,0};
     auto r=std::make_shared<Round>();
     r->request=request;r->deadline=deadline;r->arrived=all_;
@@ -127,7 +171,7 @@ public:
     if(batch.ranks()!=ranks_||!batch.complete())return {RendezvousCode::invalid,0};
     std::unique_lock lock(mutex_);
     if(closed_||poisoned_)return {RendezvousCode::closed,0};
-    if(current_)return {RendezvousCode::busy,0};
+    if(reserved_||current_)return {RendezvousCode::busy,0};
     if(std::chrono::steady_clock::now()>=deadline)return {RendezvousCode::timeout,0};
     if(!batch.size())return {RendezvousCode::executed,0};
     auto r=std::make_shared<Round>();r->executing=true;r->deadline=deadline;current_=r;
@@ -144,12 +188,55 @@ public:
     }catch(...){result={RendezvousCode::failed,0};}
     lock.lock();finish(r,result);return result;
   }
+  // All-or-none admission across communicators. Acquire mutexes in a
+  // stable total order, then publish every reservation before any
+  // callback runs. No communicator mutex is held during GPU execution.
+  template<class Execute>
+  static RendezvousResult submit_multi(const CollectiveMultiBatch& batch,
+      std::span<CollectiveRendezvous* const> groups,TcpDeadline deadline,std::size_t& completed,Execute&& execute){
+    completed=0;
+    if(!batch.complete()||groups.size()!=batch.groups())return {RendezvousCode::invalid,0};
+    std::array<CollectiveRendezvous*,collective_multi_limit> ordered{};
+    for(std::size_t i=0;i<groups.size();++i){
+      if(!groups[i]||groups[i]->ranks_!=batch.batch(i).ranks())return {RendezvousCode::invalid,0};
+      for(std::size_t j=0;j<i;++j)if(groups[i]==groups[j])return {RendezvousCode::invalid,0};
+      ordered[i]=groups[i];
+    }
+    std::sort(ordered.begin(),ordered.begin()+groups.size(),std::less<CollectiveRendezvous*>{});
+    std::array<std::unique_lock<std::mutex>,collective_multi_limit> locks{};
+    for(std::size_t i=0;i<groups.size();++i)locks[i]=std::unique_lock(ordered[i]->mutex_);
+    for(auto* g:groups){
+      if(g->closed_||g->poisoned_)return {RendezvousCode::closed,0};
+      if(g->reserved_||g->current_)return {RendezvousCode::busy,0};
+    }
+    if(std::chrono::steady_clock::now()>=deadline)return {RendezvousCode::timeout,0};
+    for(auto* g:groups)g->reserved_=true;
+    for(std::size_t i=0;i<groups.size();++i)locks[i].unlock();
+    RendezvousResult result{RendezvousCode::executed,0};
+    try{
+      for(std::size_t i=0;i<batch.size();++i){
+        if(std::chrono::steady_clock::now()>=deadline){result={RendezvousCode::timeout,0};break;}
+        auto step=batch.step(i);const auto& b=batch.batch(step.slot);const auto& op=b.operation(step.ordinal);
+        result.backend_status=execute(step.slot,op.request,std::span(op.buffers).first(b.ranks()),deadline);
+        if(result.backend_status)break;
+        ++completed;
+      }
+    }catch(...){result={RendezvousCode::failed,0};}
+    // Reacquire every lock before releasing any reservation, so a
+    // competing group cannot observe a partially released batch.
+    for(std::size_t i=0;i<groups.size();++i)locks[i].lock();
+    for(auto* g:groups){
+      if(result.code!=RendezvousCode::executed||result.backend_status)g->poisoned_=true;
+      g->reserved_=false;g->cv_.notify_all();
+    }
+    return result;
+  }
   template<class Execute>
   RendezvousResult submit(std::size_t rank,RendezvousRequest request,RendezvousBuffers buffers,TcpDeadline deadline,Execute&& execute){
     std::unique_lock lock(mutex_);
     if(rank>=ranks_)return {RendezvousCode::invalid,0};
     if(closed_||poisoned_)return {RendezvousCode::closed,0};
-    if(current_&&current_->executing)return {RendezvousCode::busy,0};
+    if(reserved_||(current_&&current_->executing))return {RendezvousCode::busy,0};
     if(!current_){
       current_=std::make_shared<Round>();
       current_->request=request;current_->deadline=deadline;

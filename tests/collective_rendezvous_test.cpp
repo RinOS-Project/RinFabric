@@ -98,5 +98,46 @@ int main(){
   auto partial=multi.submit_batch(batch,deadline(),completed,[&](auto&&,auto&&,auto){return ++calls==2?27:0;});
   if(partial.code!=RendezvousCode::executed||partial.backend_status!=27||completed!=1||calls!=2||
      multi.submit_batch(batch,deadline(),completed,batch_exec).code!=RendezvousCode::closed)return 22;
+  CollectiveMultiBatch across;
+  std::size_t seq=99;
+  if(!across.add(10,2,0,req,{10,11},&seq)||seq!=0||
+     !across.add(20,2,0,second_req,{30,31},&seq)||seq!=1||
+     !across.add(10,2,0,req,{50,51},&seq)||seq!=2||
+     !across.add(10,2,1,req,{20,21},&seq)||seq!=0||
+     !across.add(20,2,1,second_req,{40,41},&seq)||seq!=1||
+     !across.add(10,2,1,req,{60,61},&seq)||seq!=2||!across.complete())return 23;
+  CollectiveRendezvous left(2),right(2);
+  std::array<CollectiveRendezvous*,2> groups{&left,&right};
+  unsigned multi_calls=0;
+  auto multi_exec=[&](std::size_t slot,const RendezvousRequest& r,std::span<const RendezvousBuffers> b,TcpDeadline){
+    auto i=multi_calls++;
+    if(left.close()||right.close()||
+       left.submit_group(req,buffers,deadline(),execute).code!=RendezvousCode::busy||
+       right.submit(0,req,{10,11},deadline(),execute).code!=RendezvousCode::busy)return 92;
+    return (i==0&&slot==0&&r==req&&b[0].send==10)||
+           (i==1&&slot==1&&r==second_req&&b[1].send==40)||
+           (i==2&&slot==0&&r==req&&b[1].send==60)?0:93;
+  };
+  if(!good(CollectiveRendezvous::submit_multi(across,groups,deadline(),completed,multi_exec))||
+     completed!=3||multi_calls!=3)return 24;
+  std::promise<void> hold_enter,hold_release;
+  auto hold_entered=hold_enter.get_future();auto hold_ready=hold_release.get_future();
+  auto hold=std::async(std::launch::async,[&]{return right.submit_group(req,buffers,deadline(),
+    [&](auto&&,auto&&,auto){hold_enter.set_value();hold_ready.wait();return 0;});});
+  bool held=hold_entered.wait_for(5s)==std::future_status::ready;
+  bool refused=held&&CollectiveRendezvous::submit_multi(across,groups,deadline(),completed,multi_exec).code==RendezvousCode::busy&&
+    !completed&&multi_calls==3&&good(left.submit_group(req,buffers,deadline(),execute));
+  hold_release.set_value();
+  if(!good(hold.get())||!refused)return 25;
+  std::array<CollectiveRendezvous*,2> aliases{&left,&left};
+  if(CollectiveRendezvous::submit_multi(across,aliases,deadline(),completed,multi_exec).code!=RendezvousCode::invalid)return 26;
+  multi_calls=0;
+  auto failed=CollectiveRendezvous::submit_multi(across,groups,deadline(),completed,[&](auto&&...){return ++multi_calls==2?29:0;});
+  if(failed.backend_status!=29||completed!=1||multi_calls!=2||
+     left.submit_group(req,buffers,deadline(),execute).code!=RendezvousCode::closed||
+     right.submit_group(req,buffers,deadline(),execute).code!=RendezvousCode::closed)return 27;
+  CollectiveMultiBatch too_many;
+  for(std::size_t i=0;i<collective_multi_limit;++i)if(!too_many.add(i+1,1,0,req,{10,11}))return 28;
+  if(too_many.add(collective_multi_limit+1,1,0,req,{10,11})||too_many.complete())return 29;
   return 0;
 }
