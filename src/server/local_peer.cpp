@@ -13,7 +13,7 @@ struct LocalTicket {
   std::mutex mutex;
   std::condition_variable cv;
   PeerToken token{};
-  TcpDeadline expiry{};
+  TcpDeadline expiry{},admitted{};
   std::uint64_t from=0,to=0,handle=0,offset=0,bytes=0,src_handle=0,src_offset=0;
   MemorySession* source=nullptr; // borrowed only while sender is blocked
   Phase phase=Phase::prepared;
@@ -78,6 +78,7 @@ public:
     };
     if(!p->cv.wait_until(lock,p->expiry,[&]{return p->phase!=Phase::prepared;}))return finish(MemoryStatus::driver_error);
     if(p->phase!=Phase::offered||!p->source)return finish(MemoryStatus::driver_error);
+    p->admitted=Clock::now();
     try{
       // The sender cannot time out or destroy its session during this
       // call: it needs this same mutex before returning.
@@ -121,13 +122,15 @@ public:
       }
     }catch(...){p->finish(MemoryStatus::driver_error);}
     const auto result=p->result;
+    const auto admitted=p->admitted;
     lock.unlock();
     if(result!=MemoryStatus::ok){session.mark_peer_uncertain();return MemoryStatus::driver_error;}
     if(session.synchronize_context()!=MemoryStatus::ok){session.mark_peer_uncertain();return MemoryStatus::driver_error;}
     auto& sample=samples_[destination-1];
     if(sample.samples>=1024){sample.samples/=2;sample.bytes/=2;sample.admission_ns/=2;sample.payload_ns/=2;}
-    ++sample.samples;sample.bytes+=n;++sample.admission_ns;
-    sample.payload_ns+=static_cast<std::uint64_t>(std::max<std::int64_t>(1,std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count()));
+    auto ns=[](auto elapsed){return static_cast<std::uint64_t>(std::max<std::int64_t>(1,std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()));};
+    ++sample.samples;sample.bytes+=n;sample.admission_ns+=ns(admitted-start);
+    sample.payload_ns+=ns(Clock::now()-admitted);
     return MemoryStatus::ok;
   }
 };

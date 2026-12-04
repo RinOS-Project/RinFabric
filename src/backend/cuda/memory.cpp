@@ -446,7 +446,10 @@ DONE:
     if(poisoned||other->poisoned||!ctx||!other->ctx||std::this_thread::get_id()!=owner)return MemoryStatus::driver_error;
     if(device!=other->device){
       int access=0;
-      if(can_access_peer(&access,device,other->device)!=0||access!=1)return MemoryStatus::unavailable;
+      const auto rc=can_access_peer(&access,device,other->device);
+      if(rc==801||rc==217)return MemoryStatus::unavailable; // NOT_SUPPORTED / PEER_ACCESS_UNSUPPORTED
+      if(rc!=0||access<0||access>1)return MemoryStatus::driver_error;
+      if(!access)return MemoryStatus::unavailable;
     }
     // Source owner is blocked by the local broker; native handles are
     // never serialized or given to the remote control client.
