@@ -78,7 +78,8 @@ int main(int argc,char** argv){
       bool first=true;
       for(auto key:{"RINFABRIC_HOST_ASYNC_D2D","RINFABRIC_HOST_ASYNC_H2D","RINFABRIC_HOST_ASYNC_D2H",
                     "RINFABRIC_HOST_ASYNC_BATCH","RINFABRIC_HOST_ASYNC_BATCH_STAGING","RINFABRIC_HOST_ASYNC_BATCH_WAVES",
-                    "RINFABRIC_HOST_ASYNC_STREAM_DOWNLOAD","RINFABRIC_HOST_ASYNC_BATCH_COLLECT","RINFABRIC_IDLE_PROGRESS"}){
+                    "RINFABRIC_HOST_ASYNC_STREAM_DOWNLOAD","RINFABRIC_HOST_ASYNC_BATCH_COLLECT","RINFABRIC_IDLE_PROGRESS",
+                    "RINFABRIC_RPC_QUERY_PIPELINE","RINFABRIC_RPC_READ_PIPELINE"}){
         if(!first)std::cout<<',';first=false;
         std::cout<<'"'<<key<<"\":"<<(enabled(key)?"true":"false");
       }
