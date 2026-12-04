@@ -8,7 +8,8 @@ namespace rinfabric {
 namespace {
 using Bytes=std::span<std::uint8_t>;
 using ConstBytes=std::span<const std::uint8_t>;
-constexpr std::string_view join_tag="RFJOIN01",joined_tag="RFJACK01",round_tag="RFROUND1",receipt_tag="RFRECV01",commit_tag="RFCOMM01";
+// V2 deliberately rejects V1 peers before any payload exchange.
+constexpr std::string_view join_tag="RFJOIN02",joined_tag="RFJACK02",round_tag="RFROUND2",receipt_tag="RFRECV02",commit_tag="RFCOMM02",ready_tag="RFREADY2";
 constexpr std::uint32_t close_op=4;
 void put(Bytes b,std::size_t off,std::uint64_t v,unsigned n){
   for(unsigned i=0;i<n;++i)b[off+i]=static_cast<std::uint8_t>(v>>(8*(n-1-i)));
@@ -26,15 +27,23 @@ IoStatus expect(TlsStream& s,std::string_view t,std::uint64_t seq){
   std::array<std::uint8_t,16> b{};auto io=s.read_exact(b);
   return io!=IoStatus::ok?io:b==marker(t,seq)?IoStatus::ok:IoStatus::invalid_frame;
 }
-struct Shape {std::size_t input=0,output=0,total=0;};
+struct Shape {std::uint64_t input=0,output=0;std::size_t tile=0;};
 std::optional<Shape> shape(RendezvousRequest req,std::size_t ranks,std::size_t rank){
   if(!ranks||ranks>collective_rank_limit||rank>=ranks||req.op>3||!req.bytes||
      req.root>=ranks||(req.op&&req.root)||(req.op>=2&&req.bytes%4))return {};
+  if((req.op==1||req.op==3)&&req.bytes>std::numeric_limits<std::uint64_t>::max()/ranks)return {};
   const auto factor=req.op==0?std::size_t{1}:req.op==3?ranks*ranks:ranks;
-  if(req.bytes>distributed_round_budget/factor)return {};
-  const auto bytes=static_cast<std::size_t>(req.bytes);
-  return Shape{req.op==0?(rank==req.root?bytes:0):req.op==3?bytes*ranks:bytes,
-    req.op==1?bytes*ranks:bytes,bytes*factor};
+  auto tile=distributed_round_budget/factor;
+  if(req.op>=2)tile-=tile%4;
+  return Shape{req.op==0?(rank==req.root?req.bytes:0):req.op==3?req.bytes*ranks:req.bytes,
+    req.op==1?req.bytes*ranks:req.bytes,tile};
+}
+std::array<std::uint8_t,24> tile_marker(std::string_view t,std::uint64_t seq,std::uint64_t offset){
+  std::array<std::uint8_t,24> b{};tag(b,t);put(b,8,seq,8);put(b,16,offset,8);return b;
+}
+IoStatus expect_tile(TlsStream& s,std::string_view t,std::uint64_t seq,std::uint64_t offset){
+  std::array<std::uint8_t,24> b{};auto io=s.read_exact(b);
+  return io!=IoStatus::ok?io:b==tile_marker(t,seq,offset)?IoStatus::ok:IoStatus::invalid_frame;
 }
 std::array<std::uint8_t,32> request_wire(RendezvousRequest req,std::uint64_t seq){
   std::array<std::uint8_t,32> b{};tag(b,round_tag);put(b,8,seq,8);
@@ -66,21 +75,70 @@ std::unique_ptr<DistributedRank> DistributedRank::connect(std::string_view addre
   }catch(...){io=IoStatus::error;return {};}
 }
 IoStatus DistributedRank::submit(RendezvousRequest req,ConstBytes input,Bytes output,TcpDeadline d){
-  auto fail=[&](IoStatus io){stream_.reset();return io;};
-  if(!stream_)return IoStatus::closed;
+  return submit_progress(req,input,output,d).io;
+}
+DistributedProgress DistributedRank::submit_progress(RendezvousRequest req,ConstBytes input,Bytes output,TcpDeadline d){
   auto sh=shape(req,ranks_,rank_);
-  if(!sh||input.size()!=sh->input||output.size()!=sh->output||sequence_==std::numeric_limits<std::uint64_t>::max())
+  if(!stream_)return {IoStatus::closed};
+  if(!sh||input.size()!=sh->input||output.size()!=sh->output){
+    stream_.reset();return {IoStatus::invalid_frame};
+  }
+  // Avoid corrupting a future input tile through a partial alias.
+  const auto a=reinterpret_cast<std::uintptr_t>(input.data()),b=reinterpret_cast<std::uintptr_t>(output.data());
+  const bool overlap=!input.empty()&&!output.empty()&&(a<=b?b-a<input.size():a-b<output.size());
+  const auto shard=rank_*req.bytes; // used only for validated gather/scatter
+  if(overlap&&((req.op<=2&&req.op!=1&&a!=b)||
+      (req.op==1&&(a<b||a-b!=shard))||
+      (req.op==3&&(b<a||b-a!=shard)))){
+    stream_.reset();return {IoStatus::invalid_frame};
+  }
+  try{
+    return submit_tiles(req,[&](std::uint64_t off,Bytes dst){
+      if(off>input.size()||dst.size()>input.size()-off)return false;
+      std::copy_n(input.begin()+static_cast<std::size_t>(off),dst.size(),dst.begin());return true;
+    },[&](std::uint64_t off,ConstBytes src){
+      if(off>output.size()||src.size()>output.size()-off)return false;
+      std::copy(src.begin(),src.end(),output.begin()+static_cast<std::size_t>(off));return true;
+    },d);
+  }catch(...){stream_.reset();return {IoStatus::error};}
+}
+DistributedProgress DistributedRank::submit_tiles(RendezvousRequest req,const DistributedRead& read,
+    const DistributedWrite& write,TcpDeadline d){
+  DistributedProgress result{};
+  auto fail=[&](IoStatus io){stream_.reset();result.io=io;return result;};
+  if(!stream_)return {IoStatus::closed};
+  auto sh=shape(req,ranks_,rank_);
+  if(!sh||(sh->input&&!read)||!write||sequence_==std::numeric_limits<std::uint64_t>::max())
     return fail(IoStatus::invalid_frame);
   try{
-    // Allocate before sending. No partial publication on lost receipt.
-    std::vector<std::uint8_t> staged(output.size());
+    const auto tile=static_cast<std::size_t>(std::min<std::uint64_t>(req.bytes,sh->tile));
+    const auto in_shards=req.op==3?ranks_:sh->input?std::size_t{1}:0;
+    const auto out_shards=req.op==1?ranks_:std::size_t{1};
+    // Reuse one bounded buffer for each input shard and packed output.
+    std::vector<std::uint8_t> scratch(tile*out_shards);
     stream_->set_deadline(d);
     auto io=stream_->write_exact(request_wire(req,sequence_));if(io!=IoStatus::ok)return fail(io);
-    if(!input.empty()){io=stream_->write_exact(input);if(io!=IoStatus::ok)return fail(io);}
-    io=stream_->read_exact(staged);if(io!=IoStatus::ok)return fail(io);
-    io=stream_->write_exact(marker(receipt_tag,sequence_));if(io!=IoStatus::ok)return fail(io);
-    io=expect(*stream_,commit_tag,sequence_);if(io!=IoStatus::ok)return fail(io);
-    std::copy(staged.begin(),staged.end(),output.begin());++sequence_;return IoStatus::ok;
+    // The full logical shape must match on every rank before payload.
+    io=expect(*stream_,ready_tag,sequence_);if(io!=IoStatus::ok)return fail(io);
+    while(result.completed<req.bytes){
+      const auto off=result.completed;
+      const auto n=static_cast<std::size_t>(std::min<std::uint64_t>(tile,req.bytes-off));
+      for(std::size_t i=0;i<in_shards;++i){
+        auto part=std::span(scratch).first(n);
+        if(!read(i*req.bytes+off,part))return fail(IoStatus::error);
+        io=stream_->write_exact(part);if(io!=IoStatus::ok)return fail(io);
+      }
+      auto staged=std::span(scratch).first(n*out_shards);
+      io=stream_->read_exact(staged);if(io!=IoStatus::ok)return fail(io);
+      io=stream_->write_exact(tile_marker(receipt_tag,sequence_,off));if(io!=IoStatus::ok)return fail(io);
+      io=expect_tile(*stream_,commit_tag,sequence_,off);if(io!=IoStatus::ok)return fail(io);
+      result.write_uncertain=true;
+      for(std::size_t i=0;i<out_shards;++i)
+        if(!write(i*req.bytes+off,staged.subspan(i*n,n)))return fail(IoStatus::error);
+      result.write_uncertain=false;
+      result.completed+=n;
+    }
+    ++sequence_;result.io=IoStatus::ok;return result;
   }catch(...){return fail(IoStatus::error);}
 }
 IoStatus DistributedRank::close(TcpDeadline d){
@@ -133,31 +191,37 @@ IoStatus serve_distributed_group(TcpListener& listener,const TlsConfig& tls,
       }
       auto sh=shape(req,n,0);
       if(!sh||seq==std::numeric_limits<std::uint64_t>::max())return IoStatus::invalid_frame;
-      // Rank-major data, one bounded allocation. Broadcast contributes
-      // only its root; reductions overwrite the first rank's input.
-      std::vector<std::uint8_t> data(sh->total);
-      std::size_t at=0;
-      for(std::size_t i=0;i<n;++i){
-        auto local=shape(req,n,i);
-        if(local->input){
-          auto io=peers[i]->read_exact(std::span(data).subspan(at,local->input));
-          if(io!=IoStatus::ok)return io;at+=local->input;
+      // One bounded allocation across the entire logical operation.
+      // Tile order is implicit in the agreed shape; receipts bind both
+      // the operation sequence and the exact logical byte offset.
+      const auto tile=static_cast<std::size_t>(std::min<std::uint64_t>(req.bytes,sh->tile));
+      const auto factor=req.op==0?std::size_t{1}:req.op==3?n*n:n;
+      std::vector<std::uint8_t> data(tile*factor);
+      for(std::size_t i=0;i<n;++i){auto io=peers[i]->write_exact(marker(ready_tag,seq));if(io!=IoStatus::ok)return io;}
+      for(std::uint64_t off=0;off<req.bytes;){
+        const auto bytes=static_cast<std::size_t>(std::min<std::uint64_t>(tile,req.bytes-off));
+        std::size_t at=0;
+        for(std::size_t i=0;i<n;++i){
+          const auto local=shape(req,n,i);
+          const auto count=local->input?(req.op==3?bytes*n:bytes):0;
+          if(count){
+            auto io=peers[i]->read_exact(std::span(data).subspan(at,count));
+            if(io!=IoStatus::ok)return io;at+=count;
+          }
         }
+        const auto width=req.op==3?bytes*n:bytes;
+        if(req.op>=2)for(std::size_t i=1;i<n;++i)
+          for(std::size_t j=0;j<width;j+=4)
+            store_f32(data,j,load_f32(data,j)+load_f32(data,i*width+j));
+        for(std::size_t i=0;i<n;++i){
+          const auto start=req.op==3?i*bytes:0;
+          auto io=peers[i]->write_exact(std::span<const std::uint8_t>(data).subspan(start,req.op==1?bytes*n:bytes));
+          if(io!=IoStatus::ok)return io;
+        }
+        for(std::size_t i=0;i<n;++i){auto io=expect_tile(*peers[i],receipt_tag,seq,off);if(io!=IoStatus::ok)return io;}
+        for(std::size_t i=0;i<n;++i){auto io=peers[i]->write_exact(tile_marker(commit_tag,seq,off));if(io!=IoStatus::ok)return io;}
+        off+=bytes;
       }
-      const auto bytes=static_cast<std::size_t>(req.bytes);
-      const auto width=req.op==3?bytes*n:bytes;
-      if(req.op>=2)for(std::size_t i=1;i<n;++i)
-        for(std::size_t off=0;off<width;off+=4)
-          store_f32(data,off,load_f32(data,off)+load_f32(data,i*width+off));
-      for(std::size_t i=0;i<n;++i){
-        const auto start=req.op==3?i*bytes:0;
-        auto io=peers[i]->write_exact(std::span<const std::uint8_t>(data).subspan(start,sh->output));
-        if(io!=IoStatus::ok)return io;
-      }
-      // Positive receipts from every rank before issuing final commits.
-      // A lost final commit can still leave asymmetric rank outcomes.
-      for(std::size_t i=0;i<n;++i){auto io=expect(*peers[i],receipt_tag,seq);if(io!=IoStatus::ok)return io;}
-      for(std::size_t i=0;i<n;++i){auto io=peers[i]->write_exact(marker(commit_tag,seq));if(io!=IoStatus::ok)return io;}
     }
   }catch(...){return IoStatus::error;}
 }

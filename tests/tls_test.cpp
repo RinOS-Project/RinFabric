@@ -2370,11 +2370,11 @@ bool tls_write_progress_roundtrip(const TlsConfig& client,const TlsConfig& serve
 }
 // Independent authenticated rank connections; no shared rank buffer or
 // process-local pointer is used by the distributed coordinator.
-bool distributed_roundtrip(const TlsConfig& client,const TlsConfig& server,bool mismatch=false,bool bad_ticket=false){
+bool distributed_roundtrip(const TlsConfig& client,const TlsConfig& server,bool mismatch=false,bool bad_ticket=false,bool tiled=false,bool fault=false){
   auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
   std::array<DistributedTicket,2> tickets{};tickets[0].fill(13);tickets[1].fill(27);
-  const auto deadline=std::chrono::steady_clock::now()+5s;
-  auto service=std::async(std::launch::async,[&]{return serve_distributed_group(*listener,server,tickets,deadline,5s);});
+  const auto deadline=std::chrono::steady_clock::now()+15s;
+  auto service=std::async(std::launch::async,[&]{return serve_distributed_group(*listener,server,tickets,deadline,10s);});
   auto rank=[&](std::size_t i){
     auto ticket=tickets[i];if(bad_ticket&&i==1)ticket[0]^=1;
     IoStatus io;auto r=DistributedRank::connect("127.0.0.1",listener->port(),client,i,2,ticket,deadline,io);
@@ -2391,6 +2391,50 @@ bool distributed_roundtrip(const TlsConfig& client,const TlsConfig& server,bool 
       auto in=i?std::span<const std::uint8_t>{}:std::span<const std::uint8_t>(input);
       return r->submit({op,4,0},in,out,deadline)!=IoStatus::ok&&out==std::array<std::uint8_t,4>{91,91,91,91};
     }
+    if(tiled){
+      // Exceed the aggregate budget in all four operations, including
+      // nonuniform tail tiles and rank-major gather/scatter offsets.
+      const std::size_t bytes=distributed_round_budget+12;
+      auto fill_words=[&](std::span<std::uint8_t> b,float f){
+        auto w=word(f);for(std::size_t j=0;j<b.size();j+=4)std::copy(w.begin(),w.end(),b.begin()+j);
+      };
+      auto check_words=[&](std::span<const std::uint8_t> b,float f){
+        auto w=word(f);for(std::size_t j=0;j<b.size();j+=4)if(!std::equal(w.begin(),w.end(),b.begin()+j))return false;
+        return true;
+      };
+      if(fault){
+        const std::size_t tile=distributed_round_budget/2;
+        auto result=r->submit_tiles({2,bytes,0},[&](std::uint64_t off,std::span<std::uint8_t> b){
+          if(i==1&&off>=tile)return false;
+          fill_words(b,float(i+1));return true;
+        },[&](std::uint64_t off,std::span<const std::uint8_t> b){
+          return off==0&&b.size()==tile&&check_words(b,3);
+        },deadline);
+        return result.io!=IoStatus::ok&&result.completed==tile&&!result.write_uncertain;
+      }
+      // Different values on either side of the tile boundary expose
+      // erroneous offsets, not just successful transfer sizes.
+      std::vector<std::uint8_t> big(bytes),gather(bytes*2);
+      auto init=[&](std::span<std::uint8_t> b,float base){
+        fill_words(b.first(bytes-12),base);fill_words(b.last(12),base+10);
+      };
+      auto verify=[&](std::span<const std::uint8_t> b,float base,float tail){
+        return check_words(b.first(bytes-12),base)&&check_words(b.last(12),tail);
+      };
+      init(big,float(i+1));
+      auto result=r->submit_progress({2,bytes,0},big,big,deadline);
+      if(result.io!=IoStatus::ok||result.completed!=bytes||!verify(big,3,23))return false;
+      init(big,float(i+1));
+      result=r->submit_progress({1,bytes,0},big,gather,deadline);
+      if(result.io!=IoStatus::ok||result.completed!=bytes||
+         !verify(std::span(gather).first(bytes),1,11)||!verify(std::span(gather).last(bytes),2,12))return false;
+      init(std::span(gather).first(bytes),float(i+1));init(std::span(gather).last(bytes),float((i+1)*10));
+      result=r->submit_progress({3,bytes,0},gather,std::span(gather).subspan(i*bytes,bytes),deadline);
+      if(result.io!=IoStatus::ok||result.completed!=bytes||!verify(std::span(gather).subspan(i*bytes,bytes),i?30:3,i?50:23))return false;
+      init(big,float(i+1));
+      result=r->submit_progress({0,bytes,1},i?std::span<const std::uint8_t>(big):std::span<const std::uint8_t>{},big,deadline);
+      return result.io==IoStatus::ok&&result.completed==bytes&&verify(big,2,12)&&r->close(deadline)==IoStatus::ok;
+    }
     if(r->submit({2,4,0},input,out,deadline)!=IoStatus::ok||out!=word(3))return false;
     std::array<std::uint8_t,8> all{};
     if(r->submit({1,4,0},input,all,deadline)!=IoStatus::ok)return false;
@@ -2405,7 +2449,7 @@ bool distributed_roundtrip(const TlsConfig& client,const TlsConfig& server,bool 
   auto r1=std::async(std::launch::async,rank,1);
   const bool r0=rank(0),other=r1.get();
   const auto status=service.get();
-  return r0&&other&&(mismatch||bad_ticket?status==IoStatus::invalid_frame:status==IoStatus::ok);
+  return r0&&other&&(fault?status!=IoStatus::ok:mismatch||bad_ticket?status==IoStatus::invalid_frame:status==IoStatus::ok);
 }
 int main(int argc,char** argv){
   if(argc!=7&&argc!=8)return 1;
@@ -2414,7 +2458,8 @@ int main(int argc,char** argv){
   if(argc==8){
     const std::string_view mode=argv[7];
     if(mode=="--distributed-collective")return distributed_roundtrip(client,server)&&
-      distributed_roundtrip(client,server,true)&&distributed_roundtrip(client,server,false,true)?0:96;
+      distributed_roundtrip(client,server,true)&&distributed_roundtrip(client,server,false,true)&&
+      distributed_roundtrip(client,server,false,false,true)&&distributed_roundtrip(client,server,false,false,true,true)?0:96;
     if(mode=="--rpc-benchmark")return rpc_batch_benchmark(client,server)?0:11;
     if(mode=="--tls-duplex"){
       if(!handshake_progress_roundtrip(client,server))return 78;

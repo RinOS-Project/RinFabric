@@ -540,3 +540,5 @@
 
 - [x] Implement authenticated cross-process rank-group reference transport and coordinator executable, rank-specific single-admission tickets, sequenced matching rounds, bounded actual host payload Broadcast/AllGather/FP32 SUM AllReduce/ReduceScatter, group receipts and fail-stop. TLS integration regressions added; CI, separate-process launch and GPU proxy integration pending.
 - [x] Fix CUDA Proxy CI missing public header search path for proxy_context_test on Linux and Windows; rerun CI pending.
+
+- [x] Replace cross-process 8 MiB operation ceiling with automatically tiled V2 protocol, bounded per-peer scratch, whole-operation metadata admission, exact per-tile receipts, rank-major offsets and callback streaming/progress APIs. Large and partial-failure TLS regressions added; CI and GPU integration pending.
