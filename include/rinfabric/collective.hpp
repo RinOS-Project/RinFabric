@@ -10,7 +10,20 @@ struct TensorView {
   std::uint64_t handle=0,offset=0,bytes=0;
 };
 enum class CollectivePhase {validation,prepare,read,write,complete,graph,reduce,cleanup};
-enum class ReductionPath {host,gpu,ring};
+enum class ReductionPath {host,gpu,ring,tree};
+// Observed mixed RPC service cost, not a physical peer-link measurement.
+// Zero samples means the conservative defaults were used.
+struct RankLinkCost {
+  double service_ns=1000000.0,bytes_per_ns=0.125;
+  std::uint64_t samples=0;
+};
+struct CollectivePlan {
+  ReductionPath preferred=ReductionPath::host;
+  std::size_t ranks=0,levels=0;
+  std::array<std::size_t,collective_rank_limit> tree_order{};
+  std::array<RankLinkCost,collective_rank_limit> links{};
+  double tree_estimated_ns=0,ring_estimated_ns=0;
+};
 struct CollectiveResult {
   IoStatus io=IoStatus::ok;
   MemoryStatus status=MemoryStatus::invalid;
@@ -62,6 +75,11 @@ public:
   // Explicit ring algorithm, no fallback. Equal-length full tensors,
   // exact in-place or disjoint ranges. GPU support required on all ranks.
   CollectiveResult allreduce_ring_sum_f32(std::span<const TensorView>,std::span<const TensorView>,TcpDeadline)const;
+  // Explicit tree algorithm (no fallback), with deterministic binary
+  // pairing ordered by observed session cost. All ranks need GPU support.
+  CollectiveResult allreduce_tree_sum_f32(std::span<const TensorView>,std::span<const TensorView>,TcpDeadline)const;
+  // Read-only planning from exclusively owned sessions' RPC metrics.
+  CollectivePlan plan_allreduce(std::span<const TensorView>)const noexcept;
   // Rank i receives shard i of the sum of full inputs. Equal shard sizes,
   // disjoint input/output or exact rank-local shard alias. Auto GPU ring,
   // host fallback only before output modification.

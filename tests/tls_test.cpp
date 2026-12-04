@@ -746,7 +746,7 @@ bool gpu_collective_roundtrip(const TlsConfig& client,const TlsConfig& server,bo
   for(auto& w:workers)if(w.valid())ok=w.get()&&ok;
   return ok&&traces[0].adds==(supported?2u:0u)&&traces[1].adds==0&&traces[0].prepares>0&&!traces[0].live&&!traces[1].live;
 }
-bool ring_collective_roundtrip(const TlsConfig& client,const TlsConfig& server,bool supported){
+bool ring_collective_roundtrip(const TlsConfig& client,const TlsConfig& server,bool supported,bool tree=false){
   constexpr auto features=feature_memory|feature_sync|feature_capability_extensions|feature_read_pipeline|feature_write_pipeline|feature_dependency_retire;
   constexpr std::size_t ranks=3,shard=87384,bytes=ranks*shard,chunk=64*1024;
   auto deadline=std::chrono::steady_clock::now()+14s;
@@ -802,23 +802,29 @@ bool ring_collective_roundtrip(const TlsConfig& client,const TlsConfig& server,b
     Collective group(chunk);
     auto invalid=shards;++invalid[1].offset;
     auto bad=group.reduce_scatter_sum_f32(tensors,invalid,deadline);
-    auto r=group.reduce_scatter_sum_f32(tensors,shards,deadline);
-    ok=bad.status==MemoryStatus::invalid&&r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.common_prefix==shard&&
-      r.reduction==(supported?ReductionPath::ring:ReductionPath::host)&&verify(shards);
-    ok=fill()&&ok;
+    if(!tree){
+      auto r=group.reduce_scatter_sum_f32(tensors,shards,deadline);
+      ok=bad.status==MemoryStatus::invalid&&r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.common_prefix==shard&&
+        r.reduction==(supported?ReductionPath::ring:ReductionPath::host)&&verify(shards);
+      ok=fill()&&ok;
+    }
+    auto plan=group.plan_allreduce(tensors);
+    ok=ok&&plan.ranks==ranks&&plan.levels==2&&plan.tree_estimated_ns>0&&plan.ring_estimated_ns>0;
+    auto order=plan.tree_order;std::sort(order.begin(),order.begin()+ranks);
+    for(std::size_t i=0;i<ranks;++i)ok=ok&&order[i]==i;
+    auto all=tree?group.allreduce_tree_sum_f32(tensors,tensors,deadline):group.allreduce_ring_sum_f32(tensors,tensors,deadline);
     if(supported){
-      auto all=group.allreduce_sum_f32(tensors,tensors,deadline);
       ok=ok&&all.io==IoStatus::ok&&all.status==MemoryStatus::ok&&all.common_prefix==bytes&&
-        all.reduction==ReductionPath::ring&&!all.nonprefix_ranks&&verify(tensors);
+        all.reduction==(tree?ReductionPath::tree:ReductionPath::ring)&&!all.nonprefix_ranks&&verify(tensors);
     }else{
-      auto all=group.allreduce_ring_sum_f32(tensors,tensors,deadline);
       ok=ok&&all.status==MemoryStatus::unavailable&&!all.common_prefix;
     }
     for(auto v:tensors)ok=good(v.session->free(v.handle,deadline))&&ok;
   }else ok=false;
   for(auto& remote:remotes)if(remote){ok=good(remote->close(deadline))&&ok;remote.reset();}
   for(auto& w:workers)if(w.valid())ok=w.get()&&ok;
-  for(auto& trace:traces)ok=ok&&!trace.live&&(supported?trace.adds>0:trace.adds==0);
+  unsigned adds=0;for(auto& trace:traces){ok=ok&&!trace.live;adds+=trace.adds;}
+  ok=ok&&(supported?(tree?adds==2*((bytes+chunk-1)/chunk):std::all_of(traces.begin(),traces.end(),[](const auto& tr){return tr.adds>0;})):adds==0);
   if(!ok)std::cerr<<"ring collective failed, GPU support="<<supported<<"\n";
   return ok;
 }
@@ -1602,6 +1608,7 @@ int main(int argc,char** argv){
       for(unsigned i=0;i<3;++i)if(!bulk_window_roundtrip(client,server,i))return 41+i;
       return 0;
     }
+    if(mode=="--tree-collective")return ring_collective_roundtrip(client,server,true,true)&&ring_collective_roundtrip(client,server,false,true)?0:71;
     if(mode=="--ring-collective")return ring_collective_roundtrip(client,server,true)&&ring_collective_roundtrip(client,server,false)?0:70;
     if(mode=="--gpu-collective")return gpu_collective_roundtrip(client,server,true)&&gpu_collective_roundtrip(client,server,false)?0:69;
     if(mode=="--collective"){

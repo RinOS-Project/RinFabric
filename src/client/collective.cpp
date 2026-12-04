@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <cmath>
 namespace rinfabric {
 namespace {
 bool valid_views(std::span<const TensorView> views)noexcept{
@@ -299,6 +300,162 @@ bool full_views(std::span<const TensorView> in,std::span<const TensorView> out)n
   return true;
 }
 inline constexpr std::size_t ring_host_budget=8*1024*1024;
+// Metrics include framing, GPU work and transport. Use them only as
+// coarse service-cost hints, never as measured peer-to-peer bandwidth.
+CollectivePlan plan_reduction(std::span<const TensorView> in,std::size_t chunk,std::size_t parallel)noexcept{
+  CollectivePlan p{};
+  if(!valid_views(in)||chunk<4||chunk>collective_chunk_limit||!valid_parallel(parallel))return p;
+  p.ranks=in.size();
+  const auto n=in.size(),width=std::min(parallel,n);
+  double service=0,slowest=0;
+  bool all_gpu=true;
+  for(std::size_t i=0;i<n;++i){
+    p.tree_order[i]=i;
+    auto m=in[i].session->metrics();
+    auto& link=p.links[i];
+    if(m.requests>=8&&m.total_ns&&m.io_errors==0){
+      link.samples=m.requests;
+      link.service_ns=std::clamp(static_cast<double>(m.total_ns)/m.requests,1000.0,1000000000.0);
+      const double bytes=static_cast<double>(m.tx_bytes)+static_cast<double>(m.rx_bytes);
+      if(bytes>=64*1024)link.bytes_per_ns=std::clamp(bytes/m.total_ns,0.000125,25.0);
+    }
+    service=std::max(service,link.service_ns);
+    slowest=std::max(slowest,1.0/link.bytes_per_ns);
+    all_gpu=all_gpu&&in[i].session->supports_reduce_f32();
+  }
+  auto score=[&](std::size_t i){const auto& l=p.links[i];return l.service_ns+static_cast<double>(std::min<std::uint64_t>(chunk,in[0].bytes))/l.bytes_per_ns;};
+  // Stable insertion sort, no allocation in noexcept planner. Fast
+  // sessions become internal nodes; rank identity and output stay fixed.
+  for(std::size_t i=1;i<n;++i){
+    auto v=p.tree_order[i];std::size_t j=i;
+    while(j&&score(v)<score(p.tree_order[j-1])){p.tree_order[j]=p.tree_order[j-1];--j;}
+    p.tree_order[j]=v;
+  }
+  for(std::size_t stride=1;stride<n;stride*=2)++p.levels;
+  if(n>=2&&in[0].bytes>=64*1024&&in[0].session->supports_reduce_f32())p.preferred=ReductionPath::gpu;
+  if(n<3||!all_gpu||in[0].bytes<64*1024)return p;
+  const double bytes=static_cast<double>(in[0].bytes);
+  const auto tile=std::min(chunk,(ring_host_budget/n)/4*4);
+  const double tree_tiles=std::ceil(bytes/tile),ring_tiles=std::ceil(bytes/(tile*n));
+  // Estimate a critical path in host-relayed RPC phases. Tree moves full
+  // tiles per edge but fewer rounds; ring rotates smaller shards. Wave
+  // counts approximate concurrency and do not model physical topology.
+  double tree_waves=0;
+  for(std::size_t stride=1;stride<n;stride*=2){
+    const auto pairs=(n+stride-1)/(2*stride);
+    tree_waves+=std::ceil(static_cast<double>(pairs)/width);
+  }
+  const double ring_waves=std::ceil(static_cast<double>(n)/width);
+  p.tree_estimated_ns=tree_tiles*tree_waves*7*service+4*bytes*tree_waves*slowest;
+  p.ring_estimated_ns=ring_tiles*ring_waves*(n-1)*7*service+
+      4*bytes*ring_waves*(n-1)/n*slowest;
+  if(in[0].bytes>=256*1024&&p.ring_estimated_ns<=p.tree_estimated_ns)p.preferred=ReductionPath::ring;
+  else p.preferred=ReductionPath::tree;
+  return p;
+}
+std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::span<const TensorView> out,
+    std::size_t chunk,std::size_t parallel,const CollectivePlan& plan,TcpDeadline deadline){
+  const auto ranks=in.size();
+  if(ranks<2||plan.ranks!=ranks||!std::all_of(in.begin(),in.end(),[](const auto& v){return v.session->supports_reduce_f32();}))return {};
+  chunk=static_cast<std::size_t>(std::min<std::uint64_t>(std::min(chunk,(ring_host_budget/ranks)/4*4),in[0].bytes));
+  Execution exec{{},ranks,deadline};exec.result.reduction=ReductionPath::tree;
+  exec.result.phase=CollectivePhase::prepare;
+  std::array<std::uint64_t,collective_rank_limit> acc{},tmp{};
+  auto cleanup=[&]()noexcept{
+    bool clean=true;
+    for(std::size_t i=0;i<ranks;++i)for(auto id:{acc[i],tmp[i]})if(id){
+      bool freed=false;
+      try{auto r=in[i].session->free(id,deadline);freed=r.io==IoStatus::ok&&r.status==MemoryStatus::ok;}catch(...){}
+      if(!freed){
+        clean=false;
+        if(!exec.result.failed_ranks){exec.result.phase=CollectivePhase::cleanup;exec.result.failed_rank=i;exec.result.io=IoStatus::error;exec.result.status=MemoryStatus::driver_error;}
+        exec.result.failed_ranks|=rank_bit(i);
+      }
+    }
+    return clean;
+  };
+  try{
+    RankTeam team(std::min(parallel,ranks));
+    std::vector<std::uint8_t> host(chunk*ranks);
+    bool unsupported=false;
+    for(std::size_t i=0;i<ranks;++i){
+      auto r=attempt(deadline,[&]{return rpc_result(in[i].session->prepare_reduce_f32(deadline));}).transfer;
+      if(r.io==IoStatus::ok&&r.status==MemoryStatus::unavailable){unsupported=true;continue;}
+      if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok){
+        exec.result.io=r.io;exec.result.status=r.status;exec.result.failed_rank=i;exec.result.failed_ranks=rank_bit(i);return exec.result;
+      }
+    }
+    if(unsupported)return {};
+    // Only internal receivers need a second scratch allocation.
+    std::array<bool,collective_rank_limit> internal{};
+    for(std::size_t stride=1;stride<ranks;stride*=2)
+      for(std::size_t j=0;j+stride<ranks;j+=2*stride)internal[plan.tree_order[j]]=true;
+    for(std::size_t i=0;i<ranks;++i)for(auto* slot:{&acc[i],&tmp[i]}){
+      if(slot==&tmp[i]&&!internal[i])continue;
+      auto r=in[i].session->allocate(chunk,deadline);
+      if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.handle){*slot=r.handle;continue;}
+      const bool fallback=r.io==IoStatus::ok&&r.status==MemoryStatus::limit;
+      if(!fallback){exec.result.io=r.io;exec.result.status=r.status==MemoryStatus::ok?MemoryStatus::driver_error:r.status;
+        exec.result.failed_rank=i;exec.result.failed_ranks=rank_bit(i);}
+      if(cleanup()&&fallback)return {};
+      return exec.result;
+    }
+    for(std::uint64_t at=0;at<in[0].bytes;){
+      auto n=static_cast<std::size_t>(std::min<std::uint64_t>(chunk,in[0].bytes-at));
+      if(!rank_phase(team,exec,ranks,CollectivePhase::reduce,[&](std::size_t i){
+        return rpc_result(in[i].session->copy(acc[i],0,in[i].handle,in[i].offset+at,n,deadline));
+      }))break;
+      auto level=[&](std::size_t stride,bool reducing){
+        std::array<std::size_t,collective_rank_limit> from{};
+        from.fill(collective_rank_limit);
+        std::uint64_t senders=0;
+        for(std::size_t j=0;j+stride<ranks;j+=2*stride){
+          auto parent=plan.tree_order[j],child=plan.tree_order[j+stride];
+          auto sender=reducing?child:parent,receiver=reducing?parent:child;
+          from[receiver]=sender;senders|=rank_bit(sender);
+        }
+        if(!rank_phase(team,exec,ranks,CollectivePhase::read,[&](std::size_t i){
+          if(!(senders&rank_bit(i)))return TransferResult{IoStatus::ok,MemoryStatus::ok,0};
+          return exact_transfer(in[i].session->download_all(acc[i],0,std::span(host).subspan(i*chunk,n),deadline),n);
+        }))return false;
+        return rank_phase(team,exec,ranks,CollectivePhase::reduce,[&](std::size_t i){
+          auto sender=from[i];if(sender==collective_rank_limit)return TransferResult{IoStatus::ok,MemoryStatus::ok,0};
+          auto& remote=*in[i].session;
+          auto r=exact_transfer(remote.upload_all(reducing?tmp[i]:acc[i],0,std::span(host).subspan(sender*chunk,n),deadline),n);
+          if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok||!reducing)return r;
+          return rpc_result(remote.reduce_add_f32(acc[i],0,tmp[i],0,n,deadline));
+        });
+      };
+      std::size_t stride=1;bool ok=true;
+      for(;stride<ranks;stride*=2)if(!level(stride,true)){ok=false;break;}
+      if(!ok)break;
+      // Reverse the exact same tree, including unpaired ranks. Each
+      // receiver gets a completed reduction, never a partial subtree.
+      for(stride/=2;stride;stride/=2)if(!level(stride,false)){ok=false;break;}
+      if(!ok)break;
+      // All input and private result work completes before publication.
+      ok=rank_phase(team,exec,ranks,CollectivePhase::write,[&](std::size_t i){
+        auto r=out[i].session->copy(out[i].handle,out[i].offset+at,acc[i],0,n,deadline);
+        if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok)exec.result.written[i]+=n;
+        return rpc_result(r);
+      });
+      exec.prefix();
+      if(!ok)break;
+      at+=n;
+    }
+    bool done=exec.result.common_prefix==in[0].bytes&&!exec.result.failed_ranks;
+    bool clean=cleanup();
+    if(done&&clean)return exec.complete();
+    return exec.result;
+  }catch(...){
+    exec.result.io=IoStatus::error;exec.result.status=MemoryStatus::driver_error;
+    if(exec.result.phase==CollectivePhase::write){
+      exec.result.write_uncertain=true;
+      exec.result.uncertain_ranks|=ranks==64?~std::uint64_t{0}:(std::uint64_t{1}<<ranks)-1;
+    }
+    cleanup();return exec.result;
+  }
+}
 std::optional<CollectiveResult> ring_reduce(std::span<const TensorView> in,std::span<const TensorView> out,
     std::size_t chunk,std::size_t parallel,bool scatter,TcpDeadline deadline){
   const auto ranks=in.size();
@@ -498,9 +655,22 @@ CollectiveResult Collective::allreduce_sum_f32(std::span<const TensorView> in,st
   Execution exec{{},in.size(),d};exec.result.phase=CollectivePhase::prepare;
   try{
     const auto chunk=static_cast<std::size_t>(std::min<std::uint64_t>(chunk_-chunk_%4,in.front().bytes));
-    if(in.size()>=3&&in[0].bytes>=256*1024&&optimization_enabled("RINFABRIC_COLLECTIVE_GPU_REDUCE")&&
-       optimization_enabled("RINFABRIC_COLLECTIVE_RING"))
-      if(auto result=ring_reduce(in,out,chunk,parallel_,false,d))return *result;
+    if(optimization_enabled("RINFABRIC_COLLECTIVE_GPU_REDUCE")){
+      auto plan=plan_reduction(in,chunk,parallel_);
+      const bool ring=optimization_enabled("RINFABRIC_COLLECTIVE_RING")&&in.size()>=3&&in[0].bytes>=256*1024;
+      const bool tree=optimization_enabled("RINFABRIC_COLLECTIVE_TREE")&&in.size()>=3&&in[0].bytes>=64*1024;
+      if(plan.preferred==ReductionPath::ring||plan.preferred==ReductionPath::tree){
+        if(plan.preferred==ReductionPath::ring&&ring){
+          if(auto r=ring_reduce(in,out,chunk,parallel_,false,d))return *r;
+        }else if(tree){
+          if(auto r=tree_reduce(in,out,chunk,parallel_,plan,d))return *r;
+        }else if(ring){
+          if(auto r=ring_reduce(in,out,chunk,parallel_,false,d))return *r;
+        }
+        // A null result means only pre-output unavailability or cleaned
+        // quota refusal. Avoid probing another all-rank route repeatedly.
+      }
+    }
     if(auto result=gpu_reduce(in,out,chunk,parallel_,d))return *result;
     RankTeam team(std::min(parallel_,in.size()));
     std::vector<std::uint8_t> accumulator(chunk),scratch(chunk*team.width());
@@ -524,6 +694,15 @@ CollectiveResult Collective::allreduce_sum_f32(std::span<const TensorView> in,st
     }
     return exec.complete();
   }catch(...){return exec.exception();}
+}
+CollectivePlan Collective::plan_allreduce(std::span<const TensorView> in)const noexcept{
+  return plan_reduction(in,chunk_-chunk_%4,parallel_);
+}
+CollectiveResult Collective::allreduce_tree_sum_f32(std::span<const TensorView> in,std::span<const TensorView> out,TcpDeadline d)const{
+  if(chunk_<4||chunk_>collective_chunk_limit||!valid_parallel(parallel_)||!full_views(in,out))return {};
+  auto plan=plan_reduction(in,chunk_-chunk_%4,parallel_);
+  if(auto r=tree_reduce(in,out,chunk_-chunk_%4,parallel_,plan,d))return *r;
+  CollectiveResult result{};result.status=MemoryStatus::unavailable;result.phase=CollectivePhase::prepare;return result;
 }
 CollectiveResult Collective::allreduce_ring_sum_f32(std::span<const TensorView> in,std::span<const TensorView> out,TcpDeadline d)const{
   if(chunk_<4||chunk_>collective_chunk_limit||!valid_parallel(parallel_)||!full_views(in,out))return {};

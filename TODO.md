@@ -359,3 +359,6 @@
 
 - [x] Add GPU ring ReduceScatter and AllReduce (N-1 reduction + N-1 gather rotations), bounded shared host relay and quota-accounted per-rank scratch, default size/rank selection, CPU ReduceScatter fallback and explicit ring API. Preserve input lifetime, report noncontiguous publication and partial failure, add three-session tail/alias/fallback regression (implementation only).
 - [ ] Verify CI backlog and real GPU ring. Next tree reduction and adaptive topology/cost selection; implement direct peer transport/rendezvous to eliminate coordinator relay. Native NCCL/PyTorch integration still pending.
+
+- [x] Implement binary GPU Tree AllReduce with reverse-tree distribution, non-power-of-two groups, bounded per-rank scratch (leaves one buffer), per-chunk publication and fail-stop cleanup. Add observed mixed-RPC service cost planner and automatic tree/ring selection with explicit APIs; three-rank regression (implementation only).
+- [ ] Verify queued Core/CUDA CI and hardware performance. Add explicit physical topology/rank transport metadata, direct peer rendezvous/transfer, measured latency and bandwidth probes and adaptive model calibration. Current topology is logical and coordinator-relayed; no NCCL or PyTorch backend yet.
