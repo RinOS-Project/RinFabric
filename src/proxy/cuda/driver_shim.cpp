@@ -1115,6 +1115,24 @@ struct Communicators {
   std::unordered_map<std::uint64_t,std::shared_ptr<ProxyCommunicator>> groups;
 };
 Communicators& communicators(){static Communicators c;return c;}
+std::shared_ptr<ProxyCommunicator> find_communicator(std::uint64_t id){
+  auto& registry=communicators();std::lock_guard lock(registry.mutex);
+  auto i=registry.groups.find(id);return i==registry.groups.end()?nullptr:i->second;
+}
+int execute_communicator(const ProxyCommunicator& group,const RendezvousRequest& req,std::span<const RendezvousBuffers> buffers,TcpDeadline end){
+  std::array<RinFabricCollectiveRankV1,collective_rank_limit> args{};
+  for(std::size_t i=0;i<buffers.size();++i)args[i]={group.contexts[i],buffers[i].send,buffers[i].recv};
+  return static_cast<int>(execute_collective(static_cast<RinFabricCollectiveOpV1>(req.op),args.data(),buffers.size(),req.bytes,req.root,end));
+}
+CUresult communicator_status(RendezvousResult result){
+  switch(result.code){
+    case RendezvousCode::executed:return static_cast<CUresult>(result.backend_status);
+    case RendezvousCode::invalid:case RendezvousCode::mismatch:return CUDA_ERROR_INVALID_VALUE;
+    case RendezvousCode::timeout:case RendezvousCode::busy:return CUDA_ERROR_NOT_READY;
+    case RendezvousCode::closed:return CUDA_ERROR_INVALID_HANDLE;
+    default:return CUDA_ERROR_UNKNOWN;
+  }
+}
 }
 RF_EXPORT CUresult CUDAAPI rinfabricCollectiveV1(RinFabricCollectiveOpV1 op,const RinFabricCollectiveRankV1* ranks,std::size_t count,std::uint64_t bytes,std::size_t root){
   return execute_collective(op,ranks,count,bytes,root,deadline());
@@ -1147,27 +1165,30 @@ RF_EXPORT CUresult CUDAAPI rinfabricCommCreateV1(const CUcontext* contexts,std::
 RF_EXPORT CUresult CUDAAPI rinfabricCommSubmitV1(std::uint64_t comm,std::size_t rank,RinFabricCollectiveOpV1 op,CUdeviceptr send,CUdeviceptr recv,std::uint64_t bytes,std::size_t root,std::uint32_t timeout_ms){
   try{
     if(!timeout_ms||timeout_ms>600000)return CUDA_ERROR_INVALID_VALUE;
-    std::shared_ptr<ProxyCommunicator> group;
-    {
-      auto& registry=communicators();std::lock_guard lock(registry.mutex);
-      auto i=registry.groups.find(comm);if(i==registry.groups.end())return CUDA_ERROR_INVALID_HANDLE;
-      group=i->second;
-    }
+    auto group=find_communicator(comm);if(!group)return CUDA_ERROR_INVALID_HANDLE;
     auto d=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms);
     // No process/context/registry lock is held while ranks rendezvous.
     auto result=group->rendezvous.submit(rank,{static_cast<std::uint32_t>(op),bytes,root},{send,recv},d,
       [&](const RendezvousRequest& req,std::span<const RendezvousBuffers> buffers,TcpDeadline end){
-        std::array<RinFabricCollectiveRankV1,collective_rank_limit> args{};
-        for(std::size_t i=0;i<buffers.size();++i)args[i]={group->contexts[i],buffers[i].send,buffers[i].recv};
-        return static_cast<int>(execute_collective(static_cast<RinFabricCollectiveOpV1>(req.op),args.data(),buffers.size(),req.bytes,req.root,end));
+        return execute_communicator(*group,req,buffers,end);
       });
-    switch(result.code){
-      case RendezvousCode::executed:return static_cast<CUresult>(result.backend_status);
-      case RendezvousCode::invalid:case RendezvousCode::mismatch:return CUDA_ERROR_INVALID_VALUE;
-      case RendezvousCode::timeout:case RendezvousCode::busy:return CUDA_ERROR_NOT_READY;
-      case RendezvousCode::closed:return CUDA_ERROR_INVALID_HANDLE;
-      default:return CUDA_ERROR_UNKNOWN;
-    }
+    return communicator_status(result);
+  }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
+  catch(...){return CUDA_ERROR_UNKNOWN;}
+}
+RF_EXPORT CUresult CUDAAPI rinfabricCommSubmitGroupV1(std::uint64_t comm,RinFabricCollectiveOpV1 op,
+    const RinFabricCommBuffersV1* buffers,std::size_t count,std::uint64_t bytes,std::size_t root,std::uint32_t timeout_ms){
+  try{
+    if(!buffers||!count||count>collective_rank_limit||!timeout_ms||timeout_ms>600000)return CUDA_ERROR_INVALID_VALUE;
+    auto group=find_communicator(comm);if(!group)return CUDA_ERROR_INVALID_HANDLE;
+    if(count!=group->ranks)return CUDA_ERROR_INVALID_VALUE;
+    auto d=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms);
+    std::array<RendezvousBuffers,collective_rank_limit> args{};
+    for(std::size_t i=0;i<count;++i)args[i]={buffers[i].send,buffers[i].recv};
+    return communicator_status(group->rendezvous.submit_group({static_cast<std::uint32_t>(op),bytes,root},std::span(args).first(count),d,
+      [&](const RendezvousRequest& req,std::span<const RendezvousBuffers> b,TcpDeadline end){
+        return execute_communicator(*group,req,b,end);
+      }));
   }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
   catch(...){return CUDA_ERROR_UNKNOWN;}
 }

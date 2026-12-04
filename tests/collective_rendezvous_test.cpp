@@ -45,5 +45,27 @@ int main(){
   CollectiveRendezvous closed(2);
   auto z=std::async(std::launch::async,[&]{return closed.submit(0,req,{10,11},deadline(),execute);});
   if(!closed.close()||z.get().code!=RendezvousCode::closed)return 8;
+  // Complete-rank group calls and rank-wise rounds may alternate.
+  const std::array<RendezvousBuffers,2> buffers{{{10,11},{20,21}}};
+  CollectiveRendezvous grouped(2);
+  if(grouped.submit_group(req,std::span(buffers).first(1),deadline(),execute).code!=RendezvousCode::invalid||
+     grouped.submit_group(req,buffers,std::chrono::steady_clock::now()-1ms,execute).code!=RendezvousCode::timeout||executions!=3)return 9;
+  if(!good(grouped.submit_group(req,buffers,deadline(),execute))||executions!=4)return 10;
+  auto ga=std::async(std::launch::async,[&]{return grouped.submit(0,req,{10,11},deadline(),execute);});
+  auto gb=grouped.submit(1,req,{20,21},deadline(),execute);
+  if(!good(ga.get())||!good(gb)||executions!=5)return 11;
+  std::promise<void> group_enter,group_release;
+  auto group_entered=group_enter.get_future();auto group_ready=group_release.get_future();
+  auto grouped_worker=std::async(std::launch::async,[&]{
+    return grouped.submit_group(req,buffers,deadline(),[&](auto&&,auto&&,auto){group_enter.set_value();group_ready.wait();return 23;});
+  });
+  const bool running=group_entered.wait_for(5s)==std::future_status::ready;
+  const bool denied=running&&!grouped.close()&&
+    grouped.submit(0,req,{10,11},deadline(),execute).code==RendezvousCode::busy&&
+    grouped.submit_group(req,buffers,deadline(),execute).code==RendezvousCode::busy;
+  group_release.set_value();
+  auto result=grouped_worker.get();
+  if(!denied||result.code!=RendezvousCode::executed||result.backend_status!=23||executions!=5)return 12;
+  if(grouped.submit_group(req,buffers,deadline(),execute).code!=RendezvousCode::closed||!grouped.close())return 13;
   return 0;
 }

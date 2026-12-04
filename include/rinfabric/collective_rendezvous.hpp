@@ -38,6 +38,13 @@ class CollectiveRendezvous {
     if(result.code!=RendezvousCode::executed||result.backend_status)poisoned_=true;
     current_.reset();cv_.notify_all();
   }
+  template<class Execute>
+  RendezvousResult run(std::unique_lock<std::mutex>& lock,const std::shared_ptr<Round>& r,Execute& execute){
+    r->executing=true;cv_.notify_all();lock.unlock();
+    RendezvousResult result{RendezvousCode::failed,0};
+    try{result={RendezvousCode::executed,execute(r->request,std::span(r->buffers).first(ranks_),r->deadline)};}catch(...){}
+    lock.lock();finish(r,result);return r->result;
+  }
   static std::uint64_t mask(std::size_t n){
     if(!n||n>collective_rank_limit)throw std::invalid_argument("rank count");
     return n==64?~std::uint64_t{0}:(std::uint64_t{1}<<n)-1;
@@ -51,6 +58,22 @@ public:
     closed_=true;
     if(current_){auto r=current_;finish(r,{RendezvousCode::closed,0});}
     return true;
+  }
+  // Atomic complete-rank admission for a single host thread. Never
+  // merge with an outstanding individual-rank round: it may belong
+  // to another collective invocation, even with identical metadata.
+  template<class Execute>
+  RendezvousResult submit_group(RendezvousRequest request,std::span<const RendezvousBuffers> buffers,TcpDeadline deadline,Execute&& execute){
+    if(buffers.size()!=ranks_)return {RendezvousCode::invalid,0};
+    std::unique_lock lock(mutex_);
+    if(closed_||poisoned_)return {RendezvousCode::closed,0};
+    if(current_)return {RendezvousCode::busy,0};
+    if(std::chrono::steady_clock::now()>=deadline)return {RendezvousCode::timeout,0};
+    auto r=std::make_shared<Round>();
+    r->request=request;r->deadline=deadline;r->arrived=all_;
+    std::copy(buffers.begin(),buffers.end(),r->buffers.begin());
+    current_=r;
+    return run(lock,r,execute);
   }
   template<class Execute>
   RendezvousResult submit(std::size_t rank,RendezvousRequest request,RendezvousBuffers buffers,TcpDeadline deadline,Execute&& execute){
@@ -72,12 +95,7 @@ public:
       finish(r,{RendezvousCode::mismatch,0});return r->result;
     }
     r->arrived|=bit;r->buffers[rank]=buffers;
-    if(r->arrived==all_){
-      r->executing=true;cv_.notify_all();lock.unlock();
-      RendezvousResult result{RendezvousCode::failed,0};
-      try{result={RendezvousCode::executed,execute(r->request,std::span(r->buffers).first(ranks_),r->deadline)};}catch(...){}
-      lock.lock();finish(r,result);return r->result;
-    }
+    if(r->arrived==all_)return run(lock,r,execute);
     // Once executing, never return early: buffers may still be in use.
     while(!r->done&&!r->executing){
       if(cv_.wait_until(lock,r->deadline)==std::cv_status::timeout&&!r->done&&!r->executing&&

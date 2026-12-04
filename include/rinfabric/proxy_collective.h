@@ -37,6 +37,16 @@ CUresult CUDAAPI rinfabricCollectiveV1(RinFabricCollectiveOpV1 op,
 CUresult CUDAAPI rinfabricCommCreateV1(const CUcontext* contexts,size_t rank_count,uint64_t* comm);
 CUresult CUDAAPI rinfabricCommSubmitV1(uint64_t comm,size_t rank,RinFabricCollectiveOpV1 op,
   CUdeviceptr send,CUdeviceptr recv,uint64_t shard_bytes,size_t root,uint32_t timeout_ms);
+// Full-rank group submission in one host call. Descriptors are in rank
+// order and must cover the entire communicator. No partial collection,
+// no implicit merge with a pending rank-wise call, no CUDA stream enqueue.
+// A busy or expired pre-admission group does not poison the communicator.
+typedef struct RinFabricCommBuffersV1 {
+  CUdeviceptr send;
+  CUdeviceptr recv;
+} RinFabricCommBuffersV1;
+CUresult CUDAAPI rinfabricCommSubmitGroupV1(uint64_t comm,RinFabricCollectiveOpV1 op,
+  const RinFabricCommBuffersV1* buffers,size_t rank_count,uint64_t shard_bytes,size_t root,uint32_t timeout_ms);
 CUresult CUDAAPI rinfabricCommDestroyV1(uint64_t comm);
 #ifdef __cplusplus
 }
