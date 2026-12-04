@@ -94,7 +94,9 @@ int main(){
     // Run before the process-wide native DMA quarantine test.
     auto f=std::make_unique<Fake>(frees),g=std::make_unique<Fake>(frees);
     auto* src=f.get();auto* dst=g.get();src->ordered_supported=dst->ordered_supported=true;src->scoped=dst->scoped=true;
-    MemorySession a(std::move(f),64,8,false,true),b(std::move(g),64,8,false,true);
+    auto a_owner=std::make_unique<MemorySession>(std::move(f),64,8,false,true);
+    auto b_owner=std::make_unique<MemorySession>(std::move(g),64,8,false,true);
+    auto& a=*a_owner;auto& b=*b_owner;
     if(a.load_ptx("test").status!=MemoryStatus::ok||b.load_ptx("test").status!=MemoryStatus::ok)return 89;
     auto x=a.collective_acquire(8,true),y=b.collective_acquire(8,true),z=b.allocate(8);
     if(x.status!=MemoryStatus::ok||y.status!=MemoryStatus::ok||z.status!=MemoryStatus::ok||src->ordered_allocs!=1||dst->ordered_allocs!=1)return 90;
@@ -356,7 +358,7 @@ int main(){
   }
   {
     auto f=std::make_unique<Fake>(frees);auto* raw=f.get();
-    MemorySession m(std::move(f),32,8,false,true);
+    auto m_owner=std::make_unique<MemorySession>(std::move(f),32,8,false,true);auto& m=*m_owner;
     const auto before=frees;
     auto a=m.collective_acquire(8);auto b=m.collective_acquire(8);
     if(a.status!=MemoryStatus::ok||b.status!=MemoryStatus::ok)return 75;
@@ -379,7 +381,7 @@ int main(){
   }
   {
     auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->ordered_supported=true;
-    MemorySession m(std::move(f),64,8,false,true);
+    auto m_owner=std::make_unique<MemorySession>(std::move(f),64,8,false,true);auto& m=*m_owner;
     auto mod=m.load_ptx("test");if(mod.status!=MemoryStatus::ok)return 82;
     auto a=m.collective_acquire(8,true),b=m.collective_acquire(8,false);
     if(a.status!=MemoryStatus::ok||b.status!=MemoryStatus::ok||raw->ordered_allocs!=1)return 83;
@@ -400,7 +402,7 @@ int main(){
   }
   {
     auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->scoped=true;
-    MemorySession m(std::move(f),64,16,true,true);
+    auto m_owner=std::make_unique<MemorySession>(std::move(f),64,16,true,true);auto& m=*m_owner;
     auto mod=m.load_ptx("test"),fn=m.get_function(mod.handle,"kernel");
     auto a=m.allocate(8),b=m.allocate(8),c=m.allocate(8),d=m.allocate(8);
     auto st=m.create_sync(SyncKind::stream),other=m.create_sync(SyncKind::stream),event=m.create_sync(SyncKind::event);
@@ -437,7 +439,7 @@ int main(){
   {
     auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->scoped=true;raw->unique_sync=true;raw->query_enabled=true;
     raw->query_results.fill(MemoryStatus::not_ready);
-    MemorySession m(std::move(f),64,16,true,true);
+    auto m_owner=std::make_unique<MemorySession>(std::move(f),64,16,true,true);auto& m=*m_owner;
     auto mod=m.load_ptx("test"),fn=m.get_function(mod.handle,"kernel");
     auto a=m.allocate(8),b=m.allocate(8),c=m.allocate(8),d=m.allocate(8);
     auto st=m.create_sync(SyncKind::stream),other=m.create_sync(SyncKind::stream);
@@ -472,7 +474,7 @@ int main(){
   }
   {
     auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->scoped=true;raw->next=4;
-    MemorySession m(std::move(f),4096,24,true,true);
+    auto m_owner=std::make_unique<MemorySession>(std::move(f),4096,24,true,true);auto& m=*m_owner;
     auto mod=m.load_ptx(bounded_add_f32_ptx),fn=m.get_function(mod.handle,"rf_add_f32");
     auto a=m.allocate(8),b=m.allocate(8),c=m.allocate(8),d=m.allocate(8),st=m.create_sync(SyncKind::stream);
     const LaunchShape shape{{1,1,1},{2,1,1},0};
