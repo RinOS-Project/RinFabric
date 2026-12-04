@@ -25,7 +25,7 @@ struct DirectScratch {
 struct DirectConnection {
   DirectScratch scratch;
   std::unique_ptr<RdmaRecord> record;
-  std::uint64_t id;bool outgoing;
+  std::uint64_t id;bool outgoing;bool authenticated=false;
   Clock::time_point idle_since{};
   DirectConnection(MemorySession& s,std::uint64_t peer,bool send):scratch{s},id(peer),outgoing(send){}
   MemoryStatus retire(bool recycle=false){record.reset();return scratch.close(recycle&&!scratch.region.uncertain);}
@@ -38,7 +38,7 @@ class DirectPeer final:public PeerTransfer {
   std::uint64_t handle_=0,offset_=0,bytes_=0;
   bool active_=false;
   std::uint64_t source_=0;
-  bool reuse_=false,source_ipc_=false,source_rdma_=false,source_rdma_reuse_=false,source_gdr_=false,source_gdr_reuse_=false;
+  bool reuse_=false,source_ipc_=false,source_rdma_=false,source_rdma_reuse_=false,source_gdr_=false,source_gdr_reuse_=false,source_gdr_aead_=false;
   std::unique_ptr<DirectConnection> gdr_cache_;
   std::array<bool,65> gdr_in_failed_{},gdr_out_failed_{};
   std::array<std::unique_ptr<RdmaRecord>,65> rdma_in_{},rdma_out_{};
@@ -71,6 +71,7 @@ class DirectPeer final:public PeerTransfer {
     if(s.write_exact(tx)!=IoStatus::ok||s.read_exact(rx)!=IoStatus::ok||rx[0]>1)return false;
     both=local&&rx[0];return true;
   }
+  struct GdrKey {std::array<std::uint8_t,32> bytes{};~GdrKey(){OPENSSL_cleanse(bytes.data(),bytes.size());}};
   static bool rdma_crypt(TlsStream& s,const std::array<std::uint8_t,40>& h,std::span<std::uint8_t> plain,std::span<std::uint8_t> wire,bool encrypt){
     struct Key {std::array<std::uint8_t,32> bytes{};~Key(){OPENSSL_cleanse(bytes.data(),bytes.size());}} key;
     if(!s.export_peer_rdma_key(h,key.bytes))return false;
@@ -136,9 +137,9 @@ public:
   }
   void cancel()noexcept override{
     active_=false;OPENSSL_cleanse(token_.data(),token_.size());
-    handle_=offset_=bytes_=source_=0;expiry_={};reuse_=false;source_ipc_=false;source_rdma_=false;source_rdma_reuse_=false;source_gdr_=false;source_gdr_reuse_=false;
+    handle_=offset_=bytes_=source_=0;expiry_={};reuse_=false;source_ipc_=false;source_rdma_=false;source_rdma_reuse_=false;source_gdr_=false;source_gdr_reuse_=false;source_gdr_aead_=false;
   }
-  MemoryStatus prepare(MemorySession& s,std::uint64_t h,std::uint64_t o,std::uint64_t n,PeerTicket& out,std::uint64_t source,bool reuse,bool source_ipc,bool source_rdma,bool source_rdma_reuse,bool source_gdr,bool source_gdr_reuse)override{
+  MemoryStatus prepare(MemorySession& s,std::uint64_t h,std::uint64_t o,std::uint64_t n,PeerTicket& out,std::uint64_t source,bool reuse,bool source_ipc,bool source_rdma,bool source_rdma_reuse,bool source_gdr,bool source_gdr_reuse,bool source_gdr_aead)override{
     if((reuse&&!source)||(cfg_.local_id?!endpoint(source):source!=0))return MemoryStatus::invalid;
     if(pending())return MemoryStatus::limit;
     if(!valid(s,h,o,n))return MemoryStatus::invalid;
@@ -147,7 +148,7 @@ public:
     if(!listener_)listener_=TcpListener::bind_ipv4(cfg_.bind_ip,cfg_.bind_port);
     if(!listener_)return MemoryStatus::limit;
     if(RAND_bytes(token_.data(),static_cast<int>(token_.size()))!=1){cancel();return MemoryStatus::driver_error;}
-    handle_=h;offset_=o;bytes_=n;source_=source;reuse_=reuse;source_ipc_=source_ipc;source_rdma_=source_rdma;source_rdma_reuse_=source_rdma_reuse&&reuse;source_gdr_=source_gdr;source_gdr_reuse_=source_gdr_reuse&&reuse;expiry_=Clock::now()+15s;
+    handle_=h;offset_=o;bytes_=n;source_=source;reuse_=reuse;source_ipc_=source_ipc;source_rdma_=source_rdma;source_rdma_reuse_=source_rdma_reuse&&reuse;source_gdr_=source_gdr;source_gdr_reuse_=source_gdr_reuse&&reuse;source_gdr_aead_=source_gdr_aead;expiry_=Clock::now()+15s;
     out={listener_->port(),token_};active_=true;
     return MemoryStatus::ok;
   }
@@ -156,13 +157,13 @@ public:
     // Consume the rendezvous before accepting any connection. No replay,
     // including failed authentication or a mismatched token.
     auto deadline=expiry_;auto expected=header(PeerTicket{listener_->port(),token_},bytes_);
-    auto h=handle_,o=offset_,n=bytes_;auto source=source_;auto reuse=reuse_;auto token=token_;auto source_ipc=source_ipc_;auto source_rdma=source_rdma_;auto persistent=source_rdma_reuse_;auto source_gdr=source_gdr_;auto gdr_persist=source_gdr_reuse_;cancel();
+    auto h=handle_,o=offset_,n=bytes_;auto source=source_;auto reuse=reuse_;auto token=token_;auto source_ipc=source_ipc_;auto source_rdma=source_rdma_;auto persistent=source_rdma_reuse_;auto source_gdr=source_gdr_;auto secure=source_gdr_aead_;auto gdr_persist=secure?source_rdma_reuse_:source_gdr_reuse_;cancel();
     if(!valid(s,h,o,n))return MemoryStatus::invalid;
     std::unique_ptr<TlsStream> peer;
     if(reuse)peer=std::move(incoming_[source]);
     auto cached_rdma=std::move(rdma_in_[source]);
     auto direct=std::move(gdr_cache_);
-    if(direct&&(!peer||direct->id!=source||direct->outgoing||!gdr_persist)){if(direct->retire()!=MemoryStatus::ok)return MemoryStatus::driver_error;direct.reset();}
+    if(direct&&(!peer||direct->id!=source||direct->outgoing||!gdr_persist||direct->authenticated!=secure)){if(direct->retire()!=MemoryStatus::ok)return MemoryStatus::driver_error;direct.reset();}
     if(!peer)cached_rdma.reset();
     if(peer){++stats_.reuses;peer->set_deadline(deadline);}
     else{
@@ -198,22 +199,25 @@ public:
     }else
 #endif
     {
-      // Direct device payloads deliberately require an operator-trusted fabric
-      // on both peers; ordinary RDMA remains encrypted.
-      if(source_gdr&&configured&&configured->trusted_gdr&&n>=rdma_threshold&&!gdr_in_failed_[source]&&s.gdr_supported()&&gdr_runtime_available()&&optimization_enabled("RINFABRIC_PEER_RDMA")){
+      // Secure direct records take precedence. No plaintext downgrade.
+      const bool allowed=configured&&(secure?cuda_gdr_aead_compiled():source_gdr&&configured->trusted_gdr);
+      if(allowed&&n>=rdma_threshold&&!gdr_in_failed_[source]&&s.gdr_supported()&&gdr_runtime_available()&&optimization_enabled("RINFABRIC_PEER_RDMA")){
+        const auto direct_bytes=static_cast<std::size_t>(n)+(secure?rdma_tag_bytes:0);
+        GdrKey key;if(secure&&!peer->export_peer_gdr_key(expected,key.bytes))return MemoryStatus::driver_error;
         const bool reused=bool(direct);
         if(!direct)direct=std::make_unique<DirectConnection>(s,source,false);
+        direct->authenticated=secure;
         auto& scratch=direct->scratch;scratch.region.token=token;
-        auto prepared=reused?s.gdr_refill(h,o,n,true,scratch.region):s.gdr_prepare(h,o,n,true,scratch.region);
-        scratch.active=scratch.active||prepared==MemoryStatus::ok||scratch.region.uncertain;
+        auto prepared=reused?s.gdr_refill(h,o,n,true,scratch.region,secure):s.gdr_prepare(h,o,n,true,scratch.region,secure);
+        scratch.active=scratch.active||scratch.region.address||scratch.region.uncertain;
         if(prepared!=MemoryStatus::ok&&prepared!=MemoryStatus::unavailable&&prepared!=MemoryStatus::limit)return MemoryStatus::driver_error;
-        if(!reused&&prepared==MemoryStatus::ok)direct->record=RdmaRecord::listen(cfg_.bind_ip,static_cast<std::size_t>(n),gdr_persist,&scratch.region);
+        if(!reused&&prepared==MemoryStatus::ok)direct->record=RdmaRecord::listen(cfg_.bind_ip,direct_bytes,gdr_persist,&scratch.region);
         auto& record=direct->record;
         if(reused||(record&&record->port())){
           const auto port=record?record->port():0;
-          const std::array<std::uint8_t,3> offer{static_cast<std::uint8_t>(reused?8:gdr_persist?7:6),static_cast<std::uint8_t>(port>>8),static_cast<std::uint8_t>(port)};
+          const std::array<std::uint8_t,3> offer{static_cast<std::uint8_t>((reused?8:gdr_persist?7:6)+(secure?3:0)),static_cast<std::uint8_t>(port>>8),static_cast<std::uint8_t>(port)};
           if(peer->write_exact(std::span<const std::uint8_t>(offer).first(reused?1:3))!=IoStatus::ok)return MemoryStatus::driver_error;
-          const bool local_ready=prepared==MemoryStatus::ok&&record&&(reused?record->prepare_record(static_cast<std::size_t>(n)):record->accept(std::min(deadline,Clock::now()+2s)));
+          const bool local_ready=prepared==MemoryStatus::ok&&record&&(reused?record->prepare_record(direct_bytes):record->accept(std::min(deadline,Clock::now()+2s)));
           bool both=false;if(!rdma_ready(*peer,local_ready,both))return MemoryStatus::driver_error;
           gdr_offered=true;
           if(both){
@@ -221,7 +225,9 @@ public:
             // CQ consumes the only posted receive. No DMA is outstanding.
             // For a persistent MR, flush/copy while registered but unarmed.
             if(!gdr_persist)record.reset();
-            if(scratch.region.uncertain||s.gdr_commit(h,o,n,scratch.region)!=MemoryStatus::ok)return MemoryStatus::driver_error;
+            if(scratch.region.uncertain)return MemoryStatus::driver_error;
+            auto committed=secure?s.gdr_commit(h,o,n,scratch.region,key.bytes,expected):s.gdr_commit(h,o,n,scratch.region);
+            if(committed!=MemoryStatus::ok)return MemoryStatus::driver_error;
             gdr_received=true;status=MemoryStatus::ok;
           }else if(!reused)gdr_in_failed_[source]=true;
         }else gdr_in_failed_[source]=true;
@@ -302,13 +308,17 @@ public:
     const auto admission_start=Clock::now();
     std::array<std::uint8_t,1> admission{};
     if(peer->write_exact(hello)!=IoStatus::ok||peer->read_exact(admission)!=IoStatus::ok||
-       (admission[0]<1||admission[0]>8))return MemoryStatus::driver_error;
+       (admission[0]<1||admission[0]>11))return MemoryStatus::driver_error;
     const auto admission_end=Clock::now();
     const auto payload_start=Clock::now();
     bool exported=false,rdma_sent=false,gdr_sent=false;
     auto& route=route_stats_[destination].outgoing;
     if(admission[0]>=6){
-      const bool persistent=admission[0]>=7,reused=admission[0]==8;
+      const bool secure=admission[0]>=9;
+      const auto mode=admission[0]-(secure?3:0);
+      const bool persistent=mode>=7,reused=mode==8;
+      const auto direct_bytes=static_cast<std::size_t>(n)+(secure?rdma_tag_bytes:0);
+      GdrKey key;if(secure&&!peer->export_peer_gdr_key(hello,key.bytes))return MemoryStatus::driver_error;
       std::uint16_t port=0;
       if(!reused){
         std::array<std::uint8_t,2> wire_port{};
@@ -316,18 +326,20 @@ public:
         port=static_cast<std::uint16_t>((std::uint16_t(wire_port[0])<<8)|wire_port[1]);
       }
       if((!reused&&!port)||!p||n<rdma_threshold||(persistent&&!reuse))return MemoryStatus::driver_error;
-      if(!reused&&direct){if(direct->retire()!=MemoryStatus::ok)return MemoryStatus::driver_error;direct.reset();}
-      const bool eligible=p->trusted_gdr&&!gdr_out_failed_[destination]&&s.gdr_supported()&&gdr_runtime_available()&&optimization_enabled("RINFABRIC_PEER_RDMA");
+      if(direct&&(!reused||direct->authenticated!=secure)){if(direct->retire()!=MemoryStatus::ok)return MemoryStatus::driver_error;direct.reset();}
+      const bool eligible=(secure?cuda_gdr_aead_compiled():p->trusted_gdr)&&!gdr_out_failed_[destination]&&s.gdr_supported()&&gdr_runtime_available()&&optimization_enabled("RINFABRIC_PEER_RDMA");
       bool local_ready=false;
       if(eligible&&(!reused||direct)){
         if(!direct)direct=std::make_unique<DirectConnection>(s,destination,true);
+        direct->authenticated=secure;
         auto& scratch=direct->scratch;scratch.region.token=ticket.token;
-        auto prepared=reused?s.gdr_refill(h,o,n,false,scratch.region):s.gdr_prepare(h,o,n,false,scratch.region);
-        scratch.active=scratch.active||prepared==MemoryStatus::ok||scratch.region.uncertain;
+        auto prepared=reused?s.gdr_refill(h,o,n,false,scratch.region,secure):s.gdr_prepare(h,o,n,false,scratch.region,secure);
+        scratch.active=scratch.active||scratch.region.address||scratch.region.uncertain;
         if(prepared!=MemoryStatus::ok&&prepared!=MemoryStatus::unavailable&&prepared!=MemoryStatus::limit)return MemoryStatus::driver_error;
         if(prepared==MemoryStatus::ok){
-          if(!reused)direct->record=RdmaRecord::connect(cfg_.bind_ip,p->ip,port,static_cast<std::size_t>(n),std::min(deadline,Clock::now()+2s),persistent,&scratch.region);
-          local_ready=direct->record&&(!reused||direct->record->prepare_record(static_cast<std::size_t>(n)));
+          if(secure&&s.gdr_seal(n,scratch.region,key.bytes,hello)!=MemoryStatus::ok)return MemoryStatus::driver_error;
+          if(!reused)direct->record=RdmaRecord::connect(cfg_.bind_ip,p->ip,port,direct_bytes,std::min(deadline,Clock::now()+2s),persistent,&scratch.region);
+          local_ready=direct->record&&(!reused||direct->record->prepare_record(direct_bytes));
         }
       }
       bool both=false;if(!rdma_ready(*peer,local_ready,both))return MemoryStatus::driver_error;

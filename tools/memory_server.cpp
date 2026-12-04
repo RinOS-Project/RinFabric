@@ -51,6 +51,8 @@ IoStatus serve(std::unique_ptr<TcpStream> tcp,const Config& cfg,std::unique_ptr<
    extensions.words[0]&=~((std::uint32_t{1}<<extension_peer_rdma)|(std::uint32_t{1}<<extension_peer_rdma_reuse));
  if(!cfg.peer||!std::any_of(cfg.peer->peers.begin(),cfg.peer->peers.end(),[](const auto& p){return p.trusted_gdr;})||!gdr_runtime_available()||!extensions.has(extension_peer_rdma))
    extensions.words[0]&=~((std::uint32_t{1}<<extension_peer_gdr)|(std::uint32_t{1}<<extension_peer_gdr_reuse));
+ if(!cfg.peer||!cfg.peer->local_id||!cuda_gdr_aead_compiled()||!gdr_runtime_available()||!extensions.has(extension_peer_rdma))
+   extensions.words[0]&=~(std::uint32_t{1}<<extension_peer_gdr_aead);
  auto n=negotiate_server(*tls,{1,features,1024*1024,extensions},feature_memory,deadline);
  if(n.status!=IoStatus::ok)return n.status;
  if(n.agreed.frame_limit<memory_min_frame)return IoStatus::invalid_frame;

@@ -429,3 +429,6 @@
 
 - [x] Add initial CUDA ChaCha20-Poly1305 AEAD primitives and fixed device kernel owner execution (encrypt/tag and verify-before-decrypt), optional nvcc-generated embedded PTX, CPU OpenSSL differential tests and manual GPU test. No new wire capability yet; GPU execution, independent security review and performance unverified.
 - [ ] Secure GPUDirect negotiated wire path: domain-separated per-ticket key, full ciphertext/tag length and bounded status, receive flush before verification, user publication only after positive authentication, no plaintext fallback or replay, hardware negative tests and parallel MAC optimization.
+
+- [x] Integrate authenticated GPUDirect device AEAD with separate extension 27/admission 9–11, domain-separated TLS exporter key, per-context GPU known-answer gate, exact ciphertext/tag size, cache security-mode isolation and verify-before-publication. Legacy trusted mode remains separate; no automatic plaintext downgrade. Add fake-backend tag-failure/legacy-bypass regression (not run).
+- [ ] Independently validate encrypted GPUDirect on real GPUs/NICs, including tampering and persistent QP reuse; audit GPU crypto, erase key parameter storage where supported, optimize Poly1305 and add dedicated route metrics. Runtime known-answer check is not a substitute for this validation.

@@ -106,6 +106,7 @@ public:
   Launch kernel_launch=nullptr;
   void* reduction_module=nullptr;void* reduction_fn=nullptr;
   void* gdr_aead_module=nullptr;void* gdr_xor_fn=nullptr;void* gdr_tag_fn=nullptr;void* gdr_verify_fn=nullptr;
+  bool gdr_aead_validated=false,gdr_aead_rejected=false;
   std::thread::id owner=std::this_thread::get_id();
   bool poisoned=false;
   bool staging_cleanup_failed=false;
@@ -409,7 +410,7 @@ DONE:
     if(use_staging&&(!release_downloads()||!release_uploads()||!release_staging()))return MemoryStatus::driver_error;
     if(destroy(ctx)!=0){poisoned=true;return MemoryStatus::driver_error;}
     ctx=nullptr;reduction_module=nullptr;reduction_fn=nullptr;
-    gdr_aead_module=gdr_xor_fn=gdr_tag_fn=gdr_verify_fn=nullptr;
+    gdr_aead_module=gdr_xor_fn=gdr_tag_fn=gdr_verify_fn=nullptr;gdr_aead_validated=gdr_aead_rejected=false;
     if(create_context(&ctx,0,device)!=0){poisoned=true;return MemoryStatus::driver_error;}
     Context popped=nullptr;
     if(pop(&popped)!=0||popped!=ctx){poisoned=true;return MemoryStatus::driver_error;}
@@ -504,6 +505,40 @@ DONE:
     }
     status=run(gdr_xor_fn,(blocks+127)/128,128);if(status!=MemoryStatus::ok)return status;
     return encrypt?run(gdr_tag_fn,1,1):MemoryStatus::ok;
+  }
+  MemoryStatus validate_gdr_aead(DeviceAddress address,std::size_t capacity)override{
+    if(gdr_aead_validated)return MemoryStatus::ok;
+    if(gdr_aead_rejected)return MemoryStatus::unavailable;
+    auto rc=prepare_gdr_aead();if(rc!=MemoryStatus::ok)return rc;
+    // Independently generated known-answer vector: zero nonce,
+    // key 0..31, AAD 0..39, plaintext 0..64.
+    constexpr std::array<std::uint8_t,81> expected{
+      24,185,64,50,169,227,160,214,27,104,86,106,163,78,64,40,232,160,225,230,245,184,77,75,244,225,230,9,54,40,107,67,
+      82,41,42,78,245,203,26,122,181,168,114,15,72,35,46,19,171,145,196,109,234,104,111,249,53,19,112,68,13,168,100,242,2,
+      246,235,111,131,250,208,159,179,149,190,242,197,49,61,226,151};
+    std::array<std::uint8_t,32> key{};std::array<std::uint8_t,40> aad{};
+    std::array<std::uint8_t,65> plain{},decoded{};std::array<std::uint8_t,81> wire{};
+    for(unsigned i=0;i<key.size();++i)key[i]=static_cast<std::uint8_t>(i);
+    for(unsigned i=0;i<aad.size();++i)aad[i]=static_cast<std::uint8_t>(i);
+    for(unsigned i=0;i<plain.size();++i)plain[i]=static_cast<std::uint8_t>(i);
+    auto transform=[&](bool encrypt){return gdr_aead(address,capacity,plain.size(),key,aad,encrypt);};
+    auto put=[&](auto& data){return invoke([&]{return htd(address,data.data(),data.size());});};
+    auto get=[&](auto& data){return invoke([&]{return dth(data.data(),address,data.size());});};
+    auto reject=[&]{gdr_aead_rejected=true;return MemoryStatus::unavailable;};
+    if(put(plain)!=MemoryStatus::ok||transform(true)!=MemoryStatus::ok||get(wire)!=MemoryStatus::ok)return MemoryStatus::driver_error;
+    if(wire!=expected)return reject();
+    wire.back()^=1;if(put(wire)!=MemoryStatus::ok)return MemoryStatus::driver_error;
+    rc=transform(false);if(rc==MemoryStatus::driver_error)return rc;
+    if(rc!=MemoryStatus::invalid)return reject();
+    std::array<std::uint8_t,81> unchanged{};
+    if(get(unchanged)!=MemoryStatus::ok)return MemoryStatus::driver_error;
+    if(unchanged!=wire)return reject();
+    wire=expected;if(put(wire)!=MemoryStatus::ok)return MemoryStatus::driver_error;
+    rc=transform(false);if(rc==MemoryStatus::driver_error)return rc;
+    if(rc!=MemoryStatus::ok)return reject();
+    if(get(decoded)!=MemoryStatus::ok)return MemoryStatus::driver_error;
+    if(decoded!=plain)return reject();
+    gdr_aead_validated=true;return MemoryStatus::ok;
   }
   bool gdr_supported()const noexcept override{
 #ifdef __linux__
@@ -869,6 +904,13 @@ bool cuda_pinned_staging_supported(){
     lib.symbol<HtoDAsync>("cuMemcpyHtoDAsync_v2")&&lib.symbol<DtoHAsync>("cuMemcpyDtoHAsync_v2")&&
     lib.symbol<DtoDAsync>("cuMemcpyDtoDAsync_v2")&&lib.symbol<ObjectCall>("cuEventQuery")&&
     lib.symbol<ObjectCall>("cuStreamQuery");
+}
+bool cuda_gdr_aead_compiled() noexcept{
+#ifdef RINFABRIC_HAVE_GDR_AEAD
+  return true;
+#else
+  return false;
+#endif
 }
 std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStatus& status,bool pinned_staging){
   status=MemoryStatus::unavailable;

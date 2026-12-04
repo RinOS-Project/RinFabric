@@ -134,10 +134,11 @@ MemoryStatus MemorySession::reduce_add_f32(std::uint64_t dst,std::uint64_t d,std
   if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return rc;}
   return synchronize_context();
 }
-MemoryStatus MemorySession::gdr_prepare(std::uint64_t h,std::uint64_t o,std::uint64_t n,bool receive,GdrRegion& r){
+MemoryStatus MemorySession::gdr_prepare(std::uint64_t h,std::uint64_t o,std::uint64_t n,bool receive,GdrRegion& r,bool authenticated){
   auto user=resolve(h,o,n);
   if(!user||!n||n>gdr_scratch_bytes/2||r.address||r.fd>=0||r.uncertain)return MemoryStatus::invalid;
   if(!gdr_supported())return MemoryStatus::unavailable;
+  if(authenticated){auto rc=backend_->prepare_gdr_aead();if(rc!=MemoryStatus::ok)return rc;}
   if(gdr_charge_&&!gdr_idle_.address)return MemoryStatus::limit;
   auto rc=synchronize_context();if(rc!=MemoryStatus::ok)return rc;
   if(gdr_idle_.address){
@@ -156,14 +157,19 @@ MemoryStatus MemorySession::gdr_prepare(std::uint64_t h,std::uint64_t o,std::uin
     if(!r.address||r.fd<0||r.capacity!=gdr_scratch_bytes){r.uncertain=true;ordering_uncertain_=true;return MemoryStatus::driver_error;}
   }
   gdr_active_address_=r.address;gdr_active_fd_=r.fd;
-  return gdr_refill(h,o,n,receive,r);
+  return gdr_refill(h,o,n,receive,r,authenticated);
 }
-MemoryStatus MemorySession::gdr_refill(std::uint64_t h,std::uint64_t o,std::uint64_t n,bool receive,GdrRegion& r){
+MemoryStatus MemorySession::gdr_refill(std::uint64_t h,std::uint64_t o,std::uint64_t n,bool receive,GdrRegion& r,bool authenticated){
   auto user=resolve(h,o,n);
   if(!gdr_charge_||!user||!n||n>gdr_scratch_bytes/2||n>r.capacity||r.uncertain||!r.address||r.address!=gdr_active_address_||r.fd!=gdr_active_fd_)return MemoryStatus::invalid;
   if(!gdr_supported())return MemoryStatus::unavailable;
   auto rc=synchronize_context();
   if(rc!=MemoryStatus::ok){r.uncertain=true;ordering_uncertain_=true;return rc;}
+  gdr_authenticated_=authenticated;gdr_receive_=receive;gdr_sealed_=false;gdr_record_bytes_=n;
+  if(authenticated){
+    rc=backend_->validate_gdr_aead(r.address,r.capacity);
+    if(rc!=MemoryStatus::ok){if(rc==MemoryStatus::driver_error){r.uncertain=true;ordering_uncertain_=true;}return rc;}
+  }
   if(!receive){
     rc=backend_->copy(r.address,*user,static_cast<std::size_t>(n));
     if(rc==MemoryStatus::ok)rc=synchronize_context();
@@ -171,10 +177,24 @@ MemoryStatus MemorySession::gdr_refill(std::uint64_t h,std::uint64_t o,std::uint
   }
   return rc;
 }
-MemoryStatus MemorySession::gdr_commit(std::uint64_t h,std::uint64_t o,std::uint64_t n,GdrRegion& r){
+MemoryStatus MemorySession::gdr_seal(std::uint64_t n,GdrRegion& r,std::span<const std::uint8_t> key,std::span<const std::uint8_t> aad){
+  if(!gdr_charge_||!gdr_authenticated_||gdr_receive_||gdr_sealed_||!n||n!=gdr_record_bytes_||n>gdr_scratch_bytes/2||r.uncertain||
+     r.address!=gdr_active_address_||r.fd!=gdr_active_fd_||key.size()!=32||aad.size()!=40)return MemoryStatus::invalid;
+  auto rc=backend_->gdr_aead(r.address,r.capacity,static_cast<std::size_t>(n),key,aad,true);
+  if(rc==MemoryStatus::ok)gdr_sealed_=true;
+  else if(rc==MemoryStatus::driver_error){r.uncertain=true;ordering_uncertain_=true;}
+  return rc;
+}
+MemoryStatus MemorySession::gdr_commit(std::uint64_t h,std::uint64_t o,std::uint64_t n,GdrRegion& r,std::span<const std::uint8_t> key,std::span<const std::uint8_t> aad){
   auto dst=resolve(h,o,n);
   if(!gdr_charge_||!dst||!n||n>gdr_scratch_bytes/2||n>r.capacity||r.uncertain||!r.address||r.address!=gdr_active_address_||r.fd!=gdr_active_fd_)return MemoryStatus::invalid;
+  if(gdr_authenticated_?(!gdr_receive_||gdr_sealed_||n!=gdr_record_bytes_||key.size()!=32||aad.size()!=40):(!key.empty()||!aad.empty()))return MemoryStatus::invalid;
   auto rc=backend_->gdr_flush();
+  if(rc==MemoryStatus::ok&&gdr_authenticated_){
+    rc=backend_->gdr_aead(r.address,r.capacity,static_cast<std::size_t>(n),key,aad,false);
+    if(rc==MemoryStatus::invalid){gdr_sealed_=true;return rc;} // consume failed record, never publish
+    if(rc==MemoryStatus::ok)gdr_sealed_=true;
+  }
   if(rc==MemoryStatus::ok)rc=backend_->copy(*dst,r.address,static_cast<std::size_t>(n));
   if(rc==MemoryStatus::ok)rc=synchronize_context();
   if(rc!=MemoryStatus::ok){r.uncertain=true;ordering_uncertain_=true;}

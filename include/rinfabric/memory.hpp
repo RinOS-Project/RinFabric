@@ -69,6 +69,7 @@ public:
   // Region must have at least payload + tag and a disjoint 4-byte status
   // word at the end of the dedicated scratch. One key per record.
   virtual MemoryStatus prepare_gdr_aead(){return MemoryStatus::unavailable;}
+  virtual MemoryStatus validate_gdr_aead(DeviceAddress,std::size_t){return MemoryStatus::unavailable;}
   virtual MemoryStatus gdr_aead(DeviceAddress,std::size_t,std::size_t,std::span<const std::uint8_t>,std::span<const std::uint8_t>,bool){return MemoryStatus::unavailable;}
   virtual bool gdr_supported()const noexcept{return false;}
   virtual MemoryStatus gdr_allocate(GdrRegion&){return MemoryStatus::unavailable;}
@@ -114,6 +115,7 @@ public:
 // Dedicated CUDA context; create, use and destroy on the same worker thread.
 // Driver symbol probe only; no CUDA context or pinned allocation is created.
 bool cuda_pinned_staging_supported();
+bool cuda_gdr_aead_compiled() noexcept;
 std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStatus&,bool pinned_staging=false);
 struct AllocationResult { MemoryStatus status; std::uint64_t handle=0; };
 class MemorySession {
@@ -139,10 +141,11 @@ public:
   MemoryStatus copy_peer_from(const MemorySession& source,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes);
   void mark_peer_uncertain()noexcept{ordering_uncertain_=true;}
   bool gdr_supported()const noexcept{return backend_&&backend_->gdr_supported();}
-  MemoryStatus gdr_prepare(std::uint64_t,std::uint64_t,std::uint64_t,bool receive,GdrRegion&);
-  MemoryStatus gdr_refill(std::uint64_t,std::uint64_t,std::uint64_t,bool receive,GdrRegion&);
+  MemoryStatus gdr_prepare(std::uint64_t,std::uint64_t,std::uint64_t,bool receive,GdrRegion&,bool authenticated=false);
+  MemoryStatus gdr_refill(std::uint64_t,std::uint64_t,std::uint64_t,bool receive,GdrRegion&,bool authenticated=false);
   bool allocation_pressure(std::uint64_t n)const noexcept{return !ledger_.object_available()||n>ledger_.byte_limit()-ledger_.used_bytes();}
-  MemoryStatus gdr_commit(std::uint64_t,std::uint64_t,std::uint64_t,GdrRegion&);
+  MemoryStatus gdr_seal(std::uint64_t,GdrRegion&,std::span<const std::uint8_t> key,std::span<const std::uint8_t> aad);
+  MemoryStatus gdr_commit(std::uint64_t,std::uint64_t,std::uint64_t,GdrRegion&,std::span<const std::uint8_t> key={},std::span<const std::uint8_t> aad={});
   MemoryStatus gdr_release(GdrRegion&);
   // Only after CQ completion and confirmed MR deregistration, never on error.
   MemoryStatus gdr_recycle(GdrRegion&);
@@ -224,6 +227,8 @@ private:
   std::chrono::steady_clock::time_point gdr_idle_since_{};
   DeviceAddress gdr_active_address_=0;
   int gdr_active_fd_=-1;
+  bool gdr_authenticated_=false,gdr_receive_=false,gdr_sealed_=false;
+  std::uint64_t gdr_record_bytes_=0;
   MemoryStatus reclaim_gdr_idle();
   bool ipc_import_started_=false;
   std::unordered_map<std::uint64_t,Allocation> allocations_;

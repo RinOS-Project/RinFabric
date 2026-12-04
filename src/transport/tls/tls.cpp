@@ -84,6 +84,11 @@ TlsStream::TlsStream(std::unique_ptr<Impl> p):impl_(std::move(p)){}
 TlsStream::~TlsStream()=default;
 void TlsStream::set_read_maintenance(std::function<bool()> callback){impl_->read_maintenance=std::move(callback);}
 void TlsStream::set_deadline(TcpDeadline d){impl_->deadline=d;impl_->tcp->set_deadline(d);}
+bool TlsStream::export_peer_gdr_key(std::span<const std::uint8_t> header,std::span<std::uint8_t> key){
+  constexpr char label[]="EXPORTER-RinFabric-peer-gdr-chacha20-poly1305-v1";
+  return !impl_->failed&&header.size()==40&&key.size()==32&&
+    SSL_export_keying_material(impl_->ssl.get(),key.data(),key.size(),label,sizeof(label)-1,header.data(),header.size(),1)==1;
+}
 bool TlsStream::export_peer_rdma_key(std::span<const std::uint8_t> header,std::span<std::uint8_t> key){
   constexpr char label[]="EXPORTER-RinFabric-peer-rdma-v1";
   return !impl_->failed&&header.size()==40&&key.size()==32&&

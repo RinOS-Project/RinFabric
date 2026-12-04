@@ -522,12 +522,13 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
       if((b.size()!=32&&b.size()!=40)||!peer_bit(get(b,24)))return {};
       if(b.size()==40){
         const auto routes=get(b,32);
-        if(!routes||(routes&~std::uint64_t{31})||
+        if(!routes||(routes&~std::uint64_t{63})||
            ((routes&1)&&!caps_.extensions.has(extension_peer_ipc_consent))||
            ((routes&2)&&!caps_.extensions.has(extension_peer_rdma))||
            ((routes&4)&&(!(routes&2)||op!=MemoryOp::peer_prepare_reuse||!caps_.extensions.has(extension_peer_rdma_reuse)))||
            ((routes&8)&&(!(routes&2)||!caps_.extensions.has(extension_peer_gdr)))||
-           ((routes&16)&&((routes&14)!=14||op!=MemoryOp::peer_prepare_reuse||!caps_.extensions.has(extension_peer_gdr_reuse))))return {};
+           ((routes&16)&&((routes&14)!=14||op!=MemoryOp::peer_prepare_reuse||!caps_.extensions.has(extension_peer_gdr_reuse)))||
+           ((routes&32)&&(!(routes&2)||!caps_.extensions.has(extension_peer_gdr_aead))))return {};
       }
       break;
     case MemoryOp::peer_send:if(b.size()!=58)return {};break;
@@ -814,7 +815,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     case MemoryOp::peer_prepare_reuse:case MemoryOp::peer_prepare_from:case MemoryOp::peer_prepare:{
       // Reserve reply storage before creating the listening endpoint.
       std::vector<std::uint8_t> data;data.reserve(34);PeerTicket ticket{};
-      auto status=peer_->prepare(*session_,get(b,0),get(b,8),get(b,16),ticket,op==MemoryOp::peer_prepare?0:get(b,24),op==MemoryOp::peer_prepare_reuse,b.size()==40&&(get(b,32)&1),b.size()==40&&(get(b,32)&2),b.size()==40&&(get(b,32)&4),b.size()==40&&(get(b,32)&8),b.size()==40&&(get(b,32)&16));
+      auto status=peer_->prepare(*session_,get(b,0),get(b,8),get(b,16),ticket,op==MemoryOp::peer_prepare?0:get(b,24),op==MemoryOp::peer_prepare_reuse,b.size()==40&&(get(b,32)&1),b.size()==40&&(get(b,32)&2),b.size()==40&&(get(b,32)&4),b.size()==40&&(get(b,32)&8),b.size()==40&&(get(b,32)&16),b.size()==40&&(get(b,32)&32));
       if(status!=MemoryStatus::ok)return reply(id,status);
       put(data,ticket.port,2);data.insert(data.end(),ticket.token.begin(),ticket.token.end());
       return reply(id,status,std::move(data));
