@@ -593,6 +593,79 @@ bool write_pipeline_fault(const TlsConfig& client,const TlsConfig& server,bool l
   }
   return worker.get()&&ok;
 }
+// Exercise both handshake versions over mTLS, including application IDs
+// after negotiation. No actual operation is enabled by these test bits.
+bool extension_roundtrip(const TlsConfig& client,const TlsConfig& server,unsigned mode){
+  auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
+  constexpr auto base=feature_memory;
+  Capabilities c{1,base|feature_capability_extensions,1024},s{1,base|feature_capability_extensions,512};
+  c.extensions.set(0);c.extensions.set(40);c.extensions.set(255);
+  s.extensions.set(40);s.extensions.set(127);s.extensions.set(255);
+  CapabilityExtensions expected{},client_required{},server_required{};
+  expected.set(40);expected.set(255);
+  if(mode==1){s.features=base;s.extensions={};expected={};}
+  if(mode==2){c.features=base;c.extensions={};expected={};}
+  if(mode==3)client_required.set(0);
+  if(mode==4)server_required.set(127);
+  auto deadline=std::chrono::steady_clock::now()+5s;
+  auto worker=std::async(std::launch::async,[&]{
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.server),server,deadline,io);
+    if(!stream)return false;
+    auto n=negotiate_server(*stream,s,base,deadline,server_required);
+    if(mode==4)return n.status==IoStatus::invalid_frame;
+    if(n.status!=IoStatus::ok||n.agreed.extensions!=expected||n.agreed.frame_limit!=512||
+       n.agreed.features!=(mode==1||mode==2?base:base|feature_capability_extensions))return false;
+    Frame request{};
+    auto rc=read_frame(*stream,request,512);
+    if(mode==3)return rc!=IoStatus::ok;
+    return rc==IoStatus::ok&&request.header.request_id==2&&request.header.opcode==99&&
+      request.payload==std::vector<std::uint8_t>{42}&&write_frame(*stream,request,512)==IoStatus::ok;
+  });
+  bool ok=false;
+  {
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);
+    if(stream){
+      auto n=negotiate_client(*stream,c,base,deadline,client_required);
+      if(mode==3||mode==4)ok=n.status!=IoStatus::ok;
+      else{
+        Frame request{{99,2,1},{42}},reply{};
+        ok=n.status==IoStatus::ok&&n.agreed.extensions==expected&&n.agreed.frame_limit==512&&
+          n.agreed.features==(mode==1||mode==2?base:base|feature_capability_extensions)&&
+          write_frame(*stream,request,512)==IoStatus::ok&&read_frame(*stream,reply,512)==IoStatus::ok&&
+          reply.header.request_id==2&&reply.payload==request.payload;
+      }
+    }
+  }
+  return worker.get()&&ok;
+}
+// A malformed extension welcome or a bit the client did not advertise
+// cannot silently downgrade to legacy mode.
+bool extension_fault(const TlsConfig& client,const TlsConfig& server,bool unknown){
+  auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
+  Capabilities caps{1,feature_memory|feature_capability_extensions,1024};
+  caps.extensions.set(2);
+  auto deadline=std::chrono::steady_clock::now()+5s;
+  auto worker=std::async(std::launch::async,[&]{
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.server),server,deadline,io);
+    if(!stream)return false;
+    Frame f{};
+    if(read_frame(*stream,f,12)!=IoStatus::ok||!decode_capabilities(f,hello_opcode)||
+       write_frame(*stream,encode_capabilities(welcome_opcode,caps),12)!=IoStatus::ok||
+       read_frame(*stream,f,extension_payload_limit)!=IoStatus::ok||
+       decode_extensions(f,extension_hello_opcode)!=caps.extensions)return false;
+    auto bits=caps.extensions;
+    if(unknown)bits.set(200);
+    auto response=encode_extensions(extension_welcome_opcode,bits);
+    if(!unknown)response.payload[3]=2;
+    return write_frame(*stream,response,extension_payload_limit)==IoStatus::ok;
+  });
+  bool ok=false;
+  {
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);
+    if(stream)ok=negotiate_client(*stream,caps,feature_memory,deadline).status==IoStatus::invalid_frame;
+  }
+  return worker.get()&&ok;
+}
 }
 int main(int argc,char** argv){
   if(argc!=7&&(argc!=8||std::string_view(argv[7])!="--rpc-benchmark")) return 1;
@@ -662,5 +735,7 @@ int main(int argc,char** argv){
   for(unsigned mode=0;mode<4;++mode)if(!read_pipeline_fault(client,server,mode))return 17+mode;
   for(unsigned mode=0;mode<4;++mode)if(!write_pipeline_roundtrip(client,server,mode))return 21+mode;
   if(!write_pipeline_fault(client,server,true)||!write_pipeline_fault(client,server,false))return 25;
+  for(unsigned mode=0;mode<5;++mode)if(!extension_roundtrip(client,server,mode))return 26+mode;
+  if(!extension_fault(client,server,false)||!extension_fault(client,server,true))return 31;
   return 0;
 }
