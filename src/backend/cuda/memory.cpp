@@ -15,6 +15,7 @@
 #include <fstream>
 #include <locale>
 #include <rinfabric/pinned_staging.hpp>
+#include <rinfabric/peer_pipeline.hpp>
 namespace rinfabric {
 namespace {
 using cuda_detail::Library;
@@ -482,6 +483,25 @@ DONE:
       offset+=chunk.size();
     }
     sync_idle_since=StagingClock::now();return MemoryStatus::ok;
+  }
+  MemoryStatus peer_download_pipeline(DeviceAddress p,std::size_t n,const PeerDownloadSink& sink)override{
+    static_assert(peer_pipeline_workspace<=PinnedBudget::chunk);
+    if(poisoned)return MemoryStatus::driver_error;
+    if(n<=peer_pipeline_chunk||n>PinnedBudget::chunk||!use_staging||!dth_async||!scoped_peer_supported())return MemoryStatus::unavailable;
+    auto rc=prepare_peer_stream();if(rc!=MemoryStatus::ok)return rc;
+    if(!ensure_staging())return poisoned?MemoryStatus::driver_error:MemoryStatus::unavailable;
+    auto quarantine=[&](MemoryStatus result){
+      if(result!=MemoryStatus::ok){staging.mark_uncertain();poisoned=true;return MemoryStatus::driver_error;}
+      return result;
+    };
+    rc=peer_download_pingpong(staging.bytes(),n,
+      [&](std::size_t off,std::span<std::uint8_t> chunk){
+        return quarantine(invoke([&]{return dth_async(chunk.data(),p+off,chunk.size(),peer_stream);}));
+      },
+      [&]{return quarantine(invoke([&]{return stream_sync(peer_stream);}));},
+      sink);
+    if(!poisoned)sync_idle_since=StagingClock::now();
+    return rc;
   }
   MemoryStatus peer_download_completed(DeviceAddress p,std::span<std::uint8_t> b)override{
     if(b.empty())return MemoryStatus::ok;

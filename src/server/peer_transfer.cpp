@@ -406,10 +406,13 @@ public:
       if(!exported&&peer->write_exact(mode)!=IoStatus::ok)return MemoryStatus::driver_error;
     }
     if(!exported&&!rdma_sent&&!gdr_sent){
-      std::vector<std::uint8_t> data(static_cast<std::size_t>(n));
-      auto status=s.peer_download(h,o,data);
-      if(status!=MemoryStatus::ok)return reuse?MemoryStatus::driver_error:status;
-      if(peer->write_exact(data)!=IoStatus::ok||!ack(*peer))return MemoryStatus::driver_error;
+      // TLS is a byte stream: the existing exact-length receiver still
+      // authenticates the whole logical record before publishing to GPU.
+      // Only the sender's internal DtoH/network schedule changes.
+      auto status=s.peer_download_to(h,o,static_cast<std::size_t>(n),
+        [&](std::span<const std::uint8_t> chunk){return peer->write_exact(chunk)==IoStatus::ok;});
+      if(status!=MemoryStatus::ok)return MemoryStatus::driver_error;
+      if(!ack(*peer))return MemoryStatus::driver_error;
     }
     const auto payload_end=Clock::now();
     if(destination){

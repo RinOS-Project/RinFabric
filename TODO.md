@@ -456,3 +456,6 @@
 
 - [x] Scope host-staged TCP/TLS, encrypted RDMA and local broker fallback DMA to the existing pinned buffer and private nonblocking CUDA stream; preserve authentication/ACK, allocation dependency checks and positive completion, no retry on uncertain DMA. Add host-helper receipt and broker selection regressions. No extra pinned quota, protocol or enable flag. Hardware timing unverified.
 - [ ] Pipeline GPU DMA with network transfer across bounded records (double buffering), scoped AEAD status readback and asynchronous peer/collective completion APIs; actual hardware overlap measurements.
+
+- [x] Pipeline TLS sender DtoH and socket writes with two 256 KiB slices of existing pinned staging, no additional budget, owner-only callbacks, exact tail and failure drain; preserve whole-record receive authentication/publication and legacy wire. Add deterministic pipeline and TLS integration tests. Real overlap/throughput not measured.
+- [ ] Bounded host RDMA multi-record send/receive pipeline and receiver-side network/DMA overlap with private publication scratch, then asynchronous peer/collective completion APIs. Keep authentication and no replay on uncertain delivery.

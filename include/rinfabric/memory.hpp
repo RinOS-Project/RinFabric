@@ -4,6 +4,7 @@
 #include <rinfabric/device.hpp>
 #include <rinfabric/module_image.hpp>
 #include <memory>
+#include <functional>
 #include <thread>
 #include <array>
 #include <string_view>
@@ -11,6 +12,9 @@
 #include <rinfabric/gdr_region.hpp>
 namespace rinfabric {
 enum class MemoryStatus { ok, unavailable, driver_error, invalid, limit, not_ready, staging_busy };
+// Synchronous callback: it must consume bytes before returning and must
+// not reenter the owner session or retain the borrowed pinned span.
+using PeerDownloadSink=std::function<bool(std::span<const std::uint8_t>)>;
 using DeviceAddress=std::uint64_t;
 using NativeObject=std::uintptr_t;
 enum class SyncKind { stream, event };
@@ -82,6 +86,8 @@ public:
   // unavailable is a definite pre-submission refusal; never retry an uncertain DMA.
   virtual MemoryStatus peer_upload_completed(DeviceAddress,std::span<const std::uint8_t>){return MemoryStatus::unavailable;}
   virtual MemoryStatus peer_download_completed(DeviceAddress,std::span<std::uint8_t>){return MemoryStatus::unavailable;}
+  // unavailable is allowed only before any DMA or callback invocation.
+  virtual MemoryStatus peer_download_pipeline(DeviceAddress,std::size_t,const PeerDownloadSink&){return MemoryStatus::unavailable;}
   virtual MemoryStatus peer_copy_completed(DeviceAddress,DeviceAddress,std::size_t){return MemoryStatus::unavailable;}
   virtual bool gdr_supported()const noexcept{return false;}
   virtual MemoryStatus gdr_allocate(GdrRegion&){return MemoryStatus::unavailable;}
@@ -155,6 +161,7 @@ public:
   MemoryStatus copy(std::uint64_t dst,std::uint64_t dst_offset,std::uint64_t src,std::uint64_t src_offset,std::uint64_t bytes);
   MemoryStatus peer_upload(std::uint64_t handle,std::uint64_t offset,std::span<const std::uint8_t>);
   MemoryStatus peer_download(std::uint64_t handle,std::uint64_t offset,std::span<std::uint8_t>);
+  MemoryStatus peer_download_to(std::uint64_t handle,std::uint64_t offset,std::size_t,const PeerDownloadSink&);
   MemoryStatus prepare_peer_source(std::uint64_t handle);
   MemoryStatus copy_peer_from(MemorySession& source,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes,bool* scoped=nullptr);
   bool peer_quarantined()const noexcept{return peer_quarantined_;}

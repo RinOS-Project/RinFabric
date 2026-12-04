@@ -212,6 +212,31 @@ MemoryStatus MemorySession::peer_download(std::uint64_t h,std::uint64_t o,std::s
   if(rc!=MemoryStatus::ok&&rc!=MemoryStatus::unavailable&&rc!=MemoryStatus::limit)ordering_uncertain_=true;
   return rc;
 }
+MemoryStatus MemorySession::peer_download_to(std::uint64_t h,std::uint64_t o,std::size_t n,const PeerDownloadSink& sink){
+  if(peer_quarantined_||!backend_)return MemoryStatus::driver_error;
+  auto src=resolve(h,o,n);if(!src||!n||n>1024*1024||!sink)return MemoryStatus::invalid;
+  auto rc=peer_preflight(h);if(rc!=MemoryStatus::ok)return rc;
+  std::size_t delivered=0;
+  // Enforce the backend callback contract even on an unsupported result.
+  bool refused=false;
+  auto consume=[&](std::span<const std::uint8_t> bytes){
+    if(refused||bytes.empty()||bytes.size()>n-delivered){refused=true;return false;}
+    delivered+=bytes.size();
+    try{if(sink(bytes))return true;}catch(...){}
+    refused=true;return false;
+  };
+  rc=backend_->peer_download_pipeline(*src,n,consume);
+  if(rc==MemoryStatus::unavailable&&!delivered&&!refused){
+    std::vector<std::uint8_t> data(n);
+    rc=peer_download(h,o,data);
+    if(rc!=MemoryStatus::ok)return rc;
+    return consume(data)?MemoryStatus::ok:MemoryStatus::driver_error;
+  }
+  if(rc!=MemoryStatus::ok||refused||delivered!=n){
+    ordering_uncertain_=true;return MemoryStatus::driver_error;
+  }
+  return MemoryStatus::ok;
+}
 MemoryStatus MemorySession::copy_peer_scratch(DeviceAddress dst,DeviceAddress src,std::size_t n){
   auto rc=backend_->peer_copy_completed(dst,src,n);
   if(rc!=MemoryStatus::unavailable)return rc;
