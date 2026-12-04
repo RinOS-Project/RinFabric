@@ -20,12 +20,17 @@ int main(){
      if(cuMemAlloc(&p,input.size())!=CUDA_SUCCESS||cuMemAlloc(&q,input.size())!=CUDA_SUCCESS||
         cuMemcpyHtoD(p,input.data(),input.size())!=CUDA_SUCCESS){ok=false;break;}
      if(std::getenv("RINFABRIC_HOST_ASYNC_D2D")){
-       // Consecutive commands depend on the preceding copy; a single fence
-       // must cover all admitted requests, including across the 16-job cap.
+       // Warm the emulated PTDS before admission, then alternate with the
+       // legacy stream. Its blocking edges order the dependent copies.
+       CUstream explicit_stream=nullptr;
+       if(cuStreamCreate(&explicit_stream,CU_STREAM_DEFAULT)!=CUDA_SUCCESS||
+          cuMemcpyDtoDAsync(q,p,input.size(),CU_STREAM_PER_THREAD)!=CUDA_SUCCESS||
+          cuStreamSynchronize(CU_STREAM_PER_THREAD)!=CUDA_SUCCESS){ok=false;break;}
        for(int j=0;j<17;++j){
-         if(cuMemcpyDtoDAsync(j%2?p:q,j%2?q:p,input.size(),CU_STREAM_PER_THREAD)!=CUDA_SUCCESS){ok=false;break;}
+         auto stream=j%2?CU_STREAM_LEGACY:(j%4?explicit_stream:CU_STREAM_PER_THREAD);
+         if(cuMemcpyDtoDAsync(j%2?p:q,j%2?q:p,input.size(),stream)!=CUDA_SUCCESS){ok=false;break;}
        }
-       if(!ok||cuStreamSynchronize(CU_STREAM_PER_THREAD)!=CUDA_SUCCESS){ok=false;break;}
+       if(!ok||cuCtxSynchronize()!=CUDA_SUCCESS||cuStreamDestroy(explicit_stream)!=CUDA_SUCCESS){ok=false;break;}
      }else if(cuMemcpyDtoD(q,p,input.size())!=CUDA_SUCCESS){ok=false;break;}
      if(cuMemcpyDtoH(output.data(),q,output.size())!=CUDA_SUCCESS||output!=input||
         cuMemFree(p)!=CUDA_SUCCESS||cuMemFree(q)!=CUDA_SUCCESS){ok=false;break;}

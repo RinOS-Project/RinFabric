@@ -218,6 +218,48 @@ int main(){
      if(!events.reserve({1000+i}))return 109;
    if(events.reserve({9999}))return 110;
  }
+ // Queued cross-stream plans reserve distinct dependency destinations but
+ // must not expose speculative dependencies or include later reserved jobs.
+ {
+   DeviceLeases leases;auto storage=std::make_unique<TransferCompletion>();auto& ledger=*storage;
+   const auto a=CompletionStream::object(1),b=CompletionStream::legacy(),c=CompletionStream::thread(9);
+   auto add=[&](CompletionStream stream,std::uint64_t base){
+     TransferCompletion::Resources res;res.source=leases.acquire(base,1,resolve);
+     return ledger.reserve(stream,std::move(res));
+   };
+   auto ta=add(a,4096),tb=add(b,8192),tc=add(c,12288),td=add(a,16384);
+   auto pa=ledger.reserve_queued_command(a),pb=ledger.reserve_queued_command(b),
+        pc=ledger.reserve_queued_command(c),pd=ledger.reserve_queued_command(a);
+   if(!ta||!tb||!tc||!td||!pa||!pb||!pc||!pd||*pa==*pb||*pa==*pc||*pb==*pc||*pd!=*pa)return 111;
+   if(!ledger.snapshot_dependencies(b).empty()||ledger.confirm_context()!=0)return 112;
+   auto plan_a=ledger.prepare_queued_command(*pa,a);
+   if(!plan_a||!plan_a->tickets.empty()||!ledger.submitted(*ta))return 113;
+   ledger.publish_command(a,*plan_a);ledger.release_queued_command(*pa,a);
+   auto plan_b=ledger.prepare_queued_command(*pb,b);
+   if(!plan_b||!plan_b->tickets.contains(ta->value)||plan_b->tickets.contains(tb->value)||
+      plan_b->tickets.contains(tc->value)||plan_b->tickets.contains(td->value)||!ledger.submitted(*tb))return 114;
+   ledger.publish_command(b,*plan_b);ledger.release_queued_command(*pb,b);
+   auto plan_c=ledger.prepare_queued_command(*pc,c);
+   if(!plan_c||!plan_c->tickets.contains(ta->value)||!plan_c->tickets.contains(tb->value)||
+      plan_c->tickets.contains(td->value)||!ledger.submitted(*tc))return 115;
+   ledger.publish_command(c,*plan_c);ledger.release_queued_command(*pc,c);
+   // A cancelled suffix has no positive dependency or completion evidence.
+   if(!ledger.cancel_unsubmitted(*td))return 116;
+   ledger.release_queued_command(*pd,a);
+   auto covered=ledger.snapshot_dependencies(c);
+   if(!covered.contains(ta->value)||!covered.contains(tb->value)||!covered.contains(tc->value)||
+      covered.contains(td->value)||ledger.confirm_dependencies(covered)!=3||!leases.empty())return 117;
+   // Pins with no live tickets cannot be stolen by a different stream.
+   std::array<std::size_t,TransferCompletion::capacity> indices{};
+   for(std::size_t i=0;i<indices.size();++i){
+     auto slot=ledger.reserve_queued_command(CompletionStream::object(1000+i));
+     if(!slot)return 118;indices[i]=*slot;
+   }
+   if(ledger.reserve_queued_command(CompletionStream::object(9999)))return 119;
+   ledger.release_queued_command(indices[0],CompletionStream::object(1000));
+   auto reused=ledger.reserve_queued_command(CompletionStream::object(9999));
+   if(!reused||*reused!=indices[0])return 120;
+ }
  // The dedicated CTest environment supplies a small deterministic budget.
  if(DeferredDownload::used_bytes()!=0)return 73;
  const auto budget=DeferredDownload::configured_limit();

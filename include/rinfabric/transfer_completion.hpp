@@ -100,12 +100,12 @@ private:
  };
  std::array<Slot,capacity> slots_{};
  std::size_t poll_cursor_=0,native_poll_cursor_=0;
- struct Dependency {CompletionStream stream{};TicketSet tickets{};};
+ struct Dependency {CompletionStream stream{};TicketSet tickets{};std::size_t queued_pins=0;};
  std::array<Dependency,capacity> dependencies_{};
  void prune_dependencies()noexcept{
    for(auto& d:dependencies_)if(d.stream.valid()){
      bool live=false;for(auto& id:d.tickets.ids){if(id&&!find(Ticket{id}))id=0;if(id)live=true;}
-     if(!live)d=Dependency{};
+     if(!live&&!d.queued_pins)d=Dependency{};
    }
  }
  std::uint64_t next_=1;
@@ -168,6 +168,26 @@ public:
    for(auto id:tickets.ids)if(id&&find(Ticket{id}))d.tickets.add(id);
  }
  struct CommandPlan {std::optional<std::size_t> index;TicketSet tickets;};
+ // Reserve the dependency destination before dispatch, but do not publish
+ // speculative edges. Pins survive pruning even when no tickets exist yet.
+ std::optional<std::size_t> reserve_queued_command(CompletionStream stream)noexcept{
+   auto index=prepare_wait(stream);
+   if(!index)return {};
+   auto& d=dependencies_[*index];
+   if(d.queued_pins>=capacity)return {};
+   d.stream=stream;++d.queued_pins;return index;
+ }
+ // Called in FIFO acknowledgement order, BEFORE the current ticket leaves
+ // reserved phase. Only the positively submitted prefix contributes edges.
+ std::optional<CommandPlan> prepare_queued_command(std::size_t index,CompletionStream stream)const noexcept{
+   if(index>=dependencies_.size()||dependencies_[index].stream!=stream||!dependencies_[index].queued_pins)return {};
+   return CommandPlan{index,implicit_dependencies(stream)};
+ }
+ void release_queued_command(std::size_t index,CompletionStream stream)noexcept{
+   if(index>=dependencies_.size())return;
+   auto& d=dependencies_[index];
+   if(d.stream==stream&&d.queued_pins)--d.queued_pins;
+ }
  std::optional<CommandPlan> prepare_command(CompletionStream stream,const TicketSet& extra)noexcept{
    if(!stream.valid())return {};
    auto tickets=implicit_dependencies(stream);

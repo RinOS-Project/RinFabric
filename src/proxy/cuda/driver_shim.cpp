@@ -89,7 +89,7 @@ struct Context {
   struct PendingCopy {
     TransferCompletion::Ticket ticket;
     CompletionStream stream;
-    TransferCompletion::CommandPlan plan;
+    std::size_t dependency_index;
     std::span<std::uint64_t> receipts;
     std::shared_ptr<MemoryReply> reply;
     std::future<HostSubmissionQueue::Outcome> outcome;
@@ -191,8 +191,9 @@ void finish_queued_copy(State& s,Context& c,bool wait){
         c.transfers.cancel_unsubmitted(p.ticket);rc=CUDA_SUCCESS;
       }else{
         if(!p.receipts.empty())p.receipts[0]=p.reply->handle;
-        if(c.transfers.submitted(p.ticket)){
-          c.transfers.publish_command(p.stream,p.plan);rc=CUDA_SUCCESS;
+        auto plan=c.transfers.prepare_queued_command(p.dependency_index,p.stream);
+        if(plan&&c.transfers.submitted(p.ticket)){
+          c.transfers.publish_command(p.stream,*plan);rc=CUDA_SUCCESS;
         }else{c.transfers.uncertain(p.ticket);c.writeback_order_uncertain=true;}
       }
     }else if(outcome==Outcome::cancelled||outcome==Outcome::expired||outcome==Outcome::rejected){
@@ -204,6 +205,7 @@ void finish_queued_copy(State& s,Context& c,bool wait){
       rc=status(p.reply->io,p.reply->status);if(rc==CUDA_SUCCESS)rc=CUDA_ERROR_UNKNOWN;
     }
   }
+  c.transfers.release_queued_command(p.dependency_index,p.stream);
   c.pending_copies[c.copy_head].reset();
   c.copy_head=(c.copy_head+1)%Context::copy_pipeline_capacity;--c.copy_count;
   if(rc!=CUDA_SUCCESS&&c.pending_copy_error==CUDA_SUCCESS)c.pending_copy_error=rc;
@@ -1129,13 +1131,12 @@ enum class AsyncCopyKind {upload,download,device};
 CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdeviceptr src,void* host_dst,const void* host_src,std::size_t bytes,CUstream stream){
   auto c=bound(s);
   if(c->pending_copy()){
-    // Same-stream DtoD is the only admission allowed during a handoff. It
-    // needs no connection access; cached PTDS handles already exist.
-    const auto value=reinterpret_cast<std::uintptr_t>(stream);
-    const auto stream_kind=stream_token_kind(value);
-    const auto identity=stream_kind==StreamTokenKind::explicit_object?CompletionStream::object(value):
-        stream_kind==StreamTokenKind::per_thread?CompletionStream::thread(client_thread):CompletionStream::legacy();
-    if(kind!=AsyncCopyKind::device||identity!=c->first_copy().stream||
+    // Explicit and legacy streams resolve locally. A new PTDS stream
+    // needs a create RPC and must drain the lane before touching it.
+    const auto stream_kind=stream_token_kind(reinterpret_cast<std::uintptr_t>(stream));
+    const bool uncached_ptds=stream_kind==StreamTokenKind::per_thread&&
+        (!client_thread||!c->thread_streams.find(client_thread));
+    if(kind!=AsyncCopyKind::device||uncached_ptds||
        c->copy_count==Context::copy_pipeline_capacity||!c->transfers.available()){
       finish_queued_copy(s,*c,true);
       if(auto delayed=take_copy_error(*c);delayed!=CUDA_SUCCESS)return delayed;
@@ -1179,7 +1180,8 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
     rc=reap_native_client_transfers(s,*c,8,client_thread);if(rc!=CUDA_SUCCESS)return rc;
   }
   std::optional<TransferCompletion::CommandPlan> command;
-  if(!c->native){command=c->transfers.prepare_command(identity);if(!command)return CUDA_ERROR_OUT_OF_MEMORY;}
+  const bool queued_copy=!c->native&&kind==AsyncCopyKind::device&&bool(c->submission_lane);
+  if(!c->native&&!queued_copy){command=c->transfers.prepare_command(identity);if(!command)return CUDA_ERROR_OUT_OF_MEMORY;}
   std::optional<TransferCompletion::Ticket> ticket;
   std::span<std::uint64_t> receipts;
   {
@@ -1316,7 +1318,12 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
     if(c->submission_lane){
       // The logical ticket already owns both device leases. The queued
       // closure contains only scalar arguments and a private reply object.
-      // Same-stream jobs may follow; other operations drain the FIFO first.
+      // Cross-stream jobs may follow, but never reserve speculative edges.
+      auto dependency=c->transfers.reserve_queued_command(identity);
+      if(!dependency){
+        std::lock_guard lock(s.host_lease_mutex);c->transfers.cancel_unsubmitted(*ticket);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+      }
       try{
         auto reply=std::make_shared<MemoryReply>();
         auto* pointers=c->pointers.get();
@@ -1331,10 +1338,11 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
         if(queued.admission==HostSubmissionQueue::Admission::accepted){
           // All fields are non-allocating moves/copies after acceptance.
           const auto tail=(c->copy_head+c->copy_count)%Context::copy_pipeline_capacity;
-          c->pending_copies[tail].emplace(Context::PendingCopy{*ticket,identity,*command,receipts,std::move(reply),std::move(queued.result)});
+          c->pending_copies[tail].emplace(Context::PendingCopy{*ticket,identity,*dependency,receipts,std::move(reply),std::move(queued.result)});
           ++c->copy_count;
           return CUDA_SUCCESS;
         }
+        c->transfers.release_queued_command(*dependency,identity);
         {
           std::lock_guard lock(s.host_lease_mutex);c->transfers.cancel_unsubmitted(*ticket);
         }
@@ -1347,6 +1355,7 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
         }
         return queued.admission==HostSubmissionQueue::Admission::expired?CUDA_ERROR_NOT_READY:CUDA_ERROR_OUT_OF_MEMORY;
       }catch(...){
+        c->transfers.release_queued_command(*dependency,identity);
         std::lock_guard lock(s.host_lease_mutex);c->transfers.cancel_unsubmitted(*ticket);return CUDA_ERROR_OUT_OF_MEMORY;
       }
     }
