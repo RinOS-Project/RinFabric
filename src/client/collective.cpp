@@ -104,7 +104,7 @@ struct Execution {
   }
   bool read(const TensorView& v,std::size_t rank,std::uint64_t offset,std::span<std::uint8_t> data){
     if(!begin(CollectivePhase::read,rank)){result.failed_ranks|=rank_bit(rank);return false;}
-    auto r=attempt(deadline,[&]{return v.session->download_all(v.handle,v.offset+offset,data,deadline);}).transfer;
+    auto r=attempt(deadline,[&]{return v.session->collective_download_all(v.handle,v.offset+offset,data,deadline);}).transfer;
     result.io=r.io;result.status=r.status;
     if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.completed==data.size())return true;
     result.failed_ranks|=rank_bit(rank);
@@ -137,7 +137,7 @@ struct Execution {
       if(!n)continue;
       team.run(n,[&](std::size_t j)noexcept{
         const auto& v=views[indices[j]];
-        attempts[j]=attempt(deadline,[&]{return v.session->upload_all(v.handle,v.offset+offset,data,deadline);});
+        attempts[j]=attempt(deadline,[&]{return v.session->collective_upload_all(v.handle,v.offset+offset,data,deadline);});
       });
       if(!finish_wave(std::span(attempts).first(n),std::span(indices).first(n),data.size(),true))return false;
     }
@@ -151,7 +151,7 @@ struct Execution {
     for(std::size_t j=0;j<n;++j)indices[j]=first+j;
     team.run(n,[&](std::size_t j)noexcept{
       const auto& v=views[first+j];
-      attempts[j]=attempt(deadline,[&]{return v.session->download_all(v.handle,v.offset+offset,scratch.subspan(j*stride,bytes),deadline);});
+      attempts[j]=attempt(deadline,[&]{return v.session->collective_download_all(v.handle,v.offset+offset,scratch.subspan(j*stride,bytes),deadline);});
     });
     return finish_wave(std::span(attempts).first(n),std::span(indices).first(n),bytes,false);
   }
@@ -223,7 +223,7 @@ std::optional<CollectiveResult> gpu_reduce(std::span<const TensorView> in,std::s
         if(!exec.read_wave(team,in,first,count,at,scratch,chunk,n)){success=false;break;}
         for(std::size_t j=0;j<count;++j){
           auto part=std::span(scratch).subspan(j*chunk,n);
-          auto upload=root.upload_all(tmp,0,part,d);
+          auto upload=root.collective_upload_all(tmp,0,part,d);
           if(upload.io!=IoStatus::ok||upload.status!=MemoryStatus::ok||upload.completed!=n){
             fail(CollectivePhase::reduce,0,upload.io,upload.status==MemoryStatus::ok?MemoryStatus::driver_error:upload.status);success=false;break;
           }
@@ -605,7 +605,7 @@ bool distribute_tile(RankTeam& team,const DistributionPlan& plan,std::span<const
       if(!host_ready){if(!exec.read(views[root],root,at,part))return false;host_ready=true;}
       exec.result.phase=CollectivePhase::write;
       std::array indices{i};
-      std::array attempts{attempt(exec.deadline,[&]{return views[i].session->upload_all(views[i].handle,views[i].offset+at,part,exec.deadline);})};
+      std::array attempts{attempt(exec.deadline,[&]{return views[i].session->collective_upload_all(views[i].handle,views[i].offset+at,part,exec.deadline);})};
       if(!exec.finish_wave(attempts,indices,bytes,true))return false;
       continue;
     }
@@ -1015,11 +1015,11 @@ std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::
             failed_at[i]=sender;
             relay[i]=attempt(deadline,[&]{
               auto data=std::span(host).subspan(sender*chunk,n);
-              auto r=exact_transfer(in[sender].session->download_all(acc[sender],0,data,deadline),n);
+              auto r=exact_transfer(in[sender].session->collective_download_all(acc[sender],0,data,deadline),n);
               if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok)return r;
               failed_at[i]=i;
               auto& remote=*in[i].session;
-              r=exact_transfer(remote.upload_all(reducing?tmp[i]:acc[i],0,data,deadline),n);
+              r=exact_transfer(remote.collective_upload_all(reducing?tmp[i]:acc[i],0,data,deadline),n);
               if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok||!reducing)return r;
               return reductions.submit(i,acc[i],0,tmp[i],0,n);
             });
@@ -1241,10 +1241,10 @@ std::optional<CollectiveResult> ring_reduce(std::span<const TensorView> in,std::
             failed_at[lane]=prev;
             results[lane]=attempt(deadline,[&]{
               auto data=std::span(host).subspan(prev*chunk,n);
-              auto r=exact_transfer(in[prev].session->download_all(acc[prev],0,data,deadline),n);
+              auto r=exact_transfer(in[prev].session->collective_download_all(acc[prev],0,data,deadline),n);
               if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok)return r;
               failed_at[lane]=i;
-              r=exact_transfer(in[i].session->upload_all(tmp[i],0,data,deadline),n);
+              r=exact_transfer(in[i].session->collective_upload_all(tmp[i],0,data,deadline),n);
               if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok||!reduce)return r;
               reduced[lane]=true;return accumulate(i);
             });
@@ -1341,7 +1341,7 @@ CollectiveResult Collective::copy_between(TensorView src,TensorView dst,TcpDeadl
         if(!exec.read(src,0,at,part))return exec.result;
         exec.result.phase=CollectivePhase::write;
         std::array indices{std::size_t{0}};
-        std::array attempts{attempt(d,[&]{return dst.session->upload_all(dst.handle,dst.offset+at,part,d);})};
+        std::array attempts{attempt(d,[&]{return dst.session->collective_upload_all(dst.handle,dst.offset+at,part,d);})};
         if(!exec.finish_wave(attempts,indices,n,true))return exec.result;
       }else{
         exec.result.phase=CollectivePhase::prepare;
@@ -1555,7 +1555,7 @@ CollectiveResult Collective::reduce_scatter_sum_f32(std::span<const TensorView> 
         }
         exec.result.phase=CollectivePhase::write;
         std::array indices{k};
-        std::array attempts{attempt(d,[&]{return out[k].session->upload_all(out[k].handle,out[k].offset+at,data,d);})};
+        std::array attempts{attempt(d,[&]{return out[k].session->collective_upload_all(out[k].handle,out[k].offset+at,data,d);})};
         if(!exec.finish_wave(attempts,indices,n,true))return exec.result;
         at+=n;
       }

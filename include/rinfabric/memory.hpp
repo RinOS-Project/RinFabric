@@ -163,6 +163,8 @@ public:
   bool valid_graph_function(std::uint64_t fn)const{return functions_.contains(fn);}
   MemoryStatus download(std::uint64_t handle,std::uint64_t offset,std::span<std::uint8_t>);
   MemoryStatus copy(std::uint64_t dst,std::uint64_t dst_offset,std::uint64_t src,std::uint64_t src_offset,std::uint64_t bytes);
+  MemoryStatus collective_upload(std::uint64_t handle,std::uint64_t offset,std::span<const std::uint8_t>);
+  MemoryStatus collective_download(std::uint64_t handle,std::uint64_t offset,std::span<std::uint8_t>);
   MemoryStatus collective_copy(std::uint64_t dst,std::uint64_t dst_offset,std::uint64_t src,std::uint64_t src_offset,std::uint64_t bytes);
   MemoryStatus peer_upload(std::uint64_t handle,std::uint64_t offset,std::span<const std::uint8_t>);
   MemoryStatus peer_download(std::uint64_t handle,std::uint64_t offset,std::span<std::uint8_t>);

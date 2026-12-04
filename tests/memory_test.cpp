@@ -280,6 +280,34 @@ int main(){
     if(m->free(a.handle)!=MemoryStatus::driver_error||raw->context_fences!=baseline+1)return 68;
     raw->fence_fail=false;
   }
+  {
+    // Relay uses a private positively fenced staging stream, leaving
+    // unrelated leases intact. A busy allocation takes the legacy route.
+    auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->scoped=true;
+    auto m=std::make_unique<MemorySession>(std::move(f),64,8,false,true);
+    auto a=m->allocate(8),b=m->allocate(8),c=m->allocate(8),st=m->create_sync(SyncKind::stream);
+    std::array<std::uint8_t,4> data{11,22,33,44},out{};
+    std::uint64_t receipt=0;
+    if(m->copy_async(b.handle,0,c.handle,0,4,st.handle,&receipt)!=MemoryStatus::ok||!receipt)return 69;
+    auto baseline=raw->context_fences;
+    if(m->collective_upload(a.handle,0,data)!=MemoryStatus::ok||
+       m->collective_download(a.handle,0,out)!=MemoryStatus::ok||out!=data||
+       raw->host_up!=1||raw->host_down!=1||raw->legacy_up||raw->legacy_down||
+       raw->context_fences!=baseline||m->query_transfer(receipt)!=MemoryStatus::not_ready)return 70;
+    if(m->collective_upload(b.handle,0,data)!=MemoryStatus::ok||
+       raw->legacy_up!=1||raw->host_up!=1||raw->context_fences!=baseline+2||
+       m->query_transfer(receipt)!=MemoryStatus::ok)return 71;
+    raw->scoped=false;
+    if(m->collective_download(b.handle,0,out)!=MemoryStatus::ok||out!=data||raw->legacy_down!=1)return 72;
+    raw->scoped=true;raw->host_fail=true;baseline=raw->context_fences;
+    if(m->collective_upload(a.handle,0,data)!=MemoryStatus::driver_error||
+       raw->legacy_up!=1||raw->context_fences!=baseline)return 73;
+    // Uncertain state must fence before another allocation-scoped call.
+    raw->fence_fail=true;
+    if(m->collective_download(a.handle,0,out)!=MemoryStatus::driver_error||
+       raw->legacy_down!=1||raw->host_down!=1)return 74;
+    raw->fence_fail=false;
+  }
   auto usage=ipc_scratch_usage();
   if(usage.charged_bytes!=2*ipc_scratch_bytes||usage.quarantined_bytes!=usage.charged_bytes)return 25;
   return 0;

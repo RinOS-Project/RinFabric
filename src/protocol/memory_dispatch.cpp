@@ -429,6 +429,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
   if(op==MemoryOp::reduce_f32_async&&!reduce_f32_async_enabled(caps_))return {};
   if((op==MemoryOp::collective_copy||op==MemoryOp::collective_add_f32)&&!collective_scoped_enabled(caps_))return {};
   if(op==MemoryOp::collective_add_f32&&!reduce_f32_enabled(caps_))return {};
+  if((op==MemoryOp::collective_upload||op==MemoryOp::collective_download)&&!collective_host_enabled(caps_))return {};
   if((op==MemoryOp::peer_channel_probe||op==MemoryOp::peer_channel_reset)&&(!peer_||!peer_reuse_enabled(caps_)||!caps_.extensions.has(extension_peer_recovery)))return {};
   if(op==MemoryOp::peer_route_stats&&(!peer_||!peer_route_stats_enabled(caps_)))return {};
   if(op==MemoryOp::peer_route_stats_v2&&(!peer_||!peer_route_stats_v2_enabled(caps_)))return {};
@@ -521,8 +522,8 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     case MemoryOp::open:if(b.size()!=((caps_.features&feature_uuid_open)?20u:4u))return {};break;
     case MemoryOp::nvlink_topology:case MemoryOp::gpu_topology:if(b.size()!=16)return {};break;
     case MemoryOp::allocate:case MemoryOp::free:if(b.size()!=8)return {};break;
-    case MemoryOp::upload:if(b.size()<16)return {};break;
-    case MemoryOp::download:if(b.size()!=24||get(b,16)>caps_.frame_limit-4)return {};break;
+    case MemoryOp::collective_upload:case MemoryOp::upload:if(b.size()<16)return {};break;
+    case MemoryOp::collective_download:case MemoryOp::download:if(b.size()!=24||get(b,16)>caps_.frame_limit-4)return {};break;
     case MemoryOp::copy:case MemoryOp::reduce_f32_add:case MemoryOp::collective_copy:case MemoryOp::collective_add_f32:if(b.size()!=40)return {};break;
     case MemoryOp::peer_route_stats_v2:case MemoryOp::peer_route_stats:if(b.size()!=8||!peer_bit(get(b,0)))return {};break;
     case MemoryOp::peer_channel_probe:case MemoryOp::peer_channel_reset:if(b.size()!=16||!peer_bit(get(b,0))||get(b,8)>1)return {};break;
@@ -731,12 +732,14 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     }
     case MemoryOp::free:return reply(id,session_->free(get(b,0)));
     case MemoryOp::upload:return reply(id,session_->upload(get(b,0),get(b,8),std::span<const std::uint8_t>(b).subspan(16)));
-    case MemoryOp::download:{
+    case MemoryOp::collective_upload:return reply(id,session_->collective_upload(get(b,0),get(b,8),std::span<const std::uint8_t>(b).subspan(16)));
+    case MemoryOp::collective_download:case MemoryOp::download:{
       // Allocate the final reply once, including status. This keeps a
       // scheduled group within its reserved payload budget.
       auto n=static_cast<std::size_t>(get(b,16));
       Frame result{{memory_reply_opcode,id,static_cast<std::uint32_t>(4+n)},std::vector<std::uint8_t>(4+n)};
-      auto rc=session_->download(get(b,0),get(b,8),std::span(result.payload).subspan(4));
+      auto target=std::span(result.payload).subspan(4);
+      auto rc=op==MemoryOp::collective_download?session_->collective_download(get(b,0),get(b,8),target):session_->download(get(b,0),get(b,8),target);
       if(rc!=MemoryStatus::ok){result.payload.resize(4);result.header.payload_size=4;}
       auto status=static_cast<std::uint32_t>(rc);
       for(unsigned j=0;j<4;++j)result.payload[j]=static_cast<std::uint8_t>(status>>(24-8*j));

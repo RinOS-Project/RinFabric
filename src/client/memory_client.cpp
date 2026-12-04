@@ -1113,6 +1113,38 @@ TransferResult RemoteMemory::upload_pipelined(std::uint64_t h,std::uint64_t offs
   }catch(...){return fail(IoStatus::error);}
   return result;
 }
+TransferResult RemoteMemory::collective_upload_all(std::uint64_t h,std::uint64_t offset,std::span<const std::uint8_t> data,TcpDeadline d){
+  if(!collective_host_enabled(caps_))return upload_all(h,offset,data,d);
+  if(!enabled(caps_)||!h||data.size()>std::numeric_limits<std::uint64_t>::max()-offset)return {IoStatus::invalid_frame,MemoryStatus::invalid,0};
+  TransferResult result{IoStatus::ok,MemoryStatus::ok,0};
+  do{
+    auto n=std::min<std::size_t>(data.size(),caps_.frame_limit-16);
+    auto payload=words({h,offset+result.completed});
+    payload.insert(payload.end(),data.begin(),data.begin()+n);
+    auto r=call(MemoryOp::collective_upload,std::move(payload),0,d);
+    result.io=r.io;result.status=r.status;
+    if(r.io!=IoStatus::ok||r.status==MemoryStatus::driver_error)stream_.reset();
+    if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok)return result;
+    result.completed+=n;data=data.subspan(n);
+  }while(!data.empty());
+  return result;
+}
+TransferResult RemoteMemory::collective_download_all(std::uint64_t h,std::uint64_t offset,std::span<std::uint8_t> data,TcpDeadline d){
+  if(!collective_host_enabled(caps_))return download_all(h,offset,data,d);
+  if(!enabled(caps_)||!h||data.size()>std::numeric_limits<std::uint64_t>::max()-offset)return {IoStatus::invalid_frame,MemoryStatus::invalid,0};
+  TransferResult result{IoStatus::ok,MemoryStatus::ok,0};
+  do{
+    auto n=std::min<std::size_t>(data.size(),caps_.frame_limit-4);
+    auto r=call(MemoryOp::collective_download,words({h,offset+result.completed,n}),n,d);
+    result.io=r.io;result.status=r.status;
+    if(r.io!=IoStatus::ok||r.status==MemoryStatus::driver_error)stream_.reset();
+    if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok)return result;
+    if(r.data.size()!=n){stream_.reset();result.io=IoStatus::invalid_frame;result.status=MemoryStatus::driver_error;return result;}
+    std::copy(r.data.begin(),r.data.end(),data.begin());
+    result.completed+=n;data=data.subspan(n);
+  }while(!data.empty());
+  return result;
+}
 TransferResult RemoteMemory::upload_all(std::uint64_t h,std::uint64_t offset,std::span<const std::uint8_t> data,TcpDeadline d){
   if(prefer_write_pipeline_&&(caps_.features&feature_write_pipeline)&&enabled(caps_)&&
      upload_window_chunk(caps_.frame_limit)&&data.size()>upload_window_chunk(caps_.frame_limit))

@@ -550,6 +550,28 @@ MemoryStatus MemorySession::copy(std::uint64_t dst,std::uint64_t d,std::uint64_t
   auto rc=backend_->copy(*a,*b,static_cast<std::size_t>(n));if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return rc;}
   return synchronize_context();
 }
+MemoryStatus MemorySession::collective_upload(std::uint64_t h,std::uint64_t o,std::span<const std::uint8_t> b){
+  auto dst=resolve(h,o,b.size());if(!dst)return MemoryStatus::invalid;
+  if(b.empty())return MemoryStatus::ok;
+  auto rc=collective_preflight(h,h);
+  if(rc==MemoryStatus::unavailable)return upload(h,o,b);
+  if(rc!=MemoryStatus::ok)return rc;
+  rc=backend_->peer_upload_completed(*dst,b);
+  if(rc==MemoryStatus::unavailable)return upload(h,o,b);
+  if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return MemoryStatus::driver_error;}
+  return rc;
+}
+MemoryStatus MemorySession::collective_download(std::uint64_t h,std::uint64_t o,std::span<std::uint8_t> b){
+  auto src=resolve(h,o,b.size());if(!src)return MemoryStatus::invalid;
+  if(b.empty())return MemoryStatus::ok;
+  auto rc=collective_preflight(h,h);
+  if(rc==MemoryStatus::unavailable)return download(h,o,b);
+  if(rc!=MemoryStatus::ok)return rc;
+  rc=backend_->peer_download_completed(*src,b);
+  if(rc==MemoryStatus::unavailable)return download(h,o,b);
+  if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return MemoryStatus::driver_error;}
+  return rc;
+}
 MemoryStatus MemorySession::collective_copy(std::uint64_t dst,std::uint64_t d,std::uint64_t src,std::uint64_t s,std::uint64_t n){
   auto a=resolve(dst,d,n),b=resolve(src,s,n);
   if(!a||!b||n>std::numeric_limits<std::size_t>::max())return MemoryStatus::invalid;
