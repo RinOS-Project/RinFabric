@@ -763,7 +763,7 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server){
     auto pair=make_loopback_pair();if(!pair.client||!pair.server){ok=false;break;}
     workers[i]=std::async(std::launch::async,[&,i,tcp=std::move(pair.server)]()mutable{
       IoStatus io;auto stream=TlsStream::authenticate(std::move(tcp),server,deadline,io);if(!stream)return false;
-      auto n=negotiate_server(*stream,{1,features,256*1024,memory_extensions(true,true)},features,deadline);
+      auto n=negotiate_server(*stream,{1,features,256*1024,memory_extensions(true,true,false)},features,deadline);
       if(n.status!=IoStatus::ok)return false;
       auto peer=make_peer_transfer(PeerConfig{"127.0.0.1","127.0.0.1",port,port,i?server:client});
       return serve_memory_session(std::move(stream),n.agreed,[&](std::uint32_t,MemoryStatus& status){
@@ -771,7 +771,7 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server){
       },512*1024,8,20s,nullptr,std::move(peer))==IoStatus::ok;
     });
     IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);if(!stream){ok=false;break;}
-    auto n=negotiate_client(*stream,{1,features,256*1024,memory_extensions(true,true)},features,deadline);
+    auto n=negotiate_client(*stream,{1,features,256*1024,memory_extensions(true,true,false)},features,deadline);
     if(n.status!=IoStatus::ok){ok=false;break;}
     remotes[i]=std::make_unique<RemoteMemory>(std::move(stream),n.agreed);
     if(!ok_reply(remotes[i]->open(0,deadline))){ok=false;break;}

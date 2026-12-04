@@ -43,7 +43,7 @@ IoStatus serve(std::unique_ptr<TcpStream> tcp,const Config& cfg){
  if(!tls)return status;
  const auto features=feature_device_list|feature_device_uuid|feature_uuid_open|feature_memory|feature_memory_info|feature_context_reset|feature_sync|feature_legacy_stream|feature_thread_streams|feature_sync_query|feature_async_d2d|feature_dependency_retire|feature_transfer_receipts|feature_transfer_query_batch|feature_query_pipeline|feature_read_pipeline|feature_write_pipeline|feature_capability_extensions|feature_submission_batch|feature_submission_batch_v2|(cfg.pinned_staging?(feature_async_h2d|feature_async_d2h|feature_transfer_credits|feature_staging_reserve|feature_staging_control|feature_submission_batch_staging|feature_download_collect_batch|feature_staging_wave):0u)|(cfg.kernels?(feature_kernel|feature_binary_module|feature_small_scalar|feature_param_info):0u);
  auto peer=cfg.peer?make_peer_transfer(*cfg.peer):nullptr;
- auto n=negotiate_server(*tls,{1,features,1024*1024,memory_extensions(optimization_enabled("RINFABRIC_RPC_READ_STREAM_WORKER"),bool(peer))},feature_memory,deadline);
+ auto n=negotiate_server(*tls,{1,features,1024*1024,memory_extensions(optimization_enabled("RINFABRIC_RPC_READ_STREAM_WORKER"),bool(peer),cfg.peer&&cfg.peer->local_id)},feature_memory,deadline);
  if(n.status!=IoStatus::ok)return n.status;
  if(n.agreed.frame_limit<memory_min_frame)return IoStatus::invalid_frame;
  auto factory=[ordinal=cfg.ordinal,pinned=cfg.pinned_staging](std::uint32_t requested,MemoryStatus& s)->std::unique_ptr<MemoryBackend>{
@@ -66,7 +66,7 @@ int main(int argc,char** argv){
  bool pinned_option=false;
  std::optional<PeerConfig> peer;
  std::uint32_t max_clients=1;std::uint64_t global=0;
- if(argc<9){std::cerr<<"Usage: rinfabric-memory-server BIND_IP PORT CA CERT KEY CLIENT_DNS GPU_ORDINAL MAX_BYTES [--trusted-kernel] [--pinned-staging|--no-pinned-staging] [--multi MAX_CLIENTS GLOBAL_BYTES] [--peer BIND_IP BIND_PORT PEER_IP PEER_PORT PEER_DNS CA CERT KEY]\n";return 2;}
+ if(argc<9){std::cerr<<"Usage: rinfabric-memory-server BIND_IP PORT CA CERT KEY CLIENT_DNS GPU_ORDINAL MAX_BYTES [--trusted-kernel] [--pinned-staging|--no-pinned-staging] [--multi MAX_CLIENTS GLOBAL_BYTES] [--peer BIND_IP BIND_PORT PEER_IP PEER_PORT PEER_DNS CA CERT KEY | --peer-node ID BIND_IP BIND_PORT CA CERT KEY --peer-link ID IP PORT DNS ...]\n";return 2;}
  std::uint16_t port=0;std::uint32_t ordinal=0;std::uint64_t budget=0;
  if(!parse_number(argv[2],port)||!port||!parse_number(argv[7],ordinal)||!parse_number(argv[8],budget)||!budget)return 2;
  for(int i=9;i<argc;++i){
@@ -74,7 +74,15 @@ int main(int argc,char** argv){
    if(flag=="--trusted-kernel"&&!kernels)kernels=true;
    else if(flag=="--pinned-staging"&&!pinned_option){pinned=true;pinned_option=true;}
    else if(flag=="--no-pinned-staging"&&!pinned_option){pinned=false;pinned_option=true;}
-   else if(flag=="--peer"&&!peer&&i+8<argc){
+   else if(flag=="--peer-node"&&!peer&&i+6<argc){
+     PeerConfig p;if(!parse_number(argv[++i],p.local_id)||!peer_bit(p.local_id))return 2;
+     p.bind_ip=argv[++i];if(!parse_number(argv[++i],p.bind_port)||!p.bind_port)return 2;
+     p.tls.role=TlsRole::server;p.tls.ca_file=argv[++i];p.tls.certificate_file=argv[++i];p.tls.key_file=argv[++i];peer=std::move(p);
+   }else if(flag=="--peer-link"&&peer&&peer->local_id&&i+4<argc){
+     PeerEndpoint p;if(!parse_number(argv[++i],p.id)||!peer_bit(p.id))return 2;
+     p.ip=argv[++i];if(!parse_number(argv[++i],p.port)||!p.port)return 2;
+     p.dns=argv[++i];peer->peers.push_back(std::move(p));
+   }else if(flag=="--peer"&&!peer&&i+8<argc){
      PeerConfig p; p.bind_ip=argv[++i];
      if(!parse_number(argv[++i],p.bind_port)||!p.bind_port)return 2;
      p.peer_ip=argv[++i];if(!parse_number(argv[++i],p.peer_port)||!p.peer_port)return 2;
@@ -86,6 +94,7 @@ int main(int argc,char** argv){
    }else return 2;
  }
  // Do not enable arbitrary GPU execution on the multi-tenant server.
+ if(peer&&!make_peer_transfer(*peer)){std::cerr<<"Invalid peer configuration\n";return 2;}
  if(multi&&peer){std::cerr<<"Peer transfer requires a dedicated single-client server\n";return 2;}
  if(multi&&kernels){std::cerr<<"Multi-client mode does not support trusted kernel execution\n";return 2;}
  if(!multi)global=budget;

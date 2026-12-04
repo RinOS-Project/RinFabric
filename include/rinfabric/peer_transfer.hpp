@@ -6,22 +6,28 @@ namespace rinfabric {
 inline constexpr std::size_t peer_transfer_limit=1024*1024;
 using PeerToken=std::array<std::uint8_t,32>;
 struct PeerTicket {std::uint16_t port=0;PeerToken token{};};
+struct PeerDirectory {std::uint64_t id=0,allowed=0;};
+inline constexpr std::uint64_t peer_bit(std::uint64_t id)noexcept{return id&&id<=64?std::uint64_t{1}<<(id-1):0;}
+struct PeerEndpoint {std::uint64_t id=0;std::string ip;std::uint16_t port=0;std::string dns;};
 // No TLS dependency in the dispatcher implementation; TLS-off builds
 // simply have no configured peer transport.
 class PeerTransfer {
 public:
   virtual ~PeerTransfer()=default;
+  virtual PeerDirectory directory()const noexcept{return {};}
   virtual bool pending()noexcept=0;
   virtual void cancel()noexcept=0;
-  virtual MemoryStatus prepare(MemorySession&,std::uint64_t,std::uint64_t,std::uint64_t,PeerTicket&)=0;
+  virtual MemoryStatus prepare(MemorySession&,std::uint64_t,std::uint64_t,std::uint64_t,PeerTicket&,std::uint64_t source=0)=0;
   virtual MemoryStatus receive(MemorySession&)=0;
-  virtual MemoryStatus send(MemorySession&,std::uint64_t,std::uint64_t,std::uint64_t,const PeerTicket&)=0;
+  virtual MemoryStatus send(MemorySession&,std::uint64_t,std::uint64_t,std::uint64_t,const PeerTicket&,std::uint64_t destination=0)=0;
 };
 struct PeerConfig {
   std::string bind_ip,peer_ip;
   std::uint16_t bind_port=0,peer_port=0;
   // Dedicated server-to-server credentials, peer DNS checked both ways.
   TlsConfig tls;
+  std::uint64_t local_id=0;
+  std::vector<PeerEndpoint> peers;
 };
 std::unique_ptr<PeerTransfer> make_peer_transfer(PeerConfig);
 }

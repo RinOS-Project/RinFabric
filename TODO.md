@@ -367,3 +367,6 @@
 - [ ] Verify CI backlog; add multi-peer topology/rendezvous and integrate direct edges into ring/tree collectives; adversarial token/identity/partial payload coverage and real multi-host/GPU measurements. Current direct transfer supports one explicitly configured peer and dedicated server, not general multi-tenant cluster, RDMA or NCCL.
 
 - [x] Retain dedicated peer listener across chunks to avoid TIME_WAIT rebind failures; clear active ticket independently on cancel/expiry/consume and offer capability from production proxy (no transparent proxy peer-copy routing yet).
+
+- [x] Add multi-peer authenticated directory/allowlist (bit 12/opcodes 86–88), node-specific rendezvous, operator CLI, reciprocal edge selection in copy_between and tree/ring private scratch transfer. Maintain no replay and legacy protocol (implementation only).
+- [ ] Verify multi-peer CI, add distinct-cert three-node direct tree/ring and missing-edge/invalid-identity regression; parallelize disjoint direct edges and integrate CUDA proxy synchronous peer copy. CI backlog remains queued; no real multi-host validation.

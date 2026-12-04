@@ -416,7 +416,8 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     if(!sink||!collection_stream_enabled(caps_))return {};
     op=MemoryOp::download_collect_batch;
   }else if(sink)return {};
-  if(op>=MemoryOp::peer_prepare&&op<=MemoryOp::peer_cancel&&(!peer_transfer_enabled(caps_)||!peer_))return {};
+  if(op>=MemoryOp::peer_prepare&&op<=MemoryOp::peer_send_to&&(!peer_transfer_enabled(caps_)||!peer_))return {};
+  if(op>=MemoryOp::peer_directory&&op<=MemoryOp::peer_send_to&&!peer_directory_enabled(caps_))return {};
   if((op==MemoryOp::reduce_f32_prepare||op==MemoryOp::reduce_f32_add)&&!reduce_f32_enabled(caps_))return {};
   if(op==MemoryOp::context_reset && !(caps_.features&feature_context_reset))return {};
   if(op==MemoryOp::memory_info && !(caps_.features&feature_memory_info))return {};
@@ -504,7 +505,9 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     case MemoryOp::download:if(b.size()!=24||get(b,16)>caps_.frame_limit-4)return {};break;
     case MemoryOp::copy:case MemoryOp::reduce_f32_add:if(b.size()!=40)return {};break;
     case MemoryOp::peer_prepare:if(b.size()!=24)return {};break;
+    case MemoryOp::peer_prepare_from:if(b.size()!=32||!peer_bit(get(b,24)))return {};break;
     case MemoryOp::peer_send:if(b.size()!=58)return {};break;
+    case MemoryOp::peer_send_to:if(b.size()!=66||!peer_bit(get(b,58)))return {};break;
     case MemoryOp::staging_reserve:if(b.size()!=16||get(b,0)>1||!get(b,8)||get(b,8)>8)return {};break;
     case MemoryOp::transfer_query:if(b.size()!=8||!get(b,0))return {};break;
     case MemoryOp::transfer_query_batch:
@@ -515,7 +518,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     case MemoryOp::download_async:if(b.size()!=32||!get(b,16)||get(b,16)>caps_.frame_limit-4||get(b,16)>1024*1024)return {};break;
     case MemoryOp::download_collect:if(b.size()!=16||!get(b,8)||get(b,8)>caps_.frame_limit-4||get(b,8)>1024*1024)return {};break;
     case MemoryOp::upload_async:if(b.size()<=24||b.size()-24>1024*1024)return {};break;
-    case MemoryOp::peer_receive:case MemoryOp::peer_cancel:case MemoryOp::reduce_f32_prepare:case MemoryOp::staging_cancel:case MemoryOp::transfer_credits:case MemoryOp::context_reset:case MemoryOp::memory_info:case MemoryOp::close:case MemoryOp::stream_create:case MemoryOp::event_create:case MemoryOp::context_sync:if(!b.empty())return {};break;
+    case MemoryOp::peer_directory:case MemoryOp::peer_receive:case MemoryOp::peer_cancel:case MemoryOp::reduce_f32_prepare:case MemoryOp::staging_cancel:case MemoryOp::transfer_credits:case MemoryOp::context_reset:case MemoryOp::memory_info:case MemoryOp::close:case MemoryOp::stream_create:case MemoryOp::event_create:case MemoryOp::context_sync:if(!b.empty())return {};break;
     case MemoryOp::stream_destroy:case MemoryOp::stream_sync:case MemoryOp::event_destroy:case MemoryOp::event_sync:case MemoryOp::stream_query:case MemoryOp::event_query:if(b.size()!=8)return {};break;
     case MemoryOp::event_record:case MemoryOp::stream_wait_event:if(b.size()!=16)return {};break;
     case MemoryOp::module_load:if(b.empty()||b.size()>max_ptx_bytes)return {};break;
@@ -739,19 +742,20 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     case MemoryOp::event_record:return reply(id,session_->record(get(b,0),get(b,8)));
     case MemoryOp::stream_wait_event:return reply(id,session_->wait_event(get(b,0),get(b,8)));
     case MemoryOp::context_sync:return reply(id,session_->synchronize_context());
-    case MemoryOp::peer_prepare:{
+    case MemoryOp::peer_directory:{auto dir=peer_->directory();return reply(id,MemoryStatus::ok,words({dir.id,dir.allowed}));}
+    case MemoryOp::peer_prepare_from:case MemoryOp::peer_prepare:{
       // Reserve reply storage before creating the listening endpoint.
       std::vector<std::uint8_t> data;data.reserve(34);PeerTicket ticket{};
-      auto status=peer_->prepare(*session_,get(b,0),get(b,8),get(b,16),ticket);
+      auto status=peer_->prepare(*session_,get(b,0),get(b,8),get(b,16),ticket,op==MemoryOp::peer_prepare_from?get(b,24):0);
       if(status!=MemoryStatus::ok)return reply(id,status);
       put(data,ticket.port,2);data.insert(data.end(),ticket.token.begin(),ticket.token.end());
       return reply(id,status,std::move(data));
     }
     case MemoryOp::peer_receive:return reply(id,peer_->receive(*session_));
-    case MemoryOp::peer_send:{
+    case MemoryOp::peer_send_to:case MemoryOp::peer_send:{
       PeerTicket ticket{};ticket.port=static_cast<std::uint16_t>(get(b,24,2));
       std::copy_n(b.begin()+26,ticket.token.size(),ticket.token.begin());
-      return reply(id,peer_->send(*session_,get(b,0),get(b,8),get(b,16),ticket));
+      return reply(id,peer_->send(*session_,get(b,0),get(b,8),get(b,16),ticket,op==MemoryOp::peer_send_to?get(b,58):0));
     }
     case MemoryOp::peer_cancel:peer_->cancel();return reply(id,MemoryStatus::ok);
     case MemoryOp::reduce_f32_prepare:return reply(id,session_->prepare_reduce_f32());
