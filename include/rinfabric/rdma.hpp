@@ -6,11 +6,30 @@ namespace rinfabric {
 inline constexpr std::size_t rdma_payload_limit=1024*1024;
 inline constexpr std::size_t rdma_tag_bytes=16;
 inline constexpr std::size_t rdma_threshold=256*1024;
+inline constexpr std::size_t rdma_fragment_bytes=256*1024,rdma_fragment_limit=4;
+inline constexpr std::size_t rdma_fragment_capacity=rdma_payload_limit+rdma_fragment_limit*rdma_tag_bytes;
+// The constructor/prepare argument stays payload+one tag, even for a
+// fragmented logical record. A fragment layout is defined by payload only.
+struct RdmaFragments {
+  std::size_t payload=0;
+  constexpr std::size_t count()const noexcept{
+    return payload&&payload<=rdma_payload_limit?(payload+rdma_fragment_bytes-1)/rdma_fragment_bytes:0;
+  }
+  constexpr std::size_t plain_size(std::size_t i)const noexcept{
+    if(i>=count())return 0;
+    auto remaining=payload-i*rdma_fragment_bytes;
+    return remaining<rdma_fragment_bytes?remaining:rdma_fragment_bytes;
+  }
+  constexpr std::size_t wire_offset(std::size_t i)const noexcept{return i*(rdma_fragment_bytes+rdma_tag_bytes);}
+  constexpr std::size_t wire_size(std::size_t i)const noexcept{return i<count()?plain_size(i)+rdma_tag_bytes:0;}
+  constexpr std::size_t storage_size()const noexcept{return count()?payload+count()*rdma_tag_bytes:0;}
+};
 bool rdma_runtime_available() noexcept;
 bool gdr_runtime_available() noexcept;
 // Private host or dedicated device DMA-BUF records, RC SEND/RECV.
 // No remote address or rkey export; direct region must outlive the record.
-// At most one outstanding record, one owner, bounded setup/completion deadlines.
+// One logical record, at most four host-only SEND/RECV fragments, one owner,
+// bounded setup/completion deadlines. Legacy/direct mode remains one WR.
 // Persistent mode reserves maximum record capacity; each new record requires
 // successful prior completion and explicit prepare_record before TLS readiness.
 class RdmaRecord {
@@ -19,12 +38,16 @@ public:
   ~RdmaRecord();
   RdmaRecord(const RdmaRecord&)=delete;
   RdmaRecord& operator=(const RdmaRecord&)=delete;
-  static std::unique_ptr<RdmaRecord> listen(std::string_view bind_ip,std::size_t wire_bytes,bool persistent=false,GdrRegion* direct=nullptr);
-  static std::unique_ptr<RdmaRecord> connect(std::string_view bind_ip,std::string_view peer_ip,std::uint16_t port,std::size_t wire_bytes,TcpDeadline,bool persistent=false,GdrRegion* direct=nullptr);
+  static std::unique_ptr<RdmaRecord> listen(std::string_view bind_ip,std::size_t wire_bytes,bool persistent=false,GdrRegion* direct=nullptr,bool fragmented=false);
+  static std::unique_ptr<RdmaRecord> connect(std::string_view bind_ip,std::string_view peer_ip,std::uint16_t port,std::size_t wire_bytes,TcpDeadline,bool persistent=false,GdrRegion* direct=nullptr,bool fragmented=false);
   std::uint16_t port()const noexcept;
   bool accept(TcpDeadline);
   bool prepare_record(std::size_t wire_bytes);
   std::span<std::uint8_t> buffer()noexcept;
+  bool fragmented()const noexcept;
+  std::span<std::uint8_t> fragment_buffer(std::size_t index)noexcept;
+  bool post_fragment(std::size_t index,TcpDeadline);
+  bool finish_fragments(TcpDeadline);
   bool send(TcpDeadline);
   bool receive(TcpDeadline);
 private:

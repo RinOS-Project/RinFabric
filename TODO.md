@@ -459,3 +459,6 @@
 
 - [x] Pipeline TLS sender DtoH and socket writes with two 256 KiB slices of existing pinned staging, no additional budget, owner-only callbacks, exact tail and failure drain; preserve whole-record receive authentication/publication and legacy wire. Add deterministic pipeline and TLS integration tests. Real overlap/throughput not measured.
 - [ ] Bounded host RDMA multi-record send/receive pipeline and receiver-side network/DMA overlap with private publication scratch, then asynchronous peer/collective completion APIs. Keep authentication and no replay on uncertain delivery.
+
+- [x] Implement negotiated host RDMA fragmented records (extension 30 / admission 12–14), bounded four-WR RC pipeline, distinct per-fragment TLS exporter keys, exact completion checks, reuse mode isolation and whole-record authenticated publication. DtoH ping-pong feeds per-fragment SEND. Extend layout/crypto regressions. No hardware timing or verbs execution validation yet.
+- [ ] Receiver network/DMA overlap using private GPU publication scratch, independently exercise fragmented RDMA hardware including partial CQ failure, stale/duplicate fragments and capability negotiation; asynchronous peer/collective completion APIs.

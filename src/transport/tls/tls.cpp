@@ -89,6 +89,14 @@ bool TlsStream::export_peer_gdr_key(std::span<const std::uint8_t> header,std::sp
   return !impl_->failed&&header.size()==40&&key.size()==32&&
     SSL_export_keying_material(impl_->ssl.get(),key.data(),key.size(),label,sizeof(label)-1,header.data(),header.size(),1)==1;
 }
+bool TlsStream::export_peer_rdma_fragment_key(std::span<const std::uint8_t> header,std::uint32_t index,std::span<std::uint8_t> key){
+  constexpr char label[]="EXPORTER-RinFabric-peer-rdma-fragment-v1";
+  if(impl_->failed||header.size()!=40||key.size()!=32||index>=4)return false;
+  std::array<std::uint8_t,44> context{};
+  std::copy(header.begin(),header.end(),context.begin());
+  for(unsigned i=0;i<4;++i)context[40+i]=static_cast<std::uint8_t>(index>>(24-8*i));
+  return SSL_export_keying_material(impl_->ssl.get(),key.data(),key.size(),label,sizeof(label)-1,context.data(),context.size(),1)==1;
+}
 bool TlsStream::export_peer_rdma_key(std::span<const std::uint8_t> header,std::span<std::uint8_t> key){
   constexpr char label[]="EXPORTER-RinFabric-peer-rdma-v1";
   return !impl_->failed&&header.size()==40&&key.size()==32&&

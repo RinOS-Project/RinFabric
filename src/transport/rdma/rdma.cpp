@@ -75,8 +75,13 @@ struct RdmaRecord::Impl {
   ibv_mr* mr=nullptr;
   std::unique_ptr<std::vector<std::uint8_t>> data;
   bool charged=false,ready=false,used=false,receiving=false,persistent=false,completed=false;
-  std::size_t length=0;
+  std::size_t length=0,posted=0;
+  bool fragmented=false;
   GdrRegion* direct=nullptr;
+  RdmaFragments layout()const noexcept{return {length>rdma_tag_bytes?length-rdma_tag_bytes:0};}
+  std::size_t count()const noexcept{return fragmented?layout().count():1;}
+  std::size_t offset(std::size_t i)const noexcept{return fragmented?layout().wire_offset(i):0;}
+  std::size_t size(std::size_t i)const noexcept{return fragmented?layout().wire_size(i):length;}
   std::uint64_t iova()const noexcept{return direct?direct->address:reinterpret_cast<std::uintptr_t>(data->data());}
   ~Impl(){
     if(id&&id->qp)rdma_destroy_qp(id);
@@ -92,12 +97,13 @@ struct RdmaRecord::Impl {
     if(channel)rdma_destroy_event_channel(channel);
     if(charged)records.fetch_sub(1);
   }
-  bool init(std::size_t n,bool persist,GdrRegion* region){
+  bool init(std::size_t n,bool persist,GdrRegion* region,bool fragments){
+    if(fragments&&(region||n<=rdma_fragment_bytes+rdma_tag_bytes||n>rdma_payload_limit+rdma_tag_bytes))return false;
     if(region){if(!n||n>rdma_payload_limit+rdma_tag_bytes||n>region->capacity||!region->address||region->fd<0||region->uncertain||!register_dmabuf())return false;}
     else if(n<=rdma_tag_bytes||n>rdma_payload_limit+rdma_tag_bytes)return false;
     if(!acquire())return false;
-    charged=true;persistent=persist;length=n;direct=region;
-    if(!direct)data=std::make_unique<std::vector<std::uint8_t>>(persist?rdma_payload_limit+rdma_tag_bytes:n);
+    charged=true;persistent=persist;length=n;direct=region;fragmented=fragments;
+    if(!direct)data=std::make_unique<std::vector<std::uint8_t>>(fragmented?(persist?rdma_fragment_capacity:layout().storage_size()):(persist?rdma_payload_limit+rdma_tag_bytes:n));
     channel=rdma_create_event_channel();
     if(!channel)return false;
     auto flags=fcntl(channel->fd,F_GETFL);
@@ -105,7 +111,7 @@ struct RdmaRecord::Impl {
   }
   bool qp(bool receive){
     ibv_qp_init_attr attr{};attr.qp_type=IBV_QPT_RC;
-    attr.cap.max_send_wr=1;attr.cap.max_recv_wr=1;attr.cap.max_send_sge=1;attr.cap.max_recv_sge=1;
+    attr.cap.max_send_wr=fragmented?rdma_fragment_limit:1;attr.cap.max_recv_wr=fragmented?rdma_fragment_limit:1;attr.cap.max_send_sge=1;attr.cap.max_recv_sge=1;
     if(rdma_create_qp(id,nullptr,&attr))return false;
     receiving=receive;
     if(direct){auto reg=register_dmabuf();if(!reg)return false;
@@ -115,19 +121,19 @@ struct RdmaRecord::Impl {
     return true;
   }
   bool arm(){
-    if(receiving){
-      ibv_sge sge{};sge.addr=iova();sge.length=static_cast<std::uint32_t>(length);sge.lkey=mr->lkey;
-      ibv_recv_wr wr{},*bad=nullptr;wr.wr_id=1;wr.sg_list=&sge;wr.num_sge=1;
+    if(receiving)for(std::size_t i=0;i<count();++i){
+      ibv_sge sge{};sge.addr=iova()+offset(i);sge.length=static_cast<std::uint32_t>(size(i));sge.lkey=mr->lkey;
+      ibv_recv_wr wr{},*bad=nullptr;wr.wr_id=i+1;wr.sg_list=&sge;wr.num_sge=1;
       if(ibv_post_recv(id->qp,&wr,&bad)){ready=false;return false;}
     }
-    used=false;completed=false;return true;
+    posted=0;used=false;completed=false;return true;
   }
-  bool complete(bool recv,TcpDeadline deadline){
+  bool complete(bool recv,TcpDeadline deadline,std::size_t index=0){
     while(Clock::now()<deadline){
       ibv_wc wc{};auto n=ibv_poll_cq(recv?id->recv_cq:id->send_cq,1,&wc);
       if(n<0)return false;
-      if(n)return wc.status==IBV_WC_SUCCESS&&wc.wr_id==1&&
-        (recv?(wc.opcode==IBV_WC_RECV&&wc.byte_len==length):wc.opcode==IBV_WC_SEND);
+      if(n)return wc.status==IBV_WC_SUCCESS&&wc.wr_id==index+1&&
+        (recv?(wc.opcode==IBV_WC_RECV&&wc.byte_len==size(index)):wc.opcode==IBV_WC_SEND);
       std::this_thread::sleep_for(1ms);
     }
     return false;
@@ -142,10 +148,10 @@ bool rdma_runtime_available()noexcept{
 bool gdr_runtime_available()noexcept{return rdma_runtime_available()&&register_dmabuf();}
 RdmaRecord::RdmaRecord(std::unique_ptr<Impl> p):impl_(std::move(p)){}
 RdmaRecord::~RdmaRecord()=default;
-std::unique_ptr<RdmaRecord> RdmaRecord::listen(std::string_view ip,std::size_t n,bool persistent,GdrRegion* direct){
+std::unique_ptr<RdmaRecord> RdmaRecord::listen(std::string_view ip,std::size_t n,bool persistent,GdrRegion* direct,bool fragmented){
   sockaddr_in addr{};if(!address(ip,0,addr))return {};
   auto p=std::make_unique<Impl>();
-  if(!p->init(n,persistent,direct)||rdma_create_id(p->channel,&p->listener,nullptr,RDMA_PS_TCP)||
+  if(!p->init(n,persistent,direct,fragmented)||rdma_create_id(p->channel,&p->listener,nullptr,RDMA_PS_TCP)||
      rdma_bind_addr(p->listener,reinterpret_cast<sockaddr*>(&addr))||!p->listener->verbs||
      rdma_listen(p->listener,1))return {};
   return std::unique_ptr<RdmaRecord>(new RdmaRecord(std::move(p)));
@@ -158,10 +164,10 @@ bool RdmaRecord::accept(TcpDeadline d){
   p.ready=!rdma_accept(p.id,&params)&&event(p.channel,RDMA_CM_EVENT_ESTABLISHED,p.id,d);
   return p.ready&&p.arm();
 }
-std::unique_ptr<RdmaRecord> RdmaRecord::connect(std::string_view local,std::string_view remote,std::uint16_t port,std::size_t n,TcpDeadline d,bool persistent,GdrRegion* direct){
+std::unique_ptr<RdmaRecord> RdmaRecord::connect(std::string_view local,std::string_view remote,std::uint16_t port,std::size_t n,TcpDeadline d,bool persistent,GdrRegion* direct,bool fragmented){
   sockaddr_in src{},dst{};if(!port||!address(local,0,src)||!address(remote,port,dst))return {};
   auto p=std::make_unique<Impl>();
-  if(!p->init(n,persistent,direct)||rdma_create_id(p->channel,&p->id,nullptr,RDMA_PS_TCP))return {};
+  if(!p->init(n,persistent,direct,fragmented)||rdma_create_id(p->channel,&p->id,nullptr,RDMA_PS_TCP))return {};
   auto ms=milliseconds(d);
   if(!ms||rdma_resolve_addr(p->id,reinterpret_cast<sockaddr*>(&src),reinterpret_cast<sockaddr*>(&dst),ms)||
      !event(p->channel,RDMA_CM_EVENT_ADDR_RESOLVED,p->id,d))return {};
@@ -177,12 +183,34 @@ bool RdmaRecord::prepare_record(std::size_t n){
   auto& p=*impl_;
   if(!p.persistent||!p.ready||!p.used||!p.completed)return false;
   if(p.direct){if(p.direct->uncertain||!n||n>rdma_payload_limit+rdma_tag_bytes||n>p.direct->capacity)return false;}
+  else if(p.fragmented){if(n<=rdma_fragment_bytes+rdma_tag_bytes||n>rdma_payload_limit+rdma_tag_bytes||RdmaFragments{n-rdma_tag_bytes}.storage_size()>p.data->size())return false;}
   else if(n<=rdma_tag_bytes||n>p.data->size())return false;
   p.length=n;return p.arm();
 }
-std::span<std::uint8_t> RdmaRecord::buffer()noexcept{return impl_->data?std::span<std::uint8_t>(*impl_->data).first(impl_->length):std::span<std::uint8_t>{};}
+std::span<std::uint8_t> RdmaRecord::buffer()noexcept{return impl_->data&&!impl_->fragmented?std::span<std::uint8_t>(*impl_->data).first(impl_->length):std::span<std::uint8_t>{};}
+bool RdmaRecord::fragmented()const noexcept{return impl_->fragmented;}
+std::span<std::uint8_t> RdmaRecord::fragment_buffer(std::size_t index)noexcept{
+  auto& p=*impl_;
+  if(!p.fragmented||index>=p.count())return {};
+  return std::span<std::uint8_t>(*p.data).subspan(p.offset(index),p.size(index));
+}
+bool RdmaRecord::post_fragment(std::size_t index,TcpDeadline d){
+  auto& p=*impl_;
+  if(!p.fragmented||!p.ready||p.receiving||p.completed||index!=p.posted||index>=p.count()||Clock::now()>=d)return false;
+  p.used=true;
+  ibv_sge sge{};sge.addr=p.iova()+p.offset(index);sge.length=static_cast<std::uint32_t>(p.size(index));sge.lkey=p.mr->lkey;
+  ibv_send_wr wr{},*bad=nullptr;wr.wr_id=index+1;wr.sg_list=&sge;wr.num_sge=1;wr.opcode=IBV_WR_SEND;wr.send_flags=IBV_SEND_SIGNALED;
+  if(ibv_post_send(p.id->qp,&wr,&bad)){p.ready=false;return false;}
+  ++p.posted;return true;
+}
+bool RdmaRecord::finish_fragments(TcpDeadline d){
+  auto& p=*impl_;
+  if(!p.fragmented||!p.ready||p.receiving||!p.used||p.completed||p.posted!=p.count())return false;
+  for(std::size_t i=0;i<p.count();++i)if(!p.complete(false,d,i)){p.ready=false;return false;}
+  p.completed=true;return true;
+}
 bool RdmaRecord::send(TcpDeadline d){
-  auto& p=*impl_;if(!p.ready||p.receiving||p.used||Clock::now()>=d)return false;p.used=true;
+  auto& p=*impl_;if(p.fragmented||!p.ready||p.receiving||p.used||Clock::now()>=d)return false;p.used=true;
   ibv_sge sge{};sge.addr=p.iova();sge.length=static_cast<std::uint32_t>(p.length);sge.lkey=p.mr->lkey;
   ibv_send_wr wr{},*bad=nullptr;wr.wr_id=1;wr.sg_list=&sge;wr.num_sge=1;wr.opcode=IBV_WR_SEND;wr.send_flags=IBV_SEND_SIGNALED;
   p.completed=!ibv_post_send(p.id->qp,&wr,&bad)&&p.complete(false,d);
@@ -191,7 +219,8 @@ bool RdmaRecord::send(TcpDeadline d){
 }
 bool RdmaRecord::receive(TcpDeadline d){
   auto& p=*impl_;if(!p.ready||!p.receiving||p.used)return false;p.used=true;
-  p.completed=p.complete(true,d);if(!p.completed)p.ready=false;return p.completed;
+  for(std::size_t i=0;i<p.count();++i)if(!p.complete(true,d,i)){p.ready=false;return false;}
+  p.completed=true;return true;
 }
 }
 #else
@@ -201,12 +230,16 @@ RdmaRecord::RdmaRecord(std::unique_ptr<Impl> p):impl_(std::move(p)){}
 RdmaRecord::~RdmaRecord()=default;
 bool rdma_runtime_available()noexcept{return false;}
 bool gdr_runtime_available()noexcept{return false;}
-std::unique_ptr<RdmaRecord> RdmaRecord::listen(std::string_view,std::size_t,bool,GdrRegion*){return {};}
-std::unique_ptr<RdmaRecord> RdmaRecord::connect(std::string_view,std::string_view,std::uint16_t,std::size_t,TcpDeadline,bool,GdrRegion*){return {};}
+std::unique_ptr<RdmaRecord> RdmaRecord::listen(std::string_view,std::size_t,bool,GdrRegion*,bool){return {};}
+std::unique_ptr<RdmaRecord> RdmaRecord::connect(std::string_view,std::string_view,std::uint16_t,std::size_t,TcpDeadline,bool,GdrRegion*,bool){return {};}
 std::uint16_t RdmaRecord::port()const noexcept{return 0;}
 bool RdmaRecord::accept(TcpDeadline){return false;}
 bool RdmaRecord::prepare_record(std::size_t){return false;}
 std::span<std::uint8_t> RdmaRecord::buffer()noexcept{return {};}
+bool RdmaRecord::fragmented()const noexcept{return false;}
+std::span<std::uint8_t> RdmaRecord::fragment_buffer(std::size_t)noexcept{return {};}
+bool RdmaRecord::post_fragment(std::size_t,TcpDeadline){return false;}
+bool RdmaRecord::finish_fragments(TcpDeadline){return false;}
 bool RdmaRecord::send(TcpDeadline){return false;}
 bool RdmaRecord::receive(TcpDeadline){return false;}
 }
