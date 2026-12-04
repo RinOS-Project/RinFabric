@@ -558,6 +558,7 @@ MemoryStatus MemorySession::collective_upload(std::uint64_t h,std::uint64_t o,st
   if(rc!=MemoryStatus::ok)return rc;
   rc=backend_->peer_upload_completed(*dst,b);
   if(rc==MemoryStatus::unavailable)return upload(h,o,b);
+  if(rc==MemoryStatus::limit)return rc; // definite refusal, no DMA
   if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return MemoryStatus::driver_error;}
   return rc;
 }
@@ -569,6 +570,7 @@ MemoryStatus MemorySession::collective_download(std::uint64_t h,std::uint64_t o,
   if(rc!=MemoryStatus::ok)return rc;
   rc=backend_->peer_download_completed(*src,b);
   if(rc==MemoryStatus::unavailable)return download(h,o,b);
+  if(rc==MemoryStatus::limit)return rc; // definite refusal, no DMA
   if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return MemoryStatus::driver_error;}
   return rc;
 }

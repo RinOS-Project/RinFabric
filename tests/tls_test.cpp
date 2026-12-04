@@ -1127,7 +1127,12 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
   }
   for(auto& remote:remotes)if(remote){ok=ok_reply(remote->close(deadline))&&ok;remote.reset();}
   for(auto& w:workers)if(w.valid())ok=w.get()&&ok;
-  return ok&&!traces[0].live&&!traces[1].live&&(!pipeline||(traces[0].pipeline_calls==2&&traces[0].pipeline_chunks==4&&traces[1].host_uploads==5));
+  // Direct copy uses five authenticated fragments; directory-less
+  // broadcast now also uses scoped host relay. Two 512 KiB tiles each
+  // need three upload-window chunks at a 256 KiB frame limit, plus tail.
+  const auto window_chunk=upload_window_chunk(256*1024);
+  const auto relay_uploads=2*((512*1024+window_chunk-1)/window_chunk)+1;
+  return ok&&!traces[0].live&&!traces[1].live&&(!pipeline||(traces[0].pipeline_calls==2&&traces[0].pipeline_chunks==4&&traces[1].host_uploads==5+relay_uploads));
 }
 bool local_peer_roundtrip(const TlsConfig& client,const TlsConfig& server,bool native,bool hybrid=false,bool async=false,bool ordered=false){
   constexpr std::array<std::uint16_t,2> ports{30001,30002};
@@ -2420,7 +2425,7 @@ int main(int argc,char** argv){
     if(mode=="--upload-pump"){
       for(unsigned i=0;i<4;++i)if(!write_pipeline_roundtrip(client,server,i,true))return 44+i;
       if(!write_pipeline_fault(client,server,true,true)||!write_pipeline_fault(client,server,false,true))return 48;
-      if(!write_pipeline_roundtrip(client,server,0,true,true)||!write_pipeline_roundtrip(client,server,0,false,true))return 80;
+      for(unsigned i=0;i<3;++i)if(!write_pipeline_roundtrip(client,server,i,true,true)||!write_pipeline_roundtrip(client,server,i,false,true))return 80;
       return 0;
     }
     return 1;

@@ -896,6 +896,43 @@ public:
     }catch(...){return false;}
   }
 };
+// Each rank owns its allocation namespace. Reserve scratch concurrently
+// in bounded rank waves, then inspect every result before deciding whether
+// a quota refusal permits fallback. Successful siblings remain tracked.
+enum class ScratchAdmission {ready,quota,failure};
+ScratchAdmission reserve_reduction_scratch(RankTeam& team,Execution& exec,std::span<const TensorView> in,
+    std::size_t bytes,std::span<const bool> second,std::array<std::uint64_t,collective_rank_limit>& acc,
+    std::array<std::uint64_t,collective_rank_limit>& tmp){
+  for(std::size_t at=0;at<in.size();at+=team.width()){
+    const auto count=std::min(team.width(),in.size()-at);
+    std::array<TransferResult,collective_parallel_limit> results{};
+    team.run(count,[&](std::size_t lane)noexcept{
+      const auto i=at+lane;
+      results[lane]=attempt(exec.deadline,[&]()->TransferResult{
+        for(auto* slot:{&acc[i],&tmp[i]}){
+          if(slot==&tmp[i]&&!second[i])continue;
+          if(std::chrono::steady_clock::now()>=exec.deadline)return {IoStatus::timeout,MemoryStatus::driver_error,0};
+          auto r=in[i].session->allocate(bytes,exec.deadline);
+          if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.handle){*slot=r.handle;continue;}
+          return {r.io,r.status==MemoryStatus::ok?MemoryStatus::driver_error:r.status,0};
+        }
+        return {IoStatus::ok,MemoryStatus::ok,0};
+      }).transfer;
+    });
+    bool quota=false;
+    for(std::size_t lane=0;lane<count;++lane){
+      const auto& r=results[lane];const auto i=at+lane;
+      if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok)continue;
+      if(r.io==IoStatus::ok&&r.status==MemoryStatus::limit){quota=true;continue;}
+      if(!exec.result.failed_ranks){exec.result.io=r.io;exec.result.status=r.status;exec.result.failed_rank=i;}
+      exec.result.failed_ranks|=rank_bit(i);
+    }
+    // A sibling error takes priority over a definite quota refusal.
+    if(exec.result.failed_ranks)return ScratchAdmission::failure;
+    if(quota)return ScratchAdmission::quota;
+  }
+  return ScratchAdmission::ready;
+}
 std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::span<const TensorView> out,
     std::size_t chunk,std::size_t parallel,const CollectivePlan& plan,TcpDeadline deadline){
   const auto ranks=in.size();
@@ -948,14 +985,9 @@ std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::
     // Only internal receivers need a second scratch allocation.
     std::array<bool,collective_rank_limit> internal{};
     for(std::size_t j=0;j<schedule.count;++j)internal[schedule.steps[j].parent]=true;
-    for(std::size_t i=0;i<ranks;++i)for(auto* slot:{&acc[i],&tmp[i]}){
-      if(slot==&tmp[i]&&!internal[i])continue;
-      auto r=in[i].session->allocate(chunk,deadline);
-      if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.handle){*slot=r.handle;continue;}
-      const bool fallback=r.io==IoStatus::ok&&r.status==MemoryStatus::limit;
-      if(!fallback){exec.result.io=r.io;exec.result.status=r.status==MemoryStatus::ok?MemoryStatus::driver_error:r.status;
-        exec.result.failed_rank=i;exec.result.failed_ranks=rank_bit(i);}
-      if(cleanup()&&fallback)return {};
+    const auto admission=reserve_reduction_scratch(team,exec,in,chunk,internal,acc,tmp);
+    if(admission!=ScratchAdmission::ready){
+      if(cleanup()&&admission==ScratchAdmission::quota)return {};
       return exec.result;
     }
     if(in[0].bytes>chunk&&edge_team){
@@ -1116,13 +1148,10 @@ std::optional<CollectiveResult> ring_reduce(std::span<const TensorView> in,std::
       }
     }
     if(unsupported)return {};
-    for(std::size_t i=0;i<ranks;++i)for(auto* slot:{&acc[i],&tmp[i]}){
-      auto r=in[i].session->allocate(chunk,deadline);
-      if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.handle){*slot=r.handle;continue;}
-      const bool fallback=r.io==IoStatus::ok&&r.status==MemoryStatus::limit;
-      if(!fallback){exec.result.io=r.io;exec.result.status=r.status==MemoryStatus::ok?MemoryStatus::driver_error:r.status;
-        exec.result.failed_rank=i;exec.result.failed_ranks=rank_bit(i);}
-      if(cleanup()&&fallback)return {};
+    std::array<bool,collective_rank_limit> second{};second.fill(true);
+    const auto admission=reserve_reduction_scratch(team,exec,in,chunk,second,acc,tmp);
+    if(admission!=ScratchAdmission::ready){
+      if(cleanup()&&admission==ScratchAdmission::quota)return {};
       return exec.result;
     }
     DirectTopology topology{};if(!discover_direct(in,topology,exec,!selected)){cleanup();return exec.result;}

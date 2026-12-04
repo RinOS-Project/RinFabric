@@ -83,7 +83,8 @@ public:
   // retiring unrelated user-stream work. unavailable means no submission.
   virtual bool scoped_peer_supported()const noexcept{return false;}
   // Host staging is owned by the backend until a positive stream fence.
-  // unavailable is a definite pre-submission refusal; never retry an uncertain DMA.
+  // unavailable and limit are definite pre-submission refusals; a limit
+  // may be reported to the caller, never replay an uncertain DMA.
   virtual MemoryStatus peer_upload_completed(DeviceAddress,std::span<const std::uint8_t>){return MemoryStatus::unavailable;}
   virtual MemoryStatus peer_download_completed(DeviceAddress,std::span<std::uint8_t>){return MemoryStatus::unavailable;}
   // unavailable is allowed only before any DMA or callback invocation.
