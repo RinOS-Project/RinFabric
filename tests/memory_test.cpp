@@ -921,6 +921,25 @@ ret;
        prove_bounded_elementwise_ptx(changed("@%p2 bra loop;","skip:\n@%p2 bra loop;"))||
        prove_bounded_elementwise_ptx(changed("@%p2 bra loop;\nret;","@%p2 bra loop;\nmad.wide.u32 %rd3,%r4,4,%rd1;\nret;"))||
        prove_bounded_elementwise_ptx(changed("mul.lo.u32 %r7,%r6,%r2","mul.lo.u32 %r7,%r1,%r2")))return 155;
+    const auto inverted=changed("setp.lt.u32 %p2,%r4,%r5;\n@%p2 bra loop;",
+      "setp.ge.u32 %p2,%r4,%r5;\n@!%p2 bra loop;");
+    const auto exit_branch=changed("setp.lt.u32 %p2,%r4,%r5;\n@%p2 bra loop;\nret;",
+      "setp.ge.u32 %p2,%r4,%r5;\n@%p2 bra done;\nbra loop;\ndone:\nret;");
+    const auto exit_ret=changed("setp.lt.u32 %p2,%r4,%r5;\n@%p2 bra loop;\nret;",
+      "setp.ge.u32 %p2,%r4,%r5;\n@%p2 ret;\nbra loop;");
+    for(const auto& variant:{inverted,exit_branch,exit_ret}){
+      bool stride=false;
+      if(!prove_bounded_elementwise_ptx(variant,nullptr,&stride)||!stride)return 193;
+    }
+    auto mutate=[](std::string s,std::string_view from,std::string_view to){
+      auto at=s.find(from);if(at==std::string::npos)return std::string{};
+      s.replace(at,from.size(),to);return s;
+    };
+    if(prove_bounded_elementwise_ptx(mutate(exit_branch,"@%p2 bra done;","@!%p2 bra done;"))||
+       prove_bounded_elementwise_ptx(mutate(exit_branch,"done:\nret;","done:\nmad.wide.u32 %rd3,%r4,4,%rd1;\nret;"))||
+       prove_bounded_elementwise_ptx(mutate(exit_ret,"@%p2 ret;\nbra loop;","@%p2 ret;\nskip:\nbra loop;"))||
+       prove_bounded_elementwise_ptx(mutate(exit_ret,"@%p2 ret;\nbra loop;","@%p2 ret;\nmad.wide.u32 %rd3,%r4,4,%rd1;\nbra loop;"))||
+       prove_bounded_elementwise_ptx(mutate(inverted,"@!%p2 bra loop;","@%p2 bra loop;")))return 194;
     using Profile=BoundedKernelProfile;
     if(!bounded_launch_domain(Profile::verified_grid_stride,16,4)||
        bounded_launch_domain(Profile::verified_grid_stride,16,0xffffffffu)||
@@ -928,7 +947,7 @@ ret;
        !bounded_launch_domain(Profile::verified_signed_grid_stride,1,0x7fffffffu))return 156;
     auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->scoped=true;raw->next=4;
     auto m_owner=std::make_unique<MemorySession>(std::move(f),8192,24,true,true);auto& m=*m_owner;
-    auto mod=m.load_ptx(text),fn=m.get_function(mod.handle,"stride_elementwise");
+    auto mod=m.load_ptx(exit_branch),fn=m.get_function(mod.handle,"stride_elementwise");
     auto a=m.allocate(8),b=m.allocate(8),c=m.allocate(8),d=m.allocate(8),st=m.create_sync(SyncKind::stream);
     const LaunchShape shape{{1,1,1},{1,1,1},0};
     const std::array<KernelArg,3> args{{{ArgKind::buffer,a.handle,0},{ArgKind::buffer,b.handle,0},{ArgKind::u32,2,0}}};

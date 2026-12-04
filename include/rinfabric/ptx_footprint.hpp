@@ -7,7 +7,7 @@ namespace rinfabric {
 namespace ptx_proof_detail {
 enum class Type {none,u16,u32,u64,f32,f64,pred};
 enum class Value {none,block,width,thread,grid_width,grid_stride,block_base,index,next_index,count,dst,src,
-                  wide_index,offset2,offset4,offset8,offset16,dst_address,src_address,guard,in_bounds,next_in_bounds,data_pred,float_data,bit_data,
+                  wide_index,offset2,offset4,offset8,offset16,dst_address,src_address,guard,in_bounds,next_in_bounds,next_out_of_bounds,data_pred,float_data,bit_data,
                   tail_index,lane1,lane2,lane3,tail_lt1,tail_lt2,tail_lt3,tail_ge1,tail_ge2,tail_ge3,
                   bit_data2,bit_data3,bit_data4,float_data2,float_data3,float_data4};
 struct Register {std::string_view name;Type type=Type::none;Value value=Value::none;};
@@ -331,8 +331,8 @@ class Proof {
         auto first=op.starts_with("setp.ge.")?Value::tail_ge1:Value::tail_lt1;
         return put(d,Type::pred,static_cast<Value>(unsigned(first)+lane(a)-1));
       }
-      if(guarded_&&a==Value::next_index&&b==Value::count&&op.starts_with("setp.lt."))
-        return put(d,Type::pred,Value::next_in_bounds);
+      if(guarded_&&a==Value::next_index&&b==Value::count)
+        return put(d,Type::pred,op.starts_with("setp.lt.")?Value::next_in_bounds:Value::next_out_of_bounds);
       if(guarded_&&a==Value::bit_data&&(b==Value::bit_data||b==Value::count))
         return put(d,Type::pred,Value::data_pred);
       return false;
@@ -496,7 +496,7 @@ class Proof {
          !bounded_detail::token(t).empty())return false;
     }
     std::array<State,128> states{};
-    std::array<bool,128> dirty{};
+    std::array<bool,128> dirty{},proved_loop_continuation{};
     auto propagate=[&](std::size_t i){if(merge(states[i]))dirty[i]=true;};
     propagate(0);
     bool returned=false;
@@ -525,7 +525,58 @@ class Proof {
         if(conditional){
           take();if(peek()=="!"){take();inverted=true;}
           predicate_name=take();predicate=value(predicate_name,Type::pred);
-          if(predicate!=Value::guard&&predicate!=Value::in_bounds&&predicate!=Value::data_pred&&predicate!=Value::next_in_bounds&&!tail_predicate(predicate))return false;
+          if(predicate!=Value::guard&&predicate!=Value::in_bounds&&predicate!=Value::data_pred&&predicate!=Value::next_in_bounds&&
+             predicate!=Value::next_out_of_bounds&&!tail_predicate(predicate))return false;
+        }
+        // Refine the exact incremented register on the in-bounds edge
+        // of an adjacent comparison. Support both predicate polarities,
+        // a direct backward branch, or a terminal exit followed by
+        // an unlabeled unconditional backward branch.
+        if(predicate==Value::next_in_bounds||predicate==Value::next_out_of_bounds){
+          if(!i||i+1>=count)return false;
+          for(std::size_t j=0;j<label_count;++j)if(labels[j].target==i)return false;
+          auto cmp=nodes[i-1].text;
+          auto token=[&](){return bounded_detail::token(cmp);};
+          auto compare=token();
+          const bool lt=compare=="setp.lt.u32"||compare=="setp.lt.s32";
+          const bool ge=compare=="setp.ge.u32"||compare=="setp.ge.s32";
+          if((!lt&&!ge)||lt!=(predicate==Value::next_in_bounds)||
+             token()!=predicate_name||token()!=",")return false;
+          auto tested=token();
+          if(token()!=",")return false;
+          auto bound=token();
+          if(token()!=";"||!token().empty()||value(bound,Type::u32)!=Value::count||
+             value(tested,Type::u32)!=Value::next_index)return false;
+          auto* index=lookup(tested);
+          const bool taken_in_bounds=lt!=inverted;
+          const auto operation=take();
+          if(operation=="bra"){
+            auto next=target(take());
+            if(!next||!finish()||!take().empty())return false;
+            if(taken_in_bounds){
+              if(*next>=i)return false;
+              index->value=Value::index;propagate(*next);index->value=Value::next_index;
+              propagate(i+1);continue;
+            }
+            if(*next<=i+1)return false;
+            auto terminal=nodes[*next].text;
+            if(bounded_detail::token(terminal)!="ret"||bounded_detail::token(terminal)!=";"||
+               !bounded_detail::token(terminal).empty())return false;
+            propagate(*next);
+          }else if(operation=="ret"){
+            if(taken_in_bounds||!finish()||!take().empty())return false;
+            returned=true;
+          }else return false;
+          // The continuation must be an exact unconditional backedge
+          // with no alternate incoming edge that could bypass refinement.
+          for(std::size_t j=0;j<label_count;++j)if(labels[j].target==i+1)return false;
+          auto continuation=nodes[i+1].text;
+          if(bounded_detail::token(continuation)!="bra")return false;
+          auto back=target(bounded_detail::token(continuation));
+          if(!back||*back>=i||bounded_detail::token(continuation)!=";"||
+             !bounded_detail::token(continuation).empty())return false;
+          proved_loop_continuation[i+1]=true;
+          index->value=Value::index;propagate(i+1);continue;
         }
         // Predicated global memory and restricted data arithmetic are permitted only when
         // the predicate proves a positive tail bound. Its truth means
@@ -554,26 +605,7 @@ class Proof {
         if(!expect("bra"))return false;
         auto next=target(take());
         if(!next||!finish()||!take().empty())return false;
-        if(predicate==Value::next_in_bounds){
-          // The immediately preceding comparison must define this exact
-          // predicate. No label may enter at the branch, bypassing the
-          // comparison. Refine only its tested register, only on the
-          // positive taken backedge. The fallthrough remains unproved.
-          if(inverted||!i||*next>=i||i+1>=count)return false;
-          for(std::size_t j=0;j<label_count;++j)if(labels[j].target==i)return false;
-          auto cmp=nodes[i-1].text;
-          auto token=[&](){return bounded_detail::token(cmp);};
-          auto compare=token();
-          if((compare!="setp.lt.u32"&&compare!="setp.lt.s32")||
-             token()!=predicate_name||token()!=",")return false;
-          auto tested=token();
-          if(token()!=",")return false;
-          auto bound=token();
-          if(token()!=";"||!token().empty()||value(bound,Type::u32)!=Value::count||
-             value(tested,Type::u32)!=Value::next_index)return false;
-          auto* index=lookup(tested);
-          index->value=Value::index;propagate(*next);index->value=Value::next_index;
-        }else if(auto n=tail_predicate(predicate)){
+        if(auto n=tail_predicate(predicate)){
           // All lane predicates refer to the same immutable scaled
           // thread index and original count; only the true in-bounds
           // edge gains bytes. Joins retain the weaker lane guarantee.
@@ -586,7 +618,8 @@ class Proof {
           if(!taken_in_bounds)refine();
         }else{
           // Scalar-predicate backedges carry no new bounds facts.
-          if(*next<=i&&(!conditional||predicate!=Value::data_pred||i+1>=count))return false;
+          if(*next<=i&&!(conditional&&predicate==Value::data_pred&&i+1<count)&&
+             !(!conditional&&proved_loop_continuation[i]))return false;
           propagate(*next);
         }
         if(!conditional)continue;
