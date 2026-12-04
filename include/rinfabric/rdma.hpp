@@ -43,8 +43,9 @@ public:
   static std::unique_ptr<RdmaRecord> connect(std::string_view bind_ip,std::string_view peer_ip,std::uint16_t port,std::size_t wire_bytes,TcpDeadline,bool persistent=false,GdrRegion* direct=nullptr,bool fragmented=false);
   std::uint16_t port()const noexcept;
   bool accept(TcpDeadline);
-  // Host-only owner progress on idle CM/CQ waits. False or exception
-  // aborts; the caller must not replay on a potentially submitted record.
+  // Owner progress on idle CM/CQ waits. Caller must protect the record's
+  // private MR and user range; no reentrant transport or lifecycle calls.
+  // False or exception aborts; never replay a potentially submitted record.
   using WaitProgress=std::function<bool()>;
   bool accept(TcpDeadline,const WaitProgress&);
   bool prepare_record(std::size_t wire_bytes);
@@ -56,6 +57,7 @@ public:
   // Consume exactly one ordered receive CQE; fragment bytes become
   // readable only after positive completion. No rearm until all complete.
   bool receive_fragment(std::size_t index,TcpDeadline);
+  bool receive_fragment(std::size_t index,TcpDeadline,const WaitProgress&);
   bool send(TcpDeadline);
   bool receive(TcpDeadline);
   bool receive(TcpDeadline,const WaitProgress&);

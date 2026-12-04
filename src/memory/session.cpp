@@ -296,6 +296,9 @@ MemoryStatus MemorySession::peer_receive_transaction(std::uint64_t h,std::uint64
     for(std::size_t pos=0;pos<n;){
       auto bytes=std::span(plain).first(std::min(chunk,n-pos));
       // A positive producer result proves completion AND authentication.
+      // No backend call is active here; an owner-only source may submit
+      // fixed tracked work on distinct user allocations. It must not
+      // reclaim scratch, touch the destination, or enter another transaction.
       started=true;
       if(!source(bytes))return finish(MemoryStatus::driver_error);
       uncertain=true;

@@ -164,7 +164,7 @@ std::uint16_t RdmaRecord::port()const noexcept{return impl_->listener?ntohs(rdma
 bool RdmaRecord::accept(TcpDeadline d){return accept(d,{});}
 bool RdmaRecord::accept(TcpDeadline d,const WaitProgress& progress){
   auto& p=*impl_;
-  if((p.direct&&progress)||!p.listener||p.id||!event(p.channel,RDMA_CM_EVENT_CONNECT_REQUEST,p.listener,d,&p.id,p.direct,progress)||!p.qp(true))return false;
+  if(!p.listener||p.id||!event(p.channel,RDMA_CM_EVENT_CONNECT_REQUEST,p.listener,d,&p.id,p.direct,progress)||!p.qp(true))return false;
   rdma_conn_param params{};params.rnr_retry_count=3;params.retry_count=3;
   p.ready=!rdma_accept(p.id,&params)&&event(p.channel,RDMA_CM_EVENT_ESTABLISHED,p.id,d,nullptr,nullptr,progress);
   return p.ready&&p.arm();
@@ -222,17 +222,18 @@ bool RdmaRecord::send(TcpDeadline d){
   if(!p.completed)p.ready=false;
   return p.completed;
 }
-bool RdmaRecord::receive_fragment(std::size_t index,TcpDeadline d){
+bool RdmaRecord::receive_fragment(std::size_t index,TcpDeadline d){return receive_fragment(index,d,{});}
+bool RdmaRecord::receive_fragment(std::size_t index,TcpDeadline d,const WaitProgress& progress){
   auto& p=*impl_;
   if(!p.fragmented||!p.ready||!p.receiving||p.completed||index!=p.posted||index>=p.count())return false;
   p.used=true;
-  if(!p.complete(true,d,index)){p.ready=false;return false;}
+  if(!p.complete(true,d,index,progress)){p.ready=false;return false;}
   if(++p.posted==p.count())p.completed=true;
   return true;
 }
 bool RdmaRecord::receive(TcpDeadline d){return receive(d,{});}
 bool RdmaRecord::receive(TcpDeadline d,const WaitProgress& progress){
-  auto& p=*impl_;if((p.direct&&progress)||!p.ready||!p.receiving||p.used)return false;p.used=true;
+  auto& p=*impl_;if(!p.ready||!p.receiving||p.used)return false;p.used=true;
   for(std::size_t i=0;i<p.count();++i)if(!p.complete(true,d,i,progress)){p.ready=false;return false;}
   p.completed=true;return true;
 }
@@ -256,6 +257,7 @@ std::span<std::uint8_t> RdmaRecord::fragment_buffer(std::size_t)noexcept{return 
 bool RdmaRecord::post_fragment(std::size_t,TcpDeadline){return false;}
 bool RdmaRecord::finish_fragments(TcpDeadline){return false;}
 bool RdmaRecord::receive_fragment(std::size_t,TcpDeadline){return false;}
+bool RdmaRecord::receive_fragment(std::size_t,TcpDeadline,const WaitProgress&){return false;}
 bool RdmaRecord::send(TcpDeadline){return false;}
 bool RdmaRecord::receive(TcpDeadline){return false;}
 bool RdmaRecord::receive(TcpDeadline,const WaitProgress&){return false;}

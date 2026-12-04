@@ -280,11 +280,21 @@ public:
           const auto port=record?record->port():0;
           const std::array<std::uint8_t,3> offer{static_cast<std::uint8_t>((reused?8:gdr_persist?7:6)+(secure?3:0)),static_cast<std::uint8_t>(port>>8),static_cast<std::uint8_t>(port)};
           if(peer->write_exact(std::span<const std::uint8_t>(offer).first(reused?1:3))!=IoStatus::ok)return MemoryStatus::driver_error;
-          const bool local_ready=prepared==MemoryStatus::ok&&record&&(reused?record->prepare_record(direct_bytes):record->accept(std::min(deadline,Clock::now()+2s)));
+          // GDR targets a dedicated private scratch allocation, never a
+          // user handle. The owner only admits fixed work on disjoint
+          // allocations/streams; MR lifetime remains with this record.
+          bool progress_failed=false;
+          RdmaRecord::WaitProgress direct_progress;
+          if(progress&&prepared==MemoryStatus::ok&&!scratch.region.uncertain)direct_progress=[&]{
+            bool ok=false;try{ok=progress(h);}catch(...){}
+            progress_failed=!ok;return ok;
+          };
+          const bool local_ready=prepared==MemoryStatus::ok&&record&&(reused?record->prepare_record(direct_bytes):record->accept(std::min(deadline,Clock::now()+2s),direct_progress));
+          if(progress_failed)return MemoryStatus::driver_error;
           bool both=false;if(!rdma_ready(*peer,local_ready,both))return MemoryStatus::driver_error;
           gdr_offered=true;
           if(both){
-            if(!record->receive(deadline))return MemoryStatus::driver_error;
+            if(!record->receive(deadline,direct_progress))return MemoryStatus::driver_error;
             // CQ consumes the only posted receive. No DMA is outstanding.
             // For a persistent MR, flush/copy while registered but unarmed.
             if(!gdr_persist)record.reset();
@@ -327,7 +337,9 @@ public:
               [&](std::span<std::uint8_t> plain){
                 // Later NIC receives are already posted to distinct MR
                 // spans and can complete during this fragment's HtoD.
-                if(!rdma->receive_fragment(index,deadline)||
+                // The source callback runs between positively completed
+                // staging uploads, never during a CUDA backend operation.
+                if(!rdma->receive_fragment(index,deadline,host_progress)||
                    !fragment_crypt(*peer,expected,index,rdma->fragment_buffer(index),plain,false))return false;
                 ++index;return true;
               });
