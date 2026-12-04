@@ -531,6 +531,39 @@ int main(){
          m.synchronize(SyncKind::stream,st.handle)!=MemoryStatus::ok)return 128;
     }
   }
+  {
+    using Profile=BoundedKernelProfile;
+    std::string renamed=bounded_add_f32_ptx;
+    auto replace_all=[&](std::string_view from,std::string_view to){
+      std::size_t pos=0;
+      while((pos=renamed.find(from,pos))!=std::string::npos){renamed.replace(pos,from.size(),to);pos+=to.size();}
+    };
+    replace_all("dst","rf_destination");replace_all("src","rf_source");
+    replace_all("count","rf_elements");replace_all("DONE","rf_exit");
+    replace_all("%rd","%rf_address");replace_all("%r","%rf_index");
+    // The second replacement also changed the address prefix; it is
+    // still an independent legal family, not an alias.
+    replace_all("%p","%rf_guard");replace_all("%f","%rf_value");
+    if(bounded_kernel_profile(renamed)!=Profile::add_f32)return 129;
+    auto bad=renamed;
+    auto at=bad.find("[rf_source]");if(at==std::string::npos)return 130;
+    bad.replace(at,11,"[rf_destination]");
+    if(bounded_kernel_profile(bad)!=Profile::opaque)return 131;
+    bad=renamed;at=bad.find("%ctaid.x");bad.replace(at,8,"%ctaid.y");
+    if(bounded_kernel_profile(bad)!=Profile::opaque)return 132;
+    bad=renamed;at=bad.find("setp.ge.u32");bad.replace(at,11,"setp.gt.u32");
+    if(bounded_kernel_profile(bad)!=Profile::opaque)return 133;
+    auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->scoped=true;raw->next=4;
+    auto m_owner=std::make_unique<MemorySession>(std::move(f),8192,24,true,true);auto& m=*m_owner;
+    auto mod=m.load_ptx(renamed),fn=m.get_function(mod.handle,"rf_add_f32");
+    auto a=m.allocate(8),b=m.allocate(8),c=m.allocate(8),d=m.allocate(8),st=m.create_sync(SyncKind::stream);
+    const LaunchShape shape{{1,1,1},{2,1,1},0};
+    const std::array<KernelArg,3> args{{{ArgKind::buffer,a.handle,0},{ArgKind::buffer,b.handle,0},{ArgKind::u32,2,0}}};
+    auto base=raw->context_fences;
+    if(fn.status!=MemoryStatus::ok||m.launch(fn.handle,st.handle,shape,args)!=MemoryStatus::ok||
+       m.collective_copy(c.handle,0,d.handle,0,8)!=MemoryStatus::ok||
+       raw->scoped_copies!=1||raw->context_fences!=base)return 134;
+  }
   auto usage=ipc_scratch_usage();
   if(usage.charged_bytes!=2*ipc_scratch_bytes||usage.quarantined_bytes!=usage.charged_bytes)return 25;
   return 0;

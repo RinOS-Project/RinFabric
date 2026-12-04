@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <string_view>
+#include <array>
 namespace rinfabric {
 // This complete source, not a function name or an untrusted argument
 // annotation, is the first server-owned bounded kernel profile.
@@ -114,13 +115,59 @@ inline constexpr std::string_view token(std::string_view& s)noexcept{
   if(word(s.front()))while(n<s.size()&&word(s[n]))++n;
   auto t=s.substr(0,n);s.remove_prefix(n);return t;
 }
+inline constexpr bool identifier(std::string_view name,bool reg)noexcept{
+  if(reg){
+    if(!name.starts_with("%rf_"))return false;
+    name.remove_prefix(4);
+  }else if(name.starts_with("rf_")){
+    name.remove_prefix(3);
+  }else return false;
+  if(name.empty()||name.size()>48)return false;
+  for(char c:name)if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||c=='_'))return false;
+  return true;
+}
+struct Symbol {
+  std::string_view canonical,actual;
+  bool family=false,reg=false;
+};
 inline constexpr bool same_tokens(std::string_view a,std::string_view b)noexcept{
-  // Bounded matching work, independently of the general PTX upload limit.
+  // Alpha-equivalence to a known complete program, not an arbitrary
+  // instruction whitelist. Only declared symbols may vary.
   if(a.size()>8192)return false;
+  std::array<Symbol,9> symbols{{
+    {"dst",{},false,false},{"src",{},false,false},{"count",{},false,false},
+    {"%rd",{},true,true},{"%r",{},true,true},{"%f",{},true,true},
+    {"%p",{},false,true},{"%v",{},false,true},{"DONE",{},false,false}
+  }};
   for(;;){
     auto x=token(a),y=token(b);
-    if(x!=y)return false;
-    if(x.empty())return true;
+    if(y.empty())return x.empty();
+    bool handled=false;
+    for(auto& symbol:symbols){
+      auto suffix=std::string_view{};
+      if(y!=symbol.canonical){
+        if(!symbol.family||!y.starts_with(symbol.canonical))continue;
+        suffix=y.substr(symbol.canonical.size());
+        bool numeric=!suffix.empty();
+        for(char c:suffix)numeric=numeric&&c>='0'&&c<='9';
+        if(!numeric)continue;
+      }
+      if(x.size()<suffix.size()||!x.ends_with(suffix))return false;
+      auto base=x.substr(0,x.size()-suffix.size());
+      if(symbol.actual.empty()){
+        if(!suffix.empty()||(base!=symbol.canonical&&!identifier(base,symbol.reg)))return false;
+        // Preserve one-to-one declaration/reference binding. No renamed
+        // symbol can alias another symbol or the immutable entry name.
+        if(base=="rf_add_f32"||base=="rf_mul_f32"||base=="rf_copy_f32")return false;
+        for(const auto& other:symbols){
+          if(&other==&symbol)continue;
+          if(base==other.canonical||(!other.actual.empty()&&base==other.actual))return false;
+        }
+        symbol.actual=base;
+      }else if(base!=symbol.actual)return false;
+      handled=true;break;
+    }
+    if(!handled&&x!=y)return false;
   }
 }
 }
