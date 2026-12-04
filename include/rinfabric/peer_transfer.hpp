@@ -14,7 +14,7 @@ struct PeerLinkSample {std::uint64_t samples=0,bytes=0,admission_ns=0,payload_ns
 using PeerLinkTable=std::array<PeerLinkSample,64>;
 inline constexpr std::size_t peer_link_table_bytes=64*32;
 inline constexpr std::uint64_t peer_bit(std::uint64_t id)noexcept{return id&&id<=64?std::uint64_t{1}<<(id-1):0;}
-struct PeerEndpoint {std::uint64_t id=0;std::string ip;std::uint16_t port=0;std::string dns;};
+struct PeerEndpoint {std::uint64_t id=0;std::string ip;std::uint16_t port=0;std::string dns;bool ipc=false;};
 // No TLS dependency in the dispatcher implementation; TLS-off builds
 // simply have no configured peer transport.
 class PeerTransfer {

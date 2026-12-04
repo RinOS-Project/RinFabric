@@ -2,6 +2,7 @@
 #include <rinfabric/memory.hpp>
 #include "loader.hpp"
 #include "nvml_topology.hpp"
+#include "vmm_ipc.hpp"
 #include <limits>
 #include <string>
 #include <algorithm>
@@ -78,6 +79,9 @@ public:
   MemInfo mem_info=nullptr;
   Alloc alloc=nullptr; Free release=nullptr; HtoD htd=nullptr; DtoH dth=nullptr; DtoD dtd=nullptr;
   PeerCopy peer_copy=nullptr;
+#ifdef __linux__
+  cuda_detail::VmmIpc ipc;
+#endif
   DtoDAsync dtd_async=nullptr;
   HtoDAsync htd_async=nullptr;
   DtoHAsync dth_async=nullptr;
@@ -440,6 +444,38 @@ DONE:
     return MemoryStatus::ok;
   }
   MemoryStatus copy(DeviceAddress d,DeviceAddress s,std::size_t n)override{return invoke([&]{return dtd(d,s,n);});}
+  bool ipc_supported()const noexcept override{
+#ifdef __linux__
+    return !poisoned&&ipc.available()&&context_sync;
+#else
+    return false;
+#endif
+  }
+  MemoryStatus ipc_export(DeviceAddress src,std::size_t n,int& fd)override{
+#ifdef __linux__
+    if(!ipc_supported())return MemoryStatus::unavailable;
+    int result=999;
+    auto status=invoke([&]{result=ipc.transfer(device,src,n,fd,false,dtd,context_sync);return 0;});
+    if(status==MemoryStatus::ok&&result==0)return MemoryStatus::ok;
+    if(fd>=0){::close(fd);fd=-1;}
+    if(status==MemoryStatus::ok&&(result==801||result==800))return MemoryStatus::unavailable;
+    if(status==MemoryStatus::ok&&result==2)return MemoryStatus::limit;
+    poisoned=true;return MemoryStatus::driver_error;
+#else
+    return MemoryStatus::unavailable;
+#endif
+  }
+  MemoryStatus ipc_import(DeviceAddress dst,std::size_t n,int fd)override{
+#ifdef __linux__
+    if(!ipc_supported())return MemoryStatus::unavailable;
+    int result=999;
+    auto status=invoke([&]{result=ipc.transfer(device,dst,n,fd,true,dtd,context_sync);return 0;});
+    if(status==MemoryStatus::ok&&result==0)return MemoryStatus::ok;
+    poisoned=true;return MemoryStatus::driver_error;
+#else
+    return MemoryStatus::unavailable;
+#endif
+  }
   MemoryStatus copy_peer_from(const MemoryBackend& source,DeviceAddress dst,DeviceAddress src,std::size_t n)override{
     auto* other=dynamic_cast<const CudaMemory*>(&source);
     if(!other||other==this||!peer_copy||!can_access_peer)return MemoryStatus::unavailable;
@@ -742,6 +778,9 @@ std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStat
   b->device_count=b->lib.symbol<DeviceCount>("cuDeviceGetCount");b->device_get=get;
   b->can_access_peer=b->lib.symbol<CanAccessPeer>("cuDeviceCanAccessPeer");
   b->peer_copy=b->lib.symbol<PeerCopy>("cuMemcpyPeer");
+#ifdef __linux__
+  b->ipc.load(b->lib);
+#endif
   b->p2p_attribute=b->lib.symbol<P2PAttribute>("cuDeviceGetP2PAttribute");
   b->mem_info=b->lib.symbol<MemInfo>("cuMemGetInfo_v2");
   b->alloc=b->lib.symbol<Alloc>("cuMemAlloc_v2");b->release=b->lib.symbol<Free>("cuMemFree_v2");

@@ -395,3 +395,6 @@
 
 - [x] Coordinated pre-transfer peer channel recovery (bit 19/opcodes 97–98): memory-free challenge probe, direction-specific reset on both endpoints, once per operation/edge, automatic selection, counters and one-sided stale-cache mTLS regression (not yet run). Preserve no replay after payload starts.
 - [ ] CUDA IPC cross-process GPU copy: restricted same-host trust/identity, export only dedicated isolated scratch allocations (CUDA IPC may expose larger underlying allocations), owner lifetime leases, importer close acknowledgment and quarantine on uncertain completion. Do not export raw user allocations or IPC handles to the control client. Actual IPC data path not implemented.
+
+- [x] Implement opt-in same-host Linux CUDA VMM POSIX-FD peer transfer using dedicated quota-accounted initialized 2 MiB allocations, authenticated one-use token and same-UID abstract Unix SCM_RIGHTS, read-only import/fence/cleanup and pre-export fallback. No legacy raw-allocation IPC (implementation only).
+- [ ] Validate GPU VMM import/export across processes and devices, partial FD transfer, UID/token rejection, allocation/cleanup faults, quota and old-peer compatibility; add separate IPC route counters and GPU-free FD transport test. CI backlog remains pending. RDMA/GPUDirect and NCCL/PyTorch pending.

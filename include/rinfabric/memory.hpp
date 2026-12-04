@@ -40,6 +40,8 @@ struct NvlinkTopology {
   std::uint32_t inspected=0,active=0,classified=0,switch_links=0,peer_links=0;
   bool target_present=false;
 };
+// Only dedicated VMM allocations are shareable; never export user allocations.
+inline constexpr std::size_t ipc_scratch_bytes=2*1024*1024;
 class MemoryBackend {
 public:
   virtual ~MemoryBackend()=default;
@@ -57,6 +59,9 @@ public:
   // Source owner must be fenced and blocked for this entire call. Only
   // unavailable before submission permits fallback. Do not invoke source.
   virtual MemoryStatus copy_peer_from(const MemoryBackend&,DeviceAddress,DeviceAddress,std::size_t){return MemoryStatus::unavailable;}
+  virtual bool ipc_supported()const noexcept{return false;}
+  virtual MemoryStatus ipc_export(DeviceAddress,std::size_t,int&){return MemoryStatus::unavailable;}
+  virtual MemoryStatus ipc_import(DeviceAddress,std::size_t,int){return MemoryStatus::unavailable;}
   virtual MemoryStatus download_async(DeviceAddress,std::size_t,NativeObject,std::uint64_t) {return MemoryStatus::unavailable;}
   virtual MemoryStatus collect_download(std::uint64_t,std::span<std::uint8_t>) {return MemoryStatus::unavailable;}
   // Owner-thread maintenance; must not fence or discard pending transfers.
@@ -118,6 +123,10 @@ public:
   MemoryStatus copy(std::uint64_t dst,std::uint64_t dst_offset,std::uint64_t src,std::uint64_t src_offset,std::uint64_t bytes);
   MemoryStatus copy_peer_from(const MemorySession& source,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes);
   void mark_peer_uncertain()noexcept{ordering_uncertain_=true;}
+  bool ipc_supported()const noexcept{return backend_&&backend_->ipc_supported();}
+  MemoryStatus ipc_export(std::uint64_t handle,std::uint64_t offset,std::uint64_t bytes,int& fd,std::uint64_t& charge);
+  MemoryStatus ipc_import(std::uint64_t handle,std::uint64_t offset,std::uint64_t bytes,int fd);
+  void release_ipc_charge(std::uint64_t charge)noexcept{if(charge)ledger_.release(charge);}
   AllocationResult download_async(std::uint64_t handle,std::uint64_t offset,std::uint64_t bytes,std::uint64_t stream);
   MemoryStatus collect_download(std::uint64_t ticket,std::span<std::uint8_t>);
   MemoryStatus reserve_staging(bool download,std::uint64_t count);

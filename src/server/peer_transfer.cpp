@@ -4,6 +4,7 @@
 #include <openssl/crypto.h>
 #include <algorithm>
 #include <limits>
+#include "ipc_socket.hpp"
 namespace rinfabric {
 namespace {
 using Clock=std::chrono::steady_clock;
@@ -98,7 +99,7 @@ public:
     // Consume the rendezvous before accepting any connection. No replay,
     // including failed authentication or a mismatched token.
     auto deadline=expiry_;auto expected=header(PeerTicket{listener_->port(),token_},bytes_);
-    auto h=handle_,o=offset_,n=bytes_;auto source=source_;auto reuse=reuse_;cancel();
+    auto h=handle_,o=offset_,n=bytes_;auto source=source_;auto reuse=reuse_;auto token=token_;cancel();
     if(!valid(s,h,o,n))return MemoryStatus::invalid;
     std::vector<std::uint8_t> data(static_cast<std::size_t>(n));
     std::unique_ptr<TlsStream> peer;
@@ -116,9 +117,28 @@ public:
     std::array<std::uint8_t,40> got{};
     constexpr std::array<std::uint8_t,1> yes{1};
     if(peer->read_exact(got)!=IoStatus::ok||CRYPTO_memcmp(expected.data(),got.data(),got.size())!=0)return reuse?MemoryStatus::driver_error:MemoryStatus::invalid;
-    if(peer->write_exact(yes)!=IoStatus::ok||peer->read_exact(data)!=IoStatus::ok)return MemoryStatus::driver_error;
-    // No destination write until the entire authenticated payload arrives.
-    auto status=s.upload(h,o,data);
+    MemoryStatus status=MemoryStatus::unavailable;
+    bool imported=false;
+#ifdef __linux__
+    auto configured=endpoint(source);
+    auto local=configured&&configured->ipc&&s.ipc_supported()?ipc_detail::listener(token):ipc_detail::Fd{};
+    if(local){
+      constexpr std::array<std::uint8_t,1> offer{2};
+      std::array<std::uint8_t,1> mode{};
+      if(peer->write_exact(offer)!=IoStatus::ok||peer->read_exact(mode)!=IoStatus::ok||mode[0]>1)return MemoryStatus::driver_error;
+      if(mode[0]){
+        auto fd=ipc_detail::receive_fd(local.value,token,deadline);if(!fd)return MemoryStatus::driver_error;
+        status=s.ipc_import(h,o,n,fd.value);imported=true;
+        if(status!=MemoryStatus::ok)return MemoryStatus::driver_error;
+      }
+    }else
+#endif
+    if(peer->write_exact(yes)!=IoStatus::ok)return MemoryStatus::driver_error;
+    if(!imported){
+      if(peer->read_exact(data)!=IoStatus::ok)return MemoryStatus::driver_error;
+      // No destination write until the entire authenticated payload arrives.
+      status=s.upload(h,o,data);
+    }
     if(status!=MemoryStatus::ok)return reuse?MemoryStatus::driver_error:status;
     if(peer->write_exact(yes)!=IoStatus::ok)return MemoryStatus::driver_error;
     stats_.bytes+=n;
@@ -145,13 +165,37 @@ public:
     }
     auto hello=header(ticket,n);
     const auto admission_start=Clock::now();
-    if(peer->write_exact(hello)!=IoStatus::ok||!ack(*peer))return MemoryStatus::driver_error;
+    std::array<std::uint8_t,1> admission{};
+    if(peer->write_exact(hello)!=IoStatus::ok||peer->read_exact(admission)!=IoStatus::ok||
+       (admission[0]!=1&&admission[0]!=2))return MemoryStatus::driver_error;
     const auto admission_end=Clock::now();
-    std::vector<std::uint8_t> data(static_cast<std::size_t>(n));
-    auto status=s.download(h,o,data);
-    if(status!=MemoryStatus::ok)return reuse?MemoryStatus::driver_error:status;
     const auto payload_start=Clock::now();
-    if(peer->write_exact(data)!=IoStatus::ok||!ack(*peer))return MemoryStatus::driver_error;
+    bool exported=false;
+    if(admission[0]==2){
+      std::array<std::uint8_t,1> mode{0};
+#ifdef __linux__
+      auto local=p&&p->ipc&&s.ipc_supported()?ipc_detail::connect(ticket.token,deadline):ipc_detail::Fd{};
+      if(local){
+        int raw=-1;std::uint64_t charge=0;
+        auto status=s.ipc_export(h,o,n,raw,charge);
+        ipc_detail::Fd fd(raw);
+        if(status==MemoryStatus::ok){
+          mode[0]=1;
+          // Never release quota until importer confirms closed mapping.
+          if(peer->write_exact(mode)!=IoStatus::ok||!ipc_detail::send_fd(local.value,fd.value,ticket.token,deadline)||
+             !ack(*peer))return MemoryStatus::driver_error;
+          s.release_ipc_charge(charge);exported=true;
+        }else if(status!=MemoryStatus::unavailable&&status!=MemoryStatus::limit)return MemoryStatus::driver_error;
+      }
+#endif
+      if(!exported&&peer->write_exact(mode)!=IoStatus::ok)return MemoryStatus::driver_error;
+    }
+    if(!exported){
+      std::vector<std::uint8_t> data(static_cast<std::size_t>(n));
+      auto status=s.download(h,o,data);
+      if(status!=MemoryStatus::ok)return reuse?MemoryStatus::driver_error:status;
+      if(peer->write_exact(data)!=IoStatus::ok||!ack(*peer))return MemoryStatus::driver_error;
+    }
     const auto payload_end=Clock::now();
     if(destination){
       auto& s=samples_[destination-1];

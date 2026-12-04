@@ -94,6 +94,29 @@ MemoryStatus MemorySession::reduce_add_f32(std::uint64_t dst,std::uint64_t d,std
   if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return rc;}
   return synchronize_context();
 }
+MemoryStatus MemorySession::ipc_export(std::uint64_t h,std::uint64_t o,std::uint64_t n,int& fd,std::uint64_t& charge){
+  fd=-1;charge=0;auto src=resolve(h,o,n);
+  if(!src||!n||n>ipc_scratch_bytes/2)return MemoryStatus::invalid;
+  if(!ipc_supported())return MemoryStatus::unavailable;
+  auto id=ledger_.reserve(ipc_scratch_bytes);if(!id)return MemoryStatus::limit;
+  auto rc=synchronize_context();
+  if(rc==MemoryStatus::ok)rc=backend_->ipc_export(*src,static_cast<std::size_t>(n),fd);
+  if(rc==MemoryStatus::ok){charge=*id;return rc;}
+  if(rc==MemoryStatus::unavailable||rc==MemoryStatus::limit)ledger_.release(*id);
+  else ordering_uncertain_=true;
+  return rc;
+}
+MemoryStatus MemorySession::ipc_import(std::uint64_t h,std::uint64_t o,std::uint64_t n,int fd){
+  auto dst=resolve(h,o,n);
+  if(!dst||!n||n>ipc_scratch_bytes/2||fd<0)return MemoryStatus::invalid;
+  if(!ipc_supported())return MemoryStatus::unavailable;
+  auto id=ledger_.reserve(ipc_scratch_bytes);if(!id)return MemoryStatus::limit;
+  auto rc=synchronize_context();
+  if(rc==MemoryStatus::ok)rc=backend_->ipc_import(*dst,static_cast<std::size_t>(n),fd);
+  if(rc==MemoryStatus::ok||rc==MemoryStatus::unavailable||rc==MemoryStatus::limit)ledger_.release(*id);
+  else ordering_uncertain_=true;
+  return rc;
+}
 MemoryStatus MemorySession::copy_peer_from(const MemorySession& source,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes){
   if(this==&source||!backend_||!source.backend_||!bytes||bytes>std::numeric_limits<std::size_t>::max())return MemoryStatus::invalid;
   auto a=resolve(dst,doff,bytes),b=source.resolve(src,soff,bytes);

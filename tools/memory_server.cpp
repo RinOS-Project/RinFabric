@@ -104,6 +104,23 @@ int main(int argc,char** argv){
      PeerEndpoint p;if(!parse_number(argv[++i],p.id)||!peer_bit(p.id))return 2;
      p.ip=argv[++i];if(!parse_number(argv[++i],p.port)||!p.port)return 2;
      p.dns=argv[++i];peer->peers.push_back(std::move(p));
+   }else if(flag=="--peer-ipc-link"&&peer&&peer->local_id&&i+1<argc){
+#ifdef __linux__
+     std::uint64_t id=0;if(!parse_number(argv[++i],id))return 2;
+     auto it=std::find_if(peer->peers.begin(),peer->peers.end(),[&](const auto& p){return p.id==id;});
+     if(it==peer->peers.end()||it->ipc)return 2;it->ipc=true;
+#else
+     return 2;
+#endif
+   }else if(flag=="--group-peer-ipc-link"&&i+2<argc){
+#ifdef __linux__
+     std::uint64_t id=0,remote=0;
+     if(!parse_number(argv[++i],id)||!peer_bit(id)||!group_peers[id]||!parse_number(argv[++i],remote))return 2;
+     auto& peers=group_peers[id]->peers;auto it=std::find_if(peers.begin(),peers.end(),[&](const auto& p){return p.id==remote;});
+     if(it==peers.end()||it->ipc)return 2;it->ipc=true;
+#else
+     return 2;
+#endif
    }else if(flag=="--peer"&&!peer&&i+8<argc){
      PeerConfig p; p.bind_ip=argv[++i];
      if(!parse_number(argv[++i],p.bind_port)||!p.bind_port)return 2;
