@@ -1050,9 +1050,37 @@ ret;
        prove_bounded_elementwise_ptx(changed("setp.lt.u32 %p2,%r6,%r5","setp.lt.u32 %p2,%r4,%r5"))||
        prove_bounded_elementwise_ptx(changed("st.global.b32 [%rd4],%r7","st.global.b32 [%rd4+4],%r7"))||
        prove_bounded_elementwise_ptx(changed("add.u32 %r6,%r4,1","add.u32 %r6,%r4,2")))return 167;
+    // Replace the branch fast path with predicated scalar tail
+    // instructions. A conditional load cannot initialize the lane
+    // outside its predicate; a later store must prove the same bound.
+    auto predicated=changed(R"ptx(@!%p2 bra tail;
+ld.global.v2.b32 {%r7,%r8},[%rd3];
+st.global.v2.b32 [%rd4],{%r7,%r8};
+ret;
+tail:
+ld.global.b32 %r7,[%rd3];
+st.global.b32 [%rd4],%r7;
+ret;)ptx",R"ptx(ld.global.b32 %r7,[%rd3];
+st.global.b32 [%rd4],%r7;
+@%p2 ld.global.b32 %r8,[%rd3+4];
+@%p2 st.global.b32 [%rd4+4],%r8;
+ret;)ptx");
+    auto alter=[&](std::string_view from,std::string_view to){
+      auto bad=predicated;auto at=bad.find(from);if(at!=std::string::npos)bad.replace(at,from.size(),to);return bad;
+    };
+    if(prove_bounded_elementwise_ptx(predicated,nullptr,nullptr,&width,&lanes)!=std::optional<std::string_view>{"tail_copy"}||
+       width!=4||lanes!=2)return 170;
+    auto negated=alter("setp.lt.u32 %p2","setp.ge.u32 %p2");
+    for(std::size_t pos=0;(pos=negated.find("@%p2",pos))!=std::string::npos;pos+=5)negated.replace(pos,4,"@!%p2");
+    if(!prove_bounded_elementwise_ptx(negated)||
+       prove_bounded_elementwise_ptx(alter("@%p2 ld.global","@!%p2 ld.global"))||
+       prove_bounded_elementwise_ptx(alter("@%p2 st.global.b32 [%rd4+4]","st.global.b32 [%rd4]"))||
+       prove_bounded_elementwise_ptx(alter("@%p2 st.global","@!%p2 st.global"))||
+       prove_bounded_elementwise_ptx(alter("@%p2 st.global.b32 [%rd4+4]","st.global.b32 [%rd4+4]"))||
+       prove_bounded_elementwise_ptx(alter("@%p2 ld.global.b32 %r8,[%rd3+4];","@%p2 mov.u32 %r8,0;")))return 171;
     auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->scoped=true;raw->next=16;
     auto owner=std::make_unique<MemorySession>(std::move(f),8192,24,true,true);auto& m=*owner;
-    auto mod=m.load_ptx(text),fn=m.get_function(mod.handle,"tail_copy");
+    auto mod=m.load_ptx(predicated),fn=m.get_function(mod.handle,"tail_copy");
     auto a=m.allocate(16),b=m.allocate(16),c=m.allocate(8),e=m.allocate(8),st=m.create_sync(SyncKind::stream);
     std::array<KernelArg,3> args{{{ArgKind::buffer,a.handle,0},{ArgKind::buffer,b.handle,0},{ArgKind::u32,3,0}}};
     const LaunchShape shape{{1,1,1},{2,1,1},0};

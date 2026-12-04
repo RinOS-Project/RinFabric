@@ -8,7 +8,8 @@ namespace ptx_proof_detail {
 enum class Type {none,u16,u32,u64,f32,f64,pred};
 enum class Value {none,block,width,thread,grid_width,grid_stride,block_base,index,next_index,count,dst,src,
                   wide_index,offset,dst_address,src_address,guard,in_bounds,next_in_bounds,data_pred,float_data,bit_data,
-                  tail_index,lane1,lane2,lane3,tail_lt1,tail_lt2,tail_lt3,tail_ge1,tail_ge2,tail_ge3};
+                  tail_index,lane1,lane2,lane3,tail_lt1,tail_lt2,tail_lt3,tail_ge1,tail_ge2,tail_ge3,
+                  bit_data2,bit_data3,bit_data4,float_data2,float_data3,float_data4};
 struct Register {std::string_view name;Type type=Type::none;Value value=Value::none;};
 // Bounded abstract interpreter: a verified initial bounds guard,
 // followed by a bounded control-flow graph and loop fixed point.
@@ -22,6 +23,19 @@ class Proof {
   bool guarded_=false,early_return_=false,read_src_=false,wrote_dst_=false;
   bool signed_bounds_=false,grid_stride_bounds_=false;
   unsigned element_bytes_=0,tail_lanes_=1,tail_available_=1;
+  // Nonzero only while interpreting a potentially skipped global load.
+  unsigned conditional_load_lanes_=0;
+  static Value conditional_data(Value data,unsigned lanes){
+    if(lanes<2||lanes>4)return Value::none;
+    const auto first=data==Value::bit_data?Value::bit_data2:Value::float_data2;
+    return static_cast<Value>(unsigned(first)+lanes-2);
+  }
+  bool has_data(Value actual,Value expected)const{
+    if(actual==expected)return true;
+    for(unsigned n=2;n<=tail_available_;++n)
+      if(actual==conditional_data(expected,n))return true;
+    return false;
+  }
   bool bounded_index(Value v)const{return v==(tail_lanes_>1?Value::tail_index:Value::index);}
   static unsigned lane(Value v){return v==Value::lane1?1:v==Value::lane2?2:v==Value::lane3?3:0;}
   static unsigned tail_predicate(Value v){
@@ -335,10 +349,14 @@ class Proof {
       if(!load&&(address!=Value::dst_address||!expect(",")||!registers()))return false;
       if(!finish())return false;
       if(load){
-        for(unsigned i=0;i<lanes;++i)if(!put(operands[i],type,data))return false;
+        // A skipped load does not define its destination. Keep only
+        // the conditional data fact; never promote it to pointer/index
+        // provenance or unconditional data at a CFG join.
+        const auto result=conditional_load_lanes_?conditional_data(data,conditional_load_lanes_):data;
+        for(unsigned i=0;i<lanes;++i)if(!put(operands[i],type,result))return false;
         if(address==Value::src_address)read_src_=true;
       }else{
-        for(unsigned i=0;i<lanes;++i)if(value(operands[i],type)!=data)return false;
+        for(unsigned i=0;i<lanes;++i)if(!has_data(value(operands[i],type),data))return false;
         wrote_dst_=true;
       }
       return true;
@@ -446,6 +464,24 @@ class Proof {
           take();if(peek()=="!"){take();inverted=true;}
           predicate_name=take();predicate=value(predicate_name,Type::pred);
           if(predicate!=Value::guard&&predicate!=Value::in_bounds&&predicate!=Value::data_pred&&predicate!=Value::next_in_bounds&&!tail_predicate(predicate))return false;
+        }
+        // Predicated global memory operations are permitted only when
+        // the predicate proves a positive tail bound. Its truth means
+        // base + lane < count (or the equivalent negated >= test).
+        // The bound is local to this instruction, not its successor.
+        if(conditional&&peek()!="bra"){
+          const auto n=tail_predicate(predicate);
+          const bool executes_in_bounds=(predicate>=Value::tail_lt1&&predicate<=Value::tail_lt3)!=inverted;
+          const auto memory_op=peek();
+          if(!n||!executes_in_bounds||
+             (!memory_op.starts_with("ld.global.")&&!memory_op.starts_with("st.global.")))return false;
+          const auto before=tail_available_;
+          if(tail_available_<n+1)tail_available_=n+1;
+          if(memory_op.starts_with("ld.global.")&&before<n+1)conditional_load_lanes_=n+1;
+          const bool ok=instruction()&&take().empty();
+          conditional_load_lanes_=0;tail_available_=before;
+          if(!ok||i+1>=count)return false;
+          propagate(i+1);continue;
         }
         if(!expect("bra"))return false;
         auto next=target(take());
