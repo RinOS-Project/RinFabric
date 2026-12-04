@@ -420,6 +420,8 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
   if(op>=MemoryOp::peer_directory&&op<=MemoryOp::peer_stats&&!peer_directory_enabled(caps_))return {};
   if(op>=MemoryOp::peer_prepare_reuse&&op<=MemoryOp::peer_stats&&!peer_reuse_enabled(caps_))return {};
   if((op==MemoryOp::reduce_f32_prepare||op==MemoryOp::reduce_f32_add)&&!reduce_f32_enabled(caps_))return {};
+  if(op==MemoryOp::peer_link_samples&&(!peer_||!peer_link_samples_enabled(caps_)))return {};
+  if(op==MemoryOp::gpu_location&&!gpu_location_enabled(caps_))return {};
   if(op==MemoryOp::context_reset && !(caps_.features&feature_context_reset))return {};
   if(op==MemoryOp::memory_info && !(caps_.features&feature_memory_info))return {};
   if(f.header.opcode>=40 && !(caps_.features&feature_sync))return {};
@@ -519,7 +521,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     case MemoryOp::download_async:if(b.size()!=32||!get(b,16)||get(b,16)>caps_.frame_limit-4||get(b,16)>1024*1024)return {};break;
     case MemoryOp::download_collect:if(b.size()!=16||!get(b,8)||get(b,8)>caps_.frame_limit-4||get(b,8)>1024*1024)return {};break;
     case MemoryOp::upload_async:if(b.size()<=24||b.size()-24>1024*1024)return {};break;
-    case MemoryOp::peer_stats:case MemoryOp::peer_directory:case MemoryOp::peer_receive:case MemoryOp::peer_cancel:case MemoryOp::reduce_f32_prepare:case MemoryOp::staging_cancel:case MemoryOp::transfer_credits:case MemoryOp::context_reset:case MemoryOp::memory_info:case MemoryOp::close:case MemoryOp::stream_create:case MemoryOp::event_create:case MemoryOp::context_sync:if(!b.empty())return {};break;
+    case MemoryOp::gpu_location:case MemoryOp::peer_link_samples:case MemoryOp::peer_stats:case MemoryOp::peer_directory:case MemoryOp::peer_receive:case MemoryOp::peer_cancel:case MemoryOp::reduce_f32_prepare:case MemoryOp::staging_cancel:case MemoryOp::transfer_credits:case MemoryOp::context_reset:case MemoryOp::memory_info:case MemoryOp::close:case MemoryOp::stream_create:case MemoryOp::event_create:case MemoryOp::context_sync:if(!b.empty())return {};break;
     case MemoryOp::stream_destroy:case MemoryOp::stream_sync:case MemoryOp::event_destroy:case MemoryOp::event_sync:case MemoryOp::stream_query:case MemoryOp::event_query:if(b.size()!=8)return {};break;
     case MemoryOp::event_record:case MemoryOp::stream_wait_event:if(b.size()!=16)return {};break;
     case MemoryOp::module_load:if(b.empty()||b.size()>max_ptx_bytes)return {};break;
@@ -745,6 +747,18 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     case MemoryOp::context_sync:return reply(id,session_->synchronize_context());
     case MemoryOp::peer_directory:{auto dir=peer_->directory();return reply(id,MemoryStatus::ok,words({dir.id,dir.allowed}));}
     case MemoryOp::peer_stats:{auto s=peer_->stats();return reply(id,MemoryStatus::ok,words({s.handshakes,s.reuses,s.bytes}));}
+    case MemoryOp::peer_link_samples:{
+      auto table=peer_->link_samples();std::vector<std::uint8_t> data;data.reserve(peer_link_table_bytes);
+      for(auto s:table){put(data,s.samples);put(data,s.bytes);put(data,s.admission_ns);put(data,s.payload_ns);}
+      return reply(id,MemoryStatus::ok,std::move(data));
+    }
+    case MemoryOp::gpu_location:{
+      GpuLocation location{};auto status=session_->gpu_location(location);
+      if(status!=MemoryStatus::ok)return reply(id,status);
+      std::vector<std::uint8_t> data(location.uuid.begin(),location.uuid.end());
+      data.insert(data.end(),location.pci_bus_id.begin(),location.pci_bus_id.end());
+      return reply(id,status,std::move(data));
+    }
     case MemoryOp::peer_prepare_reuse:case MemoryOp::peer_prepare_from:case MemoryOp::peer_prepare:{
       // Reserve reply storage before creating the listening endpoint.
       std::vector<std::uint8_t> data;data.reserve(34);PeerTicket ticket{};

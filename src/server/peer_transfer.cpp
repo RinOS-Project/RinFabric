@@ -22,6 +22,7 @@ class DirectPeer final:public PeerTransfer {
   // eviction: the remote endpoint must not silently expect a stale socket.
   std::array<std::unique_ptr<TlsStream>,65> incoming_{},outgoing_{};
   PeerTransportStats stats_{};
+  PeerLinkTable samples_{};
   const PeerEndpoint* endpoint(std::uint64_t id)const noexcept{
     for(const auto& p:cfg_.peers)if(p.id==id)return &p;return nullptr;
   }
@@ -44,6 +45,7 @@ public:
     PeerDirectory d{cfg_.local_id,0};for(const auto& p:cfg_.peers)d.allowed|=peer_bit(p.id);return d;
   }
   PeerTransportStats stats()const noexcept override{return stats_;}
+  PeerLinkTable link_samples()const noexcept override{return samples_;}
   bool pending()noexcept override{
     if(active_&&Clock::now()>=expiry_)cancel();
     return active_;
@@ -116,11 +118,22 @@ public:
       ++stats_.handshakes;
     }
     auto hello=header(ticket,n);
+    const auto admission_start=Clock::now();
     if(peer->write_exact(hello)!=IoStatus::ok||!ack(*peer))return MemoryStatus::driver_error;
+    const auto admission_end=Clock::now();
     std::vector<std::uint8_t> data(static_cast<std::size_t>(n));
     auto status=s.download(h,o,data);
     if(status!=MemoryStatus::ok)return reuse?MemoryStatus::driver_error:status;
+    const auto payload_start=Clock::now();
     if(peer->write_exact(data)!=IoStatus::ok||!ack(*peer))return MemoryStatus::driver_error;
+    const auto payload_end=Clock::now();
+    if(destination){
+      auto& s=samples_[destination-1];
+      // Bounded recent history; decay whole counters together to preserve ratios.
+      if(s.samples>=1024){s.samples/=2;s.bytes/=2;s.admission_ns/=2;s.payload_ns/=2;}
+      auto ns=[](auto elapsed){return static_cast<std::uint64_t>(std::max<std::int64_t>(1,std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()));};
+      ++s.samples;s.bytes+=n;s.admission_ns+=ns(admission_end-admission_start);s.payload_ns+=ns(payload_end-payload_start);
+    }
     stats_.bytes+=n;
     if(reuse)outgoing_[destination]=std::move(peer);
     return MemoryStatus::ok;

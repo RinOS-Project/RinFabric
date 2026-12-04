@@ -9,7 +9,7 @@
 #include <rinfabric/device_rpc.hpp>
 namespace rinfabric {
 inline constexpr std::uint32_t feature_memory=2u, feature_sync=4u, feature_kernel=8u, feature_binary_module=16u, feature_small_scalar=32u, feature_param_info=64u, feature_memory_info=128u, feature_context_reset=256u, feature_uuid_open=1024u, feature_legacy_stream=2048u, feature_thread_streams=4096u, feature_sync_query=8192u, feature_async_d2d=16384u, feature_async_h2d=32768u, feature_async_d2h=65536u, feature_dependency_retire=131072u, feature_transfer_credits=262144u, feature_staging_reserve=524288u, feature_staging_control=1048576u, feature_transfer_receipts=2097152u, feature_transfer_query_batch=4194304u, feature_submission_batch=8388608u, feature_submission_batch_v2=16777216u, feature_submission_batch_staging=33554432u, feature_download_collect_batch=67108864u, feature_staging_wave=134217728u, feature_query_pipeline=268435456u, feature_read_pipeline=536870912u, feature_write_pipeline=1073741824u;
-enum class MemoryOp:std::uint32_t { context_reset=30, memory_info=31, open=32, allocate=33, free=34, upload=35, download=36, copy=37, close=38, stream_create=40, stream_destroy=41, stream_sync=42, event_create=43, event_destroy=44, event_record=45, event_sync=46, stream_wait_event=47, context_sync=48, module_load=49, module_unload=50, function_get=51, function_release=52, kernel_launch=53, module_image_load=54, function_param_info=55, stream_query=56, event_query=57, copy_async=58, upload_async=59, download_async=60, download_collect=61, transfer_credits=62, staging_reserve=63, staging_cancel=64, transfer_query=65, transfer_query_batch=66, submission_batch=67, submission_batch_v2=68, download_collect_batch=69, upload_window=70, copy_window=71, command_window=72, bulk_window=73, read_response_window=74, read_stream_window=75, submission_stream=76, collection_stream=77, copy_graph=78, submission_graph=79, reduce_f32_prepare=80, reduce_f32_add=81, peer_prepare=82, peer_receive=83, peer_send=84, peer_cancel=85, peer_directory=86, peer_prepare_from=87, peer_send_to=88, peer_prepare_reuse=89, peer_send_reuse=90, peer_stats=91 };
+enum class MemoryOp:std::uint32_t { context_reset=30, memory_info=31, open=32, allocate=33, free=34, upload=35, download=36, copy=37, close=38, stream_create=40, stream_destroy=41, stream_sync=42, event_create=43, event_destroy=44, event_record=45, event_sync=46, stream_wait_event=47, context_sync=48, module_load=49, module_unload=50, function_get=51, function_release=52, kernel_launch=53, module_image_load=54, function_param_info=55, stream_query=56, event_query=57, copy_async=58, upload_async=59, download_async=60, download_collect=61, transfer_credits=62, staging_reserve=63, staging_cancel=64, transfer_query=65, transfer_query_batch=66, submission_batch=67, submission_batch_v2=68, download_collect_batch=69, upload_window=70, copy_window=71, command_window=72, bulk_window=73, read_response_window=74, read_stream_window=75, submission_stream=76, collection_stream=77, copy_graph=78, submission_graph=79, reduce_f32_prepare=80, reduce_f32_add=81, peer_prepare=82, peer_receive=83, peer_send=84, peer_cancel=85, peer_directory=86, peer_prepare_from=87, peer_send_to=88, peer_prepare_reuse=89, peer_send_reuse=90, peer_stats=91, peer_link_samples=92, gpu_location=93 };
 // Fixed-width v1 submission batch: opcode + six u64 words, big endian.
 inline constexpr std::size_t submission_batch_limit=16,submission_command_bytes=52,submission_result_bytes=12;
 inline constexpr std::uint32_t submission_skipped=0xffffffffu;
@@ -36,9 +36,9 @@ inline constexpr std::size_t upload_window_chunk(std::size_t frame)noexcept{retu
 inline constexpr auto submission_batch_features=feature_submission_batch|feature_sync|feature_sync_query|feature_async_d2d|feature_transfer_receipts|feature_dependency_retire;
 // Extension word zero, bit zero. The legacy marker alone grants no operation.
 inline constexpr std::size_t extension_copy_window=0,copy_window_limit=8,copy_window_request_bytes=56,copy_window_reply_bytes=16;
-inline constexpr std::size_t extension_command_window=1,command_window_header=12,extension_read_scheduler=2,extension_bulk_window=3,extension_read_response_window=4,extension_read_stream_window=5,extension_submission_stream=6,extension_collection_stream=7,extension_copy_graph=8,extension_submission_graph=9,extension_reduce_f32=10,extension_peer_transfer=11,extension_peer_directory=12,extension_peer_reuse=13;
+inline constexpr std::size_t extension_command_window=1,command_window_header=12,extension_read_scheduler=2,extension_bulk_window=3,extension_read_response_window=4,extension_read_stream_window=5,extension_submission_stream=6,extension_collection_stream=7,extension_copy_graph=8,extension_submission_graph=9,extension_reduce_f32=10,extension_peer_transfer=11,extension_peer_directory=12,extension_peer_reuse=13,extension_peer_link_samples=14,extension_gpu_location=15;
 inline constexpr CapabilityExtensions memory_extensions(bool stream_worker=false,bool peer_transfer=false,bool peer_directory=true,bool peer_reuse=true) noexcept{
-  CapabilityExtensions e{};e.set(extension_copy_window);e.set(extension_command_window);e.set(extension_read_scheduler);e.set(extension_bulk_window);e.set(extension_read_response_window);e.set(extension_copy_graph);e.set(extension_submission_graph);e.set(extension_reduce_f32);if(peer_transfer){e.set(extension_peer_transfer);if(peer_directory){e.set(extension_peer_directory);if(peer_reuse)e.set(extension_peer_reuse);}}if(stream_worker){e.set(extension_read_stream_window);e.set(extension_submission_stream);e.set(extension_collection_stream);}return e;
+  CapabilityExtensions e{};e.set(extension_copy_window);e.set(extension_command_window);e.set(extension_read_scheduler);e.set(extension_bulk_window);e.set(extension_read_response_window);e.set(extension_copy_graph);e.set(extension_submission_graph);e.set(extension_reduce_f32);e.set(extension_gpu_location);if(peer_transfer){e.set(extension_peer_transfer);if(peer_directory){e.set(extension_peer_directory);if(peer_reuse)e.set(extension_peer_reuse);e.set(extension_peer_link_samples);}}if(stream_worker){e.set(extension_read_stream_window);e.set(extension_submission_stream);e.set(extension_collection_stream);}return e;
 }
 inline constexpr bool copy_window_enabled(const Capabilities& c) noexcept{
   return (c.features&(feature_capability_extensions|feature_memory|submission_batch_features))==
@@ -90,6 +90,13 @@ inline constexpr bool peer_transfer_enabled(const Capabilities& c)noexcept{
 }
 inline constexpr bool peer_directory_enabled(const Capabilities& c)noexcept{return peer_transfer_enabled(c)&&c.frame_limit>=66&&c.extensions.has(extension_peer_directory);}
 inline constexpr bool peer_reuse_enabled(const Capabilities& c)noexcept{return peer_directory_enabled(c)&&c.extensions.has(extension_peer_reuse);}
+inline constexpr bool peer_link_samples_enabled(const Capabilities& c)noexcept{
+  return peer_directory_enabled(c)&&c.frame_limit>=4+peer_link_table_bytes&&c.extensions.has(extension_peer_link_samples);
+}
+inline constexpr bool gpu_location_enabled(const Capabilities& c)noexcept{
+  constexpr auto required=feature_memory|feature_sync|feature_capability_extensions;
+  return (c.features&required)==required&&c.frame_limit>=52&&c.extensions.has(extension_gpu_location);
+}
 // Internal response piece (not a wire opcode). A streamed frame starts
 // with a header and outer status, then fixed-width body-only records.
 enum class ResponsePiece {frame,begin,body,collection_begin,collection_body};
@@ -424,6 +431,9 @@ public:
   bool supports_peer_directory()const noexcept{return peer_directory_enabled(caps_);}
   bool supports_peer_reuse()const noexcept{return peer_reuse_enabled(caps_);}
   MemoryReply peer_stats(PeerTransportStats&,TcpDeadline);
+  bool supports_peer_link_samples()const noexcept{return peer_link_samples_enabled(caps_);}
+  MemoryReply peer_link_samples(PeerLinkTable&,TcpDeadline);
+  MemoryReply gpu_location(GpuLocation&,TcpDeadline);
   MemoryReply peer_directory(PeerDirectory&,TcpDeadline);
   MemoryReply peer_prepare(std::uint64_t,std::uint64_t,std::uint64_t,PeerTicket&,TcpDeadline,std::uint64_t source=0,bool reuse=false);
   MemoryReply peer_receive(TcpDeadline);

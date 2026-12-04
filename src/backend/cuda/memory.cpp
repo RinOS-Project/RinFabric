@@ -20,6 +20,7 @@ using Pop=int(RF_CUDA_CALL*)(Context*);
 struct NativeUuid {char bytes[16];};
 using Uuid=int(RF_CUDA_CALL*)(NativeUuid*,int);
 using CurrentDevice=int(RF_CUDA_CALL*)(int*);
+using PciBusId=int(RF_CUDA_CALL*)(char*,int,int);
 using MemInfo=int(RF_CUDA_CALL*)(std::size_t*,std::size_t*);
 using Alloc=int(RF_CUDA_CALL*)(DeviceAddress*,std::size_t);
 using Free=int(RF_CUDA_CALL*)(DeviceAddress);
@@ -64,6 +65,7 @@ public:
   Destroy destroy=nullptr; Push push=nullptr; Pop pop=nullptr;
   Uuid uuid=nullptr;
   CurrentDevice current_device=nullptr;
+  PciBusId pci_bus_id=nullptr;
   MemInfo mem_info=nullptr;
   Alloc alloc=nullptr; Free release=nullptr; HtoD htd=nullptr; DtoH dth=nullptr; DtoD dtd=nullptr;
   DtoDAsync dtd_async=nullptr;
@@ -299,6 +301,17 @@ DONE:
     DeviceUuid result{};for(std::size_t i=0;i<result.size();++i)result[i]=static_cast<std::uint8_t>(native.bytes[i]);
     if(!valid_uuid(result))return MemoryStatus::driver_error;
     out=result;return MemoryStatus::ok;
+  }
+  MemoryStatus gpu_location(GpuLocation& out)override{
+    if(!pci_bus_id)return MemoryStatus::unavailable;
+    GpuLocation value{};
+    auto status=context_uuid(value.uuid);if(status!=MemoryStatus::ok)return status;
+    std::array<char,32> bus{};
+    status=invoke([&]{return pci_bus_id(bus.data(),static_cast<int>(bus.size()),device);});
+    if(status!=MemoryStatus::ok)return status;
+    if(!bus[0]||std::find(bus.begin(),bus.end(),'\0')==bus.end())return MemoryStatus::driver_error;
+    for(std::size_t i=0;i<bus.size();++i)value.pci_bus_id[i]=static_cast<std::uint8_t>(bus[i]);
+    out=value;return MemoryStatus::ok;
   }
   MemoryStatus reset_context() override{
     session_budget.cancel_wait();
@@ -638,6 +651,7 @@ std::unique_ptr<MemoryBackend> open_cuda_memory(std::uint32_t ordinal,MemoryStat
   b->uuid=b->lib.symbol<Uuid>("cuDeviceGetUuid_v2");
   if(!b->uuid)b->uuid=b->lib.symbol<Uuid>("cuDeviceGetUuid");
   b->current_device=b->lib.symbol<CurrentDevice>("cuCtxGetDevice");
+  b->pci_bus_id=b->lib.symbol<PciBusId>("cuDeviceGetPCIBusId");
   b->mem_info=b->lib.symbol<MemInfo>("cuMemGetInfo_v2");
   b->alloc=b->lib.symbol<Alloc>("cuMemAlloc_v2");b->release=b->lib.symbol<Free>("cuMemFree_v2");
   b->htd=b->lib.symbol<HtoD>("cuMemcpyHtoD_v2");b->dth=b->lib.symbol<DtoH>("cuMemcpyDtoH_v2");b->dtd=b->lib.symbol<DtoD>("cuMemcpyDtoD_v2");

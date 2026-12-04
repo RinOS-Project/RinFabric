@@ -375,3 +375,6 @@
 
 - [x] Add negotiated persistent direct peer channels (bit 13/opcodes 89–91), identity/direction-scoped lifetime cache, fresh single-use token each chunk, no reconnect/replay on failure, observable handshake/reuse counters. Add disjoint matching waves for ring/tree direct edges with bounded reusable workers and parallel mixed relay phases. Extend mTLS regression to verify reuse across chunks and calls (implementation only).
 - [ ] Verify CI backlog, four-node disjoint wave overlap and stale socket/mismatched token failures with distinct peer certificates. Add coordinated channel eviction/recovery and actual network cost measurement before further transport optimization. RDMA/GPUDirect and PyTorch/NCCL pending.
+
+- [x] Add directional successful direct-transfer timing and byte history (bit 14/opcode 92), current CUDA UUID/PCI bus identity RPC (bit 15/opcode 93), observed-cost tree placement and ring/tree selection with conservative unknown-edge estimates. Extend peer integration regression (implementation only).
+- [ ] Verify CI backlog and real CUDA measurements. Add actual host/NUMA/NVLink/PCIe peer reachability and hardware link information, ring permutation, active calibration and coordinated channel recovery. PCI bus identity and application service observations are not a full physical topology. RDMA/GPUDirect and NCCL/PyTorch pending.

@@ -688,6 +688,7 @@ struct ReduceBackend final:MemoryBackend{
     auto a=range(dst,n),b=range(src,n);if(a.size()!=n||b.size()!=n)return MemoryStatus::invalid;std::copy(b.begin(),b.end(),a.begin());return MemoryStatus::ok;
   }
   MemoryStatus synchronize_context()override{return MemoryStatus::ok;}
+  MemoryStatus gpu_location(GpuLocation& out)override{out={};out.uuid[0]=1;constexpr char bus[]="0000:01:00.0";std::copy_n(bus,sizeof(bus),out.pci_bus_id.begin());return MemoryStatus::ok;}
   MemoryStatus prepare_reduce_f32()override{++trace.prepares;return trace.supported?MemoryStatus::ok:MemoryStatus::unavailable;}
   MemoryStatus reduce_add_f32(DeviceAddress dst,DeviceAddress src,std::size_t n)override{
     auto a=range(dst,n),b=range(src,n);if(a.size()!=n||b.size()!=n||n%4)return MemoryStatus::invalid;
@@ -811,6 +812,10 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
       auto second=group.copy_between(views[0],views[1],deadline);
       ok=ok&&second.io==IoStatus::ok&&second.status==MemoryStatus::ok&&second.direct_bytes==data.size();
       for(auto& remote:remotes){PeerTransportStats stats{};ok=ok&&ok_reply(remote->peer_stats(stats,deadline))&&stats.handshakes==1&&stats.reuses==5&&stats.bytes==2*data.size();}
+      PeerLinkTable links{};
+      ok=ok&&ok_reply(remotes[0]->peer_link_samples(links,deadline))&&links[1].samples==6&&links[1].bytes==2*data.size()&&links[1].admission_ns>=6&&links[1].payload_ns>=6&&!links[2].samples;
+      ok=ok&&ok_reply(remotes[1]->peer_link_samples(links,deadline))&&!links[0].samples;
+      GpuLocation location{};ok=ok&&ok_reply(remotes[0]->gpu_location(location,deadline))&&location.uuid[0]==1&&location.pci_bus_id[5]=='0';
     }
     auto read=remotes[1]->download_all(views[1].handle,0,out,deadline);
     ok=ok&&read.io==IoStatus::ok&&read.status==MemoryStatus::ok&&read.completed==out.size()&&out==data;

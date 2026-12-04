@@ -132,7 +132,7 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
       r.handle=get(f.payload,4);
       if(op==MemoryOp::upload_async&&!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}
     }else if(op==MemoryOp::download_async||op==MemoryOp::allocate||op==MemoryOp::stream_create||op==MemoryOp::event_create||op==MemoryOp::module_load||op==MemoryOp::function_get||op==MemoryOp::module_image_load){r.handle=get(f.payload,4);if(!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}}
-    else if(op==MemoryOp::peer_stats||op==MemoryOp::peer_prepare_reuse||op==MemoryOp::peer_directory||op==MemoryOp::peer_prepare_from||op==MemoryOp::peer_prepare||op==MemoryOp::submission_graph||op==MemoryOp::copy_graph||op==MemoryOp::collection_stream||op==MemoryOp::download_collect_batch||op==MemoryOp::download_collect||op==MemoryOp::download||op==MemoryOp::function_param_info||op==MemoryOp::memory_info||op==MemoryOp::transfer_credits||op==MemoryOp::transfer_query_batch||op==MemoryOp::submission_batch||op==MemoryOp::submission_batch_v2||op==MemoryOp::submission_stream)r.data.assign(f.payload.begin()+4,f.payload.end());
+    else if(op==MemoryOp::gpu_location||op==MemoryOp::peer_link_samples||op==MemoryOp::peer_stats||op==MemoryOp::peer_prepare_reuse||op==MemoryOp::peer_directory||op==MemoryOp::peer_prepare_from||op==MemoryOp::peer_prepare||op==MemoryOp::submission_graph||op==MemoryOp::copy_graph||op==MemoryOp::collection_stream||op==MemoryOp::download_collect_batch||op==MemoryOp::download_collect||op==MemoryOp::download||op==MemoryOp::function_param_info||op==MemoryOp::memory_info||op==MemoryOp::transfer_credits||op==MemoryOp::transfer_query_batch||op==MemoryOp::submission_batch||op==MemoryOp::submission_batch_v2||op==MemoryOp::submission_stream)r.data.assign(f.payload.begin()+4,f.payload.end());
   }
   return r;
 }
@@ -1289,6 +1289,35 @@ MemoryReply RemoteMemory::event_destroy(std::uint64_t a,TcpDeadline d){return ca
 MemoryReply RemoteMemory::event_record(std::uint64_t a,std::uint64_t b,TcpDeadline d){if(!b&&!(caps_.features&feature_legacy_stream))return {IoStatus::ok,MemoryStatus::unavailable};return call(MemoryOp::event_record,words({a,b}),0,d);}
 MemoryReply RemoteMemory::event_sync(std::uint64_t a,TcpDeadline d){return call(MemoryOp::event_sync,words({a}),0,d);}
 MemoryReply RemoteMemory::stream_wait_event(std::uint64_t a,std::uint64_t b,TcpDeadline d){if(!a&&!(caps_.features&feature_legacy_stream))return {IoStatus::ok,MemoryStatus::unavailable};return call(MemoryOp::stream_wait_event,words({a,b}),0,d);}
+MemoryReply RemoteMemory::gpu_location(GpuLocation& out,TcpDeadline d){
+  out={};if(!gpu_location_enabled(caps_))return {IoStatus::ok,MemoryStatus::unavailable};
+  auto r=call(MemoryOp::gpu_location,{},48,d);
+  if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok){
+    GpuLocation value{};
+    std::copy_n(r.data.begin(),16,value.uuid.begin());std::copy_n(r.data.begin()+16,32,value.pci_bus_id.begin());
+    if(!valid_uuid(value.uuid)||!value.pci_bus_id[0]||
+       std::find(value.pci_bus_id.begin(),value.pci_bus_id.end(),0)==value.pci_bus_id.end()){
+      r.io=IoStatus::invalid_frame;stream_.reset();
+    }else out=value;
+  }
+  return r;
+}
+MemoryReply RemoteMemory::peer_link_samples(PeerLinkTable& out,TcpDeadline d){
+  out={};if(!supports_peer_link_samples())return {IoStatus::ok,MemoryStatus::unavailable};
+  auto r=call(MemoryOp::peer_link_samples,{},peer_link_table_bytes,d);
+  if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok){
+    PeerLinkTable value{};
+    for(std::size_t i=0;i<value.size();++i){
+      auto p=i*32;auto& s=value[i];s={get(r.data,p),get(r.data,p+8),get(r.data,p+16),get(r.data,p+24)};
+      if(s.samples>1024||(!s.samples?(s.bytes||s.admission_ns||s.payload_ns):
+        (s.bytes<s.samples||s.bytes>s.samples*peer_transfer_limit||s.admission_ns<s.samples||s.payload_ns<s.samples))){
+        r.io=IoStatus::invalid_frame;stream_.reset();return r;
+      }
+    }
+    out=value;
+  }
+  return r;
+}
 MemoryReply RemoteMemory::peer_stats(PeerTransportStats& out,TcpDeadline d){
   out={};if(!supports_peer_reuse())return {IoStatus::ok,MemoryStatus::unavailable};
   auto r=call(MemoryOp::peer_stats,{},24,d);

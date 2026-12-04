@@ -21,10 +21,15 @@ enum class ArgKind:std::uint32_t { u32=1,u64=2,buffer=3,u8=4,u16=5 };
 struct KernelArg {ArgKind kind;std::uint64_t value;std::uint64_t offset=0;};
 inline constexpr std::size_t max_kernel_args=64, max_ptx_bytes=512*1024;
 inline constexpr std::size_t reduction_max_bytes=2*1024*1024;
+struct GpuLocation {
+  DeviceUuid uuid{};
+  std::array<std::uint8_t,32> pci_bus_id{}; // NUL-terminated driver string
+};
 class MemoryBackend {
 public:
   virtual ~MemoryBackend()=default;
   virtual MemoryStatus context_uuid(DeviceUuid&) {return MemoryStatus::unavailable;}
+  virtual MemoryStatus gpu_location(GpuLocation&){return MemoryStatus::unavailable;}
   virtual MemoryStatus reset_context() {return MemoryStatus::unavailable;}
   virtual MemoryStatus memory_info(MemoryInfo&) {return MemoryStatus::unavailable;}
   virtual MemoryStatus allocate(std::size_t,DeviceAddress&)=0;
@@ -79,6 +84,7 @@ public:
   MemorySession& operator=(const MemorySession&)=delete;
   MemoryStatus reset_context();
   MemoryStatus context_uuid(DeviceUuid& out){return backend_?backend_->context_uuid(out):MemoryStatus::unavailable;}
+  MemoryStatus gpu_location(GpuLocation& out){return backend_?backend_->gpu_location(out):MemoryStatus::unavailable;}
   MemoryStatus memory_info(MemoryInfo&);
   AllocationResult allocate(std::uint64_t bytes);
   MemoryStatus free(std::uint64_t handle);

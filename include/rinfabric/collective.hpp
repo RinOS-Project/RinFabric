@@ -23,6 +23,7 @@ struct CollectivePlan {
   std::array<std::size_t,collective_rank_limit> tree_order{};
   std::array<RankLinkCost,collective_rank_limit> links{};
   double tree_estimated_ns=0,ring_estimated_ns=0;
+  std::size_t measured_edges=0,tree_direct_edges=0,ring_direct_edges=0;
 };
 struct CollectiveResult {
   IoStatus io=IoStatus::ok;
@@ -84,6 +85,9 @@ public:
   CollectiveResult allreduce_tree_sum_f32(std::span<const TensorView>,std::span<const TensorView>,TcpDeadline)const;
   // Read-only planning from exclusively owned sessions' RPC metrics.
   CollectivePlan plan_allreduce(std::span<const TensorView>)const noexcept;
+  // Query authenticated peer directories and actual successful link history.
+  // No probe payload or user data mutation; failure is reported, not ignored.
+  MemoryReply plan_allreduce_observed(std::span<const TensorView>,CollectivePlan&,TcpDeadline)const;
   // Rank i receives shard i of the sum of full inputs. Equal shard sizes,
   // disjoint input/output or exact rank-local shard alias. Auto GPU ring,
   // host fallback only before output modification.

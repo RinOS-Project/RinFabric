@@ -301,6 +301,7 @@ bool full_views(std::span<const TensorView> in,std::span<const TensorView> out)n
 }
 struct DirectTopology {
   std::array<PeerDirectory,collective_rank_limit> nodes{};
+  std::array<PeerLinkTable,collective_rank_limit> samples{};
   bool linked(std::size_t a,std::size_t b)const noexcept{
     const auto x=nodes[a],y=nodes[b];
     return x.id&&y.id&&x.id!=y.id&&(x.allowed&peer_bit(y.id))&&(y.allowed&peer_bit(x.id));
@@ -309,7 +310,7 @@ struct DirectTopology {
     for(std::size_t i=0;i<nodes.size();++i)for(std::size_t j=0;j<i;++j)if(linked(i,j))return true;return false;
   }
 };
-bool discover_direct(std::span<const TensorView> in,DirectTopology& topology,Execution& exec){
+bool discover_direct(std::span<const TensorView> in,DirectTopology& topology,Execution& exec,bool measure=false){
   if(!optimization_enabled("RINFABRIC_COLLECTIVE_PEER"))return true;
   std::uint64_t seen=0;
   for(std::size_t i=0;i<in.size();++i)if(in[i].session->supports_peer_directory()){
@@ -320,6 +321,10 @@ bool discover_direct(std::span<const TensorView> in,DirectTopology& topology,Exe
       exec.result.status=r.status==MemoryStatus::ok?MemoryStatus::invalid:r.status;return false;
     }
     seen|=bit;
+    if(measure&&bit&&in[i].session->supports_peer_link_samples()){
+      auto r=in[i].session->peer_link_samples(topology.samples[i],exec.deadline);
+      if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok){exec.result.failed_rank=i;exec.result.failed_ranks=rank_bit(i);exec.result.io=r.io;exec.result.status=r.status;return false;}
+    }
   }
   return true;
 }
@@ -405,7 +410,7 @@ bool direct_edges(RankTeam& team,std::span<const DirectEdge> edges,const DirectT
 inline constexpr std::size_t ring_host_budget=8*1024*1024;
 // Metrics include framing, GPU work and transport. Use them only as
 // coarse service-cost hints, never as measured peer-to-peer bandwidth.
-CollectivePlan plan_reduction(std::span<const TensorView> in,std::size_t chunk,std::size_t parallel)noexcept{
+CollectivePlan plan_reduction(std::span<const TensorView> in,std::size_t chunk,std::size_t parallel,const DirectTopology* topology=nullptr)noexcept{
   CollectivePlan p{};
   if(!valid_views(in)||chunk<4||chunk>collective_chunk_limit||!valid_parallel(parallel))return p;
   p.ranks=in.size();
@@ -452,6 +457,47 @@ CollectivePlan plan_reduction(std::span<const TensorView> in,std::size_t chunk,s
   p.tree_estimated_ns=tree_tiles*tree_waves*7*service+4*bytes*tree_waves*slowest;
   p.ring_estimated_ns=ring_tiles*ring_waves*(n-1)*7*service+
       4*bytes*ring_waves*(n-1)/n*slowest;
+  if(topology&&topology->any()){
+    auto edge_cost=[&](std::size_t from,std::size_t to,double bytes){
+      const auto& a=p.links[from];const auto& b=p.links[to];
+      const double relay=a.service_ns+b.service_ns+bytes*(1/a.bytes_per_ns+1/b.bytes_per_ns);
+      if(!topology->linked(from,to))return relay;
+      const auto& s=topology->samples[from][topology->nodes[to].id-1];
+      if(s.samples>=2&&s.bytes>=4096&&s.payload_ns){
+        const auto latency=std::clamp(double(s.admission_ns)/s.samples,1000.0,1e10);
+        const auto rate=std::clamp(double(s.bytes)/s.payload_ns,0.000125,25.0);
+        return latency+bytes/rate+a.service_ns+b.service_ns;
+      }
+      // Unknown direct costs are not assumed to have zero latency.
+      return relay+std::max(a.service_ns,b.service_ns);
+    };
+    for(std::size_t i=0;i<n;++i)for(std::size_t j=0;j<n;++j)if(topology->linked(i,j)){
+      const auto& s=topology->samples[i][topology->nodes[j].id-1];if(s.samples>=2&&s.bytes>=4096)++p.measured_edges;
+    }
+    // Keep the fastest root; greedily assign remaining positions to
+    // minimize bidirectional parent cost. Rank/shard identity is unchanged.
+    for(std::size_t i=1;i<n;++i){
+      const auto parent=p.tree_order[i-(i&(~i+1))];std::size_t best=i;
+      auto cost=[&](std::size_t j){auto child=p.tree_order[j];return edge_cost(child,parent,tile)+edge_cost(parent,child,tile);};
+      for(std::size_t j=i+1;j<n;++j)if(cost(j)<cost(best))best=j;
+      std::swap(p.tree_order[i],p.tree_order[best]);
+    }
+    double tree=0,ring=0;
+    // Conservative serial per-level sums: matching-wave concurrency is
+    // not treated as a guaranteed speedup on shared NICs.
+    for(std::size_t stride=1;stride<n;stride*=2)
+      for(std::size_t j=0;j+stride<n;j+=2*stride){
+        auto a=p.tree_order[j],b=p.tree_order[j+stride];
+        tree+=edge_cost(a,b,tile)+edge_cost(b,a,tile)+3*service;
+        if(topology->linked(a,b))++p.tree_direct_edges;
+      }
+    for(std::size_t i=0;i<n;++i){
+      auto j=(i+1)%n;ring+=2*edge_cost(i,j,tile)+3*service;
+      if(topology->linked(i,j))++p.ring_direct_edges;
+    }
+    p.tree_estimated_ns=tree*tree_tiles;
+    p.ring_estimated_ns=ring*ring_tiles*(n-1);
+  }
   if(in[0].bytes>=256*1024&&p.ring_estimated_ns<=p.tree_estimated_ns)p.preferred=ReductionPath::ring;
   else p.preferred=ReductionPath::tree;
   return p;
@@ -866,6 +912,10 @@ CollectiveResult Collective::allreduce_sum_f32(std::span<const TensorView> in,st
     const auto chunk=static_cast<std::size_t>(std::min<std::uint64_t>(chunk_-chunk_%4,in.front().bytes));
     if(optimization_enabled("RINFABRIC_COLLECTIVE_GPU_REDUCE")){
       auto plan=plan_reduction(in,chunk,parallel_);
+      if(in.size()>=3&&in[0].bytes>=64*1024&&optimization_enabled("RINFABRIC_COLLECTIVE_PEER")){
+        DirectTopology topology{};if(!discover_direct(in,topology,exec,true))return exec.result;
+        plan=plan_reduction(in,chunk,parallel_,&topology);
+      }
       const bool ring=optimization_enabled("RINFABRIC_COLLECTIVE_RING")&&in.size()>=3&&in[0].bytes>=256*1024;
       const bool tree=optimization_enabled("RINFABRIC_COLLECTIVE_TREE")&&in.size()>=3&&in[0].bytes>=64*1024;
       if(plan.preferred==ReductionPath::ring||plan.preferred==ReductionPath::tree){
@@ -907,9 +957,19 @@ CollectiveResult Collective::allreduce_sum_f32(std::span<const TensorView> in,st
 CollectivePlan Collective::plan_allreduce(std::span<const TensorView> in)const noexcept{
   return plan_reduction(in,chunk_-chunk_%4,parallel_);
 }
+MemoryReply Collective::plan_allreduce_observed(std::span<const TensorView> in,CollectivePlan& plan,TcpDeadline d)const{
+  plan={};
+  if(!valid_views(in)||chunk_<4||chunk_>collective_chunk_limit||!valid_parallel(parallel_))return {IoStatus::ok,MemoryStatus::invalid};
+  Execution exec{{},in.size(),d};exec.result.phase=CollectivePhase::prepare;
+  try{
+    DirectTopology topology{};if(!discover_direct(in,topology,exec,true))return {exec.result.io,exec.result.status};
+    plan=plan_reduction(in,chunk_-chunk_%4,parallel_,&topology);return {IoStatus::ok,MemoryStatus::ok};
+  }catch(...){return {IoStatus::error,MemoryStatus::driver_error};}
+}
 CollectiveResult Collective::allreduce_tree_sum_f32(std::span<const TensorView> in,std::span<const TensorView> out,TcpDeadline d)const{
   if(chunk_<4||chunk_>collective_chunk_limit||!valid_parallel(parallel_)||!full_views(in,out))return {};
-  auto plan=plan_reduction(in,chunk_-chunk_%4,parallel_);
+  CollectivePlan plan{};auto observed=plan_allreduce_observed(in,plan,d);
+  if(observed.io!=IoStatus::ok||observed.status!=MemoryStatus::ok){CollectiveResult result{};result.io=observed.io;result.status=observed.status;result.phase=CollectivePhase::prepare;return result;}
   if(auto r=tree_reduce(in,out,chunk_-chunk_%4,parallel_,plan,d))return *r;
   CollectiveResult result{};result.status=MemoryStatus::unavailable;result.phase=CollectivePhase::prepare;return result;
 }
