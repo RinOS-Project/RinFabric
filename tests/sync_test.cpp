@@ -46,8 +46,9 @@ struct Fake final:MemoryBackend{
   MemoryStatus destroy_sync(SyncKind,NativeObject)override{++destroyed;return MemoryStatus::ok;}
   MemoryStatus synchronize(SyncKind,NativeObject)override{return MemoryStatus::ok;}
   MemoryStatus query(SyncKind kind,NativeObject o)override{return kind==SyncKind::stream&&o?MemoryStatus::not_ready:MemoryStatus::ok;}
-  MemoryStatus record(NativeObject,NativeObject)override{return MemoryStatus::ok;}
-  MemoryStatus wait_event(NativeObject,NativeObject)override{return MemoryStatus::ok;}
+  unsigned record_calls=0,wait_calls=0;
+  MemoryStatus record(NativeObject,NativeObject)override{++record_calls;return MemoryStatus::ok;}
+  MemoryStatus wait_event(NativeObject,NativeObject)override{++wait_calls;return MemoryStatus::ok;}
   MemoryStatus synchronize_context()override{return MemoryStatus::ok;}
 };
 int main(){
@@ -303,6 +304,45 @@ int main(){
        session->query_transfer(last)!=MemoryStatus::ok||session->free(a.handle)!=MemoryStatus::ok)return 104;
     std::uint64_t rejected=99;
     if(session->upload_async(a.handle,0,data,0,&rejected)!=MemoryStatus::invalid||rejected)return 105;
+  }
+  // Validate the whole envelope before dispatch. A runtime error stops
+  // the suffix but preserves the acknowledged prefix.
+  for(bool enabled:{false,true}){
+    Fake* fake=nullptr;
+    constexpr auto base=feature_memory|feature_legacy_stream|(submission_batch_features&~feature_submission_batch);
+    MemoryDispatcher dispatcher({1,base|(enabled?feature_submission_batch:0u),1024},
+      [&](std::uint32_t,MemoryStatus& status){status=MemoryStatus::ok;auto b=std::make_unique<Fake>(destroyed);fake=b.get();return b;},64,8);
+    std::uint32_t id=2;
+    auto send=[&](MemoryOp op,std::vector<std::uint8_t> payload={}){
+      return dispatcher.dispatch({{static_cast<std::uint32_t>(op),id++,static_cast<std::uint32_t>(payload.size())},std::move(payload)});
+    };
+    auto encode=[](std::initializer_list<SubmissionCommand> list){
+      std::vector<std::uint8_t> b;for(const auto& c:list){put(b,static_cast<std::uint32_t>(c.op),4);for(auto w:c.words)put(b,w);}return b;
+    };
+    if(!send(MemoryOp::open,{0,0,0,0}))return 109;
+    auto a=send(MemoryOp::allocate,words({16})),b=send(MemoryOp::allocate,words({16})),ev=send(MemoryOp::event_create);
+    if(!a||!b||!ev||a->payload.size()!=12||b->payload.size()!=12||ev->payload.size()!=12)return 110;
+    auto ah=get(a->payload,4),bh=get(b->payload,4),eh=get(ev->payload,4);
+    auto record=SubmissionCommand::record(eh,0),wait=SubmissionCommand::wait(0,eh);
+    auto copy=SubmissionCommand::copy(bh,0,ah,0,16,0);
+    auto malformed=wait;malformed.words[5]=1;
+    if(send(MemoryOp::submission_batch,encode({record,malformed}))||fake->record_calls)return 111;
+    if(!enabled){if(send(MemoryOp::submission_batch,encode({record}))||fake->record_calls)return 112;continue;}
+    auto batch=send(MemoryOp::submission_batch,encode({copy,record,wait}));
+    if(!batch||batch->payload.size()!=40||get(batch->payload,0,4)||get(batch->payload,4,4)||!get(batch->payload,8)||
+       get(batch->payload,16,4)||get(batch->payload,20)||get(batch->payload,28,4)||get(batch->payload,32)||
+       fake->record_calls!=1||fake->wait_calls!=1)return 113;
+    auto invalid=SubmissionCommand::copy(bh,16,ah,0,16,0);
+    auto stopped=send(MemoryOp::submission_batch,encode({record,invalid,wait}));
+    if(!stopped||stopped->payload.size()!=40||get(stopped->payload,4,4)||
+       get(stopped->payload,16,4)!=static_cast<unsigned>(MemoryStatus::invalid)||get(stopped->payload,20)||
+       get(stopped->payload,28,4)!=submission_skipped||get(stopped->payload,32)||
+       fake->record_calls!=2||fake->wait_calls!=1)return 114;
+    if(send(MemoryOp::submission_batch)||send(MemoryOp::submission_batch,std::vector<std::uint8_t>(17*submission_command_bytes))||
+       send(MemoryOp::submission_batch,encode({{MemoryOp::free,{ah}}})))return 115;
+    auto noop=send(MemoryOp::submission_batch,encode({SubmissionCommand::copy(ah,0,ah,0,16,0)}));
+    if(!noop||noop->payload.size()!=16||get(noop->payload,4,4)||get(noop->payload,8))return 116;
+    if(!send(MemoryOp::context_sync)||!send(MemoryOp::close))return 117;
   }
   return 0;
 }

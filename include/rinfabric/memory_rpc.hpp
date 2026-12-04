@@ -4,8 +4,36 @@
 #include <functional>
 #include <rinfabric/device_rpc.hpp>
 namespace rinfabric {
-inline constexpr std::uint32_t feature_memory=2u, feature_sync=4u, feature_kernel=8u, feature_binary_module=16u, feature_small_scalar=32u, feature_param_info=64u, feature_memory_info=128u, feature_context_reset=256u, feature_uuid_open=1024u, feature_legacy_stream=2048u, feature_thread_streams=4096u, feature_sync_query=8192u, feature_async_d2d=16384u, feature_async_h2d=32768u, feature_async_d2h=65536u, feature_dependency_retire=131072u, feature_transfer_credits=262144u, feature_staging_reserve=524288u, feature_staging_control=1048576u, feature_transfer_receipts=2097152u, feature_transfer_query_batch=4194304u;
-enum class MemoryOp:std::uint32_t { context_reset=30, memory_info=31, open=32, allocate=33, free=34, upload=35, download=36, copy=37, close=38, stream_create=40, stream_destroy=41, stream_sync=42, event_create=43, event_destroy=44, event_record=45, event_sync=46, stream_wait_event=47, context_sync=48, module_load=49, module_unload=50, function_get=51, function_release=52, kernel_launch=53, module_image_load=54, function_param_info=55, stream_query=56, event_query=57, copy_async=58, upload_async=59, download_async=60, download_collect=61, transfer_credits=62, staging_reserve=63, staging_cancel=64, transfer_query=65, transfer_query_batch=66 };
+inline constexpr std::uint32_t feature_memory=2u, feature_sync=4u, feature_kernel=8u, feature_binary_module=16u, feature_small_scalar=32u, feature_param_info=64u, feature_memory_info=128u, feature_context_reset=256u, feature_uuid_open=1024u, feature_legacy_stream=2048u, feature_thread_streams=4096u, feature_sync_query=8192u, feature_async_d2d=16384u, feature_async_h2d=32768u, feature_async_d2h=65536u, feature_dependency_retire=131072u, feature_transfer_credits=262144u, feature_staging_reserve=524288u, feature_staging_control=1048576u, feature_transfer_receipts=2097152u, feature_transfer_query_batch=4194304u, feature_submission_batch=8388608u;
+enum class MemoryOp:std::uint32_t { context_reset=30, memory_info=31, open=32, allocate=33, free=34, upload=35, download=36, copy=37, close=38, stream_create=40, stream_destroy=41, stream_sync=42, event_create=43, event_destroy=44, event_record=45, event_sync=46, stream_wait_event=47, context_sync=48, module_load=49, module_unload=50, function_get=51, function_release=52, kernel_launch=53, module_image_load=54, function_param_info=55, stream_query=56, event_query=57, copy_async=58, upload_async=59, download_async=60, download_collect=61, transfer_credits=62, staging_reserve=63, staging_cancel=64, transfer_query=65, transfer_query_batch=66, submission_batch=67 };
+// Fixed-width v1 submission batch: opcode + six u64 words, big endian.
+inline constexpr std::size_t submission_batch_limit=16,submission_command_bytes=52,submission_result_bytes=12;
+inline constexpr std::uint32_t submission_skipped=0xffffffffu;
+inline constexpr auto submission_batch_features=feature_submission_batch|feature_sync|feature_sync_query|feature_async_d2d|feature_transfer_receipts|feature_dependency_retire;
+struct SubmissionCommand {
+  MemoryOp op{};
+  std::array<std::uint64_t,6> words{};
+  static SubmissionCommand copy(std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes,std::uint64_t stream){
+    return {MemoryOp::copy_async,{dst,doff,src,soff,bytes,stream}};
+  }
+  static SubmissionCommand record(std::uint64_t event,std::uint64_t stream){return {MemoryOp::event_record,{event,stream}};}
+  static SubmissionCommand wait(std::uint64_t stream,std::uint64_t event){return {MemoryOp::stream_wait_event,{stream,event}};}
+  bool valid(std::uint32_t features)const noexcept{
+    auto stream_ok=[&](auto stream){return stream||(features&feature_legacy_stream);};
+    if(op==MemoryOp::copy_async)return words[0]&&words[2]&&stream_ok(words[5]);
+    if(op!=MemoryOp::event_record&&op!=MemoryOp::stream_wait_event)return false;
+    for(std::size_t i=2;i<words.size();++i)if(words[i])return false;
+    return op==MemoryOp::event_record?words[0]&&stream_ok(words[1]):words[1]&&stream_ok(words[0]);
+  }
+  bool needs_receipt()const noexcept{
+    return op==MemoryOp::copy_async&&words[4]&&(words[0]!=words[2]||words[1]!=words[3]);
+  }
+};
+struct SubmissionResult {
+  bool attempted=false;
+  MemoryStatus status=MemoryStatus::driver_error;
+  std::uint64_t receipt=0;
+};
 inline constexpr std::uint32_t memory_reply_opcode=39;
 inline constexpr std::uint32_t memory_min_frame=40;
 struct MemoryReply { IoStatus io=IoStatus::error; MemoryStatus status=MemoryStatus::driver_error; std::uint64_t handle=0; std::vector<std::uint8_t> data; };
@@ -44,6 +72,8 @@ public:
   MemoryReply cancel_staging_wait(TcpDeadline);
   MemoryReply query_transfer(std::uint64_t receipt,TcpDeadline);
   MemoryReply query_transfers(std::span<const std::uint64_t>,std::span<MemoryStatus>,TcpDeadline);
+  // Outer success means a validated result vector, not all commands succeeded.
+  MemoryReply submit_batch(std::span<const SubmissionCommand>,std::span<SubmissionResult>,TcpDeadline);
   MemoryReply open(std::uint32_t ordinal,TcpDeadline);
   MemoryReply open(std::uint32_t ordinal,const DeviceUuid&,TcpDeadline);
   MemoryReply allocate(std::uint64_t,TcpDeadline);

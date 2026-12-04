@@ -25,11 +25,26 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
   if(op==MemoryOp::transfer_credits&&(!(caps_.features&feature_transfer_credits)||!(caps_.features&feature_sync_query)||!(caps_.features&feature_async_d2d)||!(caps_.features&(feature_async_h2d|feature_async_d2h))))return {};
   if(op==MemoryOp::upload_async&&(!(caps_.features&feature_async_h2d)||!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query)))return {};
   if(op==MemoryOp::transfer_query_batch&&!(caps_.features&feature_transfer_query_batch))return {};
+  if(op==MemoryOp::submission_batch&&(caps_.features&submission_batch_features)!=submission_batch_features)return {};
   if((op==MemoryOp::transfer_query||op==MemoryOp::transfer_query_batch)&&(!(caps_.features&feature_transfer_receipts)||!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query)))return {};
   if(op==MemoryOp::copy_async&&(!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query)))return {};
   if(op==MemoryOp::function_param_info && !(caps_.features&feature_param_info))return {};
   if(op==MemoryOp::module_image_load && !(caps_.features&feature_binary_module))return {};
+  std::array<SubmissionCommand,submission_batch_limit> commands{};
+  std::size_t command_count=0;
   switch(op){
+    case MemoryOp::submission_batch:{
+      if(b.empty()||b.size()%submission_command_bytes||b.size()/submission_command_bytes>submission_batch_limit)return {};
+      command_count=b.size()/submission_command_bytes;
+      if(4+command_count*submission_result_bytes>caps_.frame_limit)return {};
+      for(std::size_t i=0;i<command_count;++i){
+        auto pos=i*submission_command_bytes;
+        auto& command=commands[i];command.op=static_cast<MemoryOp>(get(b,pos,4));
+        for(std::size_t j=0;j<command.words.size();++j)command.words[j]=get(b,pos+4+j*8);
+        if(!command.valid(caps_.features))return {};
+      }
+      break;
+    }
     case MemoryOp::module_image_load:if(b.size()<=4||b.size()-4>max_module_bytes)return {};break;
     case MemoryOp::open:if(b.size()!=((caps_.features&feature_uuid_open)?20u:4u))return {};break;
     case MemoryOp::allocate:case MemoryOp::free:if(b.size()!=8)return {};break;
@@ -80,6 +95,31 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
   }
   if(!session_)return reply(id,MemoryStatus::invalid);
   switch(op){
+    case MemoryOp::submission_batch:{
+      // Reserve the entire response before executing any command.
+      Frame result{{memory_reply_opcode,id,0},{}};
+      auto& data=result.payload;data.reserve(4+command_count*submission_result_bytes);
+      put(data,static_cast<std::uint32_t>(MemoryStatus::ok),4);
+      bool stopped=false;
+      std::uint64_t last_receipt=0;
+      for(std::size_t i=0;i<command_count;++i){
+        if(stopped){put(data,submission_skipped,4);put(data,0);continue;}
+        const auto& cmd=commands[i];const auto& w=cmd.words;
+        MemoryStatus status=MemoryStatus::driver_error;std::uint64_t receipt=0;
+        switch(cmd.op){
+          case MemoryOp::copy_async:status=session_->copy_async(w[0],w[1],w[2],w[3],w[4],w[5],&receipt);break;
+          case MemoryOp::event_record:status=session_->record(w[0],w[1]);break;
+          case MemoryOp::stream_wait_event:status=session_->wait_event(w[0],w[1]);break;
+          default:return {};
+        }
+        if(status>MemoryStatus::limit)status=MemoryStatus::driver_error;
+        if(status==MemoryStatus::ok&&(bool(receipt)!=cmd.needs_receipt()||(receipt&&receipt<=last_receipt)))return {};
+        if(status!=MemoryStatus::ok){receipt=0;stopped=true;}
+        if(receipt)last_receipt=receipt;
+        put(data,static_cast<std::uint32_t>(status),4);put(data,receipt);
+      }
+      result.header.payload_size=static_cast<std::uint32_t>(data.size());return result;
+    }
     case MemoryOp::context_reset:{
       auto status=session_->reset_context();
       if(status==MemoryStatus::ok&&expected_uuid_){
