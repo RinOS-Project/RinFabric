@@ -1196,11 +1196,17 @@ void poll_idle_contexts(State& s,std::uintptr_t& cursor){
 enum class AsyncCopyKind {upload,download,device};
 CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdeviceptr src,void* host_dst,const void* host_src,std::size_t bytes,CUstream stream){
   auto c=bound(s);
+  constexpr auto reservation_features=feature_transfer_credits|feature_staging_reserve;
+  const auto* stream_env=env("RINFABRIC_HOST_ASYNC_STREAM_DOWNLOAD");
+  const bool streamed_download=!c->native&&kind==AsyncCopyKind::download&&
+    (c->features&reservation_features)==reservation_features&&
+    async_chunk_count(bytes,async_download_chunk_limit(c->frame_limit))>async_upload_max_chunks;
+  const bool queue_streamed=streamed_download&&stream_env&&std::strcmp(stream_env,"1")==0;
   auto can_queue=[&]{
     return !c->native&&c->submission_lane&&
       (kind==AsyncCopyKind::device||
        (kind==AsyncCopyKind::upload&&c->queued_upload_enabled&&bytes<=Context::upload_snapshot_limit)||
-       (kind==AsyncCopyKind::download&&c->queued_download_enabled&&async_upload_fits(bytes,async_download_chunk_limit(c->frame_limit))));
+       (kind==AsyncCopyKind::download&&c->queued_download_enabled&&(queue_streamed||async_upload_fits(bytes,async_download_chunk_limit(c->frame_limit)))));
   };
   if(c->pending_copy()){
     // Explicit and legacy streams resolve locally. A new PTDS stream
@@ -1287,9 +1293,7 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
   // Reserve after full range/lease validation and before sending any data.
   // Reservation never enqueues DMA, so even a lost reservation reply can
   // cancel this local ticket. Connection invalidation still happens in RPC.
-  constexpr auto reservation_features=feature_transfer_credits|feature_staging_reserve;
-  const bool streamed_download=!c->native&&kind==AsyncCopyKind::download&&(c->features&reservation_features)==reservation_features&&async_chunk_count(bytes,async_download_chunk_limit(c->frame_limit))>async_upload_max_chunks;
-  if(streamed_download&&!c->transfers.prepare_streaming_writeback(*ticket)){
+  if(streamed_download&&!queued_copy&&!c->transfers.prepare_streaming_writeback(*ticket)){
     std::lock_guard lock(s.host_lease_mutex);c->transfers.cancel_unsubmitted(*ticket);return CUDA_ERROR_OUT_OF_MEMORY;
   }
   if(!queued_copy&&!streamed_download&&!c->native&&kind==AsyncCopyKind::download&&(c->features&reservation_features)==reservation_features){
@@ -1316,7 +1320,14 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
         auto reply=std::make_shared<MemoryReply>();
         std::shared_ptr<QueuedUpload> upload;
         std::shared_ptr<QueuedDownload> download;
-        if(kind==AsyncCopyKind::download)download=std::make_shared<QueuedDownload>();
+        if(kind==AsyncCopyKind::download){
+          download=std::make_shared<QueuedDownload>();
+          if(streamed_download&&!download->prepare_streaming(bytes)){
+            c->transfers.release_queued_command(*dependency,identity);
+            std::lock_guard lock(s.host_lease_mutex);c->transfers.cancel_unsubmitted(*ticket);
+            return CUDA_ERROR_OUT_OF_MEMORY;
+          }
+        }
         const auto charge=kind==AsyncCopyKind::upload?bytes:std::size_t{0};
         if(charge){
           // The conservative context budget includes ready-but-unfinalized
@@ -1380,11 +1391,29 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
            (c->features&submission_staging_features)==submission_staging_features){
           if(upload&&staged_wave_fits(bytes,upload_chunk,frame,false))
             wave_range=s.addresses.resolve(c->id,dst,bytes);
-          else if(download&&staged_wave_fits(bytes,download_chunk,frame,true))
+          else if(download&&!streamed_download&&staged_wave_fits(bytes,download_chunk,frame,true))
             wave_range=s.addresses.resolve(c->id,src,bytes);
         }
         auto queued=c->submission_lane->enqueue(charge,transfer_deadline,[pointers,reply,upload,download,dst,src,bytes,handle,transfer_deadline,download_chunk,reserve_download,wave_range,frame,upload_chunk]{
           auto send=[&](auto commands,auto results,auto d){return pointers->submit_batch(commands,results,d);};
+          if(download&&download->streaming){
+            auto outcome=download->dispatch_streaming(bytes,download_chunk,transfer_deadline,
+              [&](auto& credits){return pointers->transfer_credits(credits,transfer_deadline);},
+              [&](auto count){return pointers->reserve_staging(true,count,transfer_deadline);},
+              [&](auto offset,auto n){return pointers->download_async(src+offset,n,handle,transfer_deadline);},
+              [&](auto id,auto n,auto deadline){
+                const auto stop=std::min(deadline,std::chrono::steady_clock::now()+std::chrono::milliseconds(250));
+                MemoryReply result{IoStatus::ok,MemoryStatus::not_ready};
+                while(std::chrono::steady_clock::now()<stop){
+                  result=pointers->collect_download(id,n,stop);
+                  if(result.io!=IoStatus::ok||result.status!=MemoryStatus::not_ready)return result;
+                  std::this_thread::sleep_until(std::min(stop,std::chrono::steady_clock::now()+std::chrono::milliseconds(1)));
+                }
+                return result;
+              });
+            reply->io=download->reply.io;reply->status=download->reply.status;
+            return outcome;
+          }
           if(download){
             auto outcome=wave_range?download->dispatch_waves(wave_range->handle,wave_range->offset,handle,bytes,download_chunk,frame,transfer_deadline,send):download->dispatch(bytes,download_chunk,transfer_deadline,[&](auto count){
               return reserve_download?pointers->reserve_staging(true,count,transfer_deadline):MemoryReply{IoStatus::ok,MemoryStatus::ok};

@@ -237,6 +237,14 @@ public:
  bool prepare_streaming_writeback(Ticket t)noexcept{
    auto s=find(t);return s&&s->phase==Phase::reserved&&s->writeback&&!s->segment_count&&s->staged.allocate(s->writeback_bytes);
  }
+ // Move worker-private, already collected bytes into the reserved ledger.
+ // No allocation, no host write and no duplicate budget charge at handoff.
+ bool adopt_streaming_writeback(Ticket t,DeferredDownload&& scratch,std::size_t prefix)noexcept{
+   auto s=find(t);
+   if(!s||s->phase!=Phase::reserved||!s->writeback||s->segment_count||s->staged.size()||
+      scratch.size()!=s->writeback_bytes||prefix>scratch.size())return false;
+   s->staged=std::move(scratch);s->staged_prefix=prefix;return true;
+ }
  template<class Collect> bool stage_writeback_wave(Ticket t,Collect&& collect){
    auto s=find(t);if(!s||s->phase!=Phase::reserved||!s->staged.size()||!s->segment_count)return false;
    for(std::size_t i=0;i<s->segment_count;++i){

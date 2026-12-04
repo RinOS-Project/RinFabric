@@ -315,6 +315,56 @@ int main(){
    ledger.release_queued_command(*r2,c);ledger.release_queued_command(*w2,b);
    if(ledger.confirm_context()!=2||!leases.empty())return 135;
  }
+ // Streaming queued downloads own scratch until the FIFO result is
+ // finalized. A public fence is the only host writeback boundary.
+ for(unsigned mode=0;mode<4;++mode){
+   HostAllocations hosts;DeviceLeases leases;
+   unsigned char output[40]{};
+   auto storage=std::make_unique<TransferCompletion>();auto& ledger=*storage;
+   auto entry=hosts.reserve(1,sizeof(output));if(!entry)return 136;entry->pointer=output;
+   TransferCompletion::Resources res;res.host=hosts.acquire(1,output,sizeof(output));res.source=leases.acquire(4096,1,resolve);
+   auto t=ledger.reserve(CompletionStream::legacy(),std::move(res));
+   if(!t||!ledger.prepare_writeback(*t,output,sizeof(output)))return 137;
+   QueuedDownload job;
+   if(!job.prepare_streaming(sizeof(output))||DeferredDownload::used_bytes()!=sizeof(output))return 138;
+   unsigned sent=0,credits_calls=0,reserves=0,collections=0;
+   auto outcome=job.dispatch_streaming(sizeof(output),4,HostSubmissionQueue::Clock::now()+std::chrono::seconds(5),
+     [&](TransferCredits& credits){
+       ++credits_calls;credits.download=mode==3&&credits_calls==1?0:3;
+       return MemoryReply{IoStatus::ok,MemoryStatus::ok};
+     },[&](auto count){
+       ++reserves;
+       return MemoryReply{IoStatus::ok,count&&count<=3?MemoryStatus::ok:MemoryStatus::invalid};
+     },[&](auto offset,auto n){
+       ++sent;
+       if(offset!=(sent-1)*4||n!=4)return MemoryReply{IoStatus::error};
+       if(mode==1&&sent==5)return MemoryReply{IoStatus::error};
+       return MemoryReply{IoStatus::ok,MemoryStatus::ok,sent};
+     },[&](auto id,auto n,auto){
+       ++collections;
+       if(mode==2&&id==2)return MemoryReply{IoStatus::error};
+       return MemoryReply{IoStatus::ok,MemoryStatus::ok,0,std::vector<std::uint8_t>(n,static_cast<std::uint8_t>(id))};
+     });
+   using D=HostSubmissionQueue::Dispatch;
+   if(mode==3){
+     if(outcome!=D::rejected||sent||reserves||!ledger.cancel_unsubmitted(*t))return 139;
+     continue;
+   }
+   if(!job.import(ledger,*t)||job.scratch.size()||DeferredDownload::used_bytes()!=sizeof(output)||
+      !ledger.overlaps_writeback(output+39,1)||output[0]||output[12]||output[39])return 140;
+   if(!mode){
+     if(outcome!=D::submitted||sent!=10||collections!=9||reserves!=4||!ledger.submitted(*t)||
+        ledger.confirm_context())return 141;
+   }else if(outcome!=D::uncertain||!ledger.uncertain(*t))return 142;
+   auto collected=ledger.collect_writebacks(std::nullopt,[](auto id,void* dst,auto n){
+     std::memset(dst,static_cast<int>(id),n);return true;
+   });
+   if(!mode){
+     if(!collected||output[0]!=1||output[39]!=10||ledger.confirm_context()!=1||
+        !leases.empty()||entry->leases||DeferredDownload::used_bytes())return 143;
+   }else if(collected||output[0]!=1||output[mode==1?16:4]||ledger.confirm_context()||
+            leases.empty()||entry->leases!=1)return 144;
+ }
  // The dedicated CTest environment supplies a small deterministic budget.
  if(DeferredDownload::used_bytes()!=0)return 73;
  const auto budget=DeferredDownload::configured_limit();
