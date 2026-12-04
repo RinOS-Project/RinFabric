@@ -164,5 +164,16 @@ int main(){
   std::array<CollectiveRendezvous*,1> one{&streams_left};
   if(CollectiveRendezvous::submit_multi(mixed,one,deadline(),completed,[&](auto&&...){++stream_calls;return 0;}).code!=RendezvousCode::invalid||
      completed||stream_calls!=3)return 33;
+  // Scope restrictions only narrow, and are restored on inner End.
+  CollectiveGroupScopes scopes;
+  if(scopes.depth()!=1||!scopes.permits(10)||!scopes.permits(20)||scopes.pop_inner())return 34;
+  if(!scopes.push(10)||scopes.depth()!=2||!scopes.permits(10)||scopes.permits(20)||
+     scopes.push(20)||!scopes.push(0)||scopes.depth()!=3||scopes.permits(20))return 35;
+  if(!scopes.pop_inner()||!scopes.pop_inner()||!scopes.permits(20)||scopes.depth()!=1)return 36;
+  CollectiveGroupScopes fixed(10);
+  for(std::size_t i=1;i<collective_group_depth_limit;++i)if(!fixed.push(i%2?0:10))return 37;
+  if(fixed.push(0)||fixed.depth()!=collective_group_depth_limit||fixed.permits(20))return 38;
+  for(std::size_t i=1;i<collective_group_depth_limit;++i)if(!fixed.pop_inner())return 39;
+  if(fixed.pop_inner()||!fixed.permits(10)||fixed.permits(20))return 40;
   return 0;
 }

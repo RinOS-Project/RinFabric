@@ -37,6 +37,42 @@ int main(){
     completed!=123||completion!=CUDA_SUCCESS)return 23;
  if(rinfabricGroupStartMultiV1(1000)!=CUDA_SUCCESS||
     rinfabricGroupEndV1(&completed)!=CUDA_SUCCESS||completed)return 24;
+ // Nested End is not an execution/admission boundary. An empty
+ // outer synchronous batch is still valid after inner async End.
+ if(rinfabricGroupStartMultiV1(1000)!=CUDA_SUCCESS||
+    rinfabricGroupStartMultiV1(1000)!=CUDA_SUCCESS||
+    rinfabricGroupStartMultiV1(1000)!=CUDA_SUCCESS)return 25;
+ job=123;completed=123;
+ if(rinfabricGroupEndAsyncV1(&job)!=CUDA_SUCCESS||job||
+    rinfabricGroupEndV1(&completed)!=CUDA_SUCCESS||completed||
+    rinfabricGroupEndV1(&completed)!=CUDA_SUCCESS||completed||
+    rinfabricGroupAbortV1()!=CUDA_ERROR_INVALID_VALUE)return 26;
+ for(unsigned i=0;i<8;++i)if(rinfabricGroupStartMultiV1(1000)!=CUDA_SUCCESS)return 27;
+ if(rinfabricGroupStartMultiV1(1000)!=CUDA_ERROR_INVALID_VALUE)return 28;
+ for(unsigned i=0;i<8;++i)if(rinfabricGroupEndV1(&completed)!=CUDA_ERROR_INVALID_VALUE||completed)return 29;
+ if(rinfabricGroupAbortV1()!=CUDA_ERROR_INVALID_VALUE)return 30;
+ if(rinfabricGroupStartMultiV1(1000)!=CUDA_SUCCESS||
+    rinfabricGroupStartMultiV1(1000)!=CUDA_SUCCESS||
+    rinfabricGroupEndV1(nullptr)!=CUDA_ERROR_INVALID_VALUE||
+    rinfabricGroupAbortV1()!=CUDA_ERROR_INVALID_VALUE)return 31;
+ if(rinfabricGroupStartMultiV1(1000)!=CUDA_SUCCESS||
+    rinfabricGroupStartV1(0,1000)!=CUDA_ERROR_INVALID_HANDLE||
+    rinfabricGroupEndV1(&completed)!=CUDA_ERROR_INVALID_VALUE)return 32;
+ if(rinfabricGroupStartMultiV1(1000)!=CUDA_SUCCESS||
+    rinfabricGroupStartMultiV1(1000)!=CUDA_SUCCESS||
+    rinfabricGroupAbortV1()!=CUDA_SUCCESS||
+    rinfabricGroupAbortV1()!=CUDA_ERROR_INVALID_VALUE)return 33;
+ // Staging depth is host-thread local.
+ if(rinfabricGroupStartMultiV1(1000)!=CUDA_SUCCESS)return 34;
+ std::atomic<bool> isolated{false};
+ std::thread independent([&]{
+   size_t done=123;
+   isolated=rinfabricGroupAbortV1()==CUDA_ERROR_INVALID_VALUE&&
+     rinfabricGroupStartMultiV1(1000)==CUDA_SUCCESS&&
+     rinfabricGroupEndV1(&done)==CUDA_SUCCESS&&!done;
+ });
+ independent.join();
+ if(!isolated||rinfabricGroupEndV1(&completed)!=CUDA_SUCCESS||completed)return 35;
  std::atomic<int> failures{0};
  auto test=[&]{CUcontext local=nullptr;if(cuCtxGetCurrent(&local)!=CUDA_ERROR_NOT_INITIALIZED)++failures;if(cuCtxSetCurrent(nullptr)!=CUDA_ERROR_NOT_INITIALIZED)++failures;};
  std::thread a(test),b(test);a.join();b.join();

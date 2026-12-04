@@ -75,16 +75,22 @@ CUresult CUDAAPI rinfabricCollectiveJobResultV1(uint64_t job,CUresult* completio
 // execution. Per-rank call order must match across ranks. End validates
 // all rounds before admission, reserves the communicator through the
 // batch, and returns the positively completed operation prefix.
-// Maximum 16 operations per rank; no nesting. Explicit streams may
-// be registered with CommStageStreamV1. End remains synchronous.
-// Staged contexts and allocations remain caller-owned through End.
-// Abort discards staging without execution. End always clears staging.
+// Maximum 16 operations per rank. Explicit streams may be registered
+// with CommStageStreamV1. Groups nest up to depth eight on one thread.
+// Inner End only closes one scope and returns completed=0 (or job=0).
+// Only the outermost End validates completeness and starts execution;
+// its choice of synchronous/asynchronous mode governs the whole batch.
+// A single-communicator scope cannot be widened by nesting; nested
+// multi scopes inherit that restriction. Earliest deadline applies.
+// A failed nested Start does not add a scope and invalidates staging.
+// Abort or End with a null output discards the entire nesting stack.
+// Staged contexts and allocations remain caller-owned until outer End.
 CUresult CUDAAPI rinfabricGroupStartV1(uint64_t comm,uint32_t timeout_ms);
 // Multi-communicator variant: up to four communicators, 16 operations
 // per communicator. Execute in first-appearance order of collective
 // ordinals; conflicting order on a shared context rejects staging.
 // All communicator admissions must succeed before any execution.
-// No nesting; synchronous and asynchronous GroupEnd/Abort are shared with V1.
+// Nested scopes share the same staging; GroupEnd/Abort are shared with V1.
 CUresult CUDAAPI rinfabricGroupStartMultiV1(uint32_t timeout_ms);
 // Valid only inside an active Start/End on this thread. Every rank of
 // a given operation must use explicit streams or every rank must use
@@ -96,7 +102,9 @@ CUresult CUDAAPI rinfabricGroupStartMultiV1(uint32_t timeout_ms);
 CUresult CUDAAPI rinfabricCommStageStreamV1(uint64_t comm,size_t rank,RinFabricCollectiveOpV1 op,
   CUdeviceptr send,CUdeviceptr recv,uint64_t shard_bytes,size_t root,CUstream stream,uint32_t timeout_ms);
 CUresult CUDAAPI rinfabricGroupEndV1(size_t* completed);
-// Consume nonempty staging and admit a bounded asynchronous job.
+// At the outermost level consume nonempty staging and admit a bounded
+// asynchronous job. Inner EndAsync returns success with job=0 and does
+// not submit; the outermost End determines the execution mode.
 // Before success, the worker preflights all descriptors, reserves all
 // communicators and holds the union of participating context locks.
 // Later CUDA calls serialize behind the job; no same-context overlap.

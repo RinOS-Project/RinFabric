@@ -1237,11 +1237,12 @@ std::shared_future<CollectiveJobResult> find_collective_job(std::uint64_t id){
 struct StagedCommunicatorBatch {
   std::uint64_t comm;
   CollectiveMultiBatch batch;
+  CollectiveGroupScopes scopes;
   TcpDeadline deadline;
   struct ContextOrder {CUcontext context=nullptr;std::size_t sequence=0;};
   std::array<ContextOrder,collective_multi_limit*collective_rank_limit> order{};
   std::size_t used=0;
-  StagedCommunicatorBatch(std::uint64_t id,TcpDeadline end):comm(id),deadline(end){}
+  StagedCommunicatorBatch(std::uint64_t id,TcpDeadline end):comm(id),scopes(id),deadline(end){}
   bool record(CUcontext context,std::size_t sequence)noexcept{
     for(std::size_t i=0;i<used;++i)if(order[i].context==context){
       if(sequence<=order[i].sequence){batch.reject();return false;}
@@ -1252,12 +1253,43 @@ struct StagedCommunicatorBatch {
   }
 };
 thread_local std::optional<StagedCommunicatorBatch> staged_comm;
+CUresult start_staged_group(std::uint64_t comm,std::uint32_t timeout_ms,bool single){
+  auto reject=[](CUresult rc){
+    if(staged_comm)staged_comm->batch.reject();
+    return rc;
+  };
+  try{
+    if(!timeout_ms||timeout_ms>600000)return reject(CUDA_ERROR_INVALID_VALUE);
+    if(single&&(!comm||!find_communicator(comm)))return reject(CUDA_ERROR_INVALID_HANDLE);
+    auto end=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms);
+    if(!staged_comm){staged_comm.emplace(comm,end);return CUDA_SUCCESS;}
+    auto& stage=*staged_comm;
+    if(!stage.batch.valid())return CUDA_ERROR_INVALID_VALUE;
+    if(!stage.scopes.push(comm))return reject(CUDA_ERROR_INVALID_VALUE);
+    stage.deadline=std::min(stage.deadline,end);
+    // A successful Start always requires a matching End. On a failed
+    // deadline check, roll back only this newly added nesting level.
+    if(std::chrono::steady_clock::now()>=stage.deadline){
+      stage.scopes.pop_inner();return reject(CUDA_ERROR_NOT_READY);
+    }
+    return CUDA_SUCCESS;
+  }catch(const std::bad_alloc&){return reject(CUDA_ERROR_OUT_OF_MEMORY);}
+  catch(...){return reject(CUDA_ERROR_UNKNOWN);}
+}
+CUresult close_inner_group(){
+  auto& stage=*staged_comm;
+  if(!stage.batch.valid())return CUDA_ERROR_INVALID_VALUE;
+  if(std::chrono::steady_clock::now()>=stage.deadline){
+    stage.batch.reject();return CUDA_ERROR_NOT_READY;
+  }
+  return CUDA_SUCCESS;
+}
 CUresult stage_rank(std::uint64_t comm,std::size_t rank,RinFabricCollectiveOpV1 op,
     CUdeviceptr send,CUdeviceptr recv,std::uint64_t bytes,std::size_t root,
     std::uint32_t timeout_ms,std::uintptr_t stream=0){
   if(!staged_comm)return CUDA_ERROR_INVALID_VALUE;
   auto& stage=*staged_comm;
-  if((stage.comm&&comm!=stage.comm)||!timeout_ms||timeout_ms>600000){stage.batch.reject();return CUDA_ERROR_INVALID_VALUE;}
+  if(!stage.scopes.permits(comm)||!timeout_ms||timeout_ms>600000){stage.batch.reject();return CUDA_ERROR_INVALID_VALUE;}
   stage.deadline=std::min(stage.deadline,std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms));
   if(std::chrono::steady_clock::now()>=stage.deadline){stage.batch.reject();return CUDA_ERROR_NOT_READY;}
   auto group=find_communicator(comm);
@@ -1360,20 +1392,10 @@ RF_EXPORT CUresult CUDAAPI rinfabricCommCreateV1(const CUcontext* contexts,std::
   catch(...){return CUDA_ERROR_UNKNOWN;}
 }
 RF_EXPORT CUresult CUDAAPI rinfabricGroupStartV1(std::uint64_t comm,std::uint32_t timeout_ms){
-  try{
-    if(staged_comm){staged_comm->batch.reject();return CUDA_ERROR_INVALID_VALUE;}
-    if(!timeout_ms||timeout_ms>600000)return CUDA_ERROR_INVALID_VALUE;
-    auto group=find_communicator(comm);if(!group)return CUDA_ERROR_INVALID_HANDLE;
-    staged_comm.emplace(comm,std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms));
-    return CUDA_SUCCESS;
-  }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
-  catch(...){return CUDA_ERROR_UNKNOWN;}
+  return start_staged_group(comm,timeout_ms,true);
 }
 RF_EXPORT CUresult CUDAAPI rinfabricGroupStartMultiV1(std::uint32_t timeout_ms){
-  if(staged_comm){staged_comm->batch.reject();return CUDA_ERROR_INVALID_VALUE;}
-  if(!timeout_ms||timeout_ms>600000)return CUDA_ERROR_INVALID_VALUE;
-  staged_comm.emplace(0,std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms));
-  return CUDA_SUCCESS;
+  return start_staged_group(0,timeout_ms,false);
 }
 RF_EXPORT CUresult CUDAAPI rinfabricGroupAbortV1(){
   if(!staged_comm)return CUDA_ERROR_INVALID_VALUE;
@@ -1381,17 +1403,20 @@ RF_EXPORT CUresult CUDAAPI rinfabricGroupAbortV1(){
 }
 RF_EXPORT CUresult CUDAAPI rinfabricGroupEndV1(std::size_t* completed){
   if(!staged_comm)return CUDA_ERROR_INVALID_VALUE;
-  auto stage=std::move(*staged_comm);staged_comm.reset();
-  if(!completed)return CUDA_ERROR_INVALID_VALUE;
+  if(!completed){staged_comm.reset();return CUDA_ERROR_INVALID_VALUE;}
   *completed=0;
+  if(staged_comm->scopes.pop_inner())return close_inner_group();
+  auto stage=std::move(*staged_comm);staged_comm.reset();
   const auto result=execute_staged_group(stage);
   *completed=result.completed;return result.status;
 }
 RF_EXPORT CUresult CUDAAPI rinfabricGroupEndAsyncV1(std::uint64_t* job){
   if(job)*job=0;
   if(!staged_comm)return CUDA_ERROR_INVALID_VALUE;
+  if(!job){staged_comm.reset();return CUDA_ERROR_INVALID_VALUE;}
+  if(staged_comm->scopes.pop_inner())return close_inner_group();
   auto stage=std::move(*staged_comm);staged_comm.reset();
-  if(!job||!stage.batch.complete()||!stage.batch.size())return CUDA_ERROR_INVALID_VALUE;
+  if(!stage.batch.complete()||!stage.batch.size())return CUDA_ERROR_INVALID_VALUE;
   // The caller may not continue issuing commands on any participating
   // context until the worker has acquired the entire union.
   try{

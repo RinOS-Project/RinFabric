@@ -66,6 +66,29 @@ public:
   std::size_t size()const noexcept{return count_;}
   const Operation& operation(std::size_t i)const noexcept{return operations_[i];}
 };
+// Nested group scopes share one staging batch. A nested scope may
+// narrow the enclosing communicator restriction, never widen it.
+// Only the outermost End is allowed to submit work.
+inline constexpr std::size_t collective_group_depth_limit=8;
+class CollectiveGroupScopes {
+  std::array<std::uint64_t,collective_group_depth_limit> scopes_{};
+  std::size_t depth_=1;
+public:
+  explicit CollectiveGroupScopes(std::uint64_t comm=0)noexcept{scopes_[0]=comm;}
+  std::size_t depth()const noexcept{return depth_;}
+  bool permits(std::uint64_t comm)const noexcept{
+    return comm&&(!scopes_[depth_-1]||scopes_[depth_-1]==comm);
+  }
+  bool push(std::uint64_t comm)noexcept{
+    if(depth_==scopes_.size()||(comm&&!permits(comm)))return false;
+    const auto effective=comm?comm:scopes_[depth_-1];
+    scopes_[depth_++]=effective;return true;
+  }
+  bool pop_inner()noexcept{
+    if(depth_==1)return false;
+    --depth_;return true;
+  }
+};
 // One thread's bounded staging across several communicators. Order is
 // the first appearance of each (communicator, per-rank ordinal).
 inline constexpr std::size_t collective_multi_limit=4;
@@ -101,6 +124,7 @@ public:
     for(std::size_t i=0;i<groups_;++i)if(!slots_[i].batch->complete())return false;
     return true;
   }
+  bool valid()const noexcept{return !invalid_;}
   std::size_t groups()const noexcept{return groups_;}
   std::size_t size()const noexcept{return count_;}
   std::uint64_t id(std::size_t i)const noexcept{return slots_[i].id;}
