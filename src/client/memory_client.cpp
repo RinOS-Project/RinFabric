@@ -34,6 +34,7 @@ std::string RpcMetrics::json()const{
   field("read_scheduler_request_peak",read_scheduler_request_peak);field("read_scheduler_reply_peak",read_scheduler_reply_peak);
   field("tls_exchange_windows",tls_exchange_windows);field("tls_exchange_failures",tls_exchange_failures);
   field("staged_scatter_batches",staged_scatter_batches);field("staged_scatter_upload_bytes",staged_scatter_upload_bytes);
+  field("collection_direct_batches",collection_direct_batches);field("collection_direct_bytes",collection_direct_bytes);
   field("bulk_windows",bulk_windows);field("bulk_upload_bytes",bulk_upload_bytes);field("bulk_download_bytes",bulk_download_bytes);
   field("bulk_skipped",bulk_skipped);field("bulk_tx_peak",bulk_tx_peak);field("bulk_rx_peak",bulk_rx_peak);
   out<<",\"latency_bins\":[";
@@ -652,15 +653,73 @@ TransferResult RemoteMemory::collect_download_batch(std::span<const DownloadRequ
   if(!size||scratch.size()!=size-4-4*requests.size())return {IoStatus::ok,MemoryStatus::invalid,0};
   std::vector<std::uint8_t> payload;payload.reserve(requests.size()*16);
   for(auto req:requests){put(payload,req.id);put(payload,req.bytes);}
-  auto r=call(MemoryOp::download_collect_batch,std::move(payload),size-4,d,requests.size());
-  if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok)
-    return {r.io==IoStatus::ok?IoStatus::invalid_frame:r.io,r.status,0};
+  std::vector<std::uint8_t> body;
+  std::size_t data_begin=0;
+  if(prefer_tls_exchange_&&size<=tls_exchange_byte_limit-header_size){
+    // Collection consumes server-side IDs. Reserve the entire private
+    // receive buffer before sending, never receive directly into caller
+    // memory, and never retry an ambiguous destructive request.
+    if(!stream_||!enabled(caps_)||!next_)return {IoStatus::invalid_frame,MemoryStatus::driver_error,0};
+    TransferResult received{IoStatus::error,MemoryStatus::driver_error,0};
+    auto fail=[&](IoStatus io,MemoryStatus status=MemoryStatus::driver_error){
+      stream_.reset();received.io=io;received.status=status;return received;
+    };
+    struct Sample {
+      RpcMetrics& m;TransferResult& r;
+      std::chrono::steady_clock::time_point start=std::chrono::steady_clock::now();
+      ~Sample(){
+        auto ns=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count());
+        m.total_ns+=ns;m.max_ns=std::max(m.max_ns,ns);
+        ++m.latency_bins[ns<=100000?0:ns<=1000000?1:ns<=10000000?2:ns<=100000000?3:4];
+        if(r.io!=IoStatus::ok)++m.io_errors;else if(r.status!=MemoryStatus::ok)++m.status_errors;
+      }
+    };
+    try{
+      body.resize(size);
+      const auto id=next_;
+      auto hdr=encode({static_cast<std::uint32_t>(MemoryOp::download_collect_batch),id,static_cast<std::uint32_t>(payload.size())});
+      if(!hdr)return fail(IoStatus::invalid_frame);
+      std::array<std::span<const std::uint8_t>,2> parts{*hdr,payload};
+      WireHeader reply_header{};
+      stream_->set_deadline(d);++next_;++metrics_.requests;++metrics_.collection_batches;
+      metrics_.collection_records+=requests.size();++metrics_.collection_direct_batches;++metrics_.tls_exchange_windows;
+      Sample sample{metrics_,received};
+      auto x=stream_->exchange_exact(parts,reply_header);
+      if(x.status!=IoStatus::ok){++metrics_.tls_exchange_failures;return fail(x.status);}
+      ++metrics_.tx_frames;metrics_.tx_bytes+=header_size+payload.size();
+      auto reply=decode(reply_header);
+      if(!reply||reply->opcode!=memory_reply_opcode||reply->request_id!=id||
+         (reply->payload_size!=size&&reply->payload_size!=4)){
+        ++metrics_.invalid_batch_replies;return fail(IoStatus::invalid_frame);
+      }
+      auto rc=stream_->read_exact(std::span(body).first(reply->payload_size));
+      if(rc!=IoStatus::ok)return fail(rc);
+      ++metrics_.rx_frames;metrics_.rx_bytes+=header_size+reply->payload_size;
+      auto raw=get(body,0,4);
+      // Valid collection requests always receive the full padded vector.
+      // An outer rejection is not safe evidence that no ID was consumed.
+      if(raw||reply->payload_size!=size){
+        ++metrics_.invalid_batch_replies;
+        return fail(IoStatus::invalid_frame,raw<=static_cast<unsigned>(MemoryStatus::not_ready)&&raw?
+          static_cast<MemoryStatus>(raw):MemoryStatus::driver_error);
+      }
+      received.io=IoStatus::ok;received.status=MemoryStatus::ok;data_begin=4;
+      metrics_.collection_direct_bytes+=size-4-4*requests.size();
+    }catch(...){return fail(IoStatus::error);}
+  }else{
+    auto r=call(MemoryOp::download_collect_batch,std::move(payload),size-4,d,requests.size());
+    if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok){
+      // Outer rejection is also ambiguous to the destructive caller.
+      stream_.reset();return {r.io==IoStatus::ok?IoStatus::invalid_frame:r.io,r.status,0};
+    }
+    body=std::move(r.data);
+  }
   // Validate the complete result before exposing any consumed bytes.
   TransferResult result{IoStatus::ok,MemoryStatus::ok,0};
-  std::size_t pos=0;bool stopped=false;
+  std::size_t pos=data_begin;bool stopped=false;
   for(auto req:requests){
-    auto status=get(r.data,pos,4);auto n=static_cast<std::size_t>(req.bytes);
-    auto part=std::span(r.data).subspan(pos+4,n);
+    auto status=get(body,pos,4);auto n=static_cast<std::size_t>(req.bytes);
+    auto part=std::span(body).subspan(pos+4,n);
     if(stopped?status!=submission_skipped:status>static_cast<unsigned>(MemoryStatus::not_ready)){
       ++metrics_.invalid_batch_replies;stream_.reset();return {IoStatus::invalid_frame,MemoryStatus::driver_error,0};
     }
@@ -672,11 +731,11 @@ TransferResult RemoteMemory::collect_download_batch(std::span<const DownloadRequ
     }else result.completed+=n;
     pos+=4+n;
   }
-  pos=0;std::size_t copied=0;
+  pos=data_begin;std::size_t copied=0;
   for(auto req:requests){
     auto n=static_cast<std::size_t>(req.bytes);
     if(copied==result.completed)break;
-    std::copy_n(r.data.begin()+pos+4,n,scratch.begin()+copied);
+    std::copy_n(body.begin()+pos+4,n,scratch.begin()+copied);
     ++metrics_.collection_ok;copied+=n;pos+=4+n;
   }
   metrics_.collection_bytes+=result.completed;

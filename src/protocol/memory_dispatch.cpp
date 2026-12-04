@@ -388,7 +388,17 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
       }
       return result;
     }
-    case MemoryOp::download_collect:{std::vector<std::uint8_t> data(static_cast<std::size_t>(get(b,8)));auto rc=session_->collect_download(get(b,0),data);return reply(id,rc,std::move(data));}
+    case MemoryOp::download_collect:{
+      // Allocate the final wire body before consuming the one-shot ID.
+      // Avoid the old second allocation/copy in reply().
+      auto n=static_cast<std::size_t>(get(b,8));
+      Frame result{{memory_reply_opcode,id,static_cast<std::uint32_t>(4+n)},std::vector<std::uint8_t>(4+n)};
+      auto rc=session_->collect_download(get(b,0),std::span(result.payload).subspan(4));
+      if(rc!=MemoryStatus::ok){result.payload.resize(4);result.header.payload_size=4;}
+      auto status=static_cast<std::uint32_t>(rc);
+      for(unsigned j=0;j<4;++j)result.payload[j]=static_cast<std::uint8_t>(status>>(24-8*j));
+      return result;
+    }
     case MemoryOp::transfer_query:return reply(id,session_->query_transfer(get(b,0)));
     case MemoryOp::transfer_query_batch:{
       std::array<std::uint64_t,MemorySession::transfer_query_batch_limit> ids{};

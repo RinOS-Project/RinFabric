@@ -321,3 +321,6 @@
 
 - [x] Integrate existing proxy queued mixed v2 staging groups and multi-chunk waves with opt-in TLS scatter transport; retain opcode 68, server wave admission, immutable snapshot leases, result validation and completion contracts. Avoid contiguous upload assembly, validate variable outer response size, pre-send fallback for span/byte limits only. Add telemetry and isolated real-dispatch mixed staging regression (implementation only).
 - [ ] Verify staged scatter CI and proxy real-device throughput. Next: bounded variable-size receive pump/collection integration and server dependency-aware scheduling; actual asynchronous HtoD/DtoH overlap, NCCL/PyTorch, and RDMA remain unverified.
+
+- [x] Optimize staged DtoH collection: preallocate one private reply body, validate header before receive, eliminate MemoryReply payload assembly in opt-in batch path; preserve all-window validation and consumed-prefix publication. Close on ambiguous outer rejection. Single collection server builds final wire payload before consuming ID. Add direct collection metrics and authenticated success/partial/fault tests (implementation only).
+- [ ] Verify direct collection/staged scatter CI, benchmark host memory/throughput. Next implement bounded server scheduling and dependency-aware response emission; no general out-of-order GPU execution or real-device speedup claim yet.

@@ -217,6 +217,7 @@ struct RpcMetrics {
   std::uint64_t read_scheduler_request_peak=0,read_scheduler_reply_peak=0;
   std::uint64_t tls_exchange_windows=0,tls_exchange_failures=0;
   std::uint64_t staged_scatter_batches=0,staged_scatter_upload_bytes=0;
+  std::uint64_t collection_direct_batches=0,collection_direct_bytes=0;
   std::uint64_t bulk_windows=0,bulk_upload_bytes=0,bulk_download_bytes=0,bulk_skipped=0;
   std::uint64_t bulk_tx_peak=0,bulk_rx_peak=0;
   // Cumulative exchange counts in <=100us, <=1ms, <=10ms, <=100ms, >100ms bins.
