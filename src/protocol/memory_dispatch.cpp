@@ -385,7 +385,13 @@ IoStatus MemoryDispatcher::stream_collection(const Frame& f,const ResponseSink& 
   if(!result->header.opcode)return IoStatus::ok;
   return sink(std::move(*result),ResponsePiece::frame)?IoStatus::ok:IoStatus::error;
 }
-std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const ResponseSink* sink){
+std::optional<Frame> MemoryDispatcher::dispatch_ordered_peer(const Frame& f,std::uint64_t stream,std::uint64_t event){
+  const auto op=static_cast<MemoryOp>(f.header.opcode);
+  if(!peer_ordered_enabled(caps_)||!stream||!event||
+     (op!=MemoryOp::peer_receive&&op!=MemoryOp::peer_send&&op!=MemoryOp::peer_send_to&&op!=MemoryOp::peer_send_reuse))return {};
+  return dispatch_impl(f,nullptr,stream,event);
+}
+std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const ResponseSink* sink,std::uint64_t peer_stream,std::uint64_t peer_event){
   const auto& b=f.payload;const auto id=f.header.request_id;
   if((session_&&session_->peer_quarantined())||closed_||!enabled(caps_)||id<=last_id_||f.header.payload_size!=b.size()||b.size()>caps_.frame_limit)return {};
   if(peer_&&peer_->pending()&&f.header.opcode!=static_cast<std::uint32_t>(MemoryOp::peer_receive)&&
@@ -579,6 +585,19 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     return reply(id,MemoryStatus::ok);
   }
   if(!session_)return reply(id,MemoryStatus::invalid);
+  // Fully validate local synchronization identities before touching
+  // any peer socket or recording an event. Failed peer work never
+  // records the completion event; its old generation is not evidence.
+  if(peer_stream&&(!session_->valid_explicit_stream(peer_stream)||!session_->valid_event(peer_event)))
+    return reply(id,MemoryStatus::invalid);
+  auto ordered_peer=[&](auto&& transfer){
+    if(peer_stream&&session_->synchronize(SyncKind::stream,peer_stream)!=MemoryStatus::ok)
+      return MemoryStatus::driver_error;
+    auto rc=transfer();
+    if(rc==MemoryStatus::ok&&peer_stream&&session_->record(peer_event,peer_stream)!=MemoryStatus::ok)
+      return MemoryStatus::driver_error; // data may already be published
+    return rc;
+  };
   if(graph)return execute_submission_graph(id,std::span(commands).first(command_count),std::span(graph_after).first(command_count));
   switch(op){
     case MemoryOp::submission_batch:case MemoryOp::submission_batch_v2:{
@@ -825,11 +844,11 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
       put(data,ticket.port,2);data.insert(data.end(),ticket.token.begin(),ticket.token.end());
       return reply(id,status,std::move(data));
     }
-    case MemoryOp::peer_receive:return reply(id,peer_->receive(*session_));
+    case MemoryOp::peer_receive:return reply(id,ordered_peer([&]{return peer_->receive(*session_);}));
     case MemoryOp::peer_send_reuse:case MemoryOp::peer_send_to:case MemoryOp::peer_send:{
       PeerTicket ticket{};ticket.port=static_cast<std::uint16_t>(get(b,24,2));
       std::copy_n(b.begin()+26,ticket.token.size(),ticket.token.begin());
-      return reply(id,peer_->send(*session_,get(b,0),get(b,8),get(b,16),ticket,op==MemoryOp::peer_send?0:get(b,58),op==MemoryOp::peer_send_reuse));
+      return reply(id,ordered_peer([&]{return peer_->send(*session_,get(b,0),get(b,8),get(b,16),ticket,op==MemoryOp::peer_send?0:get(b,58),op==MemoryOp::peer_send_reuse);}));
     }
     case MemoryOp::peer_cancel:peer_->cancel();return reply(id,MemoryStatus::ok);
     case MemoryOp::reduce_f32_prepare:return reply(id,session_->prepare_reduce_f32());

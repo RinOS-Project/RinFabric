@@ -15,6 +15,7 @@ class SessionLane {
   std::condition_variable ready_;
   struct Piece {Frame frame;ResponsePiece kind=ResponsePiece::frame;};
   std::optional<Frame> job_;
+  std::uint64_t job_stream_=0,job_event_=0;
   std::optional<Piece> response_;
   bool maintenance_=false,busy_=false,done_=false,stop_=false;
   IoStatus status_=IoStatus::error;
@@ -30,11 +31,13 @@ class SessionLane {
       MemoryDispatcher dispatcher(caps,std::move(factory),bytes,objects,devices,std::move(peer));
       for(;;){
         std::optional<Frame> job;bool maintain=false;
+        std::uint64_t ordered_stream=0,ordered_event=0;
         {
           std::unique_lock lock(mutex_);
           ready_.wait(lock,[&]{return stop_||job_||maintenance_;});
           if(stop_)return;
           job=std::move(job_);job_.reset();maintain=std::exchange(maintenance_,false);
+          ordered_stream=std::exchange(job_stream_,0);ordered_event=std::exchange(job_event_,0);
         }
         IoStatus status=IoStatus::invalid_frame;
         try{
@@ -49,7 +52,7 @@ class SessionLane {
             auto group=dispatcher.dispatch_read_response_window(*job);
             if(group){status=IoStatus::ok;for(auto& f:*group)if(!emit(std::move(f))){status=IoStatus::error;break;}}
           }else{
-            auto f=dispatcher.dispatch(*job);
+            auto f=ordered_stream?dispatcher.dispatch_ordered_peer(*job,ordered_stream,ordered_event):dispatcher.dispatch(*job);
             if(f)status=emit(std::move(*f))?IoStatus::ok:IoStatus::error;
           }
         }catch(...){status=IoStatus::error;}
@@ -67,10 +70,10 @@ public:
     {std::lock_guard lock(mutex_);stop_=true;ready_.notify_all();}
     if(owner_.joinable())owner_.join();
   }
-  bool begin(std::optional<Frame> job){
+  bool begin(std::optional<Frame> job,std::uint64_t stream=0,std::uint64_t event=0){
     std::lock_guard lock(mutex_);
     if(stop_||busy_)return false;
-    job_=std::move(job);maintenance_=!job_;busy_=true;done_=false;status_=IoStatus::error;
+    job_=std::move(job);job_stream_=stream;job_event_=event;maintenance_=!job_;busy_=true;done_=false;status_=IoStatus::error;
     ready_.notify_all();return true;
   }
   // Empty response with ok means the entire job has finished.
@@ -140,19 +143,24 @@ IoStatus serve_stream_worker(TlsStream& stream,Capabilities caps,MemoryFactory f
     // No interleaving lifecycle or GPU commands while owner work is
     // outstanding, even if completion is waiting to be consumed.
     if(peer_receipt)return IoStatus::invalid_frame;
-    if(op==MemoryOp::peer_start){
-      if(!peer_completion_enabled(caps)||request.payload.size()<4)return IoStatus::invalid_frame;
+    if(op==MemoryOp::peer_start||op==MemoryOp::peer_start_ordered){
+      const bool ordered=op==MemoryOp::peer_start_ordered;
+      const std::size_t prefix=ordered?20:4;
+      if(!(ordered?peer_ordered_enabled(caps):peer_completion_enabled(caps))||request.payload.size()<prefix)return IoStatus::invalid_frame;
       const auto inner=static_cast<MemoryOp>(memory_wire::get(request.payload,0,4));
-      const auto n=request.payload.size()-4;
+      const auto n=request.payload.size()-prefix;
+      const auto ordered_stream=ordered?memory_wire::get(request.payload,4):0;
+      const auto ordered_event=ordered?memory_wire::get(request.payload,12):0;
+      if(ordered&&(!ordered_stream||!ordered_event))return IoStatus::invalid_frame;
       if(!((inner==MemoryOp::peer_receive&&n==0)||
            (inner==MemoryOp::peer_send&&n==58)||
            (inner==MemoryOp::peer_send_to&&n==66&&peer_directory_enabled(caps))||
            (inner==MemoryOp::peer_send_reuse&&n==66&&peer_reuse_enabled(caps))))return IoStatus::invalid_frame;
       auto admission=memory_wire::reply(id,MemoryStatus::ok,memory_wire::words({id}));
       request.header.opcode=static_cast<std::uint32_t>(inner);
-      request.payload.erase(request.payload.begin(),request.payload.begin()+4);
+      request.payload.erase(request.payload.begin(),request.payload.begin()+prefix);
       request.header.payload_size=static_cast<std::uint32_t>(n);
-      if(!lane.begin(std::move(request)))return IoStatus::error;
+      if(!lane.begin(std::move(request),ordered_stream,ordered_event))return IoStatus::error;
       peer_receipt=id;
       status=write_frame(stream,admission,caps.frame_limit);
       if(status!=IoStatus::ok)return status;

@@ -474,3 +474,6 @@
 
 - [x] Add negotiated server owner-lane peer start/completion receipts (extension 31, opcodes 103/104), bounded one outstanding operation, nonblocking TLS-owner query, consume-once and fail-closed interleaving/teardown. Exercise native/host broker loopback. No new worker per operation; same-session concurrent GPU submission remains unsupported.
 - [ ] Stream/event-ordered peer work and safe independent same-session submission, NCCL/PyTorch integration and hardware verification.
+
+- [x] Add explicit-stream ordered peer start (extension 32/opcode 105), owner-local stream fence and completion event after positive transfer, prevalidate handles and preserve independent tracked receipts where scoped native path permits. Test native/host loopback. No full same-session concurrent command submission yet.
+- [ ] Split blocking peer rendezvous into owner-safe progress phases permitting unrelated same-session commands while retaining leases; NCCL/PyTorch, hardware validation.

@@ -679,7 +679,7 @@ struct TreeOverlapGate {
   bool enter_reduce(){if(reductions.fetch_add(1)==0){promise.set_value();return !fail;}return true;}
 };
 struct AsyncCopyGate{std::promise<void> entered,release;std::shared_future<void> ready=release.get_future().share();};
-struct ReduceTrace{AsyncCopyGate* async_gate=nullptr;TreeOverlapGate* overlap=nullptr;unsigned prepares=0,adds=0,peer_copies=0,context_fences=0,stream_fences=0,async_adds=0;std::size_t live=0;bool supported=true,native_peer=false,ipc=false,scoped_native=false,scoped_host=false;unsigned scoped_peer_copies=0,host_uploads=0,host_downloads=0,pipeline_calls=0,pipeline_chunks=0;};
+struct ReduceTrace{AsyncCopyGate* async_gate=nullptr;TreeOverlapGate* overlap=nullptr;unsigned prepares=0,adds=0,peer_copies=0,context_fences=0,stream_fences=0,async_adds=0,event_records=0;std::size_t live=0;bool supported=true,native_peer=false,ipc=false,scoped_native=false,scoped_host=false;unsigned scoped_peer_copies=0,host_uploads=0,host_downloads=0,pipeline_calls=0,pipeline_chunks=0;};
 struct ReduceBackend final:MemoryBackend{
   ReduceTrace& trace;DeviceAddress next=4096;NativeObject next_sync=1;
   std::map<DeviceAddress,std::vector<std::uint8_t>> buffers;
@@ -754,7 +754,7 @@ struct ReduceBackend final:MemoryBackend{
   MemoryStatus destroy_sync(SyncKind,NativeObject)override{return MemoryStatus::ok;}
   MemoryStatus synchronize(SyncKind,NativeObject)override{++trace.stream_fences;return MemoryStatus::ok;}
   MemoryStatus query(SyncKind,NativeObject)override{return MemoryStatus::not_ready;}
-  MemoryStatus record(NativeObject,NativeObject)override{return MemoryStatus::ok;}
+  MemoryStatus record(NativeObject,NativeObject)override{++trace.event_records;return MemoryStatus::ok;}
   MemoryStatus wait_event(NativeObject,NativeObject)override{return MemoryStatus::ok;}
   MemoryStatus copy_async(DeviceAddress dst,DeviceAddress src,std::size_t n,NativeObject)override{return copy(dst,src,n);}
   MemoryStatus reduce_add_f32_tracked(DeviceAddress dst,DeviceAddress src,std::size_t n,NativeObject,std::uint64_t)override{auto rc=reduce_add_f32(dst,src,n);if(rc==MemoryStatus::ok)++trace.async_adds;return rc;}
@@ -1016,10 +1016,11 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
   for(auto& w:workers)if(w.valid())ok=w.get()&&ok;
   return ok&&!traces[0].live&&!traces[1].live&&(!pipeline||(traces[0].pipeline_calls==2&&traces[0].pipeline_chunks==4&&traces[1].host_uploads==5));
 }
-bool local_peer_roundtrip(const TlsConfig& client,const TlsConfig& server,bool native,bool hybrid=false,bool async=false){
+bool local_peer_roundtrip(const TlsConfig& client,const TlsConfig& server,bool native,bool hybrid=false,bool async=false,bool ordered=false){
   constexpr std::array<std::uint16_t,2> ports{30001,30002};
   auto group=make_local_peer_group(ports,5);if(!group)return false;
-  constexpr auto features=feature_memory|feature_sync|feature_capability_extensions|feature_dependency_retire|feature_read_pipeline|feature_write_pipeline;
+  const auto features=feature_memory|feature_sync|feature_capability_extensions|feature_dependency_retire|feature_read_pipeline|feature_write_pipeline|
+    (ordered?(feature_async_d2d|feature_sync_query|feature_transfer_receipts):0u);
   auto deadline=std::chrono::steady_clock::now()+15s;
   std::array<ReduceTrace,2> traces{};traces[1].native_peer=native;
   traces[0].scoped_native=traces[1].scoped_native=native&&!hybrid;
@@ -1066,16 +1067,30 @@ bool local_peer_roundtrip(const TlsConfig& client,const TlsConfig& server,bool n
     if(async){
       auto& src=*remotes[0];auto& dst=*remotes[1];
       ok=ok&&src.supports_peer_completion()&&dst.supports_peer_completion();
+      std::array<std::uint64_t,2> streams{},events{};
+      std::uint64_t independent_stream=0,independent_receipt=0,extra_src=0,extra_dst=0;
+      if(ordered){
+        for(std::size_t i=0;i<2;++i){auto s=remotes[i]->stream_create(deadline),e=remotes[i]->event_create(deadline);ok=ok&&good(s)&&good(e)&&remotes[i]->supports_peer_ordered();streams[i]=s.handle;events[i]=e.handle;}
+        // An independent tracked copy is not retired by the ordered peer
+        // stream fence or completion event on a scoped native backend.
+        if(native){
+          auto s=src.stream_create(deadline),a=src.allocate(4,deadline),b=src.allocate(4,deadline);
+          independent_stream=s.handle;extra_src=a.handle;extra_dst=b.handle;
+          ok=ok&&good(s)&&good(a)&&good(b);
+          auto copy=src.copy_async(b.handle,0,a.handle,0,4,s.handle,deadline);
+          independent_receipt=copy.handle;ok=ok&&good(copy)&&copy.handle;
+        }
+      }
       for(std::size_t at=0;at<data.size()&&ok;){
         const auto n=std::min<std::size_t>(64*1024,data.size()-at);
         PeerTicket ticket{};
         ok=good(dst.peer_prepare(views[1].handle,at,n,ticket,deadline,5));
-        auto receive=dst.peer_receive_start(deadline);
+        auto receive=ordered?dst.peer_receive_ordered(streams[1],events[1],deadline):dst.peer_receive_start(deadline);
         ok=ok&&good(receive)&&receive.handle&&
           dst.peer_completion(receive.handle,deadline).status==MemoryStatus::not_ready&&
           dst.peer_completion(receive.handle+1,deadline).status==MemoryStatus::invalid&&
           dst.allocate(4,deadline).status==MemoryStatus::limit;
-        auto send=src.peer_send_start(views[0].handle,at,n,ticket,deadline,6);
+        auto send=ordered?src.peer_send_ordered(views[0].handle,at,n,ticket,streams[0],events[0],deadline,6):src.peer_send_start(views[0].handle,at,n,ticket,deadline,6);
         ok=ok&&good(send)&&send.handle;
         auto poll=[&](RemoteMemory& remote,std::uint64_t receipt){
           for(;;){
@@ -1087,7 +1102,15 @@ bool local_peer_roundtrip(const TlsConfig& client,const TlsConfig& server,bool n
         };
         bool sent=poll(src,send.handle),received=poll(dst,receive.handle);
         ok=ok&&sent&&received&&dst.peer_completion(receive.handle,deadline).status==MemoryStatus::invalid;
+        if(ordered){
+          ok=ok&&good(src.event_sync(events[0],deadline))&&good(dst.event_sync(events[1],deadline));
+          if(native)ok=ok&&src.query_transfer(independent_receipt,deadline).status==MemoryStatus::not_ready;
+        }
         at+=n;
+      }
+      if(ordered){
+        if(native){ok=good(src.stream_sync(independent_stream,deadline))&&ok;ok=good(src.free(extra_src,deadline))&&good(src.free(extra_dst,deadline))&&good(src.stream_destroy(independent_stream,deadline))&&ok;}
+        for(std::size_t i=0;i<2;++i)ok=good(remotes[i]->event_destroy(events[i],deadline))&&good(remotes[i]->stream_destroy(streams[i],deadline))&&ok;
       }
     }else{
       Collective collective(64*1024);
@@ -1103,7 +1126,7 @@ bool local_peer_roundtrip(const TlsConfig& client,const TlsConfig& server,bool n
   for(auto& worker:workers)if(worker.valid())ok=worker.get()&&ok;
   return ok&&!traces[0].live&&!traces[1].live&&traces[1].peer_copies==(native?2u:0u)&&
     traces[1].scoped_peer_copies==(native&&!hybrid?2u:0u)&&
-    traces[0].host_downloads==(native?0u:2u)&&traces[1].host_uploads==(native?0u:2u);
+    traces[0].host_downloads==(native?0u:2u)&&traces[1].host_uploads==(native?0u:2u)&&traces[0].event_records==(ordered?2u:0u)&&traces[1].event_records==(ordered?2u:0u);
 }
 // Deterministic dependency gate: the second first-round peer copy
 // cannot complete until the first receiver starts reduction. A global
@@ -2122,7 +2145,7 @@ int main(int argc,char** argv){
     if(mode=="--ring-overlap")return tree_overlap_roundtrip(client,server,false,true)&&tree_overlap_roundtrip(client,server,true,true)&&tree_overlap_roundtrip(client,server,false,true,true)&&tree_overlap_roundtrip(client,server,true,true,true)?0:76;
     if(mode=="--tree-overlap")return tree_overlap_roundtrip(client,server,false)&&tree_overlap_roundtrip(client,server,true)&&tree_overlap_roundtrip(client,server,false,false,true)&&tree_overlap_roundtrip(client,server,true,false,true)?0:75;
     if(mode=="--hybrid-tree")return hybrid_tree_roundtrip(client,server)?0:74;
-    if(mode=="--local-peer")return local_peer_roundtrip(client,server,true)&&local_peer_roundtrip(client,server,false)&&local_peer_roundtrip(client,server,true,true)&&local_peer_roundtrip(client,server,true,false,true)&&local_peer_roundtrip(client,server,false,false,true)?0:73;
+    if(mode=="--local-peer")return local_peer_roundtrip(client,server,true)&&local_peer_roundtrip(client,server,false)&&local_peer_roundtrip(client,server,true,true)&&local_peer_roundtrip(client,server,true,false,true)&&local_peer_roundtrip(client,server,false,false,true)&&local_peer_roundtrip(client,server,true,false,true,true)&&local_peer_roundtrip(client,server,false,false,true,true)?0:73;
     if(mode=="--peer-transfer"){
       bool ok=peer_transfer_roundtrip(client,server)&&peer_transfer_roundtrip(client,server,true)&&peer_transfer_roundtrip(client,server,false,false,false,true);
 #ifdef __linux__
