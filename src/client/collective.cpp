@@ -251,6 +251,199 @@ std::optional<CollectiveResult> gpu_reduce(std::span<const TensorView> in,std::s
     cleanup();return exec.result;
   }
 }
+// All rank RPCs in a phase join before any session is reused. Internal
+// scratch traffic does not count as user output publication.
+template<class F>bool rank_phase(RankTeam& team,Execution& exec,std::size_t ranks,CollectivePhase phase,F&& fn){
+  exec.result.phase=phase;
+  for(std::size_t first=0;first<ranks;){
+    auto n=std::min(team.width(),ranks-first);
+    std::array<Attempt,collective_parallel_limit> results{};
+    team.run(n,[&](std::size_t j)noexcept{
+      results[j]=attempt(exec.deadline,[&]{return fn(first+j);});
+    });
+    bool ok=true;
+    for(std::size_t j=0;j<n;++j){
+      auto i=first+j;const auto& r=results[j].transfer;
+      if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok)continue;
+      if(ok){exec.result.failed_rank=i;exec.result.io=r.io;exec.result.status=r.status;}
+      ok=false;exec.result.failed_ranks|=rank_bit(i);
+      if(phase==CollectivePhase::write&&results[j].started){
+        exec.result.write_uncertain=true;exec.result.uncertain_ranks|=rank_bit(i);
+      }
+    }
+    if(!ok)return false;
+    first+=n;
+  }
+  return true;
+}
+TransferResult rpc_result(const MemoryReply& r)noexcept{return {r.io,r.status,0};}
+TransferResult exact_transfer(TransferResult r,std::size_t bytes)noexcept{
+  if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.completed!=bytes)
+    return {IoStatus::invalid_frame,MemoryStatus::driver_error,0};
+  return r;
+}
+bool scatter_views(std::span<const TensorView> in,std::span<const TensorView> out)noexcept{
+  if(!valid_views(in)||!valid_views(out)||in.size()!=out.size()||out[0].bytes%4||
+     out[0].bytes>std::numeric_limits<std::uint64_t>::max()/in.size()||
+     in[0].bytes!=out[0].bytes*in.size())return false;
+  for(std::size_t i=0;i<in.size();++i){
+    if(in[i].session!=out[i].session||in[i].offset%4||out[i].offset%4)return false;
+    if(overlap(in[i],out[i])&&
+       (out[i].offset!=in[i].offset+i*out[i].bytes||out[i].handle!=in[i].handle))return false;
+  }
+  return true;
+}
+bool full_views(std::span<const TensorView> in,std::span<const TensorView> out)noexcept{
+  if(!paired(in,out,true)||in[0].bytes!=out[0].bytes||in[0].bytes%4)return false;
+  for(std::size_t i=0;i<in.size();++i)if(in[i].offset%4||out[i].offset%4)return false;
+  return true;
+}
+inline constexpr std::size_t ring_host_budget=8*1024*1024;
+std::optional<CollectiveResult> ring_reduce(std::span<const TensorView> in,std::span<const TensorView> out,
+    std::size_t chunk,std::size_t parallel,bool scatter,TcpDeadline deadline){
+  const auto ranks=in.size();
+  if(ranks<2||!std::all_of(in.begin(),in.end(),[](const auto& v){return v.session->supports_reduce_f32();}))return {};
+  chunk=std::min(chunk,(ring_host_budget/ranks)/4*4);
+  const auto total=scatter?out[0].bytes:in[0].bytes;
+  chunk=static_cast<std::size_t>(std::min<std::uint64_t>(chunk,total));
+  Execution exec{{},ranks,deadline};exec.result.reduction=ReductionPath::ring;
+  exec.result.phase=CollectivePhase::prepare;
+  std::array<std::uint64_t,collective_rank_limit> acc{},tmp{};
+  auto cleanup=[&]()noexcept{
+    bool clean=true;
+    for(std::size_t i=0;i<ranks;++i)for(auto id:{acc[i],tmp[i]})if(id){
+      bool freed=false;try{auto r=in[i].session->free(id,deadline);freed=r.io==IoStatus::ok&&r.status==MemoryStatus::ok;}catch(...){}
+      if(!freed){
+        clean=false;
+        if(!exec.result.failed_ranks){exec.result.phase=CollectivePhase::cleanup;exec.result.failed_rank=i;
+          exec.result.io=IoStatus::error;exec.result.status=MemoryStatus::driver_error;}
+        exec.result.failed_ranks|=rank_bit(i);
+      }
+    }
+    acc={};tmp={};return clean;
+  };
+  try{
+    RankTeam team(std::min(parallel,ranks));
+    std::vector<std::uint8_t> host(chunk*ranks);
+    // Probe everyone before allocating anything. Only a definite
+    // unsupported/limit response permits fallback, never a lost RPC.
+    bool unsupported=false;
+    for(std::size_t i=0;i<ranks;++i){
+      auto r=attempt(deadline,[&]{return rpc_result(in[i].session->prepare_reduce_f32(deadline));}).transfer;
+      if(r.io==IoStatus::ok&&r.status==MemoryStatus::unavailable){unsupported=true;continue;}
+      if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok){
+        exec.result.io=r.io;exec.result.status=r.status;exec.result.failed_rank=i;exec.result.failed_ranks=rank_bit(i);return exec.result;
+      }
+    }
+    if(unsupported)return {};
+    for(std::size_t i=0;i<ranks;++i)for(auto* slot:{&acc[i],&tmp[i]}){
+      auto r=in[i].session->allocate(chunk,deadline);
+      if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.handle){*slot=r.handle;continue;}
+      const bool fallback=r.io==IoStatus::ok&&r.status==MemoryStatus::limit;
+      if(!fallback){exec.result.io=r.io;exec.result.status=r.status==MemoryStatus::ok?MemoryStatus::driver_error:r.status;
+        exec.result.failed_rank=i;exec.result.failed_ranks=rank_bit(i);}
+      if(cleanup()&&fallback)return {};
+      return exec.result;
+    }
+    std::array<std::size_t,collective_rank_limit> length{};
+    std::array<std::uint64_t,collective_rank_limit> source{},destination{},published{};
+    std::array<std::size_t,collective_rank_limit> token{};
+    bool success=true;
+    for(std::uint64_t at=0;at<total&&success;){
+      // A full reduction stripe consists of consecutive shards. For
+      // reduce-scatter, each shard is its rank's fixed input segment.
+      std::uint64_t stripe=0;
+      for(std::size_t i=0;i<ranks;++i){
+        if(scatter){
+          length[i]=static_cast<std::size_t>(std::min<std::uint64_t>(chunk,total-at));
+          source[i]=i*total+at;destination[i]=at;
+        }else{
+          length[i]=static_cast<std::size_t>(std::min<std::uint64_t>(chunk,total-at-stripe));
+          source[i]=destination[i]=at+stripe;stripe+=length[i];
+        }
+        token[i]=(i+ranks-1)%ranks;
+      }
+      published={};
+      auto refresh=[&]{
+        if(scatter)return;
+        exec.result.nonprefix_ranks=0;
+        for(std::size_t i=0;i<ranks;++i){
+          std::uint64_t prefix=at;
+          bool gap=false;
+          for(std::size_t j=0;j<ranks;++j)if(length[j]){
+            if(published[i]&rank_bit(j)){
+              if(gap)exec.result.nonprefix_ranks|=rank_bit(i);
+              else prefix+=length[j];
+            }else gap=true;
+          }
+          exec.result.written[i]=prefix;
+        }
+        exec.prefix();
+      };
+      auto initialize=[&](std::size_t i){
+        auto k=token[i];if(!length[k])return TransferResult{IoStatus::ok,MemoryStatus::ok,0};
+        return rpc_result(in[i].session->copy(acc[i],0,in[i].handle,in[i].offset+source[k],length[k],deadline));
+      };
+      if(!rank_phase(team,exec,ranks,CollectivePhase::reduce,initialize))break;
+      // Every rank sends its current token to the next rank. Read all
+      // outgoing tokens before overwriting any accumulator. Each token
+      // visits every rank exactly once and finishes at its shard owner.
+      auto exchange=[&](bool reduce){
+        if(!rank_phase(team,exec,ranks,CollectivePhase::read,[&](std::size_t i){
+          auto n=length[token[i]];if(!n)return TransferResult{IoStatus::ok,MemoryStatus::ok,0};
+          return exact_transfer(in[i].session->download_all(acc[i],0,std::span(host).subspan(i*chunk,n),deadline),n);
+        }))return false;
+        if(!rank_phase(team,exec,ranks,CollectivePhase::reduce,[&](std::size_t i){
+          auto prev=(i+ranks-1)%ranks,k=token[prev],n=length[k];
+          if(!n)return TransferResult{IoStatus::ok,MemoryStatus::ok,0};
+          auto& remote=*in[i].session;
+          auto r=exact_transfer(remote.upload_all(acc[i],0,std::span(host).subspan(prev*chunk,n),deadline),n);
+          if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok||!reduce)return r;
+          auto copy=remote.copy(tmp[i],0,in[i].handle,in[i].offset+source[k],n,deadline);
+          if(copy.io!=IoStatus::ok||copy.status!=MemoryStatus::ok)return rpc_result(copy);
+          return rpc_result(remote.reduce_add_f32(acc[i],0,tmp[i],0,n,deadline));
+        }))return false;
+        auto last=token[ranks-1];for(std::size_t i=ranks-1;i;--i)token[i]=token[i-1];token[0]=last;
+        return true;
+      };
+      for(std::size_t step=1;step<ranks;++step)if(!exchange(true)){success=false;break;}
+      if(!success)break;
+      // All original input in this stripe has been consumed before the
+      // first output write, including exact in-place aliases.
+      auto publish=[&]{
+        auto ok=rank_phase(team,exec,ranks,CollectivePhase::write,[&](std::size_t i){
+          auto k=token[i],n=length[k];if(!n)return TransferResult{IoStatus::ok,MemoryStatus::ok,0};
+          auto r=out[i].session->copy(out[i].handle,out[i].offset+destination[k],acc[i],0,n,deadline);
+          if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok){
+            if(scatter)exec.result.written[i]+=n;else published[i]|=rank_bit(k);
+          }
+          return rpc_result(r);
+        });
+        if(scatter)exec.prefix();else refresh();
+        return ok;
+      };
+      if(!publish())break;
+      if(!scatter){
+        for(std::size_t step=1;step<ranks;++step){
+          if(!exchange(false)||!publish()){success=false;break;}
+        }
+        if(!success)break;
+      }
+      at+=scatter?length[0]:stripe;
+    }
+    const bool done=exec.result.common_prefix==total&&!exec.result.failed_ranks;
+    const bool clean=cleanup();
+    if(done&&clean)return exec.complete();
+    return exec.result;
+  }catch(...){
+    exec.result.io=IoStatus::error;exec.result.status=MemoryStatus::driver_error;
+    if(exec.result.phase==CollectivePhase::write){
+      exec.result.write_uncertain=true;
+      exec.result.uncertain_ranks|=ranks==64?~std::uint64_t{0}:(std::uint64_t{1}<<ranks)-1;
+    }
+    cleanup();return exec.result;
+  }
+}
 static_assert(sizeof(float)==4&&std::numeric_limits<float>::is_iec559);
 float load_f32(std::span<const std::uint8_t> b,std::size_t i)noexcept{
   std::uint32_t bits=0;for(unsigned j=0;j<4;++j)bits|=std::uint32_t(b[i+j])<<(8*j);
@@ -305,6 +498,9 @@ CollectiveResult Collective::allreduce_sum_f32(std::span<const TensorView> in,st
   Execution exec{{},in.size(),d};exec.result.phase=CollectivePhase::prepare;
   try{
     const auto chunk=static_cast<std::size_t>(std::min<std::uint64_t>(chunk_-chunk_%4,in.front().bytes));
+    if(in.size()>=3&&in[0].bytes>=256*1024&&optimization_enabled("RINFABRIC_COLLECTIVE_GPU_REDUCE")&&
+       optimization_enabled("RINFABRIC_COLLECTIVE_RING"))
+      if(auto result=ring_reduce(in,out,chunk,parallel_,false,d))return *result;
     if(auto result=gpu_reduce(in,out,chunk,parallel_,d))return *result;
     RankTeam team(std::min(parallel_,in.size()));
     std::vector<std::uint8_t> accumulator(chunk),scratch(chunk*team.width());
@@ -326,6 +522,45 @@ CollectiveResult Collective::allreduce_sum_f32(std::span<const TensorView> in,st
       if(!exec.fanout(team,out,at,sum))return exec.result;
       at+=n;
     }
+    return exec.complete();
+  }catch(...){return exec.exception();}
+}
+CollectiveResult Collective::allreduce_ring_sum_f32(std::span<const TensorView> in,std::span<const TensorView> out,TcpDeadline d)const{
+  if(chunk_<4||chunk_>collective_chunk_limit||!valid_parallel(parallel_)||!full_views(in,out))return {};
+  if(auto r=ring_reduce(in,out,chunk_-chunk_%4,parallel_,false,d))return *r;
+  CollectiveResult result{};result.status=MemoryStatus::unavailable;result.phase=CollectivePhase::prepare;return result;
+}
+CollectiveResult Collective::reduce_scatter_sum_f32(std::span<const TensorView> in,std::span<const TensorView> out,TcpDeadline d)const{
+  if(chunk_<4||chunk_>collective_chunk_limit||!valid_parallel(parallel_)||!scatter_views(in,out))return {};
+  const auto chunk=static_cast<std::size_t>(std::min<std::uint64_t>(chunk_-chunk_%4,out[0].bytes));
+  if(optimization_enabled("RINFABRIC_COLLECTIVE_GPU_REDUCE")&&optimization_enabled("RINFABRIC_COLLECTIVE_RING"))
+    if(auto r=ring_reduce(in,out,chunk,parallel_,true,d))return *r;
+  Execution exec{{},in.size(),d};exec.result.phase=CollectivePhase::prepare;
+  try{
+    RankTeam team(std::min(parallel_,in.size()));
+    std::vector<std::uint8_t> sum(chunk),scratch(chunk*team.width());
+    // Distinct rank output shards do not overlap any later input
+    // shard, including the supported exact shard-local alias.
+    for(std::size_t k=0;k<in.size();++k)
+      for(std::uint64_t at=0;at<out[k].bytes;){
+        auto n=static_cast<std::size_t>(std::min<std::uint64_t>(chunk,out[k].bytes-at));
+        auto data=std::span(sum).first(n);
+        for(std::size_t first=0;first<in.size();){
+          auto count=std::min(team.width(),in.size()-first);
+          if(!exec.read_wave(team,in,first,count,k*out[k].bytes+at,scratch,chunk,n))return exec.result;
+          for(std::size_t j=0;j<count;++j){
+            auto part=std::span(scratch).subspan(j*chunk,n);
+            if(first+j==0)std::copy(part.begin(),part.end(),data.begin());
+            else for(std::size_t i=0;i<n;i+=4)store_f32(data,i,load_f32(data,i)+load_f32(part,i));
+          }
+          first+=count;
+        }
+        exec.result.phase=CollectivePhase::write;
+        std::array indices{k};
+        std::array attempts{attempt(d,[&]{return out[k].session->upload_all(out[k].handle,out[k].offset+at,data,d);})};
+        if(!exec.finish_wave(attempts,indices,n,true))return exec.result;
+        at+=n;
+      }
     return exec.complete();
   }catch(...){return exec.exception();}
 }

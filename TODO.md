@@ -356,3 +356,6 @@
 
 - [x] Implement fixed GPU FP32 addition RPC (bit 10/opcodes 80/81), bounded validated memory ranges, cached server-owned PTX and context fences independent of arbitrary kernel authorization. Default large AllReduce selects root GPU accumulator with quota-accounted scratch, parallel peer reads and GPU-local root input/output; safe pre-output fallback and cleanup. GPU-free mTLS selection/result regression (implementation only).
 - [ ] Verify CI backlog and actual PTX on CUDA hardware; measure host versus GPU route costs and implement distributed ring/reduce-scatter/allgather rather than centralized GPU gather. No real-device speedup claim.
+
+- [x] Add GPU ring ReduceScatter and AllReduce (N-1 reduction + N-1 gather rotations), bounded shared host relay and quota-accounted per-rank scratch, default size/rank selection, CPU ReduceScatter fallback and explicit ring API. Preserve input lifetime, report noncontiguous publication and partial failure, add three-session tail/alias/fallback regression (implementation only).
+- [ ] Verify CI backlog and real GPU ring. Next tree reduction and adaptive topology/cost selection; implement direct peer transport/rendezvous to eliminate coordinator relay. Native NCCL/PyTorch integration still pending.

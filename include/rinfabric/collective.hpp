@@ -10,7 +10,7 @@ struct TensorView {
   std::uint64_t handle=0,offset=0,bytes=0;
 };
 enum class CollectivePhase {validation,prepare,read,write,complete,graph,reduce,cleanup};
-enum class ReductionPath {host,gpu};
+enum class ReductionPath {host,gpu,ring};
 struct CollectiveResult {
   IoStatus io=IoStatus::ok;
   MemoryStatus status=MemoryStatus::invalid;
@@ -22,6 +22,8 @@ struct CollectiveResult {
   bool write_uncertain=false;
   std::uint64_t failed_ranks=0,uncertain_ranks=0;
   ReductionPath reduction=ReductionPath::host;
+  // Ring gather may acknowledge disjoint ranges beyond written[].
+  std::uint64_t nonprefix_ranks=0;
 };
 struct RankGraph {
   RemoteMemory* session=nullptr;
@@ -53,9 +55,17 @@ public:
   // Equal-size rank-local shards -> full rank-major tensor on every rank.
   // Input and output must be disjoint.
   CollectiveResult allgather(std::span<const TensorView> input,std::span<const TensorView> output,TcpDeadline)const;
-  // IEEE754 binary32 little-endian; deterministic rank-order host sum.
+  // IEEE754 binary32 little-endian; deterministic per-route sum order.
+  // Ring uses cyclic rank order and may differ in floating-point rounding.
   // Exact rank-local in-place alias or disjoint output are both permitted.
   CollectiveResult allreduce_sum_f32(std::span<const TensorView> input,std::span<const TensorView> output,TcpDeadline)const;
+  // Explicit ring algorithm, no fallback. Equal-length full tensors,
+  // exact in-place or disjoint ranges. GPU support required on all ranks.
+  CollectiveResult allreduce_ring_sum_f32(std::span<const TensorView>,std::span<const TensorView>,TcpDeadline)const;
+  // Rank i receives shard i of the sum of full inputs. Equal shard sizes,
+  // disjoint input/output or exact rank-local shard alias. Auto GPU ring,
+  // host fallback only before output modification.
+  CollectiveResult reduce_scatter_sum_f32(std::span<const TensorView>,std::span<const TensorView>,TcpDeadline)const;
   // Submit rank-local graphs concurrently, then synchronize each distinct
   // explicit stream in that graph. No cross-context event handles.
   GraphGroupResult run_graphs(std::span<const RankGraph>,TcpDeadline)const;

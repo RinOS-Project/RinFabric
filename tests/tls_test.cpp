@@ -746,6 +746,82 @@ bool gpu_collective_roundtrip(const TlsConfig& client,const TlsConfig& server,bo
   for(auto& w:workers)if(w.valid())ok=w.get()&&ok;
   return ok&&traces[0].adds==(supported?2u:0u)&&traces[1].adds==0&&traces[0].prepares>0&&!traces[0].live&&!traces[1].live;
 }
+bool ring_collective_roundtrip(const TlsConfig& client,const TlsConfig& server,bool supported){
+  constexpr auto features=feature_memory|feature_sync|feature_capability_extensions|feature_read_pipeline|feature_write_pipeline|feature_dependency_retire;
+  constexpr std::size_t ranks=3,shard=87384,bytes=ranks*shard,chunk=64*1024;
+  auto deadline=std::chrono::steady_clock::now()+14s;
+  std::array<ReduceTrace,ranks> traces{};traces[1].supported=supported;
+  std::array<std::future<bool>,ranks> workers{};std::array<std::unique_ptr<RemoteMemory>,ranks> remotes{};
+  std::array<TensorView,ranks> tensors{},shards{};
+  auto good=[](const MemoryReply& r){return r.io==IoStatus::ok&&r.status==MemoryStatus::ok;};
+  bool ok=true;
+  for(std::size_t i=0;i<ranks;++i){
+    auto pair=make_loopback_pair();if(!pair.client||!pair.server){ok=false;break;}
+    workers[i]=std::async(std::launch::async,[&,i,tcp=std::move(pair.server)]()mutable{
+      IoStatus io;auto stream=TlsStream::authenticate(std::move(tcp),server,deadline,io);if(!stream)return false;
+      auto n=negotiate_server(*stream,{1,features,512*1024,memory_extensions(true)},features,deadline);
+      if(n.status!=IoStatus::ok)return false;
+      return serve_memory_session(std::move(stream),n.agreed,[&](std::uint32_t,MemoryStatus& status){
+        status=MemoryStatus::ok;return std::make_unique<ReduceBackend>(traces[i]);
+      },bytes+2*chunk,16,14s)==IoStatus::ok;
+    });
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);if(!stream){ok=false;break;}
+    auto n=negotiate_client(*stream,{1,features,512*1024,memory_extensions(true)},features,deadline);
+    if(n.status!=IoStatus::ok){ok=false;break;}
+    remotes[i]=std::make_unique<RemoteMemory>(std::move(stream),n.agreed);
+    if(!good(remotes[i]->open(0,deadline))){ok=false;break;}
+    auto a=remotes[i]->allocate(bytes,deadline);if(!good(a)){ok=false;break;}
+    tensors[i]={remotes[i].get(),a.handle,0,bytes};
+    shards[i]={remotes[i].get(),a.handle,i*shard,shard};
+  }
+  auto fill=[&]{
+    for(std::size_t i=0;i<ranks;++i){
+      std::vector<std::uint8_t> data(bytes);
+      for(std::size_t j=0;j<bytes;j+=4){
+        auto bits=std::bit_cast<std::uint32_t>(static_cast<float>(1+i+j/4%17));
+        for(unsigned k=0;k<4;++k)data[j+k]=static_cast<std::uint8_t>(bits>>(8*k));
+      }
+      auto r=tensors[i].session->upload_all(tensors[i].handle,0,data,deadline);
+      if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok||r.completed!=bytes)return false;
+    }
+    return true;
+  };
+  auto verify=[&](std::span<const TensorView> views){
+    for(auto v:views){
+      std::vector<std::uint8_t> data(static_cast<std::size_t>(v.bytes));
+      auto r=v.session->download_all(v.handle,v.offset,data,deadline);
+      if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok||r.completed!=v.bytes)return false;
+      for(std::size_t j=0;j<data.size();j+=4){
+        auto bits=std::bit_cast<std::uint32_t>(static_cast<float>(6+3*((v.offset+j)/4%17)));
+        for(unsigned k=0;k<4;++k)if(data[j+k]!=static_cast<std::uint8_t>(bits>>(8*k)))return false;
+      }
+    }
+    return true;
+  };
+  if(ok&&fill()){
+    Collective group(chunk);
+    auto invalid=shards;++invalid[1].offset;
+    auto bad=group.reduce_scatter_sum_f32(tensors,invalid,deadline);
+    auto r=group.reduce_scatter_sum_f32(tensors,shards,deadline);
+    ok=bad.status==MemoryStatus::invalid&&r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.common_prefix==shard&&
+      r.reduction==(supported?ReductionPath::ring:ReductionPath::host)&&verify(shards);
+    ok=fill()&&ok;
+    if(supported){
+      auto all=group.allreduce_sum_f32(tensors,tensors,deadline);
+      ok=ok&&all.io==IoStatus::ok&&all.status==MemoryStatus::ok&&all.common_prefix==bytes&&
+        all.reduction==ReductionPath::ring&&!all.nonprefix_ranks&&verify(tensors);
+    }else{
+      auto all=group.allreduce_ring_sum_f32(tensors,tensors,deadline);
+      ok=ok&&all.status==MemoryStatus::unavailable&&!all.common_prefix;
+    }
+    for(auto v:tensors)ok=good(v.session->free(v.handle,deadline))&&ok;
+  }else ok=false;
+  for(auto& remote:remotes)if(remote){ok=good(remote->close(deadline))&&ok;remote.reset();}
+  for(auto& w:workers)if(w.valid())ok=w.get()&&ok;
+  for(auto& trace:traces)ok=ok&&!trace.live&&(supported?trace.adds>0:trace.adds==0);
+  if(!ok)std::cerr<<"ring collective failed, GPU support="<<supported<<"\n";
+  return ok;
+}
 bool collective_roundtrip(const TlsConfig& client,const TlsConfig& server,bool fail){
   constexpr auto features=feature_memory|feature_read_pipeline|feature_write_pipeline|feature_capability_extensions|submission_batch_features|feature_submission_batch_v2;
   auto deadline=std::chrono::steady_clock::now()+12s;
@@ -1526,6 +1602,7 @@ int main(int argc,char** argv){
       for(unsigned i=0;i<3;++i)if(!bulk_window_roundtrip(client,server,i))return 41+i;
       return 0;
     }
+    if(mode=="--ring-collective")return ring_collective_roundtrip(client,server,true)&&ring_collective_roundtrip(client,server,false)?0:70;
     if(mode=="--gpu-collective")return gpu_collective_roundtrip(client,server,true)&&gpu_collective_roundtrip(client,server,false)?0:69;
     if(mode=="--collective"){
       return collective_roundtrip(client,server,false)&&collective_roundtrip(client,server,true)?0:68;
