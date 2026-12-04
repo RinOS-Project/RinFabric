@@ -100,7 +100,9 @@ MemoryStatus MemorySession::ipc_export(std::uint64_t h,std::uint64_t o,std::uint
   if(!ipc_supported())return MemoryStatus::unavailable;
   auto id=ledger_.reserve(ipc_scratch_bytes);if(!id)return MemoryStatus::limit;
   auto rc=synchronize_context();
-  if(rc==MemoryStatus::ok)rc=backend_->ipc_export(*src,static_cast<std::size_t>(n),fd);
+  // No IPC scratch was allocated if the initial context fence failed.
+  if(rc!=MemoryStatus::ok){ledger_.release(*id);return rc;}
+  rc=backend_->ipc_export(*src,static_cast<std::size_t>(n),fd);
   if(rc==MemoryStatus::ok){charge=*id;return rc;}
   if(rc==MemoryStatus::unavailable||rc==MemoryStatus::limit)ledger_.release(*id);
   else ordering_uncertain_=true;
@@ -112,7 +114,9 @@ MemoryStatus MemorySession::ipc_import(std::uint64_t h,std::uint64_t o,std::uint
   if(!ipc_supported())return MemoryStatus::unavailable;
   auto id=ledger_.reserve(ipc_scratch_bytes);if(!id)return MemoryStatus::limit;
   auto rc=synchronize_context();
-  if(rc==MemoryStatus::ok)rc=backend_->ipc_import(*dst,static_cast<std::size_t>(n),fd);
+  // No IPC scratch was allocated if the initial context fence failed.
+  if(rc!=MemoryStatus::ok){ledger_.release(*id);return rc;}
+  rc=backend_->ipc_import(*dst,static_cast<std::size_t>(n),fd);
   if(rc==MemoryStatus::ok||rc==MemoryStatus::unavailable||rc==MemoryStatus::limit)ledger_.release(*id);
   else ordering_uncertain_=true;
   return rc;

@@ -122,7 +122,7 @@ public:
     bool imported=false;
 #ifdef __linux__
     auto configured=endpoint(source);
-    auto local=source_ipc&&configured&&configured->ipc&&s.ipc_supported()?ipc_detail::listener(token):ipc_detail::Fd{};
+    auto local=source_ipc&&configured&&configured->ipc&&s.ipc_scratch_available()?ipc_detail::listener(token):ipc_detail::Fd{};
     if(local){
       constexpr std::array<std::uint8_t,1> offer{2};
       std::array<std::uint8_t,1> mode{};
@@ -183,12 +183,16 @@ public:
         ipc_detail::Fd fd(raw);
         if(status==MemoryStatus::ok){
           mode[0]=1;
-          // Never release quota until importer confirms closed mapping.
-          if(peer->write_exact(mode)!=IoStatus::ok||!ipc_detail::send_fd(local.value,fd.value,ticket.token,deadline)||
-             !ack(*peer))return MemoryStatus::driver_error;
-          // Drop our last FD reference before returning its physical-memory charge.
-          fd=ipc_detail::Fd{};
-          s.release_ipc_charge(charge);exported=true;
+          // Before a successful descriptor handoff the exporter is the sole
+          // owner. Close its FD before returning quota, even if TLS failed.
+          auto release_local=[&]{fd=ipc_detail::Fd{};s.release_ipc_charge(charge);};
+          if(peer->write_exact(mode)!=IoStatus::ok){release_local();return MemoryStatus::driver_error;}
+          const auto sent=ipc_detail::send_fd_status(local.value,fd.value,ticket.token,deadline);
+          if(sent==ipc_detail::FdSend::not_sent){release_local();return MemoryStatus::driver_error;}
+          // A possible handoff or lost final ACK is never retried or treated
+          // as confirmed cleanup. Retain the ledger charge for this session.
+          if(sent!=ipc_detail::FdSend::sent||!ack(*peer))return MemoryStatus::driver_error;
+          release_local();exported=true;
         }else if(status!=MemoryStatus::unavailable&&status!=MemoryStatus::limit)return MemoryStatus::driver_error;
       }
 #endif

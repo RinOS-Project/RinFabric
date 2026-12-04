@@ -124,6 +124,7 @@ public:
   MemoryStatus copy_peer_from(const MemorySession& source,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes);
   void mark_peer_uncertain()noexcept{ordering_uncertain_=true;}
   bool ipc_supported()const noexcept{return backend_&&backend_->ipc_supported();}
+  bool ipc_scratch_available()const noexcept{return ipc_supported()&&ledger_.object_available()&&ipc_scratch_bytes<=ledger_.byte_limit()-ledger_.used_bytes();}
   MemoryStatus ipc_export(std::uint64_t handle,std::uint64_t offset,std::uint64_t bytes,int& fd,std::uint64_t& charge);
   MemoryStatus ipc_import(std::uint64_t handle,std::uint64_t offset,std::uint64_t bytes,int fd);
   void release_ipc_charge(std::uint64_t charge)noexcept{if(charge)ledger_.release(charge);}

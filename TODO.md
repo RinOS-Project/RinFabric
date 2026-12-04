@@ -405,3 +405,6 @@
 - [ ] Verify CUDA IPC on hardware, mismatched versions/peer negotiation, FD/token/UID fault paths and quota quarantine; RDMA/GPUDirect and NCCL/PyTorch remain pending.
 
 - [x] Negotiate peer IPC source-consent extension (word 0 bit 21), explicitly opt in per directed rendezvous only when both control sessions support the contract; new receivers default to TLS payload for legacy prepare frames, including old coordinators. Integrate copy_between and disjoint collective waves; test mixed capability with IPC configured on both sides (not run). Existing older IPC-enabled receivers must be upgraded or IPC disabled before connecting pre-IPC senders.
+
+- [x] Distinguish definitely unsent, sent and ambiguous Linux SCM_RIGHTS records; retry only EINTR/EAGAIN within the original deadline. Release exporter scratch charge after closing the local FD on pre-handoff failure; retain charge and fail closed on ambiguous handoff/ACK loss. Receiver checks session byte/object headroom before IPC offer and uses TLS when insufficient. Release scratch reservation on pre-allocation fence failure. Add real Unix socket and fake session quota regressions (not run).
+- [ ] Verify hardware import/cleanup failure and cross-session/global accounting of quarantined exports after disconnect. No automatic retry after descriptor handoff.

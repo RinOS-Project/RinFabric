@@ -6,6 +6,11 @@ using namespace rinfabric;
 struct Fake final:MemoryBackend{
   std::array<std::uint8_t,128> data{};unsigned& frees;bool fail=false;DeviceAddress next=1;
   explicit Fake(unsigned& f):frees(f){}
+  bool ipc_enabled=false,fence_fail=false;unsigned ipc_calls=0;
+  bool ipc_supported()const noexcept override{return ipc_enabled;}
+  MemoryStatus synchronize_context()override{return fence_fail?MemoryStatus::driver_error:MemoryStatus::ok;}
+  MemoryStatus ipc_export(DeviceAddress,std::size_t,int&)override{++ipc_calls;return MemoryStatus::unavailable;}
+  MemoryStatus ipc_import(DeviceAddress,std::size_t,int)override{++ipc_calls;return MemoryStatus::unavailable;}
   MemoryStatus allocate(std::size_t n,DeviceAddress& p)override{if(fail)return MemoryStatus::driver_error;p=next;next+=n;return MemoryStatus::ok;}
   MemoryStatus free(DeviceAddress)override{++frees;return MemoryStatus::ok;}
   MemoryStatus upload(DeviceAddress p,std::span<const std::uint8_t> b)override{std::copy(b.begin(),b.end(),data.begin()+p);return MemoryStatus::ok;}
@@ -24,5 +29,22 @@ int main(){
     if(m.upload(a.handle,13,in)!=MemoryStatus::invalid||m.download(999,0,out)!=MemoryStatus::invalid||m.copy(a.handle,13,a.handle,12,3)!=MemoryStatus::invalid)return 4;
     if(m.free(a.handle)!=MemoryStatus::ok||m.free(a.handle)!=MemoryStatus::invalid||m.used_bytes()!=16)return 5;
   }
-  return frees==2?0:6;
+  if(frees!=2)return 6;
+  {
+    auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->ipc_enabled=true;
+    MemorySession m(std::move(f),ipc_scratch_bytes+16,2);
+    auto a=m.allocate(16);if(a.status!=MemoryStatus::ok||!m.ipc_scratch_available())return 7;
+    int fd=-1;std::uint64_t charge=0;raw->fence_fail=true;
+    if(m.ipc_export(a.handle,0,8,fd,charge)!=MemoryStatus::driver_error||m.used_bytes()!=16||charge||raw->ipc_calls)return 8;
+    if(m.ipc_import(a.handle,0,8,0)!=MemoryStatus::driver_error||m.used_bytes()!=16||raw->ipc_calls)return 9;
+    raw->fence_fail=false;
+    if(m.ipc_export(a.handle,0,8,fd,charge)!=MemoryStatus::unavailable||m.used_bytes()!=16||raw->ipc_calls!=1)return 10;
+    if(m.ipc_import(a.handle,0,8,0)!=MemoryStatus::unavailable||m.used_bytes()!=16||raw->ipc_calls!=2)return 11;
+  }
+  {
+    auto f=std::make_unique<Fake>(frees);f->ipc_enabled=true;
+    MemorySession m(std::move(f),ipc_scratch_bytes,2);
+    if(m.allocate(16).status!=MemoryStatus::ok||m.ipc_scratch_available())return 12;
+  }
+  return 0;
 }

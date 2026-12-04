@@ -61,14 +61,26 @@ inline Fd connect(const PeerToken& token,TcpDeadline d){
   if(!same_uid(fd.value))return {};
   return fd;
 }
-inline bool send_fd(int socket,int fd,const PeerToken& token,TcpDeadline d){
-  if(!wait(socket,POLLOUT,d))return false;
+// SOCK_SEQPACKET preserves record boundaries. A failed syscall has not
+// transferred the descriptor; a positive unexpected size is ambiguous.
+enum class FdSend { not_sent, sent, uncertain };
+inline FdSend send_fd_status(int socket,int fd,const PeerToken& token,TcpDeadline d){
+  if(socket<0||fd<0)return FdSend::not_sent;
   iovec iov{const_cast<std::uint8_t*>(token.data()),token.size()};
   alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
   msghdr msg{};msg.msg_iov=&iov;msg.msg_iovlen=1;msg.msg_control=control;msg.msg_controllen=sizeof(control);
   auto c=CMSG_FIRSTHDR(&msg);c->cmsg_level=SOL_SOCKET;c->cmsg_type=SCM_RIGHTS;c->cmsg_len=CMSG_LEN(sizeof(int));
   std::memcpy(CMSG_DATA(c),&fd,sizeof(fd));
-  return ::sendmsg(socket,&msg,MSG_NOSIGNAL)==static_cast<ssize_t>(token.size());
+  for(;;){
+    if(!wait(socket,POLLOUT,d))return FdSend::not_sent;
+    const auto n=::sendmsg(socket,&msg,MSG_NOSIGNAL|MSG_DONTWAIT);
+    if(n==static_cast<ssize_t>(token.size()))return FdSend::sent;
+    if(n>=0)return FdSend::uncertain;
+    if(errno!=EINTR&&errno!=EAGAIN&&errno!=EWOULDBLOCK)return FdSend::not_sent;
+  }
+}
+inline bool send_fd(int socket,int fd,const PeerToken& token,TcpDeadline d){
+  return send_fd_status(socket,fd,token,d)==FdSend::sent;
 }
 inline Fd receive_fd(int listener,const PeerToken& token,TcpDeadline d){
   if(!wait(listener,POLLIN,d))return {};
