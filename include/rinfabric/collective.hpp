@@ -37,6 +37,7 @@ struct CollectiveResult {
   ReductionPath reduction=ReductionPath::host;
   // Ring gather may acknowledge disjoint ranges beyond written[].
   std::uint64_t nonprefix_ranks=0;
+  std::uint64_t direct_bytes=0;
 };
 struct RankGraph {
   RemoteMemory* session=nullptr;
@@ -64,6 +65,9 @@ struct GraphGroupResult {
 class Collective {
 public:
   explicit Collective(std::size_t chunk_bytes=collective_chunk_limit,std::size_t parallelism=collective_parallel_limit)noexcept:chunk_(chunk_bytes),parallel_(parallelism){}
+  // Copy between two distinct authenticated sessions. Direct peer when
+  // configured; otherwise bounded relay. No replay after rendezvous starts.
+  CollectiveResult copy_between(TensorView src,TensorView dst,TcpDeadline)const;
   CollectiveResult broadcast(std::span<const TensorView> ranks,std::size_t root,TcpDeadline)const;
   // Equal-size rank-local shards -> full rank-major tensor on every rank.
   // Input and output must be disjoint.

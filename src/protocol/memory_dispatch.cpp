@@ -5,7 +5,7 @@
 #include <limits>
 namespace rinfabric {
 using namespace memory_wire;
-MemoryDispatcher::MemoryDispatcher(Capabilities c,MemoryFactory f,std::uint64_t b,std::size_t n,DeviceBackend* devices):devices_(devices),caps_(c),factory_(std::move(f)),bytes_(b),objects_(n){}
+MemoryDispatcher::MemoryDispatcher(Capabilities c,MemoryFactory f,std::uint64_t b,std::size_t n,DeviceBackend* devices,std::unique_ptr<PeerTransfer> peer):devices_(devices),caps_(c),factory_(std::move(f)),bytes_(b),objects_(n),peer_(std::move(peer)){}
 std::optional<Frame> MemoryDispatcher::dispatch_upload_window(const Frame& f){
   const auto& b=f.payload;const auto id=f.header.request_id;
   const auto chunk=upload_window_chunk(caps_.frame_limit);
@@ -132,6 +132,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_bulk_window(const Frame& f){
   return response;
 }
 IoStatus MemoryDispatcher::execute_read_group(const Frame& f,const std::function<bool(Frame&&)>& emit){
+  if(peer_&&peer_->pending())return IoStatus::invalid_frame;
   const auto& b=f.payload;const auto first=f.header.request_id;
   const bool streaming=f.header.opcode==static_cast<std::uint32_t>(MemoryOp::read_stream_window);
   if(!emit)return IoStatus::invalid_frame;
@@ -387,6 +388,8 @@ IoStatus MemoryDispatcher::stream_collection(const Frame& f,const ResponseSink& 
 std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const ResponseSink* sink){
   const auto& b=f.payload;const auto id=f.header.request_id;
   if(closed_||!enabled(caps_)||id<=last_id_||f.header.payload_size!=b.size()||b.size()>caps_.frame_limit)return {};
+  if(peer_&&peer_->pending()&&f.header.opcode!=static_cast<std::uint32_t>(MemoryOp::peer_receive)&&
+     f.header.opcode!=static_cast<std::uint32_t>(MemoryOp::peer_cancel)&&f.header.opcode!=static_cast<std::uint32_t>(MemoryOp::close))return {};
   // No ordinary command or discovery can interleave a write window.
   if(upload_window_.count&&f.header.opcode!=static_cast<std::uint32_t>(MemoryOp::upload_window))return {};
   if(bulk_window_.count&&f.header.opcode!=static_cast<std::uint32_t>(MemoryOp::bulk_window))return {};
@@ -413,6 +416,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     if(!sink||!collection_stream_enabled(caps_))return {};
     op=MemoryOp::download_collect_batch;
   }else if(sink)return {};
+  if(op>=MemoryOp::peer_prepare&&op<=MemoryOp::peer_cancel&&(!peer_transfer_enabled(caps_)||!peer_))return {};
   if((op==MemoryOp::reduce_f32_prepare||op==MemoryOp::reduce_f32_add)&&!reduce_f32_enabled(caps_))return {};
   if(op==MemoryOp::context_reset && !(caps_.features&feature_context_reset))return {};
   if(op==MemoryOp::memory_info && !(caps_.features&feature_memory_info))return {};
@@ -499,6 +503,8 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     case MemoryOp::upload:if(b.size()<16)return {};break;
     case MemoryOp::download:if(b.size()!=24||get(b,16)>caps_.frame_limit-4)return {};break;
     case MemoryOp::copy:case MemoryOp::reduce_f32_add:if(b.size()!=40)return {};break;
+    case MemoryOp::peer_prepare:if(b.size()!=24)return {};break;
+    case MemoryOp::peer_send:if(b.size()!=58)return {};break;
     case MemoryOp::staging_reserve:if(b.size()!=16||get(b,0)>1||!get(b,8)||get(b,8)>8)return {};break;
     case MemoryOp::transfer_query:if(b.size()!=8||!get(b,0))return {};break;
     case MemoryOp::transfer_query_batch:
@@ -509,7 +515,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     case MemoryOp::download_async:if(b.size()!=32||!get(b,16)||get(b,16)>caps_.frame_limit-4||get(b,16)>1024*1024)return {};break;
     case MemoryOp::download_collect:if(b.size()!=16||!get(b,8)||get(b,8)>caps_.frame_limit-4||get(b,8)>1024*1024)return {};break;
     case MemoryOp::upload_async:if(b.size()<=24||b.size()-24>1024*1024)return {};break;
-    case MemoryOp::reduce_f32_prepare:case MemoryOp::staging_cancel:case MemoryOp::transfer_credits:case MemoryOp::context_reset:case MemoryOp::memory_info:case MemoryOp::close:case MemoryOp::stream_create:case MemoryOp::event_create:case MemoryOp::context_sync:if(!b.empty())return {};break;
+    case MemoryOp::peer_receive:case MemoryOp::peer_cancel:case MemoryOp::reduce_f32_prepare:case MemoryOp::staging_cancel:case MemoryOp::transfer_credits:case MemoryOp::context_reset:case MemoryOp::memory_info:case MemoryOp::close:case MemoryOp::stream_create:case MemoryOp::event_create:case MemoryOp::context_sync:if(!b.empty())return {};break;
     case MemoryOp::stream_destroy:case MemoryOp::stream_sync:case MemoryOp::event_destroy:case MemoryOp::event_sync:case MemoryOp::stream_query:case MemoryOp::event_query:if(b.size()!=8)return {};break;
     case MemoryOp::event_record:case MemoryOp::stream_wait_event:if(b.size()!=16)return {};break;
     case MemoryOp::module_load:if(b.empty()||b.size()>max_ptx_bytes)return {};break;
@@ -733,6 +739,21 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     case MemoryOp::event_record:return reply(id,session_->record(get(b,0),get(b,8)));
     case MemoryOp::stream_wait_event:return reply(id,session_->wait_event(get(b,0),get(b,8)));
     case MemoryOp::context_sync:return reply(id,session_->synchronize_context());
+    case MemoryOp::peer_prepare:{
+      // Reserve reply storage before creating the listening endpoint.
+      std::vector<std::uint8_t> data;data.reserve(34);PeerTicket ticket{};
+      auto status=peer_->prepare(*session_,get(b,0),get(b,8),get(b,16),ticket);
+      if(status!=MemoryStatus::ok)return reply(id,status);
+      put(data,ticket.port,2);data.insert(data.end(),ticket.token.begin(),ticket.token.end());
+      return reply(id,status,std::move(data));
+    }
+    case MemoryOp::peer_receive:return reply(id,peer_->receive(*session_));
+    case MemoryOp::peer_send:{
+      PeerTicket ticket{};ticket.port=static_cast<std::uint16_t>(get(b,24,2));
+      std::copy_n(b.begin()+26,ticket.token.size(),ticket.token.begin());
+      return reply(id,peer_->send(*session_,get(b,0),get(b,8),get(b,16),ticket));
+    }
+    case MemoryOp::peer_cancel:peer_->cancel();return reply(id,MemoryStatus::ok);
     case MemoryOp::reduce_f32_prepare:return reply(id,session_->prepare_reduce_f32());
     case MemoryOp::reduce_f32_add:return reply(id,session_->reduce_add_f32(get(b,0),get(b,8),get(b,16),get(b,24),get(b,32)));
     case MemoryOp::module_image_load:{

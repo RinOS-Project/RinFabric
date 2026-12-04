@@ -746,6 +746,60 @@ bool gpu_collective_roundtrip(const TlsConfig& client,const TlsConfig& server,bo
   for(auto& w:workers)if(w.valid())ok=w.get()&&ok;
   return ok&&traces[0].adds==(supported?2u:0u)&&traces[1].adds==0&&traces[0].prepares>0&&!traces[0].live&&!traces[1].live;
 }
+bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server){
+  // Dedicated port on loopback; the server only binds it during prepare.
+  auto port_probe=TcpListener::bind_ipv4("127.0.0.1",0);
+  if(!port_probe)return false;
+  auto port=port_probe->port();port_probe.reset();
+  constexpr auto features=feature_memory|feature_sync|feature_capability_extensions|feature_read_pipeline|feature_write_pipeline;
+  auto deadline=std::chrono::steady_clock::now()+20s;
+  std::array<ReduceTrace,2> traces{};
+  std::array<std::future<bool>,2> workers{};
+  std::array<std::unique_ptr<RemoteMemory>,2> remotes{};
+  std::array<TensorView,2> views{};
+  auto ok_reply=[](const MemoryReply& r){return r.io==IoStatus::ok&&r.status==MemoryStatus::ok;};
+  bool ok=true;
+  for(std::size_t i=0;i<2;++i){
+    auto pair=make_loopback_pair();if(!pair.client||!pair.server){ok=false;break;}
+    workers[i]=std::async(std::launch::async,[&,i,tcp=std::move(pair.server)]()mutable{
+      IoStatus io;auto stream=TlsStream::authenticate(std::move(tcp),server,deadline,io);if(!stream)return false;
+      auto n=negotiate_server(*stream,{1,features,256*1024,memory_extensions(true,true)},features,deadline);
+      if(n.status!=IoStatus::ok)return false;
+      auto peer=make_peer_transfer(PeerConfig{"127.0.0.1","127.0.0.1",port,port,i?server:client});
+      return serve_memory_session(std::move(stream),n.agreed,[&](std::uint32_t,MemoryStatus& status){
+        status=MemoryStatus::ok;return std::make_unique<ReduceBackend>(traces[i]);
+      },512*1024,8,20s,nullptr,std::move(peer))==IoStatus::ok;
+    });
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);if(!stream){ok=false;break;}
+    auto n=negotiate_client(*stream,{1,features,256*1024,memory_extensions(true,true)},features,deadline);
+    if(n.status!=IoStatus::ok){ok=false;break;}
+    remotes[i]=std::make_unique<RemoteMemory>(std::move(stream),n.agreed);
+    if(!ok_reply(remotes[i]->open(0,deadline))){ok=false;break;}
+    auto a=remotes[i]->allocate(128*1024+7,deadline);if(!ok_reply(a)){ok=false;break;}
+    views[i]={remotes[i].get(),a.handle,0,128*1024+7};
+  }
+  if(ok){
+    std::vector<std::uint8_t> data(static_cast<std::size_t>(views[0].bytes)),out(data.size());
+    for(std::size_t i=0;i<data.size();++i)data[i]=static_cast<std::uint8_t>(i%251);
+    auto uploaded=remotes[0]->upload_all(views[0].handle,0,data,deadline);
+    ok=uploaded.io==IoStatus::ok&&uploaded.status==MemoryStatus::ok&&uploaded.completed==data.size();
+    PeerTicket discarded{};
+    ok=ok&&ok_reply(remotes[1]->peer_prepare(views[1].handle,0,8,discarded,deadline))&&ok_reply(remotes[1]->peer_cancel(deadline));
+    auto stale=remotes[1]->peer_receive(deadline);
+    ok=ok&&stale.io==IoStatus::ok&&stale.status==MemoryStatus::invalid;
+    for(auto& r:remotes)r->reset_metrics();
+    Collective group(64*1024);
+    auto r=group.copy_between(views[0],views[1],deadline);
+    ok=ok&&r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.common_prefix==data.size()&&r.direct_bytes==data.size();
+    for(auto& remote:remotes){auto m=remote->metrics();ok=ok&&m.tx_bytes+m.rx_bytes<4096;}
+    auto read=remotes[1]->download_all(views[1].handle,0,out,deadline);
+    ok=ok&&read.io==IoStatus::ok&&read.status==MemoryStatus::ok&&read.completed==out.size()&&out==data;
+    for(auto v:views)ok=ok_reply(v.session->free(v.handle,deadline))&&ok;
+  }
+  for(auto& remote:remotes)if(remote){ok=ok_reply(remote->close(deadline))&&ok;remote.reset();}
+  for(auto& w:workers)if(w.valid())ok=w.get()&&ok;
+  return ok&&!traces[0].live&&!traces[1].live;
+}
 bool ring_collective_roundtrip(const TlsConfig& client,const TlsConfig& server,bool supported,bool tree=false){
   constexpr auto features=feature_memory|feature_sync|feature_capability_extensions|feature_read_pipeline|feature_write_pipeline|feature_dependency_retire;
   constexpr std::size_t ranks=3,shard=87384,bytes=ranks*shard,chunk=64*1024;
@@ -1608,6 +1662,7 @@ int main(int argc,char** argv){
       for(unsigned i=0;i<3;++i)if(!bulk_window_roundtrip(client,server,i))return 41+i;
       return 0;
     }
+    if(mode=="--peer-transfer")return peer_transfer_roundtrip(client,server)?0:72;
     if(mode=="--tree-collective")return ring_collective_roundtrip(client,server,true,true)&&ring_collective_roundtrip(client,server,false,true)?0:71;
     if(mode=="--ring-collective")return ring_collective_roundtrip(client,server,true)&&ring_collective_roundtrip(client,server,false)?0:70;
     if(mode=="--gpu-collective")return gpu_collective_roundtrip(client,server,true)&&gpu_collective_roundtrip(client,server,false)?0:69;

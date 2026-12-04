@@ -611,6 +611,62 @@ void store_f32(std::span<std::uint8_t> b,std::size_t i,float value)noexcept{
   for(unsigned j=0;j<4;++j)b[i+j]=static_cast<std::uint8_t>(bits>>(8*j));
 }
 }
+CollectiveResult Collective::copy_between(TensorView src,TensorView dst,TcpDeadline d)const{
+  if(!src.session||!dst.session||src.session==dst.session||!src.handle||!dst.handle||!src.bytes||
+     src.bytes!=dst.bytes||src.bytes>std::numeric_limits<std::uint64_t>::max()-src.offset||
+     dst.bytes>std::numeric_limits<std::uint64_t>::max()-dst.offset||!chunk_||chunk_>collective_chunk_limit)return {};
+  Execution exec{{},1,d};exec.result.phase=CollectivePhase::prepare;
+  const bool direct=src.session->supports_peer_transfer()&&dst.session->supports_peer_transfer()&&
+    optimization_enabled("RINFABRIC_COLLECTIVE_PEER");
+  try{
+    const auto tile=static_cast<std::size_t>(std::min<std::uint64_t>(std::min(chunk_,peer_transfer_limit),src.bytes));
+    RankTeam team(direct?2:1);
+    std::vector<std::uint8_t> relay;
+    if(!direct)relay.resize(tile);
+    for(std::uint64_t at=0;at<src.bytes;){
+      const auto n=static_cast<std::size_t>(std::min<std::uint64_t>(tile,src.bytes-at));
+      if(!direct){
+        auto part=std::span(relay).first(n);
+        if(!exec.read(src,0,at,part))return exec.result;
+        exec.result.phase=CollectivePhase::write;
+        std::array indices{std::size_t{0}};
+        std::array attempts{attempt(d,[&]{return dst.session->upload_all(dst.handle,dst.offset+at,part,d);})};
+        if(!exec.finish_wave(attempts,indices,n,true))return exec.result;
+      }else{
+        exec.result.phase=CollectivePhase::prepare;
+        PeerTicket ticket{};
+        auto prep=dst.session->peer_prepare(dst.handle,dst.offset+at,n,ticket,d);
+        if(prep.io!=IoStatus::ok||prep.status!=MemoryStatus::ok){
+          exec.result.io=prep.io;exec.result.status=prep.status;exec.result.failed_rank=0;exec.result.failed_ranks=1;return exec.result;
+        }
+        std::array<Attempt,2> result{};
+        exec.result.phase=CollectivePhase::write;
+        try{
+          team.run(2,[&](std::size_t i)noexcept{
+            result[i]=attempt(d,[&]{return rpc_result(i==0?dst.session->peer_receive(d):src.session->peer_send(src.handle,src.offset+at,n,ticket,d));});
+          });
+        }catch(...){
+          try{dst.session->peer_cancel(d);}catch(...){}
+          throw;
+        }
+        auto& receive=result[0].transfer;auto& send=result[1].transfer;
+        if(receive.io==IoStatus::ok&&receive.status==MemoryStatus::ok){
+          exec.result.written[0]+=n;exec.prefix();
+        }
+        if(receive.io!=IoStatus::ok||receive.status!=MemoryStatus::ok||send.io!=IoStatus::ok||send.status!=MemoryStatus::ok){
+          auto bad=receive.io!=IoStatus::ok||receive.status!=MemoryStatus::ok?receive:send;
+          exec.result.io=bad.io;exec.result.status=bad.status;exec.result.failed_rank=0;exec.result.failed_ranks=1;
+          exec.result.write_uncertain=receive.io!=IoStatus::ok||receive.status!=MemoryStatus::ok;
+          if(exec.result.write_uncertain)exec.result.uncertain_ranks=1;
+          return exec.result;
+        }
+        exec.result.direct_bytes+=n;
+      }
+      at+=n;
+    }
+    return exec.complete();
+  }catch(...){return exec.exception();}
+}
 CollectiveResult Collective::broadcast(std::span<const TensorView> ranks,std::size_t root,TcpDeadline d)const{
   if(!chunk_||chunk_>collective_chunk_limit||!valid_parallel(parallel_)||!valid_views(ranks)||root>=ranks.size())return {};
   Execution exec{{},ranks.size(),d};exec.result.phase=CollectivePhase::prepare;

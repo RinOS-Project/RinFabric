@@ -25,9 +25,9 @@ class SessionLane {
     if(stop_)return false;
     response_.emplace(Piece{std::move(f),kind});ready_.notify_all();return true;
   }
-  void run(Capabilities caps,MemoryFactory factory,std::uint64_t bytes,std::size_t objects,DeviceBackend* devices)noexcept{
+  void run(Capabilities caps,MemoryFactory factory,std::uint64_t bytes,std::size_t objects,DeviceBackend* devices,std::unique_ptr<PeerTransfer> peer)noexcept{
     try{
-      MemoryDispatcher dispatcher(caps,std::move(factory),bytes,objects,devices);
+      MemoryDispatcher dispatcher(caps,std::move(factory),bytes,objects,devices,std::move(peer));
       for(;;){
         std::optional<Frame> job;bool maintain=false;
         {
@@ -61,8 +61,8 @@ class SessionLane {
     }
   }
 public:
-  SessionLane(Capabilities caps,MemoryFactory factory,std::uint64_t bytes,std::size_t objects,DeviceBackend* devices):
-    owner_([this,caps,factory=std::move(factory),bytes,objects,devices]()mutable{run(caps,std::move(factory),bytes,objects,devices);}){}
+  SessionLane(Capabilities caps,MemoryFactory factory,std::uint64_t bytes,std::size_t objects,DeviceBackend* devices,std::unique_ptr<PeerTransfer> peer):
+    owner_([this,caps,factory=std::move(factory),bytes,objects,devices,peer=std::move(peer)]()mutable{run(caps,std::move(factory),bytes,objects,devices,std::move(peer));}){}
   ~SessionLane(){
     {std::lock_guard lock(mutex_);stop_=true;ready_.notify_all();}
     if(owner_.joinable())owner_.join();
@@ -87,8 +87,8 @@ public:
     busy_=false;return status_;
   }
 };
-IoStatus serve_stream_worker(TlsStream& stream,Capabilities caps,MemoryFactory factory,std::uint64_t bytes,std::size_t objects,std::chrono::milliseconds idle,DeviceBackend* devices){
-  SessionLane lane(caps,std::move(factory),bytes,objects,devices);
+IoStatus serve_stream_worker(TlsStream& stream,Capabilities caps,MemoryFactory factory,std::uint64_t bytes,std::size_t objects,std::chrono::milliseconds idle,DeviceBackend* devices,std::unique_ptr<PeerTransfer> peer){
+  SessionLane lane(caps,std::move(factory),bytes,objects,devices,std::move(peer));
   TcpDeadline deadline{};
   stream.set_read_maintenance([&]{
     if(!lane.begin({}))return false;
@@ -159,11 +159,11 @@ IoStatus serve_stream_worker(TlsStream& stream,Capabilities caps,MemoryFactory f
 }
 
 namespace rinfabric {
-IoStatus serve_memory_session(std::unique_ptr<TlsStream> stream,Capabilities caps,MemoryFactory factory,std::uint64_t bytes,std::size_t objects,std::chrono::milliseconds idle,DeviceBackend* devices){
+IoStatus serve_memory_session(std::unique_ptr<TlsStream> stream,Capabilities caps,MemoryFactory factory,std::uint64_t bytes,std::size_t objects,std::chrono::milliseconds idle,DeviceBackend* devices,std::unique_ptr<PeerTransfer> peer){
   if(!stream||!memory_wire::enabled(caps)||idle<=std::chrono::milliseconds::zero()||idle>std::chrono::hours(1))return IoStatus::invalid_frame;
   try {
-    if(read_stream_window_enabled(caps))return serve_stream_worker(*stream,caps,std::move(factory),bytes,objects,idle,devices);
-    MemoryDispatcher dispatcher(caps,std::move(factory),bytes,objects,devices);
+    if(read_stream_window_enabled(caps))return serve_stream_worker(*stream,caps,std::move(factory),bytes,objects,idle,devices,std::move(peer));
+    MemoryDispatcher dispatcher(caps,std::move(factory),bytes,objects,devices,std::move(peer));
     stream->set_read_maintenance([&dispatcher]{return dispatcher.maintain_idle_staging()==MemoryStatus::ok;});
     for(;;){
       stream->set_deadline(std::chrono::steady_clock::now()+idle);
