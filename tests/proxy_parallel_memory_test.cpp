@@ -5,6 +5,7 @@
 #include <thread>
 #include <barrier>
 #include <cstdlib>
+#include <cstring>
 int main(){
  if(cuInit(0)!=CUDA_SUCCESS)return 1;
  int n=0;if(cuDeviceGetCount(&n)!=CUDA_SUCCESS||n<2)return 77;
@@ -20,6 +21,17 @@ int main(){
      if(cuMemAlloc(&p,input.size())!=CUDA_SUCCESS||cuMemAlloc(&q,input.size())!=CUDA_SUCCESS||
         cuMemcpyHtoD(p,input.data(),input.size())!=CUDA_SUCCESS){ok=false;break;}
      if(std::getenv("RINFABRIC_HOST_ASYNC_D2D")){
+       // Optional HtoD snapshot integration uses pinned source storage,
+       // then queues dependent DtoD without an intervening public fence.
+       if(std::getenv("RINFABRIC_HOST_ASYNC_H2D")){
+         void* pinned=nullptr;
+         if(cuMemAllocHost(&pinned,input.size())!=CUDA_SUCCESS){ok=false;break;}
+         std::memcpy(pinned,input.data(),input.size());
+         if(cuMemcpyHtoDAsync(p,pinned,input.size(),CU_STREAM_LEGACY)!=CUDA_SUCCESS||
+            cuMemcpyDtoDAsync(q,p,input.size(),CU_STREAM_LEGACY)!=CUDA_SUCCESS||
+            cuCtxSynchronize()!=CUDA_SUCCESS||cuMemFreeHost(pinned)!=CUDA_SUCCESS){ok=false;break;}
+         if(cuMemcpyDtoH(output.data(),q,output.size())!=CUDA_SUCCESS||output!=input){ok=false;break;}
+       }
        // Warm the emulated PTDS before admission, then alternate with the
        // legacy stream. Its blocking edges order the dependent copies.
        CUstream explicit_stream=nullptr;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/host_submission_queue.hpp>
+#include <rinfabric/queued_upload.hpp>
 #include <atomic>
 #include <stdexcept>
 #include <vector>
@@ -78,6 +79,36 @@ int main(){
       suffix.result.get()!=Q::Outcome::cancelled||suffix_calls||
       fail_calls!=(failure==Q::Outcome::expired?0u:1u))return 12;
    if(lane.enqueue(0,end,task).admission!=Q::Admission::closed)return 13;
+ }
+ // A queued upload owns its immutable input, and only a full positive
+ // acknowledgement with valid receipts permits the dependent suffix.
+ {
+   std::array<std::uint8_t,8> source{1,2,3,4,5,6,7,8};
+   auto upload=std::make_shared<QueuedUpload>(source,2);
+   source.fill(0);
+   Q lane(8,true);
+   auto sent=lane.enqueue(8,Q::Clock::now()+5s,[upload]{
+     return upload->dispatch([](auto data,auto ids){
+       if(data[0]!=1||data[7]!=8||ids.size()!=2)return TransferResult{IoStatus::error};
+       ids[0]=12;ids[1]=13;return TransferResult{IoStatus::ok,MemoryStatus::ok,data.size()};
+     });
+   });
+   if(sent.admission!=Q::Admission::accepted||sent.result.get()!=Q::Outcome::submitted||
+      upload->receipts[0]!=12||upload->receipts[1]!=13)return 14;
+ }
+ for(auto result:{TransferResult{IoStatus::ok,MemoryStatus::limit,0},
+                  TransferResult{IoStatus::ok,MemoryStatus::limit,4},
+                  TransferResult{IoStatus::error,MemoryStatus::invalid,0},
+                  TransferResult{IoStatus::ok,MemoryStatus::ok,8}}){
+   std::array<std::uint8_t,8> data{};
+   QueuedUpload upload(data,2);
+   auto outcome=upload.dispatch([&](auto,auto ids){
+     // Even a full success with duplicate receipts is ambiguous.
+     ids[0]=9;ids[1]=9;return result;
+   });
+   const auto expected=result.io==IoStatus::ok&&result.status==MemoryStatus::limit&&!result.completed?
+     Q::Dispatch::rejected:Q::Dispatch::uncertain;
+   if(outcome!=expected)return 15;
  }
  return 0;
 }

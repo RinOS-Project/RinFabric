@@ -13,6 +13,7 @@
 #include <rinfabric/context_gate.hpp>
 #include <rinfabric/idle_progress.hpp>
 #include <rinfabric/host_submission_queue.hpp>
+#include <rinfabric/queued_upload.hpp>
 #include <rinfabric/host_allocations.hpp>
 #include <rinfabric/locked_host.hpp>
 #include <rinfabric/device_leases.hpp>
@@ -92,11 +93,14 @@ struct Context {
     std::size_t dependency_index;
     std::span<std::uint64_t> receipts;
     std::shared_ptr<MemoryReply> reply;
+    std::shared_ptr<QueuedUpload> upload;
     std::future<HostSubmissionQueue::Outcome> outcome;
   };
   static constexpr std::size_t copy_pipeline_capacity=16;
   std::array<std::optional<PendingCopy>,copy_pipeline_capacity> pending_copies{};
-  std::size_t copy_head=0,copy_count=0;
+  static constexpr std::size_t upload_snapshot_limit=16u*1024u*1024u;
+  bool queued_upload_enabled=false;
+  std::size_t copy_head=0,copy_count=0,pending_upload_bytes=0;
   bool pending_copy()const noexcept{return copy_count!=0;}
   PendingCopy& first_copy()noexcept{return *pending_copies[copy_head];}
   CUresult pending_copy_error=CUDA_SUCCESS;
@@ -186,11 +190,12 @@ void finish_queued_copy(State& s,Context& c,bool wait){
   {
     std::lock_guard lock(s.host_lease_mutex);
     if(outcome==Outcome::submitted&&p.reply->io==IoStatus::ok&&p.reply->status==MemoryStatus::ok){
-      if(!p.receipts.empty()&&!p.reply->handle){
+      if(!p.upload&&!p.receipts.empty()&&!p.reply->handle){
         // RemoteMemory accepts a zero receipt only for a true no-op copy.
         c.transfers.cancel_unsubmitted(p.ticket);rc=CUDA_SUCCESS;
       }else{
-        if(!p.receipts.empty())p.receipts[0]=p.reply->handle;
+        if(p.upload)std::copy(p.upload->receipts.begin(),p.upload->receipts.end(),p.receipts.begin());
+        else if(!p.receipts.empty())p.receipts[0]=p.reply->handle;
         auto plan=c.transfers.prepare_queued_command(p.dependency_index,p.stream);
         if(plan&&c.transfers.submitted(p.ticket)){
           c.transfers.publish_command(p.stream,*plan);rc=CUDA_SUCCESS;
@@ -206,6 +211,7 @@ void finish_queued_copy(State& s,Context& c,bool wait){
     }
   }
   c.transfers.release_queued_command(p.dependency_index,p.stream);
+  if(p.upload)c.pending_upload_bytes-=p.upload->data.size();
   c.pending_copies[c.copy_head].reset();
   c.copy_head=(c.copy_head+1)%Context::copy_pipeline_capacity;--c.copy_count;
   if(rc!=CUDA_SUCCESS&&c.pending_copy_error==CUDA_SUCCESS)c.pending_copy_error=rc;
@@ -514,8 +520,12 @@ CUresult open_context(State& s,CUdevice dev,std::uintptr_t& id,bool primary=fals
 #if defined(__linux__)
   constexpr auto async_features=feature_async_d2d|feature_sync_query|feature_transfer_receipts|feature_dependency_retire;
   const auto* queued=env("RINFABRIC_HOST_ASYNC_D2D");
-  if(queued&&std::strcmp(queued,"1")==0&&(candidate->features&async_features)==async_features)
-    candidate->submission_lane=std::make_unique<HostSubmissionQueue>(0,true);
+  if(queued&&std::strcmp(queued,"1")==0&&(candidate->features&async_features)==async_features){
+    const auto* upload=env("RINFABRIC_HOST_ASYNC_H2D");
+    candidate->queued_upload_enabled=upload&&std::strcmp(upload,"1")==0&&(candidate->features&feature_async_h2d);
+    candidate->submission_lane=std::make_unique<HostSubmissionQueue>(
+        candidate->queued_upload_enabled?Context::upload_snapshot_limit:0,true);
+  }
 #endif
   if((candidate->features&batch)==batch)start_idle_progress(s);
   s.contexts.emplace(next,std::move(candidate));id=next;return CUDA_SUCCESS;
@@ -1130,13 +1140,18 @@ void poll_idle_contexts(State& s,std::uintptr_t& cursor){
 enum class AsyncCopyKind {upload,download,device};
 CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdeviceptr src,void* host_dst,const void* host_src,std::size_t bytes,CUstream stream){
   auto c=bound(s);
+  auto can_queue=[&]{
+    return !c->native&&c->submission_lane&&
+      (kind==AsyncCopyKind::device||(kind==AsyncCopyKind::upload&&c->queued_upload_enabled&&bytes<=Context::upload_snapshot_limit));
+  };
   if(c->pending_copy()){
     // Explicit and legacy streams resolve locally. A new PTDS stream
     // needs a create RPC and must drain the lane before touching it.
     const auto stream_kind=stream_token_kind(reinterpret_cast<std::uintptr_t>(stream));
     const bool uncached_ptds=stream_kind==StreamTokenKind::per_thread&&
         (!client_thread||!c->thread_streams.find(client_thread));
-    if(kind!=AsyncCopyKind::device||uncached_ptds||
+    if(!can_queue()||uncached_ptds||
+       (kind==AsyncCopyKind::upload&&bytes>Context::upload_snapshot_limit-c->pending_upload_bytes)||
        c->copy_count==Context::copy_pipeline_capacity||!c->transfers.available()){
       finish_queued_copy(s,*c,true);
       if(auto delayed=take_copy_error(*c);delayed!=CUDA_SUCCESS)return delayed;
@@ -1180,7 +1195,7 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
     rc=reap_native_client_transfers(s,*c,8,client_thread);if(rc!=CUDA_SUCCESS)return rc;
   }
   std::optional<TransferCompletion::CommandPlan> command;
-  const bool queued_copy=!c->native&&kind==AsyncCopyKind::device&&bool(c->submission_lane);
+  const bool queued_copy=can_queue();
   if(!c->native&&!queued_copy){command=c->transfers.prepare_command(identity);if(!command)return CUDA_ERROR_OUT_OF_MEMORY;}
   std::optional<TransferCompletion::Ticket> ticket;
   std::span<std::uint64_t> receipts;
@@ -1230,6 +1245,70 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
       return rc;
     }
   }
+  if(queued_copy){
+      // All device/host leases are already reserved. HtoD owns a snapshot
+      // before admission, and the worker never writes the logical ledger.
+      // Cross-stream jobs may follow, but never reserve speculative edges.
+      auto dependency=c->transfers.reserve_queued_command(identity);
+      if(!dependency){
+        std::lock_guard lock(s.host_lease_mutex);c->transfers.cancel_unsubmitted(*ticket);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+      }
+      try{
+        auto reply=std::make_shared<MemoryReply>();
+        std::shared_ptr<QueuedUpload> upload;
+        const auto charge=kind==AsyncCopyKind::upload?bytes:std::size_t{0};
+        if(charge){
+          // The conservative context budget includes ready-but-unfinalized
+          // snapshots, so allocation itself cannot exceed the limit.
+          if(charge>Context::upload_snapshot_limit-c->pending_upload_bytes){
+            c->transfers.release_queued_command(*dependency,identity);
+            std::lock_guard lock(s.host_lease_mutex);c->transfers.cancel_unsubmitted(*ticket);
+            return CUDA_ERROR_OUT_OF_MEMORY;
+          }
+          upload=std::make_shared<QueuedUpload>(
+            std::span<const std::uint8_t>(static_cast<const std::uint8_t*>(host_src),bytes),receipts.size());
+        }
+        auto* pointers=c->pointers.get();
+        auto queued=c->submission_lane->enqueue(charge,transfer_deadline,[pointers,reply,upload,dst,src,bytes,handle,transfer_deadline]{
+          if(upload){
+            auto outcome=upload->dispatch([&](auto data,auto ids){
+              return pointers->upload_async_all(dst,data,handle,transfer_deadline,ids);
+            });
+            reply->io=upload->result.io;reply->status=upload->result.status;
+            return outcome;
+          }
+          *reply=pointers->copy_async(dst,src,bytes,handle,transfer_deadline);
+          using Dispatch=HostSubmissionQueue::Dispatch;
+          if(reply->io!=IoStatus::ok)return Dispatch::uncertain;
+          if(reply->status==MemoryStatus::ok)return Dispatch::submitted;
+          if(reply->status==MemoryStatus::invalid||reply->status==MemoryStatus::limit||reply->status==MemoryStatus::unavailable)return Dispatch::rejected;
+          return Dispatch::uncertain;
+        });
+        if(queued.admission==HostSubmissionQueue::Admission::accepted){
+          // All fields are non-allocating moves/copies after acceptance.
+          const auto tail=(c->copy_head+c->copy_count)%Context::copy_pipeline_capacity;
+          c->pending_copies[tail].emplace(Context::PendingCopy{*ticket,identity,*dependency,receipts,std::move(reply),std::move(upload),std::move(queued.result)});
+          c->pending_upload_bytes+=charge;++c->copy_count;
+          return CUDA_SUCCESS;
+        }
+        c->transfers.release_queued_command(*dependency,identity);
+        {
+          std::lock_guard lock(s.host_lease_mutex);c->transfers.cancel_unsubmitted(*ticket);
+        }
+        // A concurrent dispatch failure can close admission before its
+        // future becomes ready. Report that original failure, not a quota error.
+        if(queued.admission==HostSubmissionQueue::Admission::closed){
+          finish_queued_copy(s,*c,true);
+          if(auto delayed=take_copy_error(*c);delayed!=CUDA_SUCCESS)return delayed;
+          return CUDA_ERROR_NOT_READY;
+        }
+        return queued.admission==HostSubmissionQueue::Admission::expired?CUDA_ERROR_NOT_READY:CUDA_ERROR_OUT_OF_MEMORY;
+      }catch(...){
+        c->transfers.release_queued_command(*dependency,identity);
+        std::lock_guard lock(s.host_lease_mutex);c->transfers.cancel_unsubmitted(*ticket);return CUDA_ERROR_OUT_OF_MEMORY;
+      }
+    }
   if(!c->native&&kind==AsyncCopyKind::upload){
     auto result=c->pointers->upload_async_all(dst,{static_cast<const std::uint8_t*>(host_src),bytes},handle,transfer_deadline,receipts);
     rc=status(result.io,result.status);
@@ -1315,50 +1394,6 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
     c->transfers.submitted(*ticket);c->transfers.publish_command(identity,*command);return CUDA_SUCCESS;
   }
   if(!c->native){
-    if(c->submission_lane){
-      // The logical ticket already owns both device leases. The queued
-      // closure contains only scalar arguments and a private reply object.
-      // Cross-stream jobs may follow, but never reserve speculative edges.
-      auto dependency=c->transfers.reserve_queued_command(identity);
-      if(!dependency){
-        std::lock_guard lock(s.host_lease_mutex);c->transfers.cancel_unsubmitted(*ticket);
-        return CUDA_ERROR_OUT_OF_MEMORY;
-      }
-      try{
-        auto reply=std::make_shared<MemoryReply>();
-        auto* pointers=c->pointers.get();
-        auto queued=c->submission_lane->enqueue(0,transfer_deadline,[pointers,reply,dst,src,bytes,handle,transfer_deadline]{
-          *reply=pointers->copy_async(dst,src,bytes,handle,transfer_deadline);
-          using Dispatch=HostSubmissionQueue::Dispatch;
-          if(reply->io!=IoStatus::ok)return Dispatch::uncertain;
-          if(reply->status==MemoryStatus::ok)return Dispatch::submitted;
-          if(reply->status==MemoryStatus::invalid||reply->status==MemoryStatus::limit||reply->status==MemoryStatus::unavailable)return Dispatch::rejected;
-          return Dispatch::uncertain;
-        });
-        if(queued.admission==HostSubmissionQueue::Admission::accepted){
-          // All fields are non-allocating moves/copies after acceptance.
-          const auto tail=(c->copy_head+c->copy_count)%Context::copy_pipeline_capacity;
-          c->pending_copies[tail].emplace(Context::PendingCopy{*ticket,identity,*dependency,receipts,std::move(reply),std::move(queued.result)});
-          ++c->copy_count;
-          return CUDA_SUCCESS;
-        }
-        c->transfers.release_queued_command(*dependency,identity);
-        {
-          std::lock_guard lock(s.host_lease_mutex);c->transfers.cancel_unsubmitted(*ticket);
-        }
-        // A concurrent dispatch failure can close admission before its
-        // future becomes ready. Report that original failure, not a quota error.
-        if(queued.admission==HostSubmissionQueue::Admission::closed){
-          finish_queued_copy(s,*c,true);
-          if(auto delayed=take_copy_error(*c);delayed!=CUDA_SUCCESS)return delayed;
-          return CUDA_ERROR_NOT_READY;
-        }
-        return queued.admission==HostSubmissionQueue::Admission::expired?CUDA_ERROR_NOT_READY:CUDA_ERROR_OUT_OF_MEMORY;
-      }catch(...){
-        c->transfers.release_queued_command(*dependency,identity);
-        std::lock_guard lock(s.host_lease_mutex);c->transfers.cancel_unsubmitted(*ticket);return CUDA_ERROR_OUT_OF_MEMORY;
-      }
-    }
     auto result=c->pointers->copy_async(dst,src,bytes,handle,transfer_deadline);rc=status(result.io,result.status);
     std::lock_guard lock(s.host_lease_mutex);
     if(rc==CUDA_SUCCESS){
@@ -1460,7 +1495,7 @@ template<class T> CUresult destroy_object(State& s,T t,SyncKind kind){
 }
 }
 RF_EXPORT CUresult CUDAAPI cuMemcpyHtoDAsync_v2(CUdeviceptr dst,const void* src,std::size_t bytes,CUstream stream){
-  return guarded_context([&](State& s){return submit_native_copy(s,AsyncCopyKind::upload,dst,0,nullptr,src,bytes,stream);});
+  return guarded_context([&](State& s){return submit_native_copy(s,AsyncCopyKind::upload,dst,0,nullptr,src,bytes,stream);},true);
 }
 RF_EXPORT CUresult CUDAAPI cuMemcpyDtoHAsync_v2(void* dst,CUdeviceptr src,std::size_t bytes,CUstream stream){
   return guarded_context([&](State& s){return submit_native_copy(s,AsyncCopyKind::download,0,src,dst,nullptr,bytes,stream);});
