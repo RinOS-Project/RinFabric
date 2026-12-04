@@ -380,15 +380,17 @@ struct ReadBackend final:MemoryBackend{
     return MemoryStatus::ok;
   }
 };
-bool read_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,bool enabled){
+bool read_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,bool enabled,bool scheduler=false){
   auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
-  constexpr auto requested=feature_memory|feature_read_pipeline;
-  auto offered=feature_memory|(enabled?feature_read_pipeline:0u);
+  const auto marker=scheduler?feature_capability_extensions:0u;
+  const auto requested=feature_memory|feature_read_pipeline|marker;
+  auto offered=feature_memory|(enabled?feature_read_pipeline:0u)|marker;
+  const auto extensions=scheduler?memory_extensions():CapabilityExtensions{};
   auto deadline=std::chrono::steady_clock::now()+5s;
   auto worker=std::async(std::launch::async,[&]{
     IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.server),server,deadline,io);
     if(!stream)return false;
-    auto agreed=negotiate_server(*stream,{1,offered,1024},feature_memory,deadline);
+    auto agreed=negotiate_server(*stream,{1,offered,1024,extensions},feature_memory,deadline);
     if(agreed.status!=IoStatus::ok)return false;
     return serve_memory_session(std::move(stream),agreed.agreed,[](std::uint32_t,MemoryStatus& s){
       s=MemoryStatus::ok;return std::make_unique<ReadBackend>();
@@ -398,9 +400,10 @@ bool read_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
   {
     IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);
     if(stream){
-      auto agreed=negotiate_client(*stream,{1,requested,1024},feature_memory,deadline);
+      auto agreed=negotiate_client(*stream,{1,requested,1024,extensions},feature_memory,deadline);
       if(agreed.status==IoStatus::ok){
         RemoteMemory remote(std::move(stream),agreed.agreed);
+        remote.enable_read_scheduler(scheduler);
         auto is=[](auto r){return r.io==IoStatus::ok&&r.status==MemoryStatus::ok;};
         if(is(remote.open(0,deadline))){
           auto a=remote.allocate(16384,deadline);
@@ -421,6 +424,8 @@ bool read_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
                 m.pipeline_windows==2&&m.pipeline_requests==10&&m.pipeline_peak_inflight==8&&
                 m.requests==10&&m.tx_frames==10&&m.rx_frames==10&&!m.pipeline_failures&&
                 m.rx_bytes==output.size()+10*(header_size+4);
+              if(scheduler)ok=ok&&m.read_scheduler_windows==2&&!m.read_scheduler_reordered&&
+                m.read_scheduler_request_peak<=read_scheduler_request_budget&&m.read_scheduler_reply_peak<=read_scheduler_reply_budget;
               for(std::size_t i=0;i<output.size();++i)ok=ok&&output[i]==(4096+7+i)%251;
             }else{
               ok=baseline&&result.io==IoStatus::ok&&result.status==MemoryStatus::unavailable&&
@@ -478,6 +483,65 @@ bool read_pipeline_fault(const TlsConfig& client,const TlsConfig& server,unsigne
         if(mode==2)ok=ok&&result.status==MemoryStatus::invalid;
         auto next=remote.download(1,0,1,deadline);
         ok=ok&&next.io==IoStatus::invalid_frame&&remote.metrics().requests==3;
+      }
+    }
+  }
+  return worker.get()&&ok;
+}
+// Large reads consume two reply credits. The peer responds to the second
+// before the first, then receives the third only after prefix publication.
+bool read_scheduler_fault(const TlsConfig& client,const TlsConfig& server,unsigned mode){
+  auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
+  constexpr auto features=feature_memory|feature_read_pipeline|feature_capability_extensions;
+  constexpr auto frame=static_cast<std::uint32_t>(read_pipeline_chunk+4);
+  auto deadline=std::chrono::steady_clock::now()+15s;
+  auto worker=std::async(std::launch::async,[&]{
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.server),server,deadline,io);
+    if(!stream)return false;
+    auto n=negotiate_server(*stream,{1,features,frame,memory_extensions()},features,deadline);
+    if(n.status!=IoStatus::ok||!read_scheduler_enabled(n.agreed))return false;
+    Frame a{},b{},c{};
+    auto read=[&](Frame& f){return read_frame(*stream,f,frame)==IoStatus::ok&&f.header.opcode==static_cast<unsigned>(MemoryOp::download)&&f.payload.size()==24;};
+    if(!read(a)||!read(b)||b.header.request_id!=a.header.request_id+1)return false;
+    auto send=[&](std::uint32_t id,std::size_t bytes,std::uint8_t value){
+      Frame f{{memory_reply_opcode,id,static_cast<std::uint32_t>(4+bytes)},std::vector<std::uint8_t>(4+bytes,value)};
+      std::fill_n(f.payload.begin(),4,0);return write_frame(*stream,f,frame)==IoStatus::ok;
+    };
+    if(!send(b.header.request_id,read_pipeline_chunk,2))return false;
+    if(mode==1){ // duplicate buffered ID: client rejects header, not body
+      WireHeader bytes=*encode({memory_reply_opcode,b.header.request_id,4});
+      return stream->write_exact(bytes)==IoStatus::ok;
+    }
+    if(mode==2)return true; // missing prefix: second reply must not be published
+    if(mode==3){ // unsolicited ID not yet issued, even though part of the logical window
+      WireHeader bytes=*encode({memory_reply_opcode,b.header.request_id+1,4});
+      return stream->write_exact(bytes)==IoStatus::ok;
+    }
+    if(!send(a.header.request_id,read_pipeline_chunk,1)||!read(c)||c.header.request_id!=b.header.request_id+1)return false;
+    return send(c.header.request_id,17,3);
+  });
+  bool ok=false;
+  {
+    IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);
+    if(stream){
+      auto n=negotiate_client(*stream,{1,features,frame,memory_extensions()},features,deadline);
+      if(n.status==IoStatus::ok){
+        RemoteMemory remote(std::move(stream),n.agreed);remote.enable_read_scheduler();
+        std::vector<std::uint8_t> out(2*read_pipeline_chunk+17,0xff);
+        auto r=remote.download_pipelined(1,0,out,deadline);auto m=remote.metrics();
+        ok=m.read_scheduler_windows==1&&m.read_scheduler_reordered==1&&m.pipeline_peak_inflight==2&&
+          m.read_scheduler_reply_peak==read_scheduler_reply_budget&&m.read_scheduler_request_peak==2*(header_size+24);
+        if(!mode){
+          ok=ok&&r.io==IoStatus::ok&&r.status==MemoryStatus::ok&&r.completed==out.size()&&m.pipeline_requests==3&&!m.pipeline_failures&&
+            std::all_of(out.begin(),out.begin()+read_pipeline_chunk,[](auto b){return b==1;})&&
+            std::all_of(out.begin()+read_pipeline_chunk,out.begin()+2*read_pipeline_chunk,[](auto b){return b==2;})&&
+            std::all_of(out.end()-17,out.end(),[](auto b){return b==3;});
+        }else{
+          ok=ok&&r.io!=IoStatus::ok&&!r.completed&&m.pipeline_requests==2&&m.pipeline_failures==1&&
+            std::all_of(out.begin(),out.end(),[](auto b){return b==0xff;});
+          if(mode!=2)ok=ok&&r.io==IoStatus::invalid_frame;
+          ok=ok&&remote.download(1,0,1,deadline).io==IoStatus::invalid_frame;
+        }
       }
     }
   }
@@ -785,5 +849,7 @@ int main(int argc,char** argv){
   for(unsigned mode=0;mode<5;++mode)if(!extension_roundtrip(client,server,mode))return 26+mode;
   if(!extension_fault(client,server,false)||!extension_fault(client,server,true))return 31;
   if(!command_window_roundtrip(client,server,true)||!command_window_roundtrip(client,server,false))return 32;
+  if(!read_pipeline_roundtrip(client,server,true,true))return 33;
+  for(unsigned mode=0;mode<4;++mode)if(!read_scheduler_fault(client,server,mode))return 34+mode;
   return 0;
 }

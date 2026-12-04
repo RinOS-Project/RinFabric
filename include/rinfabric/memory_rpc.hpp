@@ -34,9 +34,9 @@ inline constexpr std::size_t upload_window_chunk(std::size_t frame)noexcept{retu
 inline constexpr auto submission_batch_features=feature_submission_batch|feature_sync|feature_sync_query|feature_async_d2d|feature_transfer_receipts|feature_dependency_retire;
 // Extension word zero, bit zero. The legacy marker alone grants no operation.
 inline constexpr std::size_t extension_copy_window=0,copy_window_limit=8,copy_window_request_bytes=56,copy_window_reply_bytes=16;
-inline constexpr std::size_t extension_command_window=1,command_window_header=12;
+inline constexpr std::size_t extension_command_window=1,command_window_header=12,extension_read_scheduler=2;
 inline constexpr CapabilityExtensions memory_extensions() noexcept{
-  CapabilityExtensions e{};e.set(extension_copy_window);e.set(extension_command_window);return e;
+  CapabilityExtensions e{};e.set(extension_copy_window);e.set(extension_command_window);e.set(extension_read_scheduler);return e;
 }
 inline constexpr bool copy_window_enabled(const Capabilities& c) noexcept{
   return (c.features&(feature_capability_extensions|feature_memory|submission_batch_features))==
@@ -44,6 +44,13 @@ inline constexpr bool copy_window_enabled(const Capabilities& c) noexcept{
 }
 inline constexpr bool command_window_enabled(const Capabilities& c) noexcept{
   return copy_window_enabled(c)&&c.extensions.has(extension_command_window);
+}
+// Reserve complete application-frame bytes until ordered publication.
+inline constexpr std::size_t read_scheduler_request_budget=512;
+inline constexpr std::size_t read_scheduler_reply_budget=2*(header_size+4+read_pipeline_chunk);
+inline constexpr bool read_scheduler_enabled(const Capabilities& c) noexcept{
+  return (c.features&(feature_memory|feature_capability_extensions))==(feature_memory|feature_capability_extensions)&&
+    c.extensions.has(extension_read_scheduler);
 }
 inline constexpr auto submission_staging_features=submission_batch_features|feature_submission_batch_v2|feature_submission_batch_staging|feature_transfer_credits|feature_staging_reserve|feature_staging_control;
 struct SubmissionCommand {
@@ -185,6 +192,8 @@ struct RpcMetrics {
   std::uint64_t collection_partial=0,collection_not_ready=0;
   std::uint64_t pipeline_windows=0,pipeline_requests=0,pipeline_peak_inflight=0,pipeline_failures=0;
   std::uint64_t upload_window_ok_bytes=0,upload_window_skipped=0;
+  std::uint64_t read_scheduler_windows=0,read_scheduler_reordered=0;
+  std::uint64_t read_scheduler_request_peak=0,read_scheduler_reply_peak=0;
   // Cumulative exchange counts in <=100us, <=1ms, <=10ms, <=100ms, >100ms bins.
   std::array<std::uint64_t,5> latency_bins{};
   std::string json()const;
@@ -196,6 +205,8 @@ public:
   // Read/reset only on the session owner, never concurrently with RPCs.
   RpcMetrics metrics()const noexcept{return metrics_;}
   void reset_metrics()noexcept{metrics_={};}
+  // Owner thread only. Selection still requires the negotiated extension.
+  void enable_read_scheduler(bool enabled=true)noexcept{prefer_read_scheduler_=enabled;}
   MemoryReply reset_context(TcpDeadline);
   MemoryReply memory_info(TcpDeadline);
   MemoryReply transfer_credits(TransferCredits&,TcpDeadline);
@@ -254,6 +265,8 @@ private:
   struct ReadRequest {std::array<std::uint64_t,3> words{};std::size_t expected=0;};
   using ReadSink=std::function<void(std::size_t,MemoryStatus,std::span<const std::uint8_t>)>;
   MemoryReply read_pipeline_window(MemoryOp,std::span<const ReadRequest>,TcpDeadline,const ReadSink&);
+  MemoryReply read_credit_window(MemoryOp,std::span<const ReadRequest>,TcpDeadline,const ReadSink&);
+  bool prefer_read_scheduler_=false;
   MemoryReply call(MemoryOp,std::vector<std::uint8_t>,std::size_t expected,TcpDeadline,std::size_t records=0);
   std::unique_ptr<TlsStream> stream_;
   Capabilities caps_;

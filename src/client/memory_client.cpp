@@ -30,6 +30,8 @@ std::string RpcMetrics::json()const{
   field("pipeline_windows",pipeline_windows);field("pipeline_requests",pipeline_requests);
   field("pipeline_peak_inflight",pipeline_peak_inflight);field("pipeline_failures",pipeline_failures);
   field("upload_window_ok_bytes",upload_window_ok_bytes);field("upload_window_skipped",upload_window_skipped);
+  field("read_scheduler_windows",read_scheduler_windows);field("read_scheduler_reordered",read_scheduler_reordered);
+  field("read_scheduler_request_peak",read_scheduler_request_peak);field("read_scheduler_reply_peak",read_scheduler_reply_peak);
   out<<",\"latency_bins\":[";
   for(std::size_t i=0;i<latency_bins.size();++i){if(i)out<<',';out<<latency_bins[i];}
   out<<"]}";return out.str();
@@ -41,6 +43,7 @@ RemoteMemory::RemoteMemory(std::unique_ptr<TlsStream> s,Capabilities c,std::uint
   value=std::getenv("RINFABRIC_RPC_WRITE_PIPELINE");prefer_write_pipeline_=value&&std::strcmp(value,"1")==0;
   value=std::getenv("RINFABRIC_RPC_COPY_WINDOW");prefer_copy_window_=value&&std::strcmp(value,"1")==0;
   value=std::getenv("RINFABRIC_RPC_COMMAND_WINDOW");prefer_command_window_=value&&std::strcmp(value,"1")==0;
+  value=std::getenv("RINFABRIC_RPC_READ_SCHEDULER");prefer_read_scheduler_=value&&std::strcmp(value,"1")==0;
 }
 RemoteMemory::~RemoteMemory(){
   if(report_metrics_)try{
@@ -113,6 +116,93 @@ MemoryReply RemoteMemory::query_transfer(std::uint64_t receipt,TcpDeadline d){
   if(!receipt)return {IoStatus::ok,MemoryStatus::invalid};
   return call(MemoryOp::transfer_query,words({receipt}),0,d);
 }
+// Called only after read_pipeline_window validates the entire logical window.
+// A single TLS owner alternates bounded small writes with reads. This is
+// not a full-duplex bulk transport: no large outgoing bodies are permitted.
+MemoryReply RemoteMemory::read_credit_window(MemoryOp op,std::span<const ReadRequest> reads,TcpDeadline d,const ReadSink& sink){
+  using Clock=std::chrono::steady_clock;
+  const bool query=op==MemoryOp::transfer_query;
+  struct Slot {
+    Frame request{},response{};
+    Clock::time_point start{};
+    std::size_t tx=0,rx=0;
+    bool sent=false,received=false;
+  };
+  std::array<Slot,query_pipeline_window> slots{};
+  std::size_t issued=0,published=0,awaiting=0,tx_charge=0,rx_charge=0;
+  auto sample=[&](Slot& slot,IoStatus io,MemoryStatus status){
+    auto ns=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-slot.start).count());
+    metrics_.total_ns+=ns;metrics_.max_ns=std::max(metrics_.max_ns,ns);
+    ++metrics_.latency_bins[ns<=100000?0:ns<=1000000?1:ns<=10000000?2:ns<=100000000?3:4];
+    if(io!=IoStatus::ok)++metrics_.io_errors;else if(status!=MemoryStatus::ok)++metrics_.status_errors;
+  };
+  auto fail=[&](IoStatus io,MemoryStatus status=MemoryStatus::driver_error)->MemoryReply{
+    ++metrics_.pipeline_failures;
+    for(auto& slot:slots)if(slot.sent&&!slot.received)sample(slot,io,status);
+    stream_.reset();return {io,status};
+  };
+  try{
+    if(Clock::now()>=d)return fail(IoStatus::timeout);
+    const auto first=next_;
+    for(std::size_t i=0;i<reads.size();++i){
+      auto& slot=slots[i];auto w=reads[i].words;
+      auto b=query?words({w[0]}):words({w[0],w[1],w[2]});
+      slot.tx=header_size+b.size();slot.rx=header_size+4+reads[i].expected;
+      if(slot.tx>read_scheduler_request_budget||slot.rx>read_scheduler_reply_budget)
+        return {IoStatus::ok,MemoryStatus::invalid};
+      slot.request={{static_cast<std::uint32_t>(op),first+static_cast<std::uint32_t>(i),static_cast<std::uint32_t>(b.size())},std::move(b)};
+    }
+    stream_->set_deadline(d);++metrics_.pipeline_windows;++metrics_.read_scheduler_windows;
+    while(published<reads.size()){
+      while(issued<reads.size()){
+        auto& slot=slots[issued];
+        if(slot.tx>read_scheduler_request_budget-tx_charge||slot.rx>read_scheduler_reply_budget-rx_charge)break;
+        tx_charge+=slot.tx;rx_charge+=slot.rx;
+        metrics_.read_scheduler_request_peak=std::max(metrics_.read_scheduler_request_peak,static_cast<std::uint64_t>(tx_charge));
+        metrics_.read_scheduler_reply_peak=std::max(metrics_.read_scheduler_reply_peak,static_cast<std::uint64_t>(rx_charge));
+        slot.start=Clock::now();slot.sent=true;++issued;++awaiting;++next_;
+        ++metrics_.requests;++metrics_.pipeline_requests;
+        auto io=write_frame(*stream_,slot.request,caps_.frame_limit);
+        if(io!=IoStatus::ok)return fail(io);
+        ++metrics_.tx_frames;metrics_.tx_bytes+=slot.tx;
+        metrics_.pipeline_peak_inflight=std::max(metrics_.pipeline_peak_inflight,static_cast<std::uint64_t>(awaiting));
+      }
+      if(!awaiting)return fail(IoStatus::invalid_frame);
+      // Route on the authenticated header before allocating a body.
+      WireHeader header{};auto io=stream_->read_exact(header);
+      if(io!=IoStatus::ok)return fail(io);
+      auto decoded=decode(header);
+      if(!decoded||decoded->opcode!=memory_reply_opcode||decoded->request_id<first)
+        return fail(IoStatus::invalid_frame);
+      const auto i=static_cast<std::size_t>(decoded->request_id-first);
+      if(i>=issued||i<published||slots[i].received||decoded->payload_size<4||
+         decoded->payload_size>4+reads[i].expected)return fail(IoStatus::invalid_frame);
+      auto& slot=slots[i];
+      slot.response.header=*decoded;slot.response.payload.resize(decoded->payload_size);
+      io=stream_->read_exact(slot.response.payload);
+      if(io!=IoStatus::ok)return fail(io);
+      ++metrics_.rx_frames;metrics_.rx_bytes+=header_size+decoded->payload_size;
+      auto raw=get(slot.response.payload,0,4);
+      if(raw>static_cast<unsigned>(query?MemoryStatus::not_ready:MemoryStatus::limit))return fail(IoStatus::invalid_frame);
+      auto status=static_cast<MemoryStatus>(raw);
+      if(decoded->payload_size!=4+(status==MemoryStatus::ok?reads[i].expected:0))return fail(IoStatus::invalid_frame);
+      if(i!=published)++metrics_.read_scheduler_reordered;
+      sample(slot,IoStatus::ok,status);slot.received=true;--awaiting;
+      // Keep credits charged for an out-of-order response until its prefix
+      // can be committed. This bounds both inflight and buffered bytes.
+      while(published<issued&&slots[published].received){
+        auto& ready=slots[published];
+        auto rc=static_cast<MemoryStatus>(get(ready.response.payload,0,4));
+        if(rc!=MemoryStatus::ok&&(!query||(rc!=MemoryStatus::not_ready&&rc!=MemoryStatus::invalid)))
+          return fail(IoStatus::error,rc);
+        sink(published,rc,std::span<const std::uint8_t>(ready.response.payload).subspan(4));
+        tx_charge-=ready.tx;rx_charge-=ready.rx;
+        ready.response=Frame{};ready.request=Frame{};++published;
+      }
+    }
+  }catch(...){return fail(IoStatus::error);}
+  return {IoStatus::ok,MemoryStatus::ok};
+}
 // Shared bounded transport for read-only query/download requests. No
 // mutating or destructive opcodes: a FIFO server may execute a sent suffix
 // even if the first request fails. Only one connection owner enters here.
@@ -131,6 +221,7 @@ MemoryReply RemoteMemory::read_pipeline_window(MemoryOp op,std::span<const ReadR
        req.expected>read_pipeline_payload_budget-budget)return {IoStatus::ok,MemoryStatus::invalid};
     budget+=req.expected;
   }
+  if(prefer_read_scheduler_&&read_scheduler_enabled(caps_))return read_credit_window(op,reads,d,sink);
   using Clock=std::chrono::steady_clock;
   std::array<Frame,query_pipeline_window> requests{};
   std::array<Clock::time_point,query_pipeline_window> starts{};
@@ -208,7 +299,7 @@ MemoryReply RemoteMemory::query_transfers_pipelined(std::span<const std::uint64_
 }
 MemoryReply RemoteMemory::query_transfers(std::span<const std::uint64_t> ids,std::span<MemoryStatus> out,TcpDeadline d){
   if((caps_.features&query_pipeline_features)==query_pipeline_features&&
-     (prefer_query_pipeline_||!(caps_.features&feature_transfer_query_batch)))
+     (prefer_query_pipeline_||(prefer_read_scheduler_&&read_scheduler_enabled(caps_))||!(caps_.features&feature_transfer_query_batch)))
     return query_transfers_pipelined(ids,out,d);
   std::fill(out.begin(),out.end(),MemoryStatus::invalid);
   if(ids.empty()||ids.size()>MemorySession::transfer_query_batch_limit||ids.size()!=out.size()||
@@ -666,7 +757,7 @@ TransferResult RemoteMemory::download_pipelined(std::uint64_t h,std::uint64_t of
   return result;
 }
 TransferResult RemoteMemory::download_all(std::uint64_t h,std::uint64_t offset,std::span<std::uint8_t> data,TcpDeadline d){
-  if(prefer_read_pipeline_&&(caps_.features&feature_read_pipeline)&&enabled(caps_)&&
+  if((prefer_read_pipeline_||(prefer_read_scheduler_&&read_scheduler_enabled(caps_)))&&(caps_.features&feature_read_pipeline)&&enabled(caps_)&&
      data.size()>std::min<std::size_t>(read_pipeline_chunk,caps_.frame_limit-4))
     return download_pipelined(h,offset,data,d);
   if(!enabled(caps_)||data.size()>std::numeric_limits<std::uint64_t>::max()-offset)return {IoStatus::invalid_frame,MemoryStatus::invalid,0};
