@@ -2,6 +2,7 @@
 #pragma once
 #include <rinfabric/tcp.hpp>
 #include <rinfabric/gdr_region.hpp>
+#include <functional>
 namespace rinfabric {
 inline constexpr std::size_t rdma_payload_limit=1024*1024;
 inline constexpr std::size_t rdma_tag_bytes=16;
@@ -42,6 +43,10 @@ public:
   static std::unique_ptr<RdmaRecord> connect(std::string_view bind_ip,std::string_view peer_ip,std::uint16_t port,std::size_t wire_bytes,TcpDeadline,bool persistent=false,GdrRegion* direct=nullptr,bool fragmented=false);
   std::uint16_t port()const noexcept;
   bool accept(TcpDeadline);
+  // Host-only owner progress on idle CM/CQ waits. False or exception
+  // aborts; the caller must not replay on a potentially submitted record.
+  using WaitProgress=std::function<bool()>;
+  bool accept(TcpDeadline,const WaitProgress&);
   bool prepare_record(std::size_t wire_bytes);
   std::span<std::uint8_t> buffer()noexcept;
   bool fragmented()const noexcept;
@@ -53,6 +58,7 @@ public:
   bool receive_fragment(std::size_t index,TcpDeadline);
   bool send(TcpDeadline);
   bool receive(TcpDeadline);
+  bool receive(TcpDeadline,const WaitProgress&);
 private:
   explicit RdmaRecord(std::unique_ptr<Impl>);
   std::unique_ptr<Impl> impl_;

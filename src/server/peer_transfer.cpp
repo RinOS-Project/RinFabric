@@ -84,8 +84,8 @@ class DirectPeer final:public PeerTransfer {
     return encrypt?rdma_seal(key.bytes,h,input,output):rdma_open(key.bytes,h,input,output);
   }
   static bool receive_fragments(TlsStream& peer,RdmaRecord& record,const std::array<std::uint8_t,40>& h,
-                                std::span<std::uint8_t> plain,TcpDeadline deadline){
-    if(!record.receive(deadline))return false;
+                                std::span<std::uint8_t> plain,TcpDeadline deadline,const RdmaRecord::WaitProgress& progress={}){
+    if(!record.receive(deadline,progress))return false;
     RdmaFragments layout{plain.size()};
     for(std::size_t i=0;i<layout.count();++i){
       if(!fragment_crypt(peer,h,i,record.fragment_buffer(i),plain.subspan(i*rdma_fragment_bytes,layout.plain_size(i)),false)){
@@ -307,7 +307,17 @@ public:
         const auto port=rdma->port();
         const std::array<std::uint8_t,3> offer{static_cast<std::uint8_t>((use_cache?5:persistent?4:3)+(fragments?9:0)),static_cast<std::uint8_t>(port>>8),static_cast<std::uint8_t>(port)};
         if(peer->write_exact(std::span<const std::uint8_t>(offer).first(use_cache?1:3))!=IoStatus::ok)return MemoryStatus::driver_error;
-        const bool local_ready=use_cache?rdma->prepare_record(wire_bytes):rdma->accept(std::min(deadline,Clock::now()+std::chrono::seconds(2)));
+        // Host MR owns private storage, not a CUDA allocation. Only the
+        // destination remains protected. Callback failure is fatal, not
+        // an ordinary RDMA setup refusal eligible for TLS fallback.
+        bool progress_failed=false;
+        RdmaRecord::WaitProgress host_progress;
+        if(progress&&!direct)host_progress=[&]{
+          bool ok=false;try{ok=progress(h);}catch(...){}
+          progress_failed=!ok;return ok;
+        };
+        const bool local_ready=use_cache?rdma->prepare_record(wire_bytes):rdma->accept(std::min(deadline,Clock::now()+std::chrono::seconds(2)),host_progress);
+        if(progress_failed)return MemoryStatus::driver_error;
         bool both=false;if(!rdma_ready(*peer,local_ready,both))return MemoryStatus::driver_error;
         if(both){
           status=MemoryStatus::unavailable;
@@ -328,8 +338,8 @@ public:
             // No CQE consumed: quota/legacy fallback remains one full
             // authenticated host record, never a replay of a partial one.
             std::vector<std::uint8_t> data(static_cast<std::size_t>(n));
-            if(fragments){if(!receive_fragments(*peer,*rdma,expected,data,deadline))return MemoryStatus::driver_error;}
-            else if(!rdma->receive(deadline)||!rdma_crypt(*peer,expected,data,rdma->buffer(),false))return MemoryStatus::driver_error;
+            if(fragments){if(!receive_fragments(*peer,*rdma,expected,data,deadline,host_progress))return MemoryStatus::driver_error;}
+            else if(!rdma->receive(deadline,host_progress)||!rdma_crypt(*peer,expected,data,rdma->buffer(),false))return MemoryStatus::driver_error;
             status=s.peer_upload(h,o,data);
           }
           if(status!=MemoryStatus::ok)return MemoryStatus::driver_error;
