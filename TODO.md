@@ -365,3 +365,5 @@
 
 - [x] Implement dedicated authenticated server-to-server transfer rendezvous (bit 11/opcodes 82–85), configured fixed endpoint/peer identity, short-lived one-use random token, range ownership, bounded direct payload and positive acknowledgement, cancel/expiry, automatic Collective::copy_between direct/relay choice. Add actual mTLS peer data path regression and control-byte accounting (implementation only).
 - [ ] Verify CI backlog; add multi-peer topology/rendezvous and integrate direct edges into ring/tree collectives; adversarial token/identity/partial payload coverage and real multi-host/GPU measurements. Current direct transfer supports one explicitly configured peer and dedicated server, not general multi-tenant cluster, RDMA or NCCL.
+
+- [x] Retain dedicated peer listener across chunks to avoid TIME_WAIT rebind failures; clear active ticket independently on cancel/expiry/consume and offer capability from production proxy (no transparent proxy peer-copy routing yet).

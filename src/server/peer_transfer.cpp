@@ -14,6 +14,7 @@ class DirectPeer final:public PeerTransfer {
   TcpDeadline expiry_{};
   PeerToken token_{};
   std::uint64_t handle_=0,offset_=0,bytes_=0;
+  bool active_=false;
   static bool valid(MemorySession& s,std::uint64_t h,std::uint64_t o,std::uint64_t n){
     return n&&n<=peer_transfer_limit&&s.valid_transfer_range(h,o,n);
   }
@@ -28,34 +29,36 @@ class DirectPeer final:public PeerTransfer {
   }
 public:
   explicit DirectPeer(PeerConfig c):cfg_(std::move(c)){}
+  ~DirectPeer()override{cancel();}
   bool pending()noexcept override{
-    if(listener_&&Clock::now()>=expiry_)cancel();
-    return bool(listener_);
+    if(active_&&Clock::now()>=expiry_)cancel();
+    return active_;
   }
   void cancel()noexcept override{
-    listener_.reset();OPENSSL_cleanse(token_.data(),token_.size());
+    active_=false;OPENSSL_cleanse(token_.data(),token_.size());
     handle_=offset_=bytes_=0;expiry_={};
   }
   MemoryStatus prepare(MemorySession& s,std::uint64_t h,std::uint64_t o,std::uint64_t n,PeerTicket& out)override{
     if(pending())return MemoryStatus::limit;
     if(!valid(s,h,o,n))return MemoryStatus::invalid;
-    auto listener=TcpListener::bind_ipv4(cfg_.bind_ip,cfg_.bind_port);
-    if(!listener)return MemoryStatus::limit;
+    // Retain the listening socket for this dedicated control session:
+    // repeated fixed-port binds can fail while accepted sockets are in TIME_WAIT.
+    if(!listener_)listener_=TcpListener::bind_ipv4(cfg_.bind_ip,cfg_.bind_port);
+    if(!listener_)return MemoryStatus::limit;
     if(RAND_bytes(token_.data(),static_cast<int>(token_.size()))!=1){cancel();return MemoryStatus::driver_error;}
     handle_=h;offset_=o;bytes_=n;expiry_=Clock::now()+15s;
-    out={listener->port(),token_};listener_=std::move(listener);
+    out={listener_->port(),token_};active_=true;
     return MemoryStatus::ok;
   }
   MemoryStatus receive(MemorySession& s)override{
     if(!pending())return MemoryStatus::invalid;
     // Consume the rendezvous before accepting any connection. No replay,
     // including failed authentication or a mismatched token.
-    auto listener=std::move(listener_);
-    auto deadline=expiry_;auto expected=header(PeerTicket{listener->port(),token_},bytes_);
+    auto deadline=expiry_;auto expected=header(PeerTicket{listener_->port(),token_},bytes_);
     auto h=handle_,o=offset_,n=bytes_;cancel();
     if(!valid(s,h,o,n))return MemoryStatus::invalid;
     std::vector<std::uint8_t> data(static_cast<std::size_t>(n));
-    auto tcp=listener->accept_until(deadline);listener.reset();
+    auto tcp=listener_->accept_until(deadline);
     if(tcp.status!=IoStatus::ok)return MemoryStatus::driver_error;
     auto cfg=cfg_.tls;cfg.role=TlsRole::server;
     IoStatus io;auto peer=TlsStream::authenticate(std::move(tcp.stream),cfg,deadline,io);
