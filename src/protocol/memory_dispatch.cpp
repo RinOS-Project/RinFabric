@@ -427,6 +427,8 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
   if(op>=MemoryOp::peer_prepare_reuse&&op<=MemoryOp::peer_stats&&!peer_reuse_enabled(caps_))return {};
   if((op==MemoryOp::reduce_f32_prepare||op==MemoryOp::reduce_f32_add)&&!reduce_f32_enabled(caps_))return {};
   if(op==MemoryOp::reduce_f32_async&&!reduce_f32_async_enabled(caps_))return {};
+  if((op==MemoryOp::collective_copy||op==MemoryOp::collective_add_f32)&&!collective_scoped_enabled(caps_))return {};
+  if(op==MemoryOp::collective_add_f32&&!reduce_f32_enabled(caps_))return {};
   if((op==MemoryOp::peer_channel_probe||op==MemoryOp::peer_channel_reset)&&(!peer_||!peer_reuse_enabled(caps_)||!caps_.extensions.has(extension_peer_recovery)))return {};
   if(op==MemoryOp::peer_route_stats&&(!peer_||!peer_route_stats_enabled(caps_)))return {};
   if(op==MemoryOp::peer_route_stats_v2&&(!peer_||!peer_route_stats_v2_enabled(caps_)))return {};
@@ -521,7 +523,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     case MemoryOp::allocate:case MemoryOp::free:if(b.size()!=8)return {};break;
     case MemoryOp::upload:if(b.size()<16)return {};break;
     case MemoryOp::download:if(b.size()!=24||get(b,16)>caps_.frame_limit-4)return {};break;
-    case MemoryOp::copy:case MemoryOp::reduce_f32_add:if(b.size()!=40)return {};break;
+    case MemoryOp::copy:case MemoryOp::reduce_f32_add:case MemoryOp::collective_copy:case MemoryOp::collective_add_f32:if(b.size()!=40)return {};break;
     case MemoryOp::peer_route_stats_v2:case MemoryOp::peer_route_stats:if(b.size()!=8||!peer_bit(get(b,0)))return {};break;
     case MemoryOp::peer_channel_probe:case MemoryOp::peer_channel_reset:if(b.size()!=16||!peer_bit(get(b,0))||get(b,8)>1)return {};break;
     case MemoryOp::peer_prepare:if(b.size()!=24)return {};break;
@@ -741,6 +743,8 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
       return result;
     }
     case MemoryOp::copy:return reply(id,session_->copy(get(b,0),get(b,8),get(b,16),get(b,24),get(b,32)));
+    case MemoryOp::collective_copy:return reply(id,session_->collective_copy(get(b,0),get(b,8),get(b,16),get(b,24),get(b,32)));
+    case MemoryOp::collective_add_f32:return reply(id,session_->collective_add_f32(get(b,0),get(b,8),get(b,16),get(b,24),get(b,32)));
     case MemoryOp::download_async:{auto a=session_->download_async(get(b,0),get(b,8),get(b,16),get(b,24));return reply(id,a.status,words({a.handle}));}
     case MemoryOp::download_collect_batch:{
       // Reserve all response storage before the first destructive collect.

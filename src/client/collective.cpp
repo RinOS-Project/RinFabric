@@ -216,7 +216,7 @@ std::optional<CollectiveResult> gpu_reduce(std::span<const TensorView> in,std::s
       auto n=static_cast<std::size_t>(std::min<std::uint64_t>(chunk,in[0].bytes-at));
       // Rank zero's input stays on GPU. Other ranks are read in bounded
       // parallel waves, then accumulated in fixed rank order.
-      auto copy=root.copy(acc,0,in[0].handle,in[0].offset+at,n,d);
+      auto copy=root.collective_copy(acc,0,in[0].handle,in[0].offset+at,n,d);
       if(!ok(copy)){fail(CollectivePhase::reduce,0,copy.io,copy.status);break;}
       for(std::size_t first=1;first<in.size();){
         auto count=std::min(team.width(),in.size()-first);
@@ -227,7 +227,7 @@ std::optional<CollectiveResult> gpu_reduce(std::span<const TensorView> in,std::s
           if(upload.io!=IoStatus::ok||upload.status!=MemoryStatus::ok||upload.completed!=n){
             fail(CollectivePhase::reduce,0,upload.io,upload.status==MemoryStatus::ok?MemoryStatus::driver_error:upload.status);success=false;break;
           }
-          auto add=root.reduce_add_f32(acc,0,tmp,0,n,d);
+          auto add=root.collective_add_f32(acc,0,tmp,0,n,d);
           if(!ok(add)){fail(CollectivePhase::reduce,0,add.io,add.status);success=false;break;}
         }
         if(!success)break;
@@ -238,7 +238,7 @@ std::optional<CollectiveResult> gpu_reduce(std::span<const TensorView> in,std::s
       if(!exec.read(TensorView{&root,acc,0,n},0,0,sum))break;
       // Keep rank zero output on-device; send the one downloaded result
       // to the other ranks only. No redundant root host upload.
-      auto write=root.copy(out[0].handle,out[0].offset+at,acc,0,n,d);
+      auto write=root.collective_copy(out[0].handle,out[0].offset+at,acc,0,n,d);
       if(!ok(write)){fail(CollectivePhase::write,0,write.io,write.status,true);break;}
       exec.result.written[0]+=n;exec.prefix();
       if(!exec.fanout(team,out,at,sum,0))break;
@@ -317,7 +317,7 @@ public:
         else return rpc_result(r);
       }
     }
-    return rpc_result(remote.reduce_add_f32(dst,doff,src,soff,n,deadline_));
+    return rpc_result(remote.collective_add_f32(dst,doff,src,soff,n,deadline_));
   }
   TransferResult finish(std::size_t i){
     auto& s=slots_[i];if(!s.pending)return {IoStatus::ok,MemoryStatus::ok,0};
@@ -873,14 +873,14 @@ public:
       auto r=remote.stream_sync(p.copy_stream,deadline_);if(!good(r))return rpc_result(r);
       auto prepared=std::exchange(p.prepared,0);
       if(prepared<bytes){
-        r=remote.copy(p.buffer,prepared,ranks_[i].handle,ranks_[i].offset+offset+prepared,bytes-prepared,deadline_);
+        r=remote.collective_copy(p.buffer,prepared,ranks_[i].handle,ranks_[i].offset+offset+prepared,bytes-prepared,deadline_);
         if(!good(r))return rpc_result(r);
       }
       std::swap(acc,p.buffer);
       return {IoStatus::ok,MemoryStatus::ok,0};
     }
     if(!bytes)return {IoStatus::ok,MemoryStatus::ok,0};
-    return rpc_result(remote.copy(acc,0,ranks_[i].handle,ranks_[i].offset+offset,bytes,deadline_));
+    return rpc_result(remote.collective_copy(acc,0,ranks_[i].handle,ranks_[i].offset+offset,bytes,deadline_));
   }
   bool safe(std::size_t i)const noexcept{return !slots_[i].unsafe;}
   std::uint64_t submitted()const noexcept{std::uint64_t n=0;for(const auto& p:slots_)n+=p.submitted;return n;}
@@ -1045,7 +1045,7 @@ std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::
       if(!ok)break;
       // All input and private result work completes before publication.
       ok=rank_phase(team,exec,ranks,CollectivePhase::write,[&](std::size_t i){
-        auto r=out[i].session->copy(out[i].handle,out[i].offset+at,acc[i],0,n,deadline);
+        auto r=out[i].session->collective_copy(out[i].handle,out[i].offset+at,acc[i],0,n,deadline);
         if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok)exec.result.written[i]+=n;
         return rpc_result(r);
       });
@@ -1272,7 +1272,7 @@ std::optional<CollectiveResult> ring_reduce(std::span<const TensorView> in,std::
       auto publish=[&]{
         auto ok=rank_phase(team,exec,ranks,CollectivePhase::write,[&](std::size_t i){
           auto k=token[i],n=length[k];if(!n)return TransferResult{IoStatus::ok,MemoryStatus::ok,0};
-          auto r=out[i].session->copy(out[i].handle,out[i].offset+destination[k],acc[i],0,n,deadline);
+          auto r=out[i].session->collective_copy(out[i].handle,out[i].offset+destination[k],acc[i],0,n,deadline);
           if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok){
             if(scatter)exec.result.written[i]+=n;else published[i]|=rank_bit(k);
           }
@@ -1432,7 +1432,7 @@ CollectiveResult Collective::allgather(std::span<const TensorView> in,std::span<
         for(std::uint64_t at=0;at<shard;){
           const auto n=static_cast<std::size_t>(std::min<std::uint64_t>(tile,shard-at));
           exec.result.phase=CollectivePhase::write;
-          auto copied=attempt(d,[&]{auto r=in[root].session->copy(views[root].handle,views[root].offset+at,in[root].handle,in[root].offset+at,n,d);return TransferResult{r.io,r.status,r.io==IoStatus::ok&&r.status==MemoryStatus::ok?n:0};});
+          auto copied=attempt(d,[&]{auto r=in[root].session->collective_copy(views[root].handle,views[root].offset+at,in[root].handle,in[root].offset+at,n,d);return TransferResult{r.io,r.status,r.io==IoStatus::ok&&r.status==MemoryStatus::ok?n:0};});
           std::array indices{root};std::array attempts{copied};
           if(!exec.finish_wave(attempts,indices,n,true))return exec.result;
           if(!distribute_tile(edge_team,plan,std::span(views).first(in.size()),root,at,n,relay,topology,exec))return exec.result;

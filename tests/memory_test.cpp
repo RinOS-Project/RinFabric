@@ -3,6 +3,7 @@
 #include <array>
 #include <algorithm>
 #include <vector>
+#include <cstring>
 using namespace rinfabric;
 struct Fake final:MemoryBackend{
   std::array<std::uint8_t,128> data{};unsigned& frees;bool fail=false;DeviceAddress next=1;
@@ -20,7 +21,12 @@ struct Fake final:MemoryBackend{
     ++native_copies;if(peer_fail)return MemoryStatus::driver_error;
     std::copy_n(other->data.begin()+s,n,data.begin()+d);return MemoryStatus::ok;
   }
-  MemoryStatus peer_copy_completed(DeviceAddress d,DeviceAddress s,std::size_t n)override{if(!scoped)return MemoryStatus::unavailable;++scoped_copies;return copy(d,s,n);}
+  bool scoped_fail=false;unsigned scoped_adds=0,legacy_adds=0;
+  MemoryStatus peer_copy_completed(DeviceAddress d,DeviceAddress s,std::size_t n)override{if(!scoped)return MemoryStatus::unavailable;++scoped_copies;if(scoped_fail)return MemoryStatus::driver_error;return copy(d,s,n);}
+  MemoryStatus prepare_reduce_f32()override{return MemoryStatus::ok;}
+  MemoryStatus add(DeviceAddress d,DeviceAddress s,std::size_t n){for(std::size_t i=0;i<n;i+=4){float x,y;std::memcpy(&x,data.data()+d+i,4);std::memcpy(&y,data.data()+s+i,4);x+=y;std::memcpy(data.data()+d+i,&x,4);}return MemoryStatus::ok;}
+  MemoryStatus reduce_add_f32(DeviceAddress d,DeviceAddress s,std::size_t n)override{++legacy_adds;return add(d,s,n);}
+  MemoryStatus reduce_add_f32_completed(DeviceAddress d,DeviceAddress s,std::size_t n)override{if(!scoped)return MemoryStatus::unavailable;++scoped_adds;if(scoped_fail)return MemoryStatus::driver_error;return add(d,s,n);}
   MemoryStatus create_sync(SyncKind,NativeObject& o)override{o=1;return MemoryStatus::ok;}
   MemoryStatus destroy_sync(SyncKind,NativeObject)override{return MemoryStatus::ok;}
   MemoryStatus synchronize(SyncKind,NativeObject)override{return MemoryStatus::ok;}
@@ -244,6 +250,35 @@ int main(){
     if(quota.status!=MemoryStatus::ok||frees!=before+1||m->used_bytes()!=64)return 57;
     fragment=0;
     if(m->peer_receive_transaction(a.handle,0,16,4,[&](auto){++fragment;return true;})!=MemoryStatus::unavailable||fragment)return 58;
+  }
+  {
+    // Collective-only operations must not retire unrelated transfers.
+    auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->scoped=true;raw->next=4;
+    auto m=std::make_unique<MemorySession>(std::move(f),64,8,false,true);
+    auto a=m->allocate(8),b=m->allocate(8),c=m->allocate(8),d=m->allocate(8),st=m->create_sync(SyncKind::stream);
+    std::array<std::uint8_t,4> one{0,0,128,63},two{0,0,0,64},out{};
+    if(m->upload(a.handle,0,one)!=MemoryStatus::ok||m->upload(b.handle,0,two)!=MemoryStatus::ok)return 61;
+    std::uint64_t receipt=0;
+    if(m->copy_async(c.handle,0,d.handle,0,4,st.handle,&receipt)!=MemoryStatus::ok||!receipt)return 62;
+    auto baseline=raw->context_fences;
+    if(m->collective_copy(a.handle,4,a.handle,0,4)!=MemoryStatus::ok||
+       m->collective_add_f32(a.handle,0,b.handle,0,4)!=MemoryStatus::ok||
+       raw->scoped_copies!=1||raw->scoped_adds!=1||raw->legacy_adds||
+       raw->context_fences!=baseline||m->query_transfer(receipt)!=MemoryStatus::not_ready||
+       m->free(c.handle)!=MemoryStatus::not_ready)return 63;
+    if(m->peer_download(a.handle,0,out)!=MemoryStatus::ok||out!=std::array<std::uint8_t,4>{0,0,64,64})return 64;
+    // A busy destination must use the legacy fence, not private stream.
+    if(m->collective_copy(c.handle,0,a.handle,0,4)!=MemoryStatus::ok||
+       raw->scoped_copies!=1||raw->context_fences!=baseline+2||
+       m->query_transfer(receipt)!=MemoryStatus::ok)return 65;
+    raw->scoped=false;
+    if(m->collective_add_f32(a.handle,0,b.handle,0,4)!=MemoryStatus::ok||raw->legacy_adds!=1)return 66;
+    raw->scoped=true;raw->scoped_fail=true;baseline=raw->context_fences;
+    if(m->collective_copy(a.handle,0,b.handle,0,4)!=MemoryStatus::driver_error||
+       raw->scoped_copies!=2||raw->context_fences!=baseline)return 67;
+    raw->fence_fail=true;
+    if(m->free(a.handle)!=MemoryStatus::driver_error||raw->context_fences!=baseline+1)return 68;
+    raw->fence_fail=false;
   }
   auto usage=ipc_scratch_usage();
   if(usage.charged_bytes!=2*ipc_scratch_bytes||usage.quarantined_bytes!=usage.charged_bytes)return 25;

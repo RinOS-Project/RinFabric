@@ -297,6 +297,14 @@ DONE:
   MemoryStatus reduce_add_f32(DeviceAddress dst,DeviceAddress src,std::size_t bytes)override{
     return reduce_on_stream(dst,src,bytes,0);
   }
+  MemoryStatus reduce_add_f32_completed(DeviceAddress dst,DeviceAddress src,std::size_t bytes)override{
+    auto rc=prepare_peer_stream();if(rc!=MemoryStatus::ok)return rc;
+    rc=reduce_on_stream(dst,src,bytes,reinterpret_cast<NativeObject>(peer_stream));
+    if(rc==MemoryStatus::unavailable)return rc; // no kernel launch
+    if(rc==MemoryStatus::ok)rc=invoke([&]{return stream_sync(peer_stream);});
+    if(rc!=MemoryStatus::ok)poisoned=true;
+    return rc;
+  }
   MemoryStatus reduce_add_f32_tracked(DeviceAddress dst,DeviceAddress src,std::size_t bytes,NativeObject stream,std::uint64_t ticket)override{
     if(!stream||!ticket||!bytes||bytes>reduction_max_bytes||bytes%4||dst%4||src%4)return MemoryStatus::invalid;
     auto rc=prepare_reduce_f32();if(rc!=MemoryStatus::ok)return rc;

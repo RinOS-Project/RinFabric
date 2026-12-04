@@ -114,7 +114,7 @@ MemoryStatus MemorySession::free(std::uint64_t id){
   if(peer_quarantined_)return MemoryStatus::driver_error;
   auto i=allocations_.find(id);if(i==allocations_.end())return MemoryStatus::invalid;
   if(async_leases_.busy(id))return MemoryStatus::not_ready;
-  if(!modules_.empty() && synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
+  if((ordering_uncertain_||!modules_.empty())&&synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
   auto status=backend_->free(i->second.address);
   if(status==MemoryStatus::ok){allocations_.erase(i);ledger_.release(id);}
   return status;
@@ -153,6 +153,28 @@ MemoryStatus MemorySession::reduce_add_f32(std::uint64_t dst,std::uint64_t d,std
   rc=backend_->reduce_add_f32(*a,*b,static_cast<std::size_t>(n));
   if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return rc;}
   return synchronize_context();
+}
+MemoryStatus MemorySession::collective_preflight(std::uint64_t dst,std::uint64_t src){
+  if(peer_quarantined_||!backend_)return MemoryStatus::driver_error;
+  if(!peer_independent_work_allowed()||!backend_->scoped_peer_supported())return MemoryStatus::unavailable;
+  auto rc=reap_uploads();if(rc!=MemoryStatus::ok)return rc==MemoryStatus::unavailable?MemoryStatus::driver_error:rc;
+  rc=reap_copies();if(rc!=MemoryStatus::ok)return rc==MemoryStatus::unavailable?MemoryStatus::driver_error:rc;
+  // Whole allocation leases are intentionally conservative; unrelated
+  // pending fixed transfers do not force a context fence.
+  if(async_leases_.busy(dst)||async_leases_.busy(src))return MemoryStatus::unavailable;
+  return MemoryStatus::ok;
+}
+MemoryStatus MemorySession::collective_add_f32(std::uint64_t dst,std::uint64_t d,std::uint64_t src,std::uint64_t s,std::uint64_t n){
+  if(!n||n>reduction_max_bytes||n%4||d%4||s%4)return MemoryStatus::invalid;
+  auto a=resolve(dst,d,n),b=resolve(src,s,n);
+  if(!a||!b||*a%4||*b%4||(*a>*b?*a-*b:*b-*a)<n)return MemoryStatus::invalid;
+  auto rc=collective_preflight(dst,src);
+  if(rc==MemoryStatus::unavailable)return reduce_add_f32(dst,d,src,s,n);
+  if(rc!=MemoryStatus::ok)return rc;
+  rc=backend_->reduce_add_f32_completed(*a,*b,static_cast<std::size_t>(n));
+  if(rc==MemoryStatus::unavailable)return reduce_add_f32(dst,d,src,s,n);
+  if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return MemoryStatus::driver_error;}
+  return rc;
 }
 MemoryStatus MemorySession::reduce_add_f32_async(std::uint64_t dst,std::uint64_t d,std::uint64_t src,std::uint64_t s,std::uint64_t n,std::uint64_t stream,std::uint64_t* receipt){
   if(receipt)*receipt=0;
@@ -527,6 +549,19 @@ MemoryStatus MemorySession::copy(std::uint64_t dst,std::uint64_t d,std::uint64_t
   if(!async_leases_.empty()||ordering_uncertain_){auto rc=synchronize_context();if(rc!=MemoryStatus::ok)return rc;}
   auto rc=backend_->copy(*a,*b,static_cast<std::size_t>(n));if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return rc;}
   return synchronize_context();
+}
+MemoryStatus MemorySession::collective_copy(std::uint64_t dst,std::uint64_t d,std::uint64_t src,std::uint64_t s,std::uint64_t n){
+  auto a=resolve(dst,d,n),b=resolve(src,s,n);
+  if(!a||!b||n>std::numeric_limits<std::size_t>::max())return MemoryStatus::invalid;
+  if(!n||*a==*b)return MemoryStatus::ok;
+  if((*a>*b?*a-*b:*b-*a)<n)return MemoryStatus::invalid;
+  auto rc=collective_preflight(dst,src);
+  if(rc==MemoryStatus::unavailable)return copy(dst,d,src,s,n);
+  if(rc!=MemoryStatus::ok)return rc;
+  rc=backend_->peer_copy_completed(*a,*b,static_cast<std::size_t>(n));
+  if(rc==MemoryStatus::unavailable)return copy(dst,d,src,s,n);
+  if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return MemoryStatus::driver_error;}
+  return rc;
 }
 AllocationResult MemorySession::download_async(std::uint64_t id,std::uint64_t offset,std::uint64_t n,std::uint64_t stream){
   auto src=resolve(id,offset,n),native=operation_stream(stream);

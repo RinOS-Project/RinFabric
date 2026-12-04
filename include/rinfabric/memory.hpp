@@ -129,6 +129,8 @@ public:
   // Fixed, server-owned FP32 addition; no client code or launch parameters.
   virtual MemoryStatus prepare_reduce_f32(){return MemoryStatus::unavailable;}
   virtual MemoryStatus reduce_add_f32(DeviceAddress,DeviceAddress,std::size_t){return MemoryStatus::unavailable;}
+  // Completed on a private nonblocking stream; unavailable only before launch.
+  virtual MemoryStatus reduce_add_f32_completed(DeviceAddress,DeviceAddress,std::size_t){return MemoryStatus::unavailable;}
   // Same completion event pool as tracked copies. Unsupported must be
   // returned before kernel submission; ambiguous submission is driver_error.
   virtual MemoryStatus reduce_add_f32_tracked(DeviceAddress,DeviceAddress,std::size_t,NativeObject,std::uint64_t){return MemoryStatus::unavailable;}
@@ -161,6 +163,7 @@ public:
   bool valid_graph_function(std::uint64_t fn)const{return functions_.contains(fn);}
   MemoryStatus download(std::uint64_t handle,std::uint64_t offset,std::span<std::uint8_t>);
   MemoryStatus copy(std::uint64_t dst,std::uint64_t dst_offset,std::uint64_t src,std::uint64_t src_offset,std::uint64_t bytes);
+  MemoryStatus collective_copy(std::uint64_t dst,std::uint64_t dst_offset,std::uint64_t src,std::uint64_t src_offset,std::uint64_t bytes);
   MemoryStatus peer_upload(std::uint64_t handle,std::uint64_t offset,std::span<const std::uint8_t>);
   MemoryStatus peer_download(std::uint64_t handle,std::uint64_t offset,std::span<std::uint8_t>);
   MemoryStatus peer_download_to(std::uint64_t handle,std::uint64_t offset,std::size_t,const PeerDownloadSink&);
@@ -227,6 +230,7 @@ public:
   MemoryStatus synchronize_context();
   MemoryStatus prepare_reduce_f32(){return backend_?backend_->prepare_reduce_f32():MemoryStatus::unavailable;}
   MemoryStatus reduce_add_f32(std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes);
+  MemoryStatus collective_add_f32(std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes);
   MemoryStatus reduce_add_f32_async(std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes,std::uint64_t stream,std::uint64_t* receipt);
   AllocationResult load_ptx(std::string_view);
   AllocationResult load_image(ImageKind,std::span<const std::uint8_t>);
@@ -279,6 +283,8 @@ private:
   MemoryStatus reclaim_receive_pressure(std::uint64_t n);
   MemoryStatus reclaim_gdr_idle();
   MemoryStatus peer_preflight(std::uint64_t handle);
+  // Return unavailable only for a definite safe fallback to legacy ordering.
+  MemoryStatus collective_preflight(std::uint64_t dst,std::uint64_t src);
   MemoryStatus copy_peer_scratch(DeviceAddress dst,DeviceAddress src,std::size_t n);
   bool ipc_import_started_=false;
   std::unordered_map<std::uint64_t,Allocation> allocations_;
