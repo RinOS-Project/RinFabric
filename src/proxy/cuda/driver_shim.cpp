@@ -531,8 +531,7 @@ void poll_idle_contexts(State& s,std::uintptr_t& cursor);
 void start_idle_progress(State& s){
 #if defined(__linux__)
   // Opt-in until latency, disconnect and process lifecycle are validated.
-  const auto* enabled=env("RINFABRIC_IDLE_PROGRESS");
-  if(enabled){
+  if(optimization_enabled("RINFABRIC_IDLE_PROGRESS",false)){
     s.idle_progress.start(20ms,[&s,cursor=std::uintptr_t{0}]()mutable{poll_idle_contexts(s,cursor);});
   }
 #else
