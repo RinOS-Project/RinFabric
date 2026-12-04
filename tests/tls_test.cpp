@@ -3,6 +3,7 @@
 #include <rinfabric/session.hpp>
 #include <rinfabric/memory_rpc.hpp>
 #include <rinfabric/collective.hpp>
+#include <rinfabric/distributed_collective.hpp>
 #include <rinfabric/async_collective.hpp>
 #include <rinfabric/optimization_policy.hpp>
 #include <future>
@@ -2367,12 +2368,53 @@ bool tls_write_progress_roundtrip(const TlsConfig& client,const TlsConfig& serve
   return true;
 }
 }
+// Independent authenticated rank connections; no shared rank buffer or
+// process-local pointer is used by the distributed coordinator.
+bool distributed_roundtrip(const TlsConfig& client,const TlsConfig& server,bool mismatch=false,bool bad_ticket=false){
+  auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
+  std::array<DistributedTicket,2> tickets{};tickets[0].fill(13);tickets[1].fill(27);
+  const auto deadline=std::chrono::steady_clock::now()+5s;
+  auto service=std::async(std::launch::async,[&]{return serve_distributed_group(*listener,server,tickets,deadline,5s);});
+  auto rank=[&](std::size_t i){
+    auto ticket=tickets[i];if(bad_ticket&&i==1)ticket[0]^=1;
+    IoStatus io;auto r=DistributedRank::connect("127.0.0.1",listener->port(),client,i,2,ticket,deadline,io);
+    if(!r)return bad_ticket;
+    if(bad_ticket)return false;
+    auto word=[](float f){
+      auto bits=std::bit_cast<std::uint32_t>(f);
+      return std::array<std::uint8_t,4>{static_cast<std::uint8_t>(bits),static_cast<std::uint8_t>(bits>>8),
+        static_cast<std::uint8_t>(bits>>16),static_cast<std::uint8_t>(bits>>24)};
+    };
+    std::array<std::uint8_t,4> out{91,91,91,91},input=word(float(i+1));
+    if(mismatch){
+      auto op=i?0u:2u;
+      auto in=i?std::span<const std::uint8_t>{}:std::span<const std::uint8_t>(input);
+      return r->submit({op,4,0},in,out,deadline)!=IoStatus::ok&&out==std::array<std::uint8_t,4>{91,91,91,91};
+    }
+    if(r->submit({2,4,0},input,out,deadline)!=IoStatus::ok||out!=word(3))return false;
+    std::array<std::uint8_t,8> all{};
+    if(r->submit({1,4,0},input,all,deadline)!=IoStatus::ok)return false;
+    auto first=word(1),second=word(2);
+    if(!std::equal(first.begin(),first.end(),all.begin())||!std::equal(second.begin(),second.end(),all.begin()+4))return false;
+    auto other=word(float((i+1)*10));
+    std::copy(input.begin(),input.end(),all.begin());std::copy(other.begin(),other.end(),all.begin()+4);
+    if(r->submit({3,4,0},all,out,deadline)!=IoStatus::ok||out!=word(i?30:3))return false;
+    if(r->submit({0,4,1},i?std::span<const std::uint8_t>(input):std::span<const std::uint8_t>{},out,deadline)!=IoStatus::ok||out!=word(2))return false;
+    return r->close(deadline)==IoStatus::ok;
+  };
+  auto r1=std::async(std::launch::async,rank,1);
+  const bool r0=rank(0),other=r1.get();
+  const auto status=service.get();
+  return r0&&other&&(mismatch||bad_ticket?status==IoStatus::invalid_frame:status==IoStatus::ok);
+}
 int main(int argc,char** argv){
   if(argc!=7&&argc!=8)return 1;
   TlsConfig client{TlsRole::client,argv[1],argv[2],argv[3],"server.rinfabric.test"};
   TlsConfig server{TlsRole::server,argv[1],argv[4],argv[5],"client.rinfabric.test"};
   if(argc==8){
     const std::string_view mode=argv[7];
+    if(mode=="--distributed-collective")return distributed_roundtrip(client,server)&&
+      distributed_roundtrip(client,server,true)&&distributed_roundtrip(client,server,false,true)?0:96;
     if(mode=="--rpc-benchmark")return rpc_batch_benchmark(client,server)?0:11;
     if(mode=="--tls-duplex"){
       if(!handshake_progress_roundtrip(client,server))return 78;

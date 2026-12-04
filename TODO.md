@@ -537,3 +537,6 @@
 - [x] Acquire union context/lifecycle ownership for staged groups, preflight every descriptor and expose asynchronous GroupEnd admission with shared bounded job registry and terminal positive operation prefix. GPU-free refusal API tests added; positive integration/CI/hardware pending.
 
 - [x] Add bounded nested thread-local GroupStart/End scopes, inherited single-communicator restriction, outermost-only sync/async admission, earliest deadline and fail-closed unwind. Core and proxy GPU-free regressions added; CI/positive integration/hardware pending.
+
+- [x] Implement authenticated cross-process rank-group reference transport and coordinator executable, rank-specific single-admission tickets, sequenced matching rounds, bounded actual host payload Broadcast/AllGather/FP32 SUM AllReduce/ReduceScatter, group receipts and fail-stop. TLS integration regressions added; CI, separate-process launch and GPU proxy integration pending.
+- [x] Fix CUDA Proxy CI missing public header search path for proxy_context_test on Linux and Windows; rerun CI pending.
