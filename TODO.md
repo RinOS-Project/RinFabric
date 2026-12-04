@@ -465,3 +465,6 @@
 
 - [x] Consume fragmented RDMA receive CQEs individually and authenticate/upload each into quota-accounted private GPU scratch while other NIC receives remain posted; publish only after all succeed. Pre-consumption quota/unsupported fallback, no replay and retain uncertain scratch. Add fake-backend late failure and quota regression; hardware execution unverified.
 - [ ] TLS receive-side transactional pipeline, reuse private receiver scratch under pressure, real RDMA/CUDA overlap measurements and asynchronous completion APIs.
+
+- [x] Apply transactional private GPU receive staging to TLS, share bounded ledger-charged private scratch cache with fragmented RDMA, hide scratch from wire handles and reclaim at idle/quota/module/reset boundaries. Extend TLS pipeline and reuse/pressure regressions; no wire changes. Physical performance unverified.
+- [ ] Asynchronous peer completion and collective execution APIs, independent hardware measurements, remaining scoped status readback and adaptive receive pipeline cost tuning.

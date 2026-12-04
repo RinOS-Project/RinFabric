@@ -324,10 +324,18 @@ public:
       }
     }
     if(!imported&&!rdma_received&&!gdr_received){
-      std::vector<std::uint8_t> data(static_cast<std::size_t>(n));
-      if(peer->read_exact(data)!=IoStatus::ok)return MemoryStatus::driver_error;
-      // No destination write until the entire authenticated payload arrives.
-      status=s.peer_upload(h,o,data);
+      // TLS authenticates bytes before read_exact returns. Stage each
+      // completed chunk privately while later bytes arrive at the socket;
+      // publish only after the complete logical record has arrived.
+      status=MemoryStatus::unavailable;
+      if(n>rdma_fragment_bytes)
+        status=s.peer_receive_transaction(h,o,static_cast<std::size_t>(n),rdma_fragment_bytes,
+          [&](std::span<std::uint8_t> bytes){return peer->read_exact(bytes)==IoStatus::ok;});
+      if(status==MemoryStatus::unavailable){
+        std::vector<std::uint8_t> data(static_cast<std::size_t>(n));
+        if(peer->read_exact(data)!=IoStatus::ok)return MemoryStatus::driver_error;
+        status=s.peer_upload(h,o,data);
+      }
     }
     if(status!=MemoryStatus::ok)return reuse?MemoryStatus::driver_error:status;
     if(peer->write_exact(yes)!=IoStatus::ok)return MemoryStatus::driver_error;

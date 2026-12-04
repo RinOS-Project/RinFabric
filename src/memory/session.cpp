@@ -12,6 +12,12 @@ std::atomic<std::uint64_t> ipc_slots{0};
 // Separate bounded direct-NIC scratch pool (32 MiB). An uncertain slot
 // remains charged for the process lifetime.
 std::atomic<unsigned> gdr_slots{0};
+// One private receive scratch per session, 32 process-wide slots;
+// each slot holds <= 1 MiB. Uncertain reservations stay charged.
+std::atomic<unsigned> rx_slots{0};
+bool acquire_rx_slot()noexcept{
+  auto n=rx_slots.load();while(n<32){if(rx_slots.compare_exchange_weak(n,n+1))return true;}return false;
+}
 // At most the already admitted native peer calls can become uncertain
 // after the first failure. Never admit new cross-context DMA afterwards.
 std::atomic<bool> native_peer_quarantined{false};
@@ -36,7 +42,10 @@ IpcScratchUsage ipc_scratch_usage() noexcept{
 MemorySession::MemorySession(std::unique_ptr<MemoryBackend> b,std::uint64_t bytes,std::size_t objects,bool legacy_stream,bool dependency_retire):legacy_stream_(legacy_stream),dependency_retire_(dependency_retire),backend_(std::move(b)),ledger_(bytes,objects){}
 MemorySession::~MemorySession(){
   // Do not issue CUDA cleanup at all if cross-context DMA is uncertain.
-  if(!peer_quarantined_)(void)reclaim_gdr_idle();
+  if(!peer_quarantined_){
+    (void)reclaim_gdr_idle();
+    (void)reclaim_receive_scratch();
+  }
   // No positive peer ACK can arrive after this session is destroyed.
   if(ipc_export_charge_)quarantine_ipc_slot();
   if(ipc_import_charge_){
@@ -63,7 +72,7 @@ MemoryStatus MemorySession::reset_context(){
   if(peer_quarantined_)return MemoryStatus::driver_error;
   if(!backend_)return MemoryStatus::unavailable;
   if(ipc_export_charge_||ipc_import_charge_||(gdr_charge_&&!gdr_idle_.address))return MemoryStatus::not_ready;
-  if(reclaim_gdr_idle()!=MemoryStatus::ok)return MemoryStatus::driver_error;
+  if(reclaim_gdr_idle()!=MemoryStatus::ok||reclaim_receive_scratch()!=MemoryStatus::ok)return MemoryStatus::driver_error;
   if(!async_leases_.empty()&&synchronize_context()!=MemoryStatus::ok)return MemoryStatus::driver_error;
   backend_->cancel_staging_wait();
   auto status=backend_->reset_context();
@@ -87,6 +96,7 @@ MemoryStatus MemorySession::memory_info(MemoryInfo& out){
 AllocationResult MemorySession::allocate(std::uint64_t n){
   if(!backend_)return {MemoryStatus::unavailable};
   if(!n||n>std::numeric_limits<std::size_t>::max())return {MemoryStatus::invalid};
+  if(reclaim_receive_pressure(n)!=MemoryStatus::ok)return {MemoryStatus::driver_error};
   auto id=ledger_.reserve(n);
   if(!id&&gdr_idle_.address){if(reclaim_gdr_idle()!=MemoryStatus::ok)return {MemoryStatus::driver_error};id=ledger_.reserve(n);}
   if(!id)return {MemoryStatus::limit};
@@ -237,6 +247,32 @@ MemoryStatus MemorySession::peer_download_to(std::uint64_t h,std::uint64_t o,std
   }
   return MemoryStatus::ok;
 }
+MemoryStatus MemorySession::reclaim_receive_pressure(std::uint64_t n){
+  if(rx_charge_&&(!ledger_.object_available()||n>ledger_.byte_limit()-ledger_.used_bytes()))
+    return reclaim_receive_scratch();
+  return MemoryStatus::ok;
+}
+MemoryStatus MemorySession::reclaim_receive_scratch(){
+  if(!rx_charge_)return MemoryStatus::ok;
+  if(peer_quarantined_||rx_uncertain_||!rx_scratch_)return MemoryStatus::driver_error;
+  if(backend_->free(rx_scratch_)!=MemoryStatus::ok){rx_uncertain_=true;ordering_uncertain_=true;return MemoryStatus::driver_error;}
+  ledger_.release(rx_charge_);rx_slots.fetch_sub(1);
+  rx_charge_=rx_capacity_=rx_scratch_=0;rx_idle_since_={};
+  return MemoryStatus::ok;
+}
+MemoryStatus MemorySession::ensure_receive_scratch(std::size_t n){
+  if(rx_uncertain_)return MemoryStatus::driver_error;
+  if(rx_scratch_&&rx_capacity_>=n){rx_idle_since_={};return MemoryStatus::ok;}
+  if(reclaim_receive_scratch()!=MemoryStatus::ok)return MemoryStatus::driver_error;
+  auto id=ledger_.reserve(n);if(!id)return MemoryStatus::unavailable;
+  if(!acquire_rx_slot()){ledger_.release(*id);return MemoryStatus::unavailable;}
+  rx_charge_=*id;rx_capacity_=n;
+  auto rc=backend_->allocate(n,rx_scratch_);
+  if(rc==MemoryStatus::ok&&rx_scratch_&&n-1<=std::numeric_limits<DeviceAddress>::max()-rx_scratch_)return rc;
+  if(rx_scratch_){rx_uncertain_=true;ordering_uncertain_=true;return MemoryStatus::driver_error;}
+  ledger_.release(rx_charge_);rx_slots.fetch_sub(1);rx_charge_=rx_capacity_=0;
+  return rc==MemoryStatus::limit||rc==MemoryStatus::unavailable?MemoryStatus::unavailable:MemoryStatus::driver_error;
+}
 MemoryStatus MemorySession::peer_receive_transaction(std::uint64_t h,std::uint64_t o,std::size_t n,std::size_t chunk,const PeerChunkSource& source){
   if(peer_quarantined_||!backend_)return MemoryStatus::driver_error;
   auto dst=resolve(h,o,n);
@@ -244,17 +280,16 @@ MemoryStatus MemorySession::peer_receive_transaction(std::uint64_t h,std::uint64
   if(!dependency_retire_||!backend_->scoped_peer_supported()||!modules_.empty()||ordering_uncertain_)
     return MemoryStatus::unavailable;
   auto rc=peer_preflight(h);if(rc!=MemoryStatus::ok)return rc;
-  // Reserve quota and allocate BEFORE consuming any network bytes.
-  // No externally visible allocation handle is returned.
-  auto scratch=allocate(n);
-  if(scratch.status==MemoryStatus::limit||scratch.status==MemoryStatus::unavailable)return MemoryStatus::unavailable;
-  if(scratch.status!=MemoryStatus::ok)return MemoryStatus::driver_error;
-  auto base=resolve(scratch.handle,0,n);
-  if(!base){(void)free(scratch.handle);return MemoryStatus::driver_error;}
+  // Reserve/cache private capacity before consuming network bytes.
+  rc=ensure_receive_scratch(n);if(rc!=MemoryStatus::ok)return rc;
+  const auto base=rx_scratch_;
   bool started=false,uncertain=false;
   auto finish=[&](MemoryStatus status){
-    if(uncertain){ordering_uncertain_=true;return MemoryStatus::driver_error;}
-    return free(scratch.handle)==MemoryStatus::ok?status:MemoryStatus::driver_error;
+    if(uncertain){rx_uncertain_=true;ordering_uncertain_=true;return MemoryStatus::driver_error;}
+    // Discard on failed transaction; never retain a partially received
+    // record as a warm cache. Successful publication retains capacity.
+    if(status!=MemoryStatus::ok)return reclaim_receive_scratch()==MemoryStatus::ok?status:MemoryStatus::driver_error;
+    rx_idle_since_=std::chrono::steady_clock::now();return status;
   };
   try{
     std::vector<std::uint8_t> plain(chunk);
@@ -264,11 +299,11 @@ MemoryStatus MemorySession::peer_receive_transaction(std::uint64_t h,std::uint64
       started=true;
       if(!source(bytes))return finish(MemoryStatus::driver_error);
       uncertain=true;
-      rc=backend_->peer_upload_completed(*base+pos,bytes);
+      rc=backend_->peer_upload_completed(base+pos,bytes);
       if(rc==MemoryStatus::unavailable){
         // The completed helper guarantees no submission on unavailable.
         // No network retry: consume into the same private scratch.
-        rc=backend_->upload(*base+pos,bytes);
+        rc=backend_->upload(base+pos,bytes);
         if(rc==MemoryStatus::ok)rc=synchronize_context();
       }
       if(rc!=MemoryStatus::ok)return finish(MemoryStatus::driver_error);
@@ -276,7 +311,7 @@ MemoryStatus MemorySession::peer_receive_transaction(std::uint64_t h,std::uint64
     }
     // Only here may any user-visible destination bytes change.
     uncertain=true;
-    rc=copy_peer_scratch(*dst,*base,n);
+    rc=copy_peer_scratch(*dst,base,n);
     if(rc!=MemoryStatus::ok)return finish(MemoryStatus::driver_error);
     uncertain=false;
     return finish(MemoryStatus::ok);
@@ -304,6 +339,7 @@ MemoryStatus MemorySession::gdr_prepare(std::uint64_t h,std::uint64_t o,std::uin
     // New transfer uses its own token; only local allocation/FD are reused.
     auto token=r.token;r=std::exchange(gdr_idle_,GdrRegion{});r.token=token;gdr_idle_since_={};
   }else{
+    if(reclaim_receive_pressure(gdr_scratch_bytes)!=MemoryStatus::ok)return MemoryStatus::driver_error;
     auto charge=ledger_.reserve(gdr_scratch_bytes);if(!charge)return MemoryStatus::limit;
     if(!acquire_gdr_slot()){ledger_.release(*charge);return MemoryStatus::limit;}
     gdr_charge_=*charge;
@@ -388,6 +424,7 @@ bool MemorySession::ipc_scratch_available()const noexcept{
 MemoryStatus MemorySession::reserve_ipc_import(){
   if(ipc_import_charge_)return MemoryStatus::not_ready;
   if(!ipc_supported())return MemoryStatus::unavailable;
+  if(reclaim_receive_pressure(ipc_scratch_bytes)!=MemoryStatus::ok)return MemoryStatus::driver_error;
   auto id=ledger_.reserve(ipc_scratch_bytes);if(!id)return MemoryStatus::limit;
   if(!acquire_ipc_slot()){ledger_.release(*id);return MemoryStatus::limit;}
   ipc_import_charge_=*id;ipc_import_started_=false;
@@ -406,6 +443,7 @@ MemoryStatus MemorySession::ipc_export(std::uint64_t h,std::uint64_t o,std::uint
   if(!src||!n||n>ipc_scratch_bytes/2)return MemoryStatus::invalid;
   if(!ipc_supported())return MemoryStatus::unavailable;
   if(ipc_export_charge_)return MemoryStatus::limit;
+  if(reclaim_receive_pressure(ipc_scratch_bytes)!=MemoryStatus::ok)return MemoryStatus::driver_error;
   auto id=ledger_.reserve(ipc_scratch_bytes);if(!id)return MemoryStatus::limit;
   if(!acquire_ipc_slot()){ledger_.release(*id);return MemoryStatus::limit;}
   ipc_export_charge_=*id;
@@ -646,6 +684,7 @@ MemoryStatus MemorySession::copy_async(std::uint64_t dst,std::uint64_t d,std::ui
 }
 AllocationResult MemorySession::create_sync(SyncKind kind){
   if(!backend_)return {MemoryStatus::unavailable};
+  if(reclaim_receive_pressure(0)!=MemoryStatus::ok)return {MemoryStatus::driver_error};
   auto id=ledger_.reserve_object();if(!id)return {MemoryStatus::limit};
   try{sync_.emplace(*id,SyncObject{kind,0});}catch(...){ledger_.release(*id);throw;}
   auto& object=sync_.at(*id);
@@ -721,6 +760,9 @@ MemoryStatus MemorySession::synchronize_context(){
 AllocationResult MemorySession::load_ptx(std::string_view text){
   if(!backend_)return {MemoryStatus::unavailable};
   if(text.empty()||text.size()>max_ptx_bytes||text.find('\0')!=std::string_view::npos)return {MemoryStatus::invalid};
+  // Arbitrary loaded modules invalidate the private-scratch footprint
+  // assumption; retire the cache before loading any module.
+  if(reclaim_receive_scratch()!=MemoryStatus::ok)return {MemoryStatus::driver_error};
   auto id=ledger_.reserve(text.size());if(!id)return {MemoryStatus::limit};
   try{modules_.emplace(*id,0);}catch(...){ledger_.release(*id);throw;}
   auto& m=modules_.at(*id);auto s=backend_->load_ptx(text,m);
@@ -730,6 +772,7 @@ AllocationResult MemorySession::load_ptx(std::string_view text){
 AllocationResult MemorySession::load_image(ImageKind kind,std::span<const std::uint8_t> image){
   if(!backend_)return {MemoryStatus::unavailable};
   if(!valid_module_image(kind,image))return {MemoryStatus::invalid};
+  if(reclaim_receive_scratch()!=MemoryStatus::ok)return {MemoryStatus::driver_error};
   auto id=ledger_.reserve(image.size());if(!id)return {MemoryStatus::limit};
   try{modules_.emplace(*id,0);}catch(...){ledger_.release(*id);throw;}
   auto& m=modules_.at(*id);auto s=backend_->load_image(kind,image,m);
@@ -745,6 +788,7 @@ MemoryStatus MemorySession::unload_module(std::uint64_t id){
 AllocationResult MemorySession::get_function(std::uint64_t module,std::string_view name){
   auto i=modules_.find(module);
   if(i==modules_.end()||name.empty()||name.size()>255||name.find('\0')!=std::string_view::npos)return {MemoryStatus::invalid};
+  if(reclaim_receive_pressure(0)!=MemoryStatus::ok)return {MemoryStatus::driver_error};
   auto id=ledger_.reserve_object();if(!id)return {MemoryStatus::limit};
   try{functions_.emplace(*id,Function{0,module});}catch(...){ledger_.release(*id);throw;}
   auto& f=functions_.at(*id);auto s=backend_->get_function(i->second,name,f.native);

@@ -231,10 +231,17 @@ int main(){
     result=m->peer_receive_transaction(a.handle,0,16,4,[&](std::span<std::uint8_t> b){
       std::copy_n(expected.begin()+4*fragment++,b.size(),b.begin());return true;
     });
-    if(result!=MemoryStatus::ok||fragment!=4||raw->host_up!=7||m->used_bytes()!=16||
+    if(result!=MemoryStatus::ok||fragment!=4||raw->host_up!=7||m->used_bytes()!=32||
        m->download(a.handle,0,out)!=MemoryStatus::ok||out!=expected)return 56;
+    // Guessing the private ledger handle cannot expose scratch. The
+    // second successful record reuses capacity without a backend free.
+    if(m->valid_transfer_range(a.handle+2,0,1)||m->free(a.handle+2)!=MemoryStatus::invalid)return 59;
+    auto before=frees;fragment=0;
+    if(m->peer_receive_transaction(a.handle,0,16,4,[&](std::span<std::uint8_t> b){
+      std::copy_n(expected.begin()+4*fragment++,b.size(),b.begin());return true;
+    })!=MemoryStatus::ok||fragment!=4||frees!=before||m->used_bytes()!=32)return 60;
     auto quota=m->allocate(48);
-    if(quota.status!=MemoryStatus::ok)return 57;
+    if(quota.status!=MemoryStatus::ok||frees!=before+1||m->used_bytes()!=64)return 57;
     fragment=0;
     if(m->peer_receive_transaction(a.handle,0,16,4,[&](auto){++fragment;return true;})!=MemoryStatus::unavailable||fragment)return 58;
   }

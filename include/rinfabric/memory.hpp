@@ -198,6 +198,9 @@ public:
   MemoryStatus maintain_idle_staging(){
     if(peer_quarantined_)return MemoryStatus::driver_error;
     if(!backend_)return MemoryStatus::unavailable;
+    if(rx_idle_since_!=std::chrono::steady_clock::time_point{}&&std::chrono::steady_clock::now()-rx_idle_since_>=std::chrono::seconds(30)){
+      auto rc=reclaim_receive_scratch();if(rc!=MemoryStatus::ok)return rc;
+    }
     if(gdr_idle_.address&&std::chrono::steady_clock::now()-gdr_idle_since_>=std::chrono::seconds(30)){
       auto rc=reclaim_gdr_idle();if(rc!=MemoryStatus::ok)return rc;
     }
@@ -263,6 +266,15 @@ private:
   int gdr_active_fd_=-1;
   bool gdr_authenticated_=false,gdr_receive_=false,gdr_sealed_=false;
   std::uint64_t gdr_record_bytes_=0;
+  // Private allocation is deliberately absent from allocations_: even a
+  // guessed ledger ID cannot be resolved, freed or used as a kernel arg.
+  DeviceAddress rx_scratch_=0;
+  std::uint64_t rx_charge_=0,rx_capacity_=0;
+  bool rx_uncertain_=false;
+  std::chrono::steady_clock::time_point rx_idle_since_{};
+  MemoryStatus reclaim_receive_scratch();
+  MemoryStatus ensure_receive_scratch(std::size_t);
+  MemoryStatus reclaim_receive_pressure(std::uint64_t n);
   MemoryStatus reclaim_gdr_idle();
   MemoryStatus peer_preflight(std::uint64_t handle);
   MemoryStatus copy_peer_scratch(DeviceAddress dst,DeviceAddress src,std::size_t n);

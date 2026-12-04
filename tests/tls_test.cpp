@@ -876,7 +876,7 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
   auto port_probe=TcpListener::bind_ipv4("127.0.0.1",0);
   if(!port_probe)return false;
   auto port=port_probe->port();port_probe.reset();
-  constexpr auto features=feature_memory|feature_sync|feature_capability_extensions|feature_read_pipeline|feature_write_pipeline;
+  constexpr auto features=feature_memory|feature_sync|feature_capability_extensions|feature_read_pipeline|feature_write_pipeline|feature_dependency_retire;
   auto deadline=std::chrono::steady_clock::now()+20s;
   std::array<ReduceTrace,2> traces{};for(auto& trace:traces){trace.ipc=ipc;trace.scoped_host=pipeline;}
   std::array<std::future<bool>,2> workers{};
@@ -976,7 +976,7 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
   }
   for(auto& remote:remotes)if(remote){ok=ok_reply(remote->close(deadline))&&ok;remote.reset();}
   for(auto& w:workers)if(w.valid())ok=w.get()&&ok;
-  return ok&&!traces[0].live&&!traces[1].live&&(!pipeline||(traces[0].pipeline_calls==2&&traces[0].pipeline_chunks==4));
+  return ok&&!traces[0].live&&!traces[1].live&&(!pipeline||(traces[0].pipeline_calls==2&&traces[0].pipeline_chunks==4&&traces[1].host_uploads==5));
 }
 bool local_peer_roundtrip(const TlsConfig& client,const TlsConfig& server,bool native,bool hybrid=false){
   constexpr std::array<std::uint16_t,2> ports{30001,30002};
