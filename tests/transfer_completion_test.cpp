@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/transfer_completion.hpp>
 #include <rinfabric/queued_download.hpp>
+#include <rinfabric/queued_event.hpp>
 #include <rinfabric/native_completion_events.hpp>
 #include <thread>
 #include <barrier>
@@ -281,6 +282,38 @@ int main(){
    if(!mode){
      if(!collected||output[0]!=41||output[8]!=42||ledger.confirm_context()!=1||!leases.empty()||entry->leases)return 125;
    }else if(collected||output[0]!=(mode==1?41:0)||output[8]||ledger.confirm_context()||leases.empty()||entry->leases!=1)return 126;
+ }
+ // Record/wait/re-record sees the acknowledged event generation at its
+ // exact FIFO position, excluding future reserved tickets and cancelled jobs.
+ {
+   using O=HostSubmissionQueue::Outcome;
+   struct Event {std::optional<TransferCompletion::EventFence> fence;TransferCompletion::TicketSet dependencies;bool record_uncertain=false;};
+   Event event;DeviceLeases leases;auto storage=std::make_unique<TransferCompletion>();auto& ledger=*storage;
+   auto a=CompletionStream::object(11),b=CompletionStream::object(12),c=CompletionStream::object(13);
+   auto add=[&](CompletionStream stream,std::uint64_t base){
+     TransferCompletion::Resources r;r.source=leases.acquire(base,1,resolve);return ledger.reserve(stream,std::move(r));
+   };
+   auto t1=add(a,4096),t2=add(c,8192),t3=add(a,12288);
+   auto r1=ledger.reserve_queued_command(a),w1=ledger.reserve_queued_command(b),
+        r2=ledger.reserve_queued_command(c),w2=ledger.reserve_queued_command(b);
+   if(!t1||!t2||!t3||!r1||!w1||!r2||!w2||!ledger.submitted(*t1))return 127;
+   if(!finalize_queued_event(ledger,event,QueuedEventKind::record,a,*r1,O::submitted)||
+      !event.fence||event.fence->through!=t1->value||!event.dependencies.contains(t1->value)||
+      event.dependencies.contains(t2->value)||event.dependencies.contains(t3->value))return 128;
+   if(!finalize_queued_event(ledger,event,QueuedEventKind::wait,b,*w1,O::submitted)||
+      !ledger.snapshot_dependencies(b).contains(t1->value)||ledger.snapshot_dependencies(b).contains(t2->value))return 129;
+   if(!ledger.submitted(*t2)||!finalize_queued_event(ledger,event,QueuedEventKind::record,c,*r2,O::submitted)||
+      event.dependencies.contains(t1->value)||!event.dependencies.contains(t2->value))return 130;
+   if(!finalize_queued_event(ledger,event,QueuedEventKind::wait,b,*w2,O::submitted)||
+      !ledger.snapshot_dependencies(b).contains(t1->value)||!ledger.snapshot_dependencies(b).contains(t2->value))return 131;
+   if(finalize_queued_event(ledger,event,QueuedEventKind::record,a,*r1,O::cancelled)||
+      event.record_uncertain||!event.dependencies.contains(t2->value))return 132;
+   if(finalize_queued_event(ledger,event,QueuedEventKind::record,a,*r1,O::uncertain)||
+      !event.record_uncertain||event.fence||!event.dependencies.empty()||!ledger.cancel_unsubmitted(*t3))return 133;
+   if(finalize_queued_event(ledger,event,QueuedEventKind::wait,b,*w1,O::submitted))return 134;
+   ledger.release_queued_command(*r1,a);ledger.release_queued_command(*w1,b);
+   ledger.release_queued_command(*r2,c);ledger.release_queued_command(*w2,b);
+   if(ledger.confirm_context()!=2||!leases.empty())return 135;
  }
  // The dedicated CTest environment supplies a small deterministic budget.
  if(DeferredDownload::used_bytes()!=0)return 73;

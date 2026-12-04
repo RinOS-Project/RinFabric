@@ -48,6 +48,19 @@ ret;
        if(!ok)break;
      }
      auto expected=value;++value;
+     if(std::getenv("RINFABRIC_HOST_ASYNC_EVENTS")){
+       CUstream consumer=nullptr;CUevent done=nullptr;
+       if(cuStreamCreate(&consumer,CU_STREAM_DEFAULT)!=CUDA_SUCCESS||
+          cuEventCreate(&done,CU_EVENT_DISABLE_TIMING)!=CUDA_SUCCESS||
+          cuEventRecord(event,stream)!=CUDA_SUCCESS||
+          cuStreamWaitEvent(consumer,event,0)!=CUDA_SUCCESS||
+          cuLaunchKernel(w.fn,1,1,1,1,1,1,0,consumer,params,nullptr)!=CUDA_SUCCESS||
+          cuEventRecord(event,consumer)!=CUDA_SUCCESS||
+          cuStreamWaitEvent(stream,event,0)!=CUDA_SUCCESS||
+          cuEventRecord(done,stream)!=CUDA_SUCCESS||cuEventSynchronize(done)!=CUDA_SUCCESS||
+          cuEventDestroy(done)!=CUDA_SUCCESS||cuStreamDestroy(consumer)!=CUDA_SUCCESS){ok=false;break;}
+       expected=value;++value;
+     }
      if(cuEventRecord(event,stream)!=CUDA_SUCCESS||cuEventSynchronize(event)!=CUDA_SUCCESS||
         cuMemcpyDtoH(&output,w.ptr,4)!=CUDA_SUCCESS||output!=expected||
         cuEventDestroy(event)!=CUDA_SUCCESS||cuStreamDestroy(stream)!=CUDA_SUCCESS||cuModuleUnload(w.mod)!=CUDA_SUCCESS){ok=false;break;}

@@ -16,6 +16,7 @@
 #include <rinfabric/queued_upload.hpp>
 #include <rinfabric/queued_download.hpp>
 #include <rinfabric/queued_kernel.hpp>
+#include <rinfabric/queued_event.hpp>
 #include <rinfabric/host_allocations.hpp>
 #include <rinfabric/locked_host.hpp>
 #include <rinfabric/device_leases.hpp>
@@ -99,11 +100,13 @@ struct Context {
     std::shared_ptr<QueuedDownload> download;
     bool kernel=false;
     std::future<HostSubmissionQueue::Outcome> outcome;
+    QueuedEventKind event_kind=QueuedEventKind::none;
+    std::uintptr_t event_token=0;
   };
   static constexpr std::size_t copy_pipeline_capacity=16;
   std::array<std::optional<PendingCopy>,copy_pipeline_capacity> pending_copies{};
   static constexpr std::size_t upload_snapshot_limit=16u*1024u*1024u;
-  bool queued_upload_enabled=false,queued_download_enabled=false,queued_kernel_enabled=false;
+  bool queued_upload_enabled=false,queued_download_enabled=false,queued_kernel_enabled=false,queued_event_enabled=false;
   std::size_t copy_head=0,copy_count=0,pending_upload_bytes=0;
   bool pending_copy()const noexcept{return copy_count!=0;}
   PendingCopy& first_copy()noexcept{return *pending_copies[copy_head];}
@@ -193,7 +196,20 @@ void finish_queued_copy(State& s,Context& c,bool wait){
   CUresult rc=CUDA_ERROR_UNKNOWN;
   {
     std::lock_guard lock(s.host_lease_mutex);
-    if(p.kernel){
+    if(p.event_kind!=QueuedEventKind::none){
+      auto i=c.objects.find(p.event_token);
+      const bool positive=outcome==Outcome::submitted&&p.reply->io==IoStatus::ok&&p.reply->status==MemoryStatus::ok;
+      auto evidence=positive?Outcome::submitted:(outcome==Outcome::submitted?Outcome::uncertain:outcome);
+      if(i!=c.objects.end()&&i->second.kind==SyncKind::event&&
+         finalize_queued_event(c.transfers,i->second,p.event_kind,p.stream,p.dependency_index,evidence)){
+        rc=CUDA_SUCCESS;
+      }else if(evidence==Outcome::cancelled||evidence==Outcome::expired){
+        rc=CUDA_ERROR_NOT_READY;
+      }else{
+        c.writeback_order_uncertain=true;
+        rc=status(p.reply->io,p.reply->status);if(rc==CUDA_SUCCESS)rc=CUDA_ERROR_UNKNOWN;
+      }
+    }else if(p.kernel){
       // Kernels have no transfer ticket or receipt. The server fences before
       // memory free/module unload, and every such client operation drains.
       if(outcome==Outcome::submitted&&p.reply->io==IoStatus::ok&&p.reply->status==MemoryStatus::ok){
@@ -550,6 +566,8 @@ CUresult open_context(State& s,CUdevice dev,std::uintptr_t& id,bool primary=fals
     const auto* kernel=env("RINFABRIC_HOST_ASYNC_KERNEL");
     candidate->queued_kernel_enabled=kernel&&std::strcmp(kernel,"1")==0&&
       (candidate->features&(feature_kernel|feature_sync))==(feature_kernel|feature_sync);
+    const auto* events=env("RINFABRIC_HOST_ASYNC_EVENTS");
+    candidate->queued_event_enabled=events&&std::strcmp(events,"1")==0&&(candidate->features&feature_sync);
     candidate->submission_lane=std::make_unique<HostSubmissionQueue>(
         candidate->queued_upload_enabled?Context::upload_snapshot_limit:0,true);
   }
@@ -1625,13 +1643,56 @@ RF_EXPORT CUresult CUDAAPI cuEventQuery(CUevent event){
     return rc;
   });
 }
+namespace {
+CUresult prepare_event_lane(State& s,Context& c,CUstream stream){
+  if(c.pending_copy()){
+    const bool uncached_ptds=stream_token_kind(reinterpret_cast<std::uintptr_t>(stream))==StreamTokenKind::per_thread&&
+        (!client_thread||!c.thread_streams.find(client_thread));
+    if(!c.queued_event_enabled||!c.submission_lane||uncached_ptds||c.copy_count==Context::copy_pipeline_capacity){
+      finish_queued_copy(s,c,true);
+      if(auto delayed=take_copy_error(c);delayed!=CUDA_SUCCESS)return delayed;
+    }
+  }
+  return c.pending_copy()||live(&c)?CUDA_SUCCESS:CUDA_ERROR_INVALID_CONTEXT;
+}
+CUresult enqueue_event(State& s,Context& c,QueuedEventKind kind,std::uintptr_t token,
+                      std::uint64_t event,std::uint64_t stream,CompletionStream identity){
+  auto reply=std::make_shared<MemoryReply>();
+  auto dependency=c.transfers.reserve_queued_command(identity);
+  if(!dependency)return CUDA_ERROR_OUT_OF_MEMORY;
+  auto* pointers=c.pointers.get();auto d=deadline();
+  HostSubmissionQueue::Receipt queued;
+  try{
+    queued=c.submission_lane->enqueue(0,d,[pointers,reply,kind,event,stream,d]{
+      *reply=kind==QueuedEventKind::record?pointers->event_record(event,stream,d):
+        pointers->stream_wait_event(stream,event,d);
+      return reply->io==IoStatus::ok&&reply->status==MemoryStatus::ok?
+        HostSubmissionQueue::Dispatch::submitted:HostSubmissionQueue::Dispatch::uncertain;
+    });
+  }catch(...){c.transfers.release_queued_command(*dependency,identity);throw;}
+  if(queued.admission==HostSubmissionQueue::Admission::accepted){
+    const auto tail=(c.copy_head+c.copy_count)%Context::copy_pipeline_capacity;
+    c.pending_copies[tail].emplace(Context::PendingCopy{{},identity,*dependency,{},std::move(reply),{},{},false,std::move(queued.result),kind,token});
+    ++c.copy_count;return CUDA_SUCCESS;
+  }
+  c.transfers.release_queued_command(*dependency,identity);
+  if(queued.admission==HostSubmissionQueue::Admission::closed){
+    finish_queued_copy(s,c,true);
+    if(auto delayed=take_copy_error(c);delayed!=CUDA_SUCCESS)return delayed;
+    return CUDA_ERROR_NOT_READY;
+  }
+  return queued.admission==HostSubmissionQueue::Admission::expired?CUDA_ERROR_NOT_READY:CUDA_ERROR_OUT_OF_MEMORY;
+}
+}
 RF_EXPORT CUresult CUDAAPI cuEventRecord(CUevent event,CUstream stream){
   return guarded_context([&](State& s){
-    if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
-    auto c=bound(s);auto i=c->objects.find(reinterpret_cast<std::uintptr_t>(event));
+    auto c=bound(s);auto ready=prepare_event_lane(s,*c,stream);if(ready!=CUDA_SUCCESS)return ready;
+    auto i=c->objects.find(reinterpret_cast<std::uintptr_t>(event));
     if(i==c->objects.end()||i->second.kind!=SyncKind::event)return CUDA_ERROR_INVALID_HANDLE;
     auto e=i->second.remote;std::uint64_t t=0;CompletionStream identity;
     auto rc=resolve_stream(s,stream,t,&identity);if(rc!=CUDA_SUCCESS)return rc;
+    if(c->queued_event_enabled&&c->submission_lane)
+      return enqueue_event(s,*c,QueuedEventKind::record,reinterpret_cast<std::uintptr_t>(event),e,t,identity);
     std::optional<TransferCompletion::CommandPlan> command;
     if(!c->native){command=c->transfers.prepare_command(identity);if(!command)return CUDA_ERROR_OUT_OF_MEMORY;}
     auto fence=c->transfers.snapshot(identity);
@@ -1647,17 +1708,28 @@ RF_EXPORT CUresult CUDAAPI cuEventRecord(CUevent event,CUstream stream){
     }
     else{if(command)c->writeback_order_uncertain=true;std::lock_guard lock(s.host_lease_mutex);c->transfers.mark_uncertain();}
     return rc;
-  });
+  },true);
 }
 RF_EXPORT CUresult CUDAAPI cuStreamWaitEvent(CUstream stream,CUevent event,unsigned int flags){
   return guarded_context([&](State& s){
-    if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;
     if(flags)return CUDA_ERROR_NOT_SUPPORTED;
-    auto c=bound(s);auto i=c->objects.find(reinterpret_cast<std::uintptr_t>(event));
+    auto c=bound(s);auto ready=prepare_event_lane(s,*c,stream);if(ready!=CUDA_SUCCESS)return ready;
+    auto i=c->objects.find(reinterpret_cast<std::uintptr_t>(event));
     if(i==c->objects.end()||i->second.kind!=SyncKind::event)return CUDA_ERROR_INVALID_HANDLE;
+    // A previously uncertain record may be repaired by an earlier queued
+    // record; drain before deciding whether this event is usable.
+    if(!c->native&&i->second.record_uncertain&&c->pending_copy()){
+      finish_queued_copy(s,*c,true);
+      if(auto delayed=take_copy_error(*c);delayed!=CUDA_SUCCESS)return delayed;
+      if(!live(c))return CUDA_ERROR_INVALID_CONTEXT;
+    }
     std::uint64_t t=0;CompletionStream identity;
     auto rc=resolve_stream(s,stream,t,&identity);if(rc!=CUDA_SUCCESS)return rc;
     auto e=i->second.remote;
+    if(c->queued_event_enabled&&c->submission_lane){
+      if(i->second.record_uncertain)return CUDA_ERROR_NOT_SUPPORTED;
+      return enqueue_event(s,*c,QueuedEventKind::wait,reinterpret_cast<std::uintptr_t>(event),e,t,identity);
+    }
     if(c->native)return c->native->invoke([&](NativeDriver& d){return d.stream_wait(reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(t)),reinterpret_cast<CUevent>(static_cast<std::uintptr_t>(e)),0);});
     std::optional<TransferCompletion::CommandPlan> plan;
     if(c->features&(feature_async_d2h|feature_dependency_retire)){
@@ -1670,7 +1742,7 @@ RF_EXPORT CUresult CUDAAPI cuStreamWaitEvent(CUstream stream,CUevent event,unsig
     // writeback ordering until a successful context-wide fence.
     if(rc!=CUDA_SUCCESS&&plan)c->writeback_order_uncertain=true;
     return rc;
-  });
+  },true);
 }
 RF_EXPORT CUresult CUDAAPI cuCtxSynchronize(){
   return guarded_context([&](State& s){return sync_context(*bound(s),deadline());});

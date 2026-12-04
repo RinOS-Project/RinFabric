@@ -180,9 +180,15 @@ public:
  }
  // Called in FIFO acknowledgement order, BEFORE the current ticket leaves
  // reserved phase. Only the positively submitted prefix contributes edges.
- std::optional<CommandPlan> prepare_queued_command(std::size_t index,CompletionStream stream)const noexcept{
+ std::optional<CommandPlan> prepare_queued_command(std::size_t index,CompletionStream stream,const TicketSet& extra)const noexcept{
    if(index>=dependencies_.size()||dependencies_[index].stream!=stream||!dependencies_[index].queued_pins)return {};
-   return CommandPlan{index,implicit_dependencies(stream)};
+   auto tickets=implicit_dependencies(stream);
+   for(const auto& slot:slots_)if(slot.ticket.value&&slot.phase!=Phase::reserved&&extra.contains(slot.ticket.value))
+     tickets.add(slot.ticket.value);
+   return CommandPlan{index,tickets};
+ }
+ std::optional<CommandPlan> prepare_queued_command(std::size_t index,CompletionStream stream)const noexcept{
+   return prepare_queued_command(index,stream,TicketSet{});
  }
  void release_queued_command(std::size_t index,CompletionStream stream)noexcept{
    if(index>=dependencies_.size())return;
@@ -383,6 +389,11 @@ public:
  // Only publish the snapshot after successful record. Later submissions have
  // strictly greater tickets; re-record replaces the previous snapshot.
  EventFence snapshot(CompletionStream stream)const noexcept{return {stream,next_-1};}
+ EventFence snapshot_dispatched(CompletionStream stream)const noexcept{
+   std::uint64_t through=0;
+   for(const auto& slot:slots_)if(slot.stream==stream&&slot.phase!=Phase::reserved)through=std::max(through,slot.ticket.value);
+   return {stream,through};
+ }
  std::size_t confirm_event(EventFence fence)noexcept{
    if(!fence.stream.valid())return 0;
    std::size_t n=0;
@@ -394,6 +405,10 @@ public:
    std::size_t n=0;
    for(auto& s:slots_)if(s.ticket.value&&s.phase!=Phase::reserved&&!s.writeback){clear(s);++n;}
    return n;
+ }
+ // A queued event error cannot turn its unexecuted suffix into DMA.
+ void mark_dispatched_uncertain()noexcept{
+   for(auto& s:slots_)if(s.ticket.value&&s.phase!=Phase::reserved)s.phase=Phase::uncertain;
  }
  void mark_uncertain()noexcept{
    for(auto& s:slots_)if(s.ticket.value)s.phase=Phase::uncertain;
