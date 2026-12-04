@@ -404,7 +404,7 @@ RF_EXPORT CUresult CUDAAPI cuInit(unsigned int flags){
       reservation=NativeVaReservation::reserve(*va_bytes);
       if(!reservation)return CUDA_ERROR_NOT_SUPPORTED;
     }
-    s.requested_features=feature_memory|feature_device_list|feature_device_uuid|feature_uuid_open|feature_memory_info|feature_context_reset|feature_sync|feature_legacy_stream|feature_thread_streams|feature_sync_query|feature_async_d2d|feature_async_h2d|feature_async_d2h|feature_dependency_retire|feature_transfer_credits|feature_staging_reserve|feature_staging_control|feature_transfer_receipts|feature_transfer_query_batch|feature_submission_batch|
+    s.requested_features=feature_memory|feature_device_list|feature_device_uuid|feature_uuid_open|feature_memory_info|feature_context_reset|feature_sync|feature_legacy_stream|feature_thread_streams|feature_sync_query|feature_async_d2d|feature_async_h2d|feature_async_d2h|feature_dependency_retire|feature_transfer_credits|feature_staging_reserve|feature_staging_control|feature_transfer_receipts|feature_transfer_query_batch|feature_submission_batch|feature_submission_batch_v2|
       (env("RINFABRIC_TRUSTED_KERNEL")&&std::strcmp(env("RINFABRIC_TRUSTED_KERNEL"),"1")==0?(feature_kernel|feature_small_scalar|feature_param_info|feature_binary_module):0u);
     std::vector<RemoteDevice> candidates;candidates.reserve(endpoints->size());
     auto d=deadline();
@@ -569,14 +569,15 @@ CUresult open_context(State& s,CUdevice dev,std::uintptr_t& id,bool primary=fals
     const auto* events=env("RINFABRIC_HOST_ASYNC_EVENTS");
     candidate->queued_event_enabled=events&&std::strcmp(events,"1")==0&&(candidate->features&feature_sync);
     const auto* batch_env=env("RINFABRIC_HOST_ASYNC_BATCH");
+    const bool batch_v2=(candidate->features&feature_submission_batch_v2)!=0;
     const auto batch_count=batch_env&&std::strcmp(batch_env,"1")==0&&
       (candidate->features&submission_batch_features)==submission_batch_features?
-      std::min<std::size_t>({submission_batch_limit,candidate->frame_limit/submission_command_bytes,
+      std::min<std::size_t>({submission_batch_limit,candidate->frame_limit/(batch_v2?56:submission_command_bytes),
                             (candidate->frame_limit-4)/submission_result_bytes}):0;
     auto* pointers=candidate->pointers.get();
     candidate->submission_lane=std::make_unique<HostSubmissionQueue>(
         candidate->queued_upload_enabled?Context::upload_snapshot_limit:0,true,batch_count,
-        [pointers](auto commands,auto results,auto d){return pointers->submit_batch(commands,results,d);});
+        [pointers](auto commands,auto results,auto d){return pointers->submit_batch(commands,results,d);},candidate->frame_limit,batch_v2);
   }
 #endif
   if((candidate->features&batch)==batch)start_idle_progress(s);
@@ -2089,13 +2090,19 @@ RF_EXPORT CUresult CUDAAPI cuLaunchKernel(CUfunction fn,unsigned int gx,unsigned
       auto* pointers=c->pointers.get();auto d=deadline();
       HostSubmissionQueue::Receipt queued;
       try{
+        std::optional<HostSubmissionQueue::BatchItem> batch_item;
+        if(c->submission_lane->batching_kernels()){
+          auto cmd=SubmissionCommand::kernel(job->function,job->stream,job->shape,std::span(job->args).first(job->count));
+          if(cmd&&cmd->valid(c->features)&&cmd->wire_bytes(true)<=c->frame_limit)
+            batch_item=HostSubmissionQueue::BatchItem{std::move(*cmd),reply};
+        }
         queued=c->submission_lane->enqueue(0,d,[pointers,job,reply,d]{
           auto outcome=job->dispatch([&](auto fn,auto stream,auto shape,auto args){
             return pointers->launch(fn,stream,shape,args,d);
           });
           reply->io=job->reply.io;reply->status=job->reply.status;
           return outcome;
-        });
+        },std::move(batch_item));
       }catch(...){
         c->transfers.release_queued_command(*dependency,identity);throw;
       }

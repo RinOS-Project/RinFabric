@@ -215,5 +215,30 @@ int main(){
         jobs[4].result.get()!=Q::Outcome::cancelled||groups!=std::vector<unsigned>{3}||direct)return 30;
    }
  }
+ // Byte-aware grouping must not exceed the negotiated frame. Kernel
+ // arguments are owned by value, and a kernel is not a copy receipt.
+ {
+   std::promise<void> entered,release;auto started=entered.get_future();auto go=release.get_future();
+   unsigned calls=0,singles=0;auto end=Q::Clock::now()+5s;
+   Q lane(0,true,16,[&](auto cmds,auto out,auto)->MemoryReply{
+     ++calls;
+     if(cmds.size()!=2||cmds[0].op!=MemoryOp::kernel_launch||cmds[0].args[0].value!=42||
+        cmds[1].op!=MemoryOp::event_record)return {IoStatus::error};
+     for(auto& r:out)r={true,MemoryStatus::ok,0};
+     return {IoStatus::ok,MemoryStatus::ok};
+   },132,true);
+   auto head=lane.enqueue(0,end,[&]{entered.set_value();go.wait();return Q::Dispatch::submitted;});
+   if(head.admission!=Q::Admission::accepted||started.wait_for(2s)!=std::future_status::ready){release.set_value();return 31;}
+   std::array<KernelArg,1> args{{{ArgKind::u32,42,0}}};
+   auto kernel=SubmissionCommand::kernel(1,0,{{1,1,1},{1,1,1},0},args);
+   auto direct=[&]{++singles;return Q::Dispatch::submitted;};
+   auto make=[&](SubmissionCommand cmd){return lane.enqueue(0,end,direct,Q::BatchItem{std::move(cmd),std::make_shared<MemoryReply>()});};
+   if(!kernel){release.set_value();return 32;}
+   auto k=make(*kernel);args[0].value=99;
+   auto e=make(SubmissionCommand::record(2,0)),w=make(SubmissionCommand::wait(0,2));
+   release.set_value();
+   if(head.result.get()!=Q::Outcome::submitted||k.result.get()!=Q::Outcome::submitted||
+      e.result.get()!=Q::Outcome::submitted||w.result.get()!=Q::Outcome::submitted||calls!=1||singles!=1)return 33;
+ }
  return 0;
 }

@@ -2,10 +2,11 @@
 #pragma once
 #include <rinfabric/memory.hpp>
 #include <functional>
+#include <algorithm>
 #include <rinfabric/device_rpc.hpp>
 namespace rinfabric {
-inline constexpr std::uint32_t feature_memory=2u, feature_sync=4u, feature_kernel=8u, feature_binary_module=16u, feature_small_scalar=32u, feature_param_info=64u, feature_memory_info=128u, feature_context_reset=256u, feature_uuid_open=1024u, feature_legacy_stream=2048u, feature_thread_streams=4096u, feature_sync_query=8192u, feature_async_d2d=16384u, feature_async_h2d=32768u, feature_async_d2h=65536u, feature_dependency_retire=131072u, feature_transfer_credits=262144u, feature_staging_reserve=524288u, feature_staging_control=1048576u, feature_transfer_receipts=2097152u, feature_transfer_query_batch=4194304u, feature_submission_batch=8388608u;
-enum class MemoryOp:std::uint32_t { context_reset=30, memory_info=31, open=32, allocate=33, free=34, upload=35, download=36, copy=37, close=38, stream_create=40, stream_destroy=41, stream_sync=42, event_create=43, event_destroy=44, event_record=45, event_sync=46, stream_wait_event=47, context_sync=48, module_load=49, module_unload=50, function_get=51, function_release=52, kernel_launch=53, module_image_load=54, function_param_info=55, stream_query=56, event_query=57, copy_async=58, upload_async=59, download_async=60, download_collect=61, transfer_credits=62, staging_reserve=63, staging_cancel=64, transfer_query=65, transfer_query_batch=66, submission_batch=67 };
+inline constexpr std::uint32_t feature_memory=2u, feature_sync=4u, feature_kernel=8u, feature_binary_module=16u, feature_small_scalar=32u, feature_param_info=64u, feature_memory_info=128u, feature_context_reset=256u, feature_uuid_open=1024u, feature_legacy_stream=2048u, feature_thread_streams=4096u, feature_sync_query=8192u, feature_async_d2d=16384u, feature_async_h2d=32768u, feature_async_d2h=65536u, feature_dependency_retire=131072u, feature_transfer_credits=262144u, feature_staging_reserve=524288u, feature_staging_control=1048576u, feature_transfer_receipts=2097152u, feature_transfer_query_batch=4194304u, feature_submission_batch=8388608u, feature_submission_batch_v2=16777216u;
+enum class MemoryOp:std::uint32_t { context_reset=30, memory_info=31, open=32, allocate=33, free=34, upload=35, download=36, copy=37, close=38, stream_create=40, stream_destroy=41, stream_sync=42, event_create=43, event_destroy=44, event_record=45, event_sync=46, stream_wait_event=47, context_sync=48, module_load=49, module_unload=50, function_get=51, function_release=52, kernel_launch=53, module_image_load=54, function_param_info=55, stream_query=56, event_query=57, copy_async=58, upload_async=59, download_async=60, download_collect=61, transfer_credits=62, staging_reserve=63, staging_cancel=64, transfer_query=65, transfer_query_batch=66, submission_batch=67, submission_batch_v2=68 };
 // Fixed-width v1 submission batch: opcode + six u64 words, big endian.
 inline constexpr std::size_t submission_batch_limit=16,submission_command_bytes=52,submission_result_bytes=12;
 inline constexpr std::uint32_t submission_skipped=0xffffffffu;
@@ -13,13 +14,47 @@ inline constexpr auto submission_batch_features=feature_submission_batch|feature
 struct SubmissionCommand {
   MemoryOp op{};
   std::array<std::uint64_t,6> words{};
+  LaunchShape shape{};
+  std::array<KernelArg,max_kernel_args> args{};
+  std::size_t arg_count=0;
   static SubmissionCommand copy(std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes,std::uint64_t stream){
     return {MemoryOp::copy_async,{dst,doff,src,soff,bytes,stream}};
   }
   static SubmissionCommand record(std::uint64_t event,std::uint64_t stream){return {MemoryOp::event_record,{event,stream}};}
   static SubmissionCommand wait(std::uint64_t stream,std::uint64_t event){return {MemoryOp::stream_wait_event,{stream,event}};}
+  static std::optional<SubmissionCommand> kernel(std::uint64_t fn,std::uint64_t stream,LaunchShape shape,std::span<const KernelArg> args){
+    if(args.size()>max_kernel_args)return {};
+    SubmissionCommand c{MemoryOp::kernel_launch,{fn,stream}};
+    c.shape=shape;c.arg_count=args.size();
+    std::copy(args.begin(),args.end(),c.args.begin());return c;
+  }
+  std::size_t wire_bytes(bool v2)const noexcept{
+    return v2?56+(op==MemoryOp::kernel_launch?20*arg_count:0):submission_command_bytes;
+  }
   bool valid(std::uint32_t features)const noexcept{
     auto stream_ok=[&](auto stream){return stream||(features&feature_legacy_stream);};
+    if(op==MemoryOp::kernel_launch){
+      if((features&(feature_submission_batch_v2|feature_kernel|feature_sync))!=(feature_submission_batch_v2|feature_kernel|feature_sync)||
+         !words[0]||!stream_ok(words[1])||arg_count>args.size()||shape.shared_bytes>98304)return false;
+      for(std::size_t i=2;i<words.size();++i)if(words[i])return false;
+      std::uint64_t threads=1;
+      for(unsigned i=0;i<3;++i){
+        if(!shape.grid[i]||!shape.block[i]||shape.block[i]>1024||threads>1024/shape.block[i])return false;
+        threads*=shape.block[i];
+      }
+      for(auto a:std::span(args).first(arg_count)){
+        switch(a.kind){
+          case ArgKind::buffer:if(!a.value)return false;break;
+          case ArgKind::u8:if(!(features&feature_small_scalar)||a.offset||a.value>0xffu)return false;break;
+          case ArgKind::u16:if(!(features&feature_small_scalar)||a.offset||a.value>0xffffu)return false;break;
+          case ArgKind::u32:if(a.offset||a.value>0xffffffffu)return false;break;
+          case ArgKind::u64:if(a.offset)return false;break;
+          default:return false;
+        }
+      }
+      return true;
+    }
+    if(arg_count)return false;
     if(op==MemoryOp::copy_async)return words[0]&&words[2]&&stream_ok(words[5]);
     if(op!=MemoryOp::event_record&&op!=MemoryOp::stream_wait_event)return false;
     for(std::size_t i=2;i<words.size();++i)if(words[i])return false;

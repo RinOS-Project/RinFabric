@@ -116,11 +116,11 @@ bool staging_roundtrip(const TlsConfig& client,const TlsConfig& server,bool cont
   if(control)return trace.transient==4&&trace.limited==1&&trace.busy>1&&trace.cancelled==2;
   return trace.transient==3&&trace.limited==0&&trace.busy==0&&trace.cancelled==0;
 }
-bool receipt_chunks_roundtrip(const TlsConfig& client,const TlsConfig& server){
+bool receipt_chunks_roundtrip(const TlsConfig& client,const TlsConfig& server,bool v2){
   auto pair=make_loopback_pair();
   if(!pair.client||!pair.server)return false;
-  constexpr auto features=feature_memory|feature_sync|feature_sync_query|feature_async_d2d|
-                          feature_async_h2d|feature_legacy_stream|feature_transfer_receipts|feature_transfer_query_batch|feature_dependency_retire|feature_submission_batch;
+  const auto features=feature_memory|feature_sync|feature_sync_query|feature_async_d2d|
+                          feature_async_h2d|feature_legacy_stream|feature_transfer_receipts|feature_transfer_query_batch|feature_dependency_retire|feature_submission_batch|(v2?feature_submission_batch_v2:0u);
   auto deadline=std::chrono::steady_clock::now()+8s;
   StagingTrace trace;
   auto worker=std::async(std::launch::async,[&]{
@@ -243,6 +243,7 @@ int main(int argc,char** argv){
   if(!worker.get()||!ok)return 6;
   if(!staging_roundtrip(client,server,true))return 7;
   if(!staging_roundtrip(client,server,false))return 8;
-  if(!receipt_chunks_roundtrip(client,server))return 9;
+  if(!receipt_chunks_roundtrip(client,server,false))return 9;
+  if(!receipt_chunks_roundtrip(client,server,true))return 10;
   return 0;
 }

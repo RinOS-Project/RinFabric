@@ -53,6 +53,8 @@ private:
  const bool stop_on_failure_;
  const std::size_t batch_limit_;
  const BatchSend batch_send_;
+ const std::size_t batch_frame_;
+ const bool batch_v2_;
  std::uint64_t next_=1;
  bool closing_=false;
  std::thread worker_;
@@ -141,12 +143,16 @@ private:
        // Opportunistically group only already queued eligible commands.
        // Ordinary tasks and expired jobs are FIFO barriers, never bypassed.
        if(!cancelled&&batch_limit_>1&&job->batch&&Clock::now()<job->deadline){
-         auto* next=oldest();
-         if(next&&(*next)->batch&&Clock::now()<(*next)->deadline){
+         auto* next=oldest();auto bytes=job->batch->command.wire_bytes(batch_v2_);
+         auto fits=[&](std::optional<Job>* candidate){
+           return candidate&&(*candidate)->batch&&Clock::now()<(*candidate)->deadline&&
+             bytes<=batch_frame_&&(*candidate)->batch->command.wire_bytes(batch_v2_)<=batch_frame_-bytes;
+         };
+         if(fits(next)){
            group[count++]=std::move(job);
            while(count<batch_limit_){
-             next=oldest();
-             if(!next||!(*next)->batch||Clock::now()>=(*next)->deadline)break;
+             next=oldest();if(!fits(next))break;
+             bytes+=(*next)->batch->command.wire_bytes(batch_v2_);
              group[count++]=take_oldest();
            }
          }
@@ -176,11 +182,12 @@ private:
    }
  }
 public:
- explicit HostSubmissionQueue(std::size_t byte_limit,bool stop_on_failure=false,std::size_t batch_limit=0,BatchSend send={}):
+ explicit HostSubmissionQueue(std::size_t byte_limit,bool stop_on_failure=false,std::size_t batch_limit=0,BatchSend send={},std::size_t batch_frame=static_cast<std::size_t>(-1),bool batch_v2=false):
    byte_limit_(byte_limit),stop_on_failure_(stop_on_failure),
    batch_limit_(stop_on_failure&&send?std::min(batch_limit,submission_batch_limit):0),
-   batch_send_(std::move(send)),worker_([this]{run();}){}
+   batch_send_(std::move(send)),batch_frame_(batch_frame),batch_v2_(batch_v2),worker_([this]{run();}){}
  bool batching()const noexcept{return batch_limit_>1;}
+ bool batching_kernels()const noexcept{return batching()&&batch_v2_;}
  HostSubmissionQueue(const HostSubmissionQueue&)=delete;
  HostSubmissionQueue& operator=(const HostSubmissionQueue&)=delete;
  ~HostSubmissionQueue(){stop();}

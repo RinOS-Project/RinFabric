@@ -25,7 +25,8 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
   if(op==MemoryOp::transfer_credits&&(!(caps_.features&feature_transfer_credits)||!(caps_.features&feature_sync_query)||!(caps_.features&feature_async_d2d)||!(caps_.features&(feature_async_h2d|feature_async_d2h))))return {};
   if(op==MemoryOp::upload_async&&(!(caps_.features&feature_async_h2d)||!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query)))return {};
   if(op==MemoryOp::transfer_query_batch&&!(caps_.features&feature_transfer_query_batch))return {};
-  if(op==MemoryOp::submission_batch&&(caps_.features&submission_batch_features)!=submission_batch_features)return {};
+  if((op==MemoryOp::submission_batch||op==MemoryOp::submission_batch_v2)&&(caps_.features&submission_batch_features)!=submission_batch_features)return {};
+  if(op==MemoryOp::submission_batch_v2&&!(caps_.features&feature_submission_batch_v2))return {};
   if((op==MemoryOp::transfer_query||op==MemoryOp::transfer_query_batch)&&(!(caps_.features&feature_transfer_receipts)||!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query)))return {};
   if(op==MemoryOp::copy_async&&(!(caps_.features&feature_async_d2d)||!(caps_.features&feature_sync_query)))return {};
   if(op==MemoryOp::function_param_info && !(caps_.features&feature_param_info))return {};
@@ -41,8 +42,32 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
         auto pos=i*submission_command_bytes;
         auto& command=commands[i];command.op=static_cast<MemoryOp>(get(b,pos,4));
         for(std::size_t j=0;j<command.words.size();++j)command.words[j]=get(b,pos+4+j*8);
-        if(!command.valid(caps_.features))return {};
+        if(command.op==MemoryOp::kernel_launch||!command.valid(caps_.features))return {};
       }
+      break;
+    }
+    case MemoryOp::submission_batch_v2:{
+      std::size_t pos=0;
+      while(pos<b.size()){
+        if(command_count==submission_batch_limit||b.size()-pos<8)return {};
+        auto& cmd=commands[command_count++];
+        cmd.op=static_cast<MemoryOp>(get(b,pos,4));auto size=get(b,pos+4,4);pos+=8;
+        if(size<48||size>b.size()-pos)return {};
+        if(cmd.op==MemoryOp::kernel_launch){
+          auto n=get(b,pos+44,4);
+          if(n>max_kernel_args||size!=48+20*n)return {};
+          cmd.words[0]=get(b,pos);cmd.words[1]=get(b,pos+8);
+          for(unsigned i=0;i<3;++i){cmd.shape.grid[i]=static_cast<std::uint32_t>(get(b,pos+16+4*i,4));cmd.shape.block[i]=static_cast<std::uint32_t>(get(b,pos+28+4*i,4));}
+          cmd.shape.shared_bytes=static_cast<std::uint32_t>(get(b,pos+40,4));cmd.arg_count=static_cast<std::size_t>(n);
+          for(std::size_t i=0;i<n;++i){auto at=pos+48+20*i;cmd.args[i]={static_cast<ArgKind>(get(b,at,4)),get(b,at+4),get(b,at+12)};}
+        }else{
+          if(size!=48)return {};
+          for(std::size_t i=0;i<cmd.words.size();++i)cmd.words[i]=get(b,pos+8*i);
+        }
+        if(!cmd.valid(caps_.features))return {};
+        pos+=static_cast<std::size_t>(size);
+      }
+      if(!command_count||4+command_count*submission_result_bytes>caps_.frame_limit)return {};
       break;
     }
     case MemoryOp::module_image_load:if(b.size()<=4||b.size()-4>max_module_bytes)return {};break;
@@ -95,7 +120,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
   }
   if(!session_)return reply(id,MemoryStatus::invalid);
   switch(op){
-    case MemoryOp::submission_batch:{
+    case MemoryOp::submission_batch:case MemoryOp::submission_batch_v2:{
       // Reserve the entire response before executing any command.
       Frame result{{memory_reply_opcode,id,0},{}};
       auto& data=result.payload;data.reserve(4+command_count*submission_result_bytes);
@@ -110,6 +135,7 @@ std::optional<Frame> MemoryDispatcher::dispatch(const Frame& f){
           case MemoryOp::copy_async:status=session_->copy_async(w[0],w[1],w[2],w[3],w[4],w[5],&receipt);break;
           case MemoryOp::event_record:status=session_->record(w[0],w[1]);break;
           case MemoryOp::stream_wait_event:status=session_->wait_event(w[0],w[1]);break;
+          case MemoryOp::kernel_launch:status=session_->launch(w[0],w[1],cmd.shape,std::span(cmd.args).first(cmd.arg_count));break;
           default:return {};
         }
         if(status>MemoryStatus::limit)status=MemoryStatus::driver_error;
