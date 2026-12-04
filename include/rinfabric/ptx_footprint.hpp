@@ -23,12 +23,19 @@ class Proof {
   bool guarded_=false,early_return_=false,read_src_=false,wrote_dst_=false;
   bool signed_bounds_=false,grid_stride_bounds_=false;
   unsigned element_bytes_=0,tail_lanes_=1,tail_available_=1;
-  // Nonzero only while interpreting a potentially skipped global load.
-  unsigned conditional_load_lanes_=0;
+  // Nonzero only while interpreting a potentially skipped data write.
+  unsigned conditional_write_lanes_=0;
   static Value conditional_data(Value data,unsigned lanes){
     if(lanes<2||lanes>4)return Value::none;
     const auto first=data==Value::bit_data?Value::bit_data2:Value::float_data2;
     return static_cast<Value>(unsigned(first)+lanes-2);
+  }
+  static bool float_arithmetic(std::string_view op){
+    return op=="add.rn.f32"||op=="mul.rn.f32"||op=="add.rn.f64"||op=="mul.rn.f64"||
+           op=="add.rn.f16"||op=="mul.rn.f16"||op=="add.rn.bf16"||op=="mul.rn.bf16";
+  }
+  Value written_data(Value data)const{
+    return conditional_write_lanes_?conditional_data(data,conditional_write_lanes_):data;
   }
   bool has_data(Value actual,Value expected)const{
     if(actual==expected)return true;
@@ -224,6 +231,13 @@ class Proof {
       auto d=take();if(!expect(","))return false;
       auto a=scalar_operand(take());if(!expect(","))return false;
       auto operand=take();auto b=scalar_operand(operand);
+      if(conditional_write_lanes_){
+        // A predicated integer operation must never generate or
+        // conditionally mutate an index, count, or pointer fact.
+        return (op=="add.u32"||op=="sub.u32")&&
+          has_data(a,Value::bit_data)&&has_data(b,Value::bit_data)&&
+          finish()&&put(d,Type::u32,written_data(Value::bit_data));
+      }
       Value v=Value::none;
       // One unique scaled thread index, established before the initial
       // bounds guard. No preexisting derived addresses or stale guards.
@@ -254,7 +268,7 @@ class Proof {
         // the exact comparison and taken edge prove it below count.
         v=Value::next_index;grid_stride_bounds_=true;
       }
-      else if(guarded_&&(op=="add.u32"||op=="sub.u32")&&a==Value::bit_data&&b==Value::bit_data)v=Value::bit_data;
+      else if(guarded_&&(op=="add.u32"||op=="sub.u32")&&has_data(a,Value::bit_data)&&has_data(b,Value::bit_data))v=Value::bit_data;
       return finish()&&put(d,Type::u32,v);
     }
     if(op=="setp.ge.u32"||op=="setp.lt.u32"||op=="setp.ge.s32"||op=="setp.lt.s32"){
@@ -352,7 +366,7 @@ class Proof {
         // A skipped load does not define its destination. Keep only
         // the conditional data fact; never promote it to pointer/index
         // provenance or unconditional data at a CFG join.
-        const auto result=conditional_load_lanes_?conditional_data(data,conditional_load_lanes_):data;
+        const auto result=written_data(data);
         for(unsigned i=0;i<lanes;++i)if(!put(operands[i],type,result))return false;
         if(address==Value::src_address)read_src_=true;
       }else{
@@ -361,14 +375,13 @@ class Proof {
       }
       return true;
     }
-    if(op=="add.rn.f32"||op=="mul.rn.f32"||op=="add.rn.f64"||op=="mul.rn.f64"||
-       op=="add.rn.f16"||op=="mul.rn.f16"||op=="add.rn.bf16"||op=="mul.rn.bf16"){
+    if(float_arithmetic(op)){
       auto type=op.ends_with(".f32")?Type::f32:op.ends_with(".f64")?Type::f64:Type::u16;
       auto data=type==Type::u16?Value::bit_data:Value::float_data;
       auto d=take();if(!expect(","))return false;
       auto a=value(take(),type);if(!expect(","))return false;
       auto b=value(take(),type);
-      return finish()&&a==data&&b==data&&put(d,type,data);
+      return finish()&&has_data(a,data)&&has_data(b,data)&&put(d,type,written_data(data));
     }
     return false;
   }
@@ -465,21 +478,26 @@ class Proof {
           predicate_name=take();predicate=value(predicate_name,Type::pred);
           if(predicate!=Value::guard&&predicate!=Value::in_bounds&&predicate!=Value::data_pred&&predicate!=Value::next_in_bounds&&!tail_predicate(predicate))return false;
         }
-        // Predicated global memory operations are permitted only when
+        // Predicated global memory and restricted data arithmetic are permitted only when
         // the predicate proves a positive tail bound. Its truth means
         // base + lane < count (or the equivalent negated >= test).
         // The bound is local to this instruction, not its successor.
         if(conditional&&peek()!="bra"){
           const auto n=tail_predicate(predicate);
           const bool executes_in_bounds=(predicate>=Value::tail_lt1&&predicate<=Value::tail_lt3)!=inverted;
-          const auto memory_op=peek();
+          const auto predicated_op=peek();
+          const bool integer_data=predicated_op=="add.u32"||predicated_op=="sub.u32";
+          const bool arithmetic=integer_data||float_arithmetic(predicated_op);
+          const bool load=predicated_op.starts_with("ld.global.");
           if(!n||!executes_in_bounds||
-             (!memory_op.starts_with("ld.global.")&&!memory_op.starts_with("st.global.")))return false;
+             (!load&&!predicated_op.starts_with("st.global.")&&!arithmetic))return false;
           const auto before=tail_available_;
           if(tail_available_<n+1)tail_available_=n+1;
-          if(memory_op.starts_with("ld.global.")&&before<n+1)conditional_load_lanes_=n+1;
+          // Always force the data-only integer path, even when the
+          // predicate is already guaranteed true on this CFG edge.
+          if((load||arithmetic)&&(before<n+1||integer_data))conditional_write_lanes_=n+1;
           const bool ok=instruction()&&take().empty();
-          conditional_load_lanes_=0;tail_available_=before;
+          conditional_write_lanes_=0;tail_available_=before;
           if(!ok||i+1>=count)return false;
           propagate(i+1);continue;
         }

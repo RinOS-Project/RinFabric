@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <vector>
 #include <cstring>
+#include <cstdio>
 using namespace rinfabric;
 struct Fake final:MemoryBackend{
   std::array<std::uint8_t,128> data{};unsigned& frees;bool fail=false;DeviceAddress next=1;
@@ -78,7 +79,7 @@ struct Fake final:MemoryBackend{
   MemoryStatus download(DeviceAddress p,std::span<std::uint8_t> b)override{++legacy_down;std::copy_n(data.begin()+p,b.size(),b.begin());return MemoryStatus::ok;}
   MemoryStatus copy(DeviceAddress d,DeviceAddress s,std::size_t n)override{std::copy_n(data.begin()+s,n,data.begin()+d);return MemoryStatus::ok;}
 };
-int main(){
+static int run_memory_test(){
   unsigned frees=0;
   {
     auto f=std::make_unique<Fake>(frees);auto* raw=f.get();auto m_owner=std::make_unique<MemorySession>(std::move(f),32,2);auto& m=*m_owner;
@@ -606,13 +607,20 @@ ret;
       bad.replace(at,from.size(),to);return !prove_bounded_elementwise_ptx(bad);
     };
     if(!changed("setp.ge.u32","setp.gt.u32")||
-       !changed("mul.wide.u32 %rd3,%r5,4","mul.wide.u32 %rd3,%r5,8")||
+       !changed("mul.wide.u32 %rd3,%r5,4","mul.wide.u32 %rd3,%r5,3")||
        !changed("add.u64 %rd5,%rd3,%rd2","add.u64 %rd5,%rd1,%rd2")||
        !changed("st.global.f32 [%rd4]","st.global.f32 [%rd5]")||
        !changed("@%p1 bra exit;","@%p1 bra exit; bra exit;")||
        !changed("mul.rn.f32","atom.global.add.f32")||
        !changed("ld.global.f32 %f1,[%rd5]","ld.global.f32 %f1,[%rd5+4]")||
        !changed("ret;","ret; .global .u32 extra;"))return 136;
+    // Eight-byte stride with a four-byte access is now a valid
+    // sub-element footprint. The launch must still lease count*8.
+    auto wider=text;auto pos=wider.find("mul.wide.u32 %rd3,%r5,4");
+    if(pos==std::string::npos)return 172;
+    wider.replace(pos,std::string_view("mul.wide.u32 %rd3,%r5,4").size(),"mul.wide.u32 %rd3,%r5,8");
+    unsigned wider_bytes=0;
+    if(!prove_bounded_elementwise_ptx(wider,nullptr,nullptr,&wider_bytes)||wider_bytes!=8)return 172;
     auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->scoped=true;raw->next=4;
     auto m_owner=std::make_unique<MemorySession>(std::move(f),8192,24,true,true);auto& m=*m_owner;
     auto mod=m.load_ptx(text),fn=m.get_function(mod.handle,"elementwise_test");
@@ -1078,9 +1086,27 @@ ret;)ptx");
        prove_bounded_elementwise_ptx(alter("@%p2 st.global","@!%p2 st.global"))||
        prove_bounded_elementwise_ptx(alter("@%p2 st.global.b32 [%rd4+4]","st.global.b32 [%rd4+4]"))||
        prove_bounded_elementwise_ptx(alter("@%p2 ld.global.b32 %r8,[%rd3+4];","@%p2 mov.u32 %r8,0;")))return 171;
+    auto arithmetic=alter("@%p2 st.global.b32 [%rd4+4],%r8;",
+      "@%p2 add.u32 %r8,%r8,1;\n@%p2 sub.u32 %r9,%r8,%r7;\n@%p2 st.global.b32 [%rd4+4],%r9;");
+    if(!prove_bounded_elementwise_ptx(arithmetic)||
+       prove_bounded_elementwise_ptx(alter("@%p2 st.global.b32 [%rd4+4],%r8;",
+         "add.u32 %r8,%r8,1;\n@%p2 st.global.b32 [%rd4+4],%r8;"))||
+       prove_bounded_elementwise_ptx(alter("@%p2 st.global.b32 [%rd4+4],%r8;",
+         "@%p2 add.u32 %r8,%r4,1;\n@%p2 st.global.b32 [%rd4+4],%r8;")))return 173;
+    auto floating=predicated;
+    auto swap=[&](std::string_view from,std::string_view to){
+      std::size_t pos=0;while((pos=floating.find(from,pos))!=std::string::npos){floating.replace(pos,from.size(),to);pos+=to.size();}
+    };
+    swap(".reg .pred %p<3>;",".reg .pred %p<3>; .reg .f32 %f<4>;");
+    swap("ld.global.b32","ld.global.f32");swap("st.global.b32","st.global.f32");
+    swap("%r7","%f1");swap("%r8","%f2");
+    swap("@%p2 st.global.f32 [%rd4+4],%f2;","@%p2 mul.rn.f32 %f3,%f2,%f1;\n@%p2 st.global.f32 [%rd4+4],%f3;");
+    if(!prove_bounded_elementwise_ptx(floating))return 174;
+    swap("@%p2 mul.rn.f32","mul.rn.f32");
+    if(prove_bounded_elementwise_ptx(floating))return 175;
     auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->scoped=true;raw->next=16;
     auto owner=std::make_unique<MemorySession>(std::move(f),8192,24,true,true);auto& m=*owner;
-    auto mod=m.load_ptx(predicated),fn=m.get_function(mod.handle,"tail_copy");
+    auto mod=m.load_ptx(arithmetic),fn=m.get_function(mod.handle,"tail_copy");
     auto a=m.allocate(16),b=m.allocate(16),c=m.allocate(8),e=m.allocate(8),st=m.create_sync(SyncKind::stream);
     std::array<KernelArg,3> args{{{ArgKind::buffer,a.handle,0},{ArgKind::buffer,b.handle,0},{ArgKind::u32,3,0}}};
     const LaunchShape shape{{1,1,1},{2,1,1},0};
@@ -1096,4 +1122,10 @@ ret;)ptx");
   auto usage=ipc_scratch_usage();
   if(usage.charged_bytes!=2*ipc_scratch_bytes||usage.quarantined_bytes!=usage.charged_bytes)return 25;
   return 0;
+}
+
+int main(){
+  const int result=run_memory_test();
+  if(result)std::fprintf(stderr,"memory_session regression failed: %d\n",result);
+  return result;
 }
