@@ -480,4 +480,5 @@
 
 - [x] Implement negotiated bounded owner-lane side work at local ordered receive rendezvous (extension 33/opcode 106), fixed tracked DtoD/FP32 reduction only, protected allocation/stream rejection, no arbitrary kernel or lifecycle interleaving. Local broker regression proves side DMA submission before sender starts. Hardware timing unverified.
 - [x] Extend existing ordered receive side-work safe point to fresh external TCP accept waits; bounded slices preserve the original rendezvous deadline, no wire or configuration changes. Add authenticated loopback regression, CI/hardware validation pending.
-- [ ] Extend cooperative progress to cached TLS, handshake/RDMA wait phases and safe sender phases without borrowing live contexts; use in collective/NCCL scheduling, PyTorch integration and real GPU validation.
+- [x] Extend side work to authenticated TLS ticket header idle waits, including cached TLS channels without cached RDMA/GDR state. Restore the default maintenance interval and remove callback before payload or channel reuse. Add cached-channel loopback regression; CI/hardware validation pending.
+- [ ] Extend cooperative progress to handshake/RDMA wait phases and safe sender phases without borrowing live contexts; use in collective/NCCL scheduling, PyTorch integration and real GPU validation.

@@ -26,6 +26,7 @@ struct TlsStream::Impl {
   TcpDeadline deadline;
   bool failed=false;
   std::function<bool()> read_maintenance;
+  std::chrono::milliseconds maintenance_interval{1000};
   IoStatus flush(){
     std::array<std::uint8_t,16384> buf{};
     auto* bio=SSL_get_wbio(ssl.get());
@@ -44,7 +45,7 @@ struct TlsStream::Impl {
     for(;;){
       const auto now=std::chrono::steady_clock::now();
       if(now>=deadline)return IoStatus::timeout;
-      const auto slice=read_maintenance?std::min(deadline,now+std::chrono::seconds(1)):deadline;
+      const auto slice=read_maintenance?std::min(deadline,now+maintenance_interval):deadline;
       tcp->set_deadline(slice);
       status=tcp->read_some(buf,n);
       tcp->set_deadline(deadline);
@@ -82,7 +83,11 @@ struct TlsStream::Impl {
 };
 TlsStream::TlsStream(std::unique_ptr<Impl> p):impl_(std::move(p)){}
 TlsStream::~TlsStream()=default;
-void TlsStream::set_read_maintenance(std::function<bool()> callback){impl_->read_maintenance=std::move(callback);}
+void TlsStream::set_read_maintenance(std::function<bool()> callback){set_read_maintenance(std::move(callback),std::chrono::seconds(1));}
+void TlsStream::set_read_maintenance(std::function<bool()> callback,std::chrono::milliseconds interval){
+  impl_->maintenance_interval=std::clamp(interval,std::chrono::milliseconds(1),std::chrono::milliseconds(1000));
+  impl_->read_maintenance=std::move(callback);
+}
 void TlsStream::set_deadline(TcpDeadline d){impl_->deadline=d;impl_->tcp->set_deadline(d);}
 bool TlsStream::export_peer_gdr_key(std::span<const std::uint8_t> header,std::span<std::uint8_t> key){
   constexpr char label[]="EXPORTER-RinFabric-peer-gdr-chacha20-poly1305-v1";

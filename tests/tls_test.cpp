@@ -1007,7 +1007,9 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
       ok=ok&&ok_reply(ss)&&ok_reply(se)&&ok_reply(ds)&&ok_reply(de)&&ok_reply(side)&&ok_reply(a)&&ok_reply(b)&&
         dst.supports_peer_side_work()&&ok_reply(dst.upload(a.handle,0,expected,deadline));
       PeerTicket ticket{};
-      ok=ok&&ok_reply(dst.peer_prepare(views[1].handle,0,4,ticket,deadline));
+      // Directory case reuses the already authenticated channel from
+      // the previous collective, so no fresh TCP accept can service work.
+      ok=ok&&ok_reply(dst.peer_prepare(views[1].handle,0,4,ticket,deadline,directory?1:0,directory));
       if(ok){
         auto receive=dst.peer_receive_ordered(ds.handle,de.handle,deadline);
         ok=ok&&ok_reply(receive)&&receive.handle;
@@ -1019,14 +1021,14 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
             }
             return MemoryReply{IoStatus::ok,MemoryStatus::limit};
           };
-          // Before a TCP connection is even initiated, the owner can
-          // submit independent work but must refuse protected aliases.
+          // Before the sender starts, the owner can submit independent
+          // work in either fresh TCP accept or cached TLS header wait.
           const bool rejected=submit(views[1].handle,side.handle).status==MemoryStatus::invalid;
           auto side_result=submit(b.handle,side.handle);
           const bool admitted=ok_reply(side_result)&&side_result.handle&&
             dst.peer_completion(receive.handle,deadline).status==MemoryStatus::not_ready;
           // Always release the receive rendezvous, even on assertion failure.
-          auto send=src.peer_send_ordered(views[0].handle,0,4,ticket,ss.handle,se.handle,deadline);
+          auto send=src.peer_send_ordered(views[0].handle,0,4,ticket,ss.handle,se.handle,deadline,directory?2:0,directory);
           auto poll=[&](RemoteMemory& remote,std::uint64_t receipt){
             while(std::chrono::steady_clock::now()<deadline){
               auto result=remote.peer_completion(receipt,deadline);
@@ -1044,6 +1046,9 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
             auto query=dst.query_transfer(side_result.handle,deadline);
             auto downloaded=dst.download_all(b.handle,0,actual,deadline);
             ok=ok_reply(read_side)&&ok_reply(query)&&downloaded.io==IoStatus::ok&&downloaded.status==MemoryStatus::ok&&actual==expected;
+            if(directory){
+              for(auto& remote:remotes){PeerTransportStats stats{};ok=ok&&ok_reply(remote->peer_stats(stats,deadline))&&stats.handshakes==2&&stats.reuses==8;}
+            }
           }
         }
       }
@@ -2229,7 +2234,7 @@ int main(int argc,char** argv){
     if(mode=="--hybrid-tree")return hybrid_tree_roundtrip(client,server)?0:74;
     if(mode=="--local-peer")return local_peer_roundtrip(client,server,true)&&local_peer_roundtrip(client,server,false)&&local_peer_roundtrip(client,server,true,true)&&local_peer_roundtrip(client,server,true,false,true)&&local_peer_roundtrip(client,server,false,false,true)&&local_peer_roundtrip(client,server,true,false,true,true)&&local_peer_roundtrip(client,server,false,false,true,true)?0:73;
     if(mode=="--peer-transfer"){
-      bool ok=peer_transfer_roundtrip(client,server)&&peer_transfer_roundtrip(client,server,true)&&peer_transfer_roundtrip(client,server,false,false,false,true)&&peer_transfer_roundtrip(client,server,false,false,false,false,true);
+      bool ok=peer_transfer_roundtrip(client,server)&&peer_transfer_roundtrip(client,server,true)&&peer_transfer_roundtrip(client,server,false,false,false,true)&&peer_transfer_roundtrip(client,server,false,false,false,false,true)&&peer_transfer_roundtrip(client,server,true,false,false,false,true);
 #ifdef __linux__
       ok=ok&&peer_transfer_roundtrip(client,server,true,true)&&peer_transfer_roundtrip(client,server,true,true,true);
 #endif

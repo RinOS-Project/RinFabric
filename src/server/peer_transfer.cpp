@@ -220,7 +220,15 @@ public:
     }
     std::array<std::uint8_t,40> got{};
     constexpr std::array<std::uint8_t,1> yes{1};
-    if(peer->read_exact(got)!=IoStatus::ok||CRYPTO_memcmp(expected.data(),got.data(),got.size())!=0)return reuse?MemoryStatus::driver_error:MemoryStatus::invalid;
+    // The authenticated ticket header is a safe owner wait only without
+    // cached registered RDMA/GDR state. Clear the hook before any IPC,
+    // DMA or payload phase, and before returning a channel to the cache.
+    const bool header_progress=progress&&!cached_rdma&&!direct;
+    if(header_progress)peer->set_read_maintenance([&]{return progress(h);},2ms);
+    const auto header_io=peer->read_exact(got);
+    if(header_progress)peer->set_read_maintenance({});
+    if(header_io!=IoStatus::ok)return (reuse||header_progress)?MemoryStatus::driver_error:MemoryStatus::invalid;
+    if(CRYPTO_memcmp(expected.data(),got.data(),got.size())!=0)return reuse?MemoryStatus::driver_error:MemoryStatus::invalid;
     MemoryStatus status=MemoryStatus::unavailable;
     bool imported=false,rdma_received=false,rdma_reused=false,gdr_received=false,gdr_offered=false,gdr_reused=false,train_policy=false,setup_failed=false;
     const auto route_start=Clock::now();

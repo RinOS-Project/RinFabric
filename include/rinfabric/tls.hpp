@@ -31,6 +31,9 @@ public:
   bool export_peer_gdr_key(std::span<const std::uint8_t> ticket_header,std::span<std::uint8_t> key);
   // Called on the reading thread during idle TCP waits; false aborts TLS.
   void set_read_maintenance(std::function<bool()>);
+  // Optional shorter idle slice for an owner-only bounded protocol phase.
+  // Never changes the absolute TLS deadline; interval must be positive.
+  void set_read_maintenance(std::function<bool()>,std::chrono::milliseconds interval);
   IoStatus read_exact(std::span<std::uint8_t>) override;
   IoStatus write_exact(std::span<const std::uint8_t>) override;
   // Exchange known-length plaintext in both directions on the same owner.

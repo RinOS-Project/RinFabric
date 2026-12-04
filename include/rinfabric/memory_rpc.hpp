@@ -491,7 +491,7 @@ public:
   // usable only after a successful peer_completion receipt.
   bool supports_peer_ordered()const noexcept{return peer_ordered_enabled(caps_);}
   bool supports_peer_side_work()const noexcept{return peer_side_work_enabled(caps_);}
-  // Only ordered local receive rendezvous safe points accept these.
+  // Only transport-declared ordered receive rendezvous safe points accept these.
   // limit means no work submitted; successful result is a normal DMA/
   // reduction receipt, not peer completion. All handles are distinct
   // from the protected receive allocation; explicit independent stream.
