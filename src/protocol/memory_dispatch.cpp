@@ -9,7 +9,8 @@ MemoryDispatcher::MemoryDispatcher(Capabilities c,MemoryFactory f,std::uint64_t 
 std::optional<Frame> MemoryDispatcher::dispatch_upload_window(const Frame& f){
   const auto& b=f.payload;const auto id=f.header.request_id;
   const auto chunk=upload_window_chunk(caps_.frame_limit);
-  if(!(caps_.features&feature_write_pipeline)||!session_||!chunk||b.size()<=upload_window_header)return {};
+  const bool scoped=f.header.opcode==static_cast<std::uint32_t>(MemoryOp::collective_upload_window);
+  if((scoped&&!collective_host_window_enabled(caps_))||!(caps_.features&feature_write_pipeline)||!session_||!chunk||b.size()<=upload_window_header)return {};
   const auto h=get(b,0),offset=get(b,8),count=get(b,16,4),index=get(b,20,4),total=get(b,24);
   const auto bytes=b.size()-upload_window_header;
   if(!h||!total||total>upload_window_limit*chunk||!count||count>upload_window_limit||
@@ -19,18 +20,19 @@ std::optional<Frame> MemoryDispatcher::dispatch_upload_window(const Frame& f){
     if(index||total>std::numeric_limits<std::uint64_t>::max()-offset||
        count-1>std::numeric_limits<std::uint32_t>::max()-id)return {};
   }else if(id!=last_id_+1||h!=w.handle||count!=w.count||total!=w.total||
-            index!=w.index||offset!=w.base+w.advanced)return {};
+            index!=w.index||offset!=w.base+w.advanced||scoped!=w.scoped)return {};
   const auto advanced=w.count?w.advanced:0;
   if(bytes!=std::min<std::uint64_t>(chunk,total-advanced))return {};
   // Allocate the response before any write; its outer status is always OK
   // for a structurally valid record, with a separate execution status.
   Frame response{{memory_reply_opcode,id,8},std::vector<std::uint8_t>(8)};
-  if(!w.count)w={h,offset,total,0,static_cast<std::uint32_t>(count),0,false};
+  if(!w.count)w={h,offset,total,0,static_cast<std::uint32_t>(count),0,false,scoped};
   std::uint32_t status=submission_skipped;
   if(!w.stopped){
     // First record checks the entire logical window's allocation range.
     auto rc=w.index==0&&!session_->valid_transfer_range(h,w.base,w.total)?MemoryStatus::invalid:
-      session_->upload(h,offset,std::span<const std::uint8_t>(b).subspan(upload_window_header));
+      (scoped?session_->collective_upload(h,offset,std::span<const std::uint8_t>(b).subspan(upload_window_header)):
+       session_->upload(h,offset,std::span<const std::uint8_t>(b).subspan(upload_window_header)));
     if(rc>MemoryStatus::limit)rc=MemoryStatus::driver_error;
     status=static_cast<std::uint32_t>(rc);w.stopped=rc!=MemoryStatus::ok;
   }
@@ -146,7 +148,8 @@ IoStatus MemoryDispatcher::execute_read_group(const Frame& f,const std::function
   const bool query=op==MemoryOp::transfer_query;
   const std::size_t record=query?8:24;
   const auto required=query?query_pipeline_features:feature_memory|feature_read_pipeline;
-  if((!query&&op!=MemoryOp::download)||(caps_.features&required)!=required||
+  const bool scoped=op==MemoryOp::collective_download;
+  if((scoped&&!collective_host_window_enabled(caps_))||(!query&&!scoped&&op!=MemoryOp::download)||(caps_.features&required)!=required||
      !count||count>query_pipeline_window||count-1>std::numeric_limits<std::uint32_t>::max()-first||
      b.size()!=read_response_window_header+count*record||
      count*(header_size+record)>read_scheduler_request_budget)return IoStatus::invalid_frame;
@@ -165,12 +168,21 @@ IoStatus MemoryDispatcher::execute_read_group(const Frame& f,const std::function
   }
   // Query may retire receipts, and synchronous reads may synchronize
   // dependencies. Keep exact logical order and the CUDA owner thread.
+  bool stopped=false;
   for(std::size_t i=0;i<count;++i){
     const auto pos=read_response_window_header+i*record;
     Frame req{{static_cast<std::uint32_t>(op),first+static_cast<std::uint32_t>(i),static_cast<std::uint32_t>(record)},
       std::vector<std::uint8_t>(b.begin()+pos,b.begin()+pos+record)};
+    // Scoped read groups stop GPU access on first failure; emit error
+    // records for reserved suffix IDs without executing them.
+    if(stopped){
+      last_id_=req.header.request_id;
+      if(!emit(reply(last_id_,MemoryStatus::driver_error)))return IoStatus::error;
+      continue;
+    }
     auto response=dispatch(req);
     if(!response)return IoStatus::invalid_frame;
+    if(scoped&&get(response->payload,0,4)!=0)stopped=true;
     if(!emit(std::move(*response)))return IoStatus::error;
   }
   return IoStatus::ok;
@@ -397,12 +409,12 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
   if(peer_&&peer_->pending()&&f.header.opcode!=static_cast<std::uint32_t>(MemoryOp::peer_receive)&&
      f.header.opcode!=static_cast<std::uint32_t>(MemoryOp::peer_cancel)&&f.header.opcode!=static_cast<std::uint32_t>(MemoryOp::close))return {};
   // No ordinary command or discovery can interleave a write window.
-  if(upload_window_.count&&f.header.opcode!=static_cast<std::uint32_t>(MemoryOp::upload_window))return {};
+  if(upload_window_.count&&f.header.opcode!=static_cast<std::uint32_t>(upload_window_.scoped?MemoryOp::collective_upload_window:MemoryOp::upload_window))return {};
   if(bulk_window_.count&&f.header.opcode!=static_cast<std::uint32_t>(MemoryOp::bulk_window))return {};
   if(copy_window_.count&&f.header.opcode!=static_cast<std::uint32_t>(copy_window_.mixed?MemoryOp::command_window:MemoryOp::copy_window))return {};
   if(f.header.opcode==static_cast<std::uint32_t>(MemoryOp::copy_window)||
      f.header.opcode==static_cast<std::uint32_t>(MemoryOp::command_window))return dispatch_copy_window(f);
-  if(f.header.opcode==static_cast<std::uint32_t>(MemoryOp::upload_window))return dispatch_upload_window(f);
+  if(f.header.opcode==static_cast<std::uint32_t>(MemoryOp::upload_window)||f.header.opcode==static_cast<std::uint32_t>(MemoryOp::collective_upload_window))return dispatch_upload_window(f);
   if(f.header.opcode==static_cast<std::uint32_t>(MemoryOp::bulk_window))return dispatch_bulk_window(f);
   if(f.header.opcode==static_cast<std::uint32_t>(MemoryOp::copy_graph))return dispatch_copy_graph(f);
   if(f.header.opcode==list_devices_opcode){

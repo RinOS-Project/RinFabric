@@ -391,6 +391,9 @@ bool query_pipeline_fault(const TlsConfig& client,const TlsConfig& server,unsign
 // Exercise real dispatcher and session range validation over authenticated
 // transport with a deterministic GPU-free read backend.
 struct ReadBackend final:MemoryBackend{
+  bool scoped_peer_supported()const noexcept override{return true;}
+  MemoryStatus synchronize_context()override{return MemoryStatus::ok;}
+  MemoryStatus peer_download_completed(DeviceAddress p,std::span<std::uint8_t> out)override{return download(p,out);}
   MemoryStatus allocate(std::size_t,DeviceAddress& out)override{out=4096;return MemoryStatus::ok;}
   MemoryStatus free(DeviceAddress)override{return MemoryStatus::ok;}
   MemoryStatus upload(DeviceAddress,std::span<const std::uint8_t>)override{return MemoryStatus::unavailable;}
@@ -400,11 +403,12 @@ struct ReadBackend final:MemoryBackend{
     return MemoryStatus::ok;
   }
 };
-bool read_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,bool enabled,bool scheduler=false,bool grouped=false,bool streaming=false,bool automatic=false){
+bool read_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,bool enabled,bool scheduler=false,bool grouped=false,bool streaming=false,bool automatic=false,bool scoped=false){
   auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
   const auto marker=scheduler?feature_capability_extensions:0u;
-  const auto requested=feature_memory|feature_read_pipeline|marker;
-  auto offered=feature_memory|(enabled?feature_read_pipeline:0u)|marker;
+  const auto scope_features=scoped?(feature_sync|feature_dependency_retire|feature_capability_extensions):0u;
+  const auto requested=feature_memory|feature_read_pipeline|marker|scope_features;
+  auto offered=feature_memory|(enabled?feature_read_pipeline:0u)|marker|scope_features;
   auto extensions=scheduler?memory_extensions(streaming):CapabilityExtensions{};
   if(!grouped)extensions.words[0]&=~(std::uint32_t{1}<<extension_read_response_window);
   auto deadline=std::chrono::steady_clock::now()+5s;
@@ -438,7 +442,7 @@ bool read_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
               std::copy(r.data.begin(),r.data.end(),serial.begin()+i);i+=n;
             }
             remote.reset_metrics();
-            auto result=automatic?remote.download_all(a.handle,7,output,deadline):remote.download_pipelined(a.handle,7,output,deadline);
+            auto result=scoped?remote.collective_download_all(a.handle,7,output,deadline):(automatic?remote.download_all(a.handle,7,output,deadline):remote.download_pipelined(a.handle,7,output,deadline));
             if(enabled){
               auto m=remote.metrics();
               ok=baseline&&is(result)&&result.completed==output.size()&&serial==output&&
@@ -456,6 +460,11 @@ bool read_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
                 !result.completed&&!remote.metrics().requests&&output.front()==0xff;
               auto fallback=remote.download_all(a.handle,7,output,deadline);
               ok=ok&&is(fallback)&&fallback.completed==output.size()&&output==serial&&!remote.metrics().pipeline_requests;
+            }
+            if(scoped){
+              std::array<std::uint8_t,17> single{};
+              auto r=remote.collective_download_all(a.handle,7,single,deadline);
+              ok=ok&&is(r)&&r.completed==single.size()&&std::equal(single.begin(),single.end(),serial.begin());
             }
             ok=is(remote.free(a.handle,deadline))&&ok;
           }
@@ -649,6 +658,8 @@ struct WriteTrace {unsigned calls=0,fail_at=0;std::vector<std::uint8_t> bytes;Co
 struct WriteBackend final:MemoryBackend{
   WriteTrace& trace;
   explicit WriteBackend(WriteTrace& t):trace(t){}
+  bool scoped_peer_supported()const noexcept override{return true;}
+  MemoryStatus peer_upload_completed(DeviceAddress p,std::span<const std::uint8_t> in)override{return upload(p,in);}
   MemoryStatus allocate(std::size_t n,DeviceAddress& p)override{p=4096;trace.bytes.assign(n,0xcc);return MemoryStatus::ok;}
   MemoryStatus free(DeviceAddress)override{return MemoryStatus::ok;}
   MemoryStatus upload(DeviceAddress p,std::span<const std::uint8_t> in)override{
@@ -1582,16 +1593,17 @@ bool collective_roundtrip(const TlsConfig& client,const TlsConfig& server,bool f
   if(!ok)std::cerr<<"collective roundtrip failed; failure injection="<<fail<<"\n";
   return ok;
 }
-bool write_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,unsigned mode,bool pump=false){
+bool write_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,unsigned mode,bool pump=false,bool scoped=false){
   auto pair=make_loopback_pair();if(!pair.client||!pair.server)return false;
-  constexpr auto features=feature_memory|feature_write_pipeline;
+  const auto features=feature_memory|feature_write_pipeline|(scoped?(feature_sync|feature_dependency_retire|feature_capability_extensions):0u);
+  const auto extensions=scoped?memory_extensions():CapabilityExtensions{};
   const auto offered=mode==3?feature_memory:features;
   auto deadline=std::chrono::steady_clock::now()+5s;
   WriteTrace trace;trace.fail_at=mode==1?2:mode==2?10:0;
   auto worker=std::async(std::launch::async,[&]{
     IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.server),server,deadline,io);
     if(!stream)return false;
-    auto agreed=negotiate_server(*stream,{1,offered,1024},feature_memory,deadline);
+    auto agreed=negotiate_server(*stream,{1,offered,1024,extensions},feature_memory,deadline);
     if(agreed.status!=IoStatus::ok)return false;
     return serve_memory_session(std::move(stream),agreed.agreed,[&](std::uint32_t,MemoryStatus& s){
       s=MemoryStatus::ok;return std::make_unique<WriteBackend>(trace);
@@ -1602,7 +1614,7 @@ bool write_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,un
   {
     IoStatus io;auto stream=TlsStream::authenticate(std::move(pair.client),client,deadline,io);
     if(stream){
-      auto agreed=negotiate_client(*stream,{1,features,1024},feature_memory,deadline);
+      auto agreed=negotiate_client(*stream,{1,features,1024,extensions},feature_memory,deadline);
       if(agreed.status==IoStatus::ok){
         RemoteMemory remote(std::move(stream),agreed.agreed);
         auto is=[](const auto& r){return r.io==IoStatus::ok&&r.status==MemoryStatus::ok;};
@@ -1611,7 +1623,7 @@ bool write_pipeline_roundtrip(const TlsConfig& client,const TlsConfig& server,un
           if(is(a)){
             remote.enable_tls_exchange(pump);
             remote.reset_metrics();
-            auto r=pump&&mode!=3?remote.upload_all(a.handle,7,input,deadline):remote.upload_pipelined(a.handle,7,input,deadline);
+            auto r=scoped?remote.collective_upload_all(a.handle,7,input,deadline):(pump&&mode!=3?remote.upload_all(a.handle,7,input,deadline):remote.upload_pipelined(a.handle,7,input,deadline));
             auto m=remote.metrics();
             auto prefix=mode==1?992u:mode==2?9u*992u:input.size();
             if(mode==3){
@@ -2390,10 +2402,12 @@ int main(int argc,char** argv){
         staged_scatter_roundtrip(client,server,true,true)?0:58;
     }
     if(mode=="--stream-worker"){
-      return read_pipeline_roundtrip(client,server,true,true,true,true)&&stream_worker_overlap(client,server)?0:56;
+      return read_pipeline_roundtrip(client,server,true,true,true,true)&&
+        read_pipeline_roundtrip(client,server,true,true,true,true,true,true)&&stream_worker_overlap(client,server)?0:56;
     }
     if(mode=="--read-response-window"){
-      return read_pipeline_roundtrip(client,server,true,true,true)?0:55;
+      return read_pipeline_roundtrip(client,server,true,true,true)&&
+        read_pipeline_roundtrip(client,server,true,true,true,false,true,true)?0:55;
     }
     if(mode=="--direct-collection"){
       if(!receipt_chunks_roundtrip(client,server,true,true))return 50;
@@ -2406,6 +2420,7 @@ int main(int argc,char** argv){
     if(mode=="--upload-pump"){
       for(unsigned i=0;i<4;++i)if(!write_pipeline_roundtrip(client,server,i,true))return 44+i;
       if(!write_pipeline_fault(client,server,true,true)||!write_pipeline_fault(client,server,false,true))return 48;
+      if(!write_pipeline_roundtrip(client,server,0,true,true)||!write_pipeline_roundtrip(client,server,0,false,true))return 80;
       return 0;
     }
     return 1;

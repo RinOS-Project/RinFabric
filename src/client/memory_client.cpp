@@ -133,7 +133,7 @@ MemoryReply RemoteMemory::call(MemoryOp op,std::vector<std::uint8_t> b,std::size
       r.handle=get(f.payload,4);
       if(op!=MemoryOp::copy_async&&!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}
     }else if(op==MemoryOp::peer_side_work||op==MemoryOp::peer_start||op==MemoryOp::peer_start_ordered||op==MemoryOp::download_async||op==MemoryOp::allocate||op==MemoryOp::stream_create||op==MemoryOp::event_create||op==MemoryOp::module_load||op==MemoryOp::function_get||op==MemoryOp::module_image_load){r.handle=get(f.payload,4);if(!r.handle){r.io=IoStatus::invalid_frame;stream_.reset();}}
-    else if(op==MemoryOp::peer_route_stats_v2||op==MemoryOp::peer_route_stats||op==MemoryOp::peer_ipc_stats||op==MemoryOp::peer_locality||op==MemoryOp::nvlink_topology||op==MemoryOp::gpu_topology||op==MemoryOp::gpu_location||op==MemoryOp::peer_link_samples||op==MemoryOp::peer_stats||op==MemoryOp::peer_prepare_reuse||op==MemoryOp::peer_directory||op==MemoryOp::peer_prepare_from||op==MemoryOp::peer_prepare||op==MemoryOp::submission_graph||op==MemoryOp::copy_graph||op==MemoryOp::collection_stream||op==MemoryOp::download_collect_batch||op==MemoryOp::download_collect||op==MemoryOp::download||op==MemoryOp::function_param_info||op==MemoryOp::memory_info||op==MemoryOp::transfer_credits||op==MemoryOp::transfer_query_batch||op==MemoryOp::submission_batch||op==MemoryOp::submission_batch_v2||op==MemoryOp::submission_stream)r.data.assign(f.payload.begin()+4,f.payload.end());
+    else if(op==MemoryOp::peer_route_stats_v2||op==MemoryOp::peer_route_stats||op==MemoryOp::peer_ipc_stats||op==MemoryOp::peer_locality||op==MemoryOp::nvlink_topology||op==MemoryOp::gpu_topology||op==MemoryOp::gpu_location||op==MemoryOp::peer_link_samples||op==MemoryOp::peer_stats||op==MemoryOp::peer_prepare_reuse||op==MemoryOp::peer_directory||op==MemoryOp::peer_prepare_from||op==MemoryOp::peer_prepare||op==MemoryOp::submission_graph||op==MemoryOp::copy_graph||op==MemoryOp::collection_stream||op==MemoryOp::download_collect_batch||op==MemoryOp::download_collect||op==MemoryOp::download||op==MemoryOp::collective_download||op==MemoryOp::function_param_info||op==MemoryOp::memory_info||op==MemoryOp::transfer_credits||op==MemoryOp::transfer_query_batch||op==MemoryOp::submission_batch||op==MemoryOp::submission_batch_v2||op==MemoryOp::submission_stream)r.data.assign(f.payload.begin()+4,f.payload.end());
   }
   return r;
 }
@@ -269,7 +269,8 @@ MemoryReply RemoteMemory::read_credit_window(MemoryOp op,std::span<const ReadReq
 // even if the first request fails. Only one connection owner enters here.
 MemoryReply RemoteMemory::read_pipeline_window(MemoryOp op,std::span<const ReadRequest> reads,TcpDeadline d,const ReadSink& sink){
   const bool query=op==MemoryOp::transfer_query;
-  if((!query&&op!=MemoryOp::download)||reads.empty()||reads.size()>query_pipeline_window||!sink||
+  const bool scoped=op==MemoryOp::collective_download;
+  if((scoped&&!collective_host_window_enabled(caps_))||(!query&&!scoped&&op!=MemoryOp::download)||reads.empty()||reads.size()>query_pipeline_window||!sink||
      !stream_||!enabled(caps_)||!next_||reads.size()-1>std::numeric_limits<std::uint32_t>::max()-next_)
     return {IoStatus::invalid_frame,MemoryStatus::invalid};
   const auto feature=query?query_pipeline_features:feature_read_pipeline|feature_memory;
@@ -993,11 +994,15 @@ TransferResult RemoteMemory::upload_async_all(std::uint64_t h,std::uint64_t offs
   return result;
 }
 TransferResult RemoteMemory::upload_pipelined(std::uint64_t h,std::uint64_t offset,std::span<const std::uint8_t> data,TcpDeadline d){
-  if(!(caps_.features&feature_write_pipeline))return {IoStatus::ok,MemoryStatus::unavailable,0};
+  return upload_window_transfer(MemoryOp::upload_window,h,offset,data,d);
+}
+TransferResult RemoteMemory::upload_window_transfer(MemoryOp op,std::uint64_t h,std::uint64_t offset,std::span<const std::uint8_t> data,TcpDeadline d){
+  const bool scoped=op==MemoryOp::collective_upload_window;
+  if((scoped&&!collective_host_window_enabled(caps_))||!(caps_.features&feature_write_pipeline))return {IoStatus::ok,MemoryStatus::unavailable,0};
   const auto chunk=upload_window_chunk(caps_.frame_limit);
   if(!enabled(caps_)||!h||!chunk||data.size()>std::numeric_limits<std::uint64_t>::max()-offset)
     return {IoStatus::invalid_frame,MemoryStatus::invalid,0};
-  if(data.empty()){auto r=upload(h,offset,data,d);return {r.io,r.status,0};}
+  if(data.empty()){if(scoped)return collective_upload_all(h,offset,data,d);auto r=upload(h,offset,data,d);return {r.io,r.status,0};}
   const auto chunks=data.size()/chunk+bool(data.size()%chunk);
   if(!stream_||!next_||chunks-1>std::numeric_limits<std::uint32_t>::max()-next_)
     return {IoStatus::invalid_frame,MemoryStatus::invalid,0};
@@ -1043,7 +1048,7 @@ TransferResult RemoteMemory::upload_pipelined(std::uint64_t h,std::uint64_t offs
           auto& payload=bodies[i];payload=words({h,offset+base+at});
           put(payload,count,4);put(payload,i,4);put(payload,total);
           ids[i]=next_+static_cast<std::uint32_t>(i);sizes[i]=n;
-          auto header=encode({static_cast<std::uint32_t>(MemoryOp::upload_window),ids[i],static_cast<std::uint32_t>(payload.size()+n)});
+          auto header=encode({static_cast<std::uint32_t>(op),ids[i],static_cast<std::uint32_t>(payload.size()+n)});
           if(!header)return fail(IoStatus::invalid_frame);
           headers[i]=*header;parts[3*i]=headers[i];parts[3*i+1]=payload;
           parts[3*i+2]=data.subspan(base+at,n);at+=n;
@@ -1066,7 +1071,7 @@ TransferResult RemoteMemory::upload_pipelined(std::uint64_t h,std::uint64_t offs
         auto payload=words({h,offset+base+at});put(payload,count,4);put(payload,i,4);put(payload,total);
         payload.insert(payload.end(),data.begin()+base+at,data.begin()+base+at+n);
         ids[i]=next_++;sizes[i]=n;at+=n;
-        Frame frame{{static_cast<std::uint32_t>(MemoryOp::upload_window),ids[i],static_cast<std::uint32_t>(payload.size())},std::move(payload)};
+        Frame frame{{static_cast<std::uint32_t>(op),ids[i],static_cast<std::uint32_t>(payload.size())},std::move(payload)};
         starts[i]=Clock::now();++attempted;++metrics_.requests;++metrics_.pipeline_requests;
         auto io=write_frame(*stream_,frame,caps_.frame_limit);
         if(io!=IoStatus::ok)return fail(io);
@@ -1115,6 +1120,9 @@ TransferResult RemoteMemory::upload_pipelined(std::uint64_t h,std::uint64_t offs
 }
 TransferResult RemoteMemory::collective_upload_all(std::uint64_t h,std::uint64_t offset,std::span<const std::uint8_t> data,TcpDeadline d){
   if(!collective_host_enabled(caps_))return upload_all(h,offset,data,d);
+  if(collective_host_window_enabled(caps_)&&prefer_write_pipeline_&&(caps_.features&feature_write_pipeline)&&
+     data.size()>upload_window_chunk(caps_.frame_limit))
+    return upload_window_transfer(MemoryOp::collective_upload_window,h,offset,data,d);
   if(!enabled(caps_)||!h||data.size()>std::numeric_limits<std::uint64_t>::max()-offset)return {IoStatus::invalid_frame,MemoryStatus::invalid,0};
   TransferResult result{IoStatus::ok,MemoryStatus::ok,0};
   do{
@@ -1133,6 +1141,25 @@ TransferResult RemoteMemory::collective_download_all(std::uint64_t h,std::uint64
   if(!collective_host_enabled(caps_))return download_all(h,offset,data,d);
   if(!enabled(caps_)||!h||data.size()>std::numeric_limits<std::uint64_t>::max()-offset)return {IoStatus::invalid_frame,MemoryStatus::invalid,0};
   TransferResult result{IoStatus::ok,MemoryStatus::ok,0};
+  const auto chunk=std::min<std::size_t>(read_pipeline_chunk,caps_.frame_limit-4);
+  if(collective_host_window_enabled(caps_)&&prefer_read_pipeline_&&(caps_.features&feature_read_pipeline)&&data.size()>chunk){
+    const auto count=data.size()/chunk+bool(data.size()%chunk);
+    if(!stream_||!next_||count-1>std::numeric_limits<std::uint32_t>::max()-next_)return {IoStatus::invalid_frame,MemoryStatus::invalid,0};
+    while(result.completed<data.size()){
+      std::array<ReadRequest,query_pipeline_window> reads{};
+      std::size_t used=0,at=static_cast<std::size_t>(result.completed);
+      while(at<data.size()&&used<reads.size()){
+        auto n=std::min(chunk,data.size()-at);reads[used++]={{h,offset+at,n},n};at+=n;
+      }
+      auto r=read_pipeline_window(MemoryOp::collective_download,std::span(reads).first(used),d,
+        [&](std::size_t,MemoryStatus,std::span<const std::uint8_t> bytes){
+          std::copy(bytes.begin(),bytes.end(),data.begin()+result.completed);result.completed+=bytes.size();
+        });
+      result.io=r.io;result.status=r.status;
+      if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok)return result;
+    }
+    return result;
+  }
   do{
     auto n=std::min<std::size_t>(data.size(),caps_.frame_limit-4);
     auto r=call(MemoryOp::collective_download,words({h,offset+result.completed,n}),n,d);
