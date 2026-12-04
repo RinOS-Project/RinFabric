@@ -20,5 +20,8 @@ int main(){
   if(rdma_seal(key,aad,plain,std::span<std::uint8_t>(wire).first(wire.size()-1)))return 6;
   if(RdmaRecord::listen("not-an-ip",wire.size())||RdmaRecord::listen("0.0.0.0",wire.size())||
      RdmaRecord::connect("127.0.0.1","127.0.0.1",0,wire.size(),std::chrono::steady_clock::now()))return 7;
+  // Legacy calls and persistent invalid endpoints must both fail safely.
+  if(RdmaRecord::listen("0.0.0.0",wire.size(),true)||
+     RdmaRecord::connect("127.0.0.1","127.0.0.1",0,wire.size(),std::chrono::steady_clock::now(),true))return 8;
   return 0;
 }

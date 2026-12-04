@@ -66,7 +66,8 @@ struct RdmaRecord::Impl {
   rdma_cm_id* id=nullptr;
   ibv_mr* mr=nullptr;
   std::unique_ptr<std::vector<std::uint8_t>> data;
-  bool charged=false,ready=false,used=false,receiving=false;
+  bool charged=false,ready=false,used=false,receiving=false,persistent=false,completed=false;
+  std::size_t length=0;
   ~Impl(){
     if(id&&id->qp)rdma_destroy_qp(id);
     if(mr&&ibv_dereg_mr(mr)!=0){
@@ -78,9 +79,10 @@ struct RdmaRecord::Impl {
     if(channel)rdma_destroy_event_channel(channel);
     if(charged)records.fetch_sub(1);
   }
-  bool init(std::size_t n){
+  bool init(std::size_t n,bool persist){
     if(n<=rdma_tag_bytes||n>rdma_payload_limit+rdma_tag_bytes||!acquire())return false;
-    charged=true;data=std::make_unique<std::vector<std::uint8_t>>(n);
+    charged=true;persistent=persist;length=n;
+    data=std::make_unique<std::vector<std::uint8_t>>(persist?rdma_payload_limit+rdma_tag_bytes:n);
     channel=rdma_create_event_channel();
     if(!channel)return false;
     auto flags=fcntl(channel->fd,F_GETFL);
@@ -93,19 +95,22 @@ struct RdmaRecord::Impl {
     receiving=receive;
     mr=ibv_reg_mr(id->pd,data->data(),data->size(),receive?IBV_ACCESS_LOCAL_WRITE:0);
     if(!mr)return false;
-    if(receive){
-      ibv_sge sge{};sge.addr=reinterpret_cast<std::uintptr_t>(data->data());sge.length=static_cast<std::uint32_t>(data->size());sge.lkey=mr->lkey;
-      ibv_recv_wr wr{},*bad=nullptr;wr.wr_id=1;wr.sg_list=&sge;wr.num_sge=1;
-      if(ibv_post_recv(id->qp,&wr,&bad))return false;
-    }
     return true;
+  }
+  bool arm(){
+    if(receiving){
+      ibv_sge sge{};sge.addr=reinterpret_cast<std::uintptr_t>(data->data());sge.length=static_cast<std::uint32_t>(length);sge.lkey=mr->lkey;
+      ibv_recv_wr wr{},*bad=nullptr;wr.wr_id=1;wr.sg_list=&sge;wr.num_sge=1;
+      if(ibv_post_recv(id->qp,&wr,&bad)){ready=false;return false;}
+    }
+    used=false;completed=false;return true;
   }
   bool complete(bool recv,TcpDeadline deadline){
     while(Clock::now()<deadline){
       ibv_wc wc{};auto n=ibv_poll_cq(recv?id->recv_cq:id->send_cq,1,&wc);
       if(n<0)return false;
       if(n)return wc.status==IBV_WC_SUCCESS&&wc.wr_id==1&&
-        (recv?(wc.opcode==IBV_WC_RECV&&wc.byte_len==data->size()):wc.opcode==IBV_WC_SEND);
+        (recv?(wc.opcode==IBV_WC_RECV&&wc.byte_len==length):wc.opcode==IBV_WC_SEND);
       std::this_thread::sleep_for(1ms);
     }
     return false;
@@ -119,10 +124,10 @@ bool rdma_runtime_available()noexcept{
 }
 RdmaRecord::RdmaRecord(std::unique_ptr<Impl> p):impl_(std::move(p)){}
 RdmaRecord::~RdmaRecord()=default;
-std::unique_ptr<RdmaRecord> RdmaRecord::listen(std::string_view ip,std::size_t n){
+std::unique_ptr<RdmaRecord> RdmaRecord::listen(std::string_view ip,std::size_t n,bool persistent){
   sockaddr_in addr{};if(!address(ip,0,addr))return {};
   auto p=std::make_unique<Impl>();
-  if(!p->init(n)||rdma_create_id(p->channel,&p->listener,nullptr,RDMA_PS_TCP)||
+  if(!p->init(n,persistent)||rdma_create_id(p->channel,&p->listener,nullptr,RDMA_PS_TCP)||
      rdma_bind_addr(p->listener,reinterpret_cast<sockaddr*>(&addr))||!p->listener->verbs||
      rdma_listen(p->listener,1))return {};
   return std::unique_ptr<RdmaRecord>(new RdmaRecord(std::move(p)));
@@ -133,12 +138,12 @@ bool RdmaRecord::accept(TcpDeadline d){
   if(!p.listener||p.id||!event(p.channel,RDMA_CM_EVENT_CONNECT_REQUEST,p.listener,d,&p.id)||!p.qp(true))return false;
   rdma_conn_param params{};params.rnr_retry_count=3;params.retry_count=3;
   p.ready=!rdma_accept(p.id,&params)&&event(p.channel,RDMA_CM_EVENT_ESTABLISHED,p.id,d);
-  return p.ready;
+  return p.ready&&p.arm();
 }
-std::unique_ptr<RdmaRecord> RdmaRecord::connect(std::string_view local,std::string_view remote,std::uint16_t port,std::size_t n,TcpDeadline d){
+std::unique_ptr<RdmaRecord> RdmaRecord::connect(std::string_view local,std::string_view remote,std::uint16_t port,std::size_t n,TcpDeadline d,bool persistent){
   sockaddr_in src{},dst{};if(!port||!address(local,0,src)||!address(remote,port,dst))return {};
   auto p=std::make_unique<Impl>();
-  if(!p->init(n)||rdma_create_id(p->channel,&p->id,nullptr,RDMA_PS_TCP))return {};
+  if(!p->init(n,persistent)||rdma_create_id(p->channel,&p->id,nullptr,RDMA_PS_TCP))return {};
   auto ms=milliseconds(d);
   if(!ms||rdma_resolve_addr(p->id,reinterpret_cast<sockaddr*>(&src),reinterpret_cast<sockaddr*>(&dst),ms)||
      !event(p->channel,RDMA_CM_EVENT_ADDR_RESOLVED,p->id,d))return {};
@@ -146,17 +151,26 @@ std::unique_ptr<RdmaRecord> RdmaRecord::connect(std::string_view local,std::stri
   if(!ms||rdma_resolve_route(p->id,ms)||!event(p->channel,RDMA_CM_EVENT_ROUTE_RESOLVED,p->id,d)||!p->qp(false))return {};
   rdma_conn_param params{};params.retry_count=3;params.rnr_retry_count=3;
   if(rdma_connect(p->id,&params)||!event(p->channel,RDMA_CM_EVENT_ESTABLISHED,p->id,d))return {};
-  p->ready=true;return std::unique_ptr<RdmaRecord>(new RdmaRecord(std::move(p)));
+  p->ready=true;if(!p->arm())return {};
+  return std::unique_ptr<RdmaRecord>(new RdmaRecord(std::move(p)));
 }
-std::span<std::uint8_t> RdmaRecord::buffer()noexcept{return *impl_->data;}
+bool RdmaRecord::prepare_record(std::size_t n){
+  auto& p=*impl_;
+  if(!p.persistent||!p.ready||!p.used||!p.completed||n<=rdma_tag_bytes||n>p.data->size())return false;
+  p.length=n;return p.arm();
+}
+std::span<std::uint8_t> RdmaRecord::buffer()noexcept{return std::span<std::uint8_t>(*impl_->data).first(impl_->length);}
 bool RdmaRecord::send(TcpDeadline d){
   auto& p=*impl_;if(!p.ready||p.receiving||p.used||Clock::now()>=d)return false;p.used=true;
-  ibv_sge sge{};sge.addr=reinterpret_cast<std::uintptr_t>(p.data->data());sge.length=static_cast<std::uint32_t>(p.data->size());sge.lkey=p.mr->lkey;
+  ibv_sge sge{};sge.addr=reinterpret_cast<std::uintptr_t>(p.data->data());sge.length=static_cast<std::uint32_t>(p.length);sge.lkey=p.mr->lkey;
   ibv_send_wr wr{},*bad=nullptr;wr.wr_id=1;wr.sg_list=&sge;wr.num_sge=1;wr.opcode=IBV_WR_SEND;wr.send_flags=IBV_SEND_SIGNALED;
-  return !ibv_post_send(p.id->qp,&wr,&bad)&&p.complete(false,d);
+  p.completed=!ibv_post_send(p.id->qp,&wr,&bad)&&p.complete(false,d);
+  if(!p.completed)p.ready=false;
+  return p.completed;
 }
 bool RdmaRecord::receive(TcpDeadline d){
-  auto& p=*impl_;if(!p.ready||!p.receiving||p.used)return false;p.used=true;return p.complete(true,d);
+  auto& p=*impl_;if(!p.ready||!p.receiving||p.used)return false;p.used=true;
+  p.completed=p.complete(true,d);if(!p.completed)p.ready=false;return p.completed;
 }
 }
 #else
@@ -165,10 +179,11 @@ struct RdmaRecord::Impl {};
 RdmaRecord::RdmaRecord(std::unique_ptr<Impl> p):impl_(std::move(p)){}
 RdmaRecord::~RdmaRecord()=default;
 bool rdma_runtime_available()noexcept{return false;}
-std::unique_ptr<RdmaRecord> RdmaRecord::listen(std::string_view,std::size_t){return {};}
-std::unique_ptr<RdmaRecord> RdmaRecord::connect(std::string_view,std::string_view,std::uint16_t,std::size_t,TcpDeadline){return {};}
+std::unique_ptr<RdmaRecord> RdmaRecord::listen(std::string_view,std::size_t,bool){return {};}
+std::unique_ptr<RdmaRecord> RdmaRecord::connect(std::string_view,std::string_view,std::uint16_t,std::size_t,TcpDeadline,bool){return {};}
 std::uint16_t RdmaRecord::port()const noexcept{return 0;}
 bool RdmaRecord::accept(TcpDeadline){return false;}
+bool RdmaRecord::prepare_record(std::size_t){return false;}
 std::span<std::uint8_t> RdmaRecord::buffer()noexcept{return {};}
 bool RdmaRecord::send(TcpDeadline){return false;}
 bool RdmaRecord::receive(TcpDeadline){return false;}

@@ -414,3 +414,5 @@
 
 - [x] Implement initial Linux rdma-core RC SEND/RECV peer data route (extension 22, admission 3), automatic detection/build, mutual TLS source consent and setup handshake, bounded private host MR, per-ticket TLS-exporter AES-256-GCM with full authentication before GPU upload, setup-only TLS fallback, no replay after SEND and portable stub. Add cryptographic/invalid endpoint regression and compile rdma-core in Linux CI (not run).
 - [ ] Validate actual RDMA/RoCE setup, success and failure paths with Soft-RoCE and real NICs; add dedicated route counters, persistent QP/registered pool, active cost selection and GPUDirect registered device staging. Current route is host-staged, not zero-copy or NCCL/PyTorch.
+
+- [x] Add negotiated persistent RDMA records (extension 23, admission 4/5) tied to authenticated TLS peer/direction lifetime, bounded maximum-capacity MR, variable exact record length, CQ-completion rearm, setup-only fallback, and coordinated cache reset. Preserve legacy one-shot mode and per-ticket AEAD. Add optional hardware roundtrip tool/test separately; actual RDMA execution and speedup unverified.
