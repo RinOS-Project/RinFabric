@@ -1124,6 +1124,30 @@ ret;)ptx");
     floating=original_float;
     swap("@%p2 mul.rn.f32","mul.rn.f32");
     if(prove_bounded_elementwise_ptx(floating))return 175;
+    // Widen and narrow initialized scalar data without changing the
+    // launch's common stride. A predicated conversion must not turn
+    // skipped data into an unconditional value or an address fact.
+    auto converted=original_float;
+    auto convert=[&](std::string_view from,std::string_view to){
+      auto pos=converted.find(from);if(pos==std::string::npos)return false;
+      converted.replace(pos,from.size(),to);return true;
+    };
+    if(!convert(".reg .f32 %f<4>;",".reg .f32 %f<4>; .reg .b16 %rs<3>; .reg .f64 %fd<2>;")||
+       !convert("@%p2 mul.rn.f32 %f3,%f2,%f1;",
+         "@%p2 cvt.rn.f16.f32 %rs1,%f2;\n@%p2 cvt.f32.f16 %f3,%rs1;\n@%p2 cvt.f64.f32 %fd1,%f3;\n@%p2 cvt.rn.f32.f64 %f3,%fd1;\n@%p2 cvt.rzi.s32.f32 %r9,%f3;\n@%p2 cvt.rn.f32.s32 %f3,%r9;")||
+       !prove_bounded_elementwise_ptx(converted))return 182;
+    auto half=converted;
+    if(!convert("cvt.rn.f16.f32","cvt.rn.bf16.f32")||!convert("cvt.f32.f16","cvt.f32.bf16")||
+       !prove_bounded_elementwise_ptx(converted))return 183;
+    converted=half;
+    if(!convert("@%p2 cvt.f32.f16","cvt.f32.f16")||prove_bounded_elementwise_ptx(converted))return 184;
+    converted=half;
+    if(!convert("%f3,%r9","%f3,%r4")||prove_bounded_elementwise_ptx(converted))return 185;
+    converted=half;
+    if(!convert("%f3,%rs1","%f3,%rs2")||prove_bounded_elementwise_ptx(converted))return 186;
+    converted=half;
+    if(!convert("@%p2 st.global.f32 [%rd4+4],%f3;","@%p2 cvt.rn.f16.f32 %rs2,%f3;\n@%p2 st.global.b16 [%rd4+4],%rs2;")||
+       !prove_bounded_elementwise_ptx(converted))return 187;
     auto annotated=std::string("// generated PTX\n")+fused+"/* EOF */";
     auto at=annotated.find("fma.rn.f32");
     annotated.insert(at,"/* compiler note: } ; */ ");
@@ -1134,7 +1158,7 @@ ret;)ptx");
     if(prove_bounded_elementwise_ptx(annotated))return 181;
     auto f=std::make_unique<Fake>(frees);auto* raw=f.get();raw->scoped=true;raw->next=16;
     auto owner=std::make_unique<MemorySession>(std::move(f),8192,24,true,true);auto& m=*owner;
-    auto mod=m.load_ptx(arithmetic),fn=m.get_function(mod.handle,"tail_copy");
+    auto mod=m.load_ptx(converted),fn=m.get_function(mod.handle,"tail_copy");
     auto a=m.allocate(16),b=m.allocate(16),c=m.allocate(8),e=m.allocate(8),st=m.create_sync(SyncKind::stream);
     std::array<KernelArg,3> args{{{ArgKind::buffer,a.handle,0},{ArgKind::buffer,b.handle,0},{ArgKind::u32,3,0}}};
     const LaunchShape shape{{1,1,1},{2,1,1},0};

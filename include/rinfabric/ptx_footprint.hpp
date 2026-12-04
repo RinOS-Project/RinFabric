@@ -41,6 +41,21 @@ class Proof {
     if(op=="fma.rn.f32"||op=="fma.rn.f64"||op=="fma.rn.f16"||op=="fma.rn.bf16")return 3;
     return 0;
   }
+  struct Conversion {Type dst=Type::none,src=Type::none;};
+  static Conversion data_conversion(std::string_view op){
+    // Exact scalar conversion rules. Integer conversions here operate
+    // on initialized data only, never on index/count/address facts.
+    if(op=="cvt.f32.f16"||op=="cvt.f32.bf16")return {Type::f32,Type::u16};
+    if(op=="cvt.rn.f16.f32"||op=="cvt.rn.bf16.f32")return {Type::u16,Type::f32};
+    if(op=="cvt.f64.f32")return {Type::f64,Type::f32};
+    if(op=="cvt.rn.f32.f64")return {Type::f32,Type::f64};
+    if(op=="cvt.rn.f32.s32"||op=="cvt.rn.f32.u32")return {Type::f32,Type::u32};
+    if(op=="cvt.rzi.s32.f32"||op=="cvt.rzi.u32.f32")return {Type::u32,Type::f32};
+    return {};
+  }
+  static Value data_kind(Type t){
+    return t==Type::f32||t==Type::f64?Value::float_data:Value::bit_data;
+  }
   Value written_data(Value data)const{
     return conditional_write_lanes_?conditional_data(data,conditional_write_lanes_):data;
   }
@@ -215,6 +230,13 @@ class Proof {
       if(op=="cvta.to.global.u64"&&v!=Value::dst&&v!=Value::src&&
          v!=Value::dst_address&&v!=Value::src_address)return false;
       return put(d,Type::u64,v);
+    }
+    if(auto conversion=data_conversion(op);conversion.dst!=Type::none){
+      if(!guarded_)return false;
+      auto d=take();if(!expect(","))return false;
+      auto a=value(take(),conversion.src);
+      return finish()&&has_data(a,data_kind(conversion.src))&&
+        put(d,conversion.dst,written_data(data_kind(conversion.dst)));
     }
     if(op=="cvt.u64.u32"||op=="cvt.s64.s32"||op=="cvt.u64.s32"){
       if(op!="cvt.u64.u32")signed_bounds_=true;
@@ -494,7 +516,8 @@ class Proof {
           const bool executes_in_bounds=(predicate>=Value::tail_lt1&&predicate<=Value::tail_lt3)!=inverted;
           const auto predicated_op=peek();
           const bool integer_data=predicated_op=="add.u32"||predicated_op=="sub.u32";
-          const bool arithmetic=integer_data||float_arithmetic(predicated_op);
+          const bool arithmetic=integer_data||float_arithmetic(predicated_op)||
+            data_conversion(predicated_op).dst!=Type::none;
           const bool load=predicated_op.starts_with("ld.global.");
           if(!n||!executes_in_bounds||
              (!load&&!predicated_op.starts_with("st.global.")&&!arithmetic))return false;
