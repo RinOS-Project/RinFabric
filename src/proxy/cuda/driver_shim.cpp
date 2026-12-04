@@ -28,6 +28,7 @@
 #include <chrono>
 #include "native_context.hpp"
 #include <cuda.h>
+#include <rinfabric/proxy_collective.h>
 #include <rinfabric/proxy_launch.hpp>
 #include <fstream>
 #include <cstdio>
@@ -1043,6 +1044,62 @@ RF_EXPORT CUresult CUDAAPI cuMemcpyPeer(CUdeviceptr dst,CUcontext dst_ctx,CUdevi
     if(result.status!=StagedStatus::ok)return rc==CUDA_SUCCESS?CUDA_ERROR_UNKNOWN:rc;
     return sync_context(*a,d);
   });
+}
+RF_EXPORT CUresult CUDAAPI rinfabricCollectiveV1(RinFabricCollectiveOpV1 op,const RinFabricCollectiveRankV1* ranks,std::size_t count,std::uint64_t bytes,std::size_t root){
+  try{
+    if(!ranks||!count||count>collective_rank_limit||!bytes||root>=count||bytes>std::numeric_limits<std::uint64_t>::max()/count)return CUDA_ERROR_INVALID_VALUE;
+    RemotePointers::CollectiveOp operation;
+    switch(op){
+      case RINFABRIC_BROADCAST_V1:operation=RemotePointers::CollectiveOp::broadcast;break;
+      case RINFABRIC_ALLGATHER_V1:operation=RemotePointers::CollectiveOp::allgather;break;
+      case RINFABRIC_ALLREDUCE_SUM_F32_V1:operation=RemotePointers::CollectiveOp::allreduce_f32;break;
+      case RINFABRIC_REDUCE_SCATTER_SUM_F32_V1:operation=RemotePointers::CollectiveOp::reduce_scatter_f32;break;
+      default:return CUDA_ERROR_INVALID_VALUE;
+    }
+    if(op!=RINFABRIC_BROADCAST_V1&&root)return CUDA_ERROR_INVALID_VALUE;
+    const bool fp32=op==RINFABRIC_ALLREDUCE_SUM_F32_V1||op==RINFABRIC_REDUCE_SCATTER_SUM_F32_V1;
+    if(fp32&&bytes%4)return CUDA_ERROR_INVALID_VALUE;
+    auto& s=state();auto gate=s.gate.shared();
+    if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;
+    std::array<Context*,collective_rank_limit> contexts{},order{};
+    std::array<RemotePointers::CollectiveRank,collective_rank_limit> args{};
+    for(std::size_t i=0;i<count;++i){
+      auto* c=find_context(s,ranks[i].context);if(!c)return CUDA_ERROR_INVALID_CONTEXT;
+      for(std::size_t j=0;j<i;++j)if(contexts[j]==c)return CUDA_ERROR_INVALID_VALUE;
+      contexts[i]=order[i]=c;
+    }
+    // All multi-context operations lock the same mutex-address order
+    // (see ContextPairLock); process gate pins context lifetime.
+    std::sort(order.begin(),order.begin()+count,[](Context* a,Context* b){return std::less<std::mutex*>{}(&a->operation_mutex,&b->operation_mutex);});
+    std::array<std::unique_lock<std::mutex>,collective_rank_limit> locks{};
+    for(std::size_t i=0;i<count;++i)locks[i]=std::unique_lock(order[i]->operation_mutex);
+    for(std::size_t i=0;i<count;++i){
+      auto& c=*contexts[i];
+      finish_queued_copy(s,c,true);
+      if(auto rc=take_copy_error(c);rc!=CUDA_SUCCESS)return rc;
+      if(!live(&c))return CUDA_ERROR_INVALID_CONTEXT;
+      if(c.native)return CUDA_ERROR_NOT_SUPPORTED;
+      const auto send_bytes=op==RINFABRIC_REDUCE_SCATTER_SUM_F32_V1?bytes*count:bytes;
+      const auto recv_bytes=op==RINFABRIC_ALLGATHER_V1?bytes*count:bytes;
+      if(!s.addresses.resolve(c.id,ranks[i].recv,recv_bytes))return CUDA_ERROR_INVALID_VALUE;
+      if(op==RINFABRIC_BROADCAST_V1){
+        if(i==root&&ranks[i].send!=ranks[i].recv)return CUDA_ERROR_NOT_SUPPORTED;
+      }else{
+        if(!s.addresses.resolve(c.id,ranks[i].send,send_bytes))return CUDA_ERROR_INVALID_VALUE;
+        if(fp32&&(ranks[i].send%4||ranks[i].recv%4))return CUDA_ERROR_INVALID_VALUE;
+      }
+      args[i]={c.pointers.get(),ranks[i].send,ranks[i].recv};
+    }
+    auto d=deadline();
+    for(std::size_t i=0;i<count;++i)if(auto rc=sync_context(*contexts[i],d);rc!=CUDA_SUCCESS)return rc;
+    auto result=RemotePointers::collective(operation,std::span(args).first(count),bytes,root,d);
+    auto rc=status(result.io,result.status);
+    if(rc!=CUDA_SUCCESS){
+      for(std::size_t i=0;i<count;++i)if(!contexts[i]->pointers->active())contexts[i]->writeback_order_uncertain=true;
+    }
+    return rc;
+  }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
+  catch(...){return CUDA_ERROR_UNKNOWN;}
 }
 RF_EXPORT CUresult CUDAAPI cuMemcpyDtoD_v2(CUdeviceptr dst,CUdeviceptr src,std::size_t bytes){
   return guarded_context([&](State& s){if(!owns(s))return CUDA_ERROR_INVALID_CONTEXT;

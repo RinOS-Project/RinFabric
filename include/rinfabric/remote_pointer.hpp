@@ -2,6 +2,7 @@
 #pragma once
 #include <rinfabric/virtual_address.hpp>
 #include <rinfabric/memory_rpc.hpp>
+#include <rinfabric/collective.hpp>
 namespace rinfabric {
 struct PointerReply {IoStatus io;MemoryStatus status;std::uint64_t pointer=0;};
 // Externally serialized adapter. Owns one connection and invalidates its tokens at destruction.
@@ -26,6 +27,11 @@ public:
   MemoryReply copy(std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,TcpDeadline);
   // Both adapters must be exclusively owned and previously fenced.
   TransferResult copy_from(RemotePointers& source,std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,TcpDeadline);
+  enum class CollectiveOp {broadcast,allgather,allreduce_f32,reduce_scatter_f32};
+  struct CollectiveRank {RemotePointers* owner;std::uint64_t send,recv;};
+  // All owners must remain exclusively locked and fenced until return.
+  // bytes is the per-rank shard size (full size for broadcast/allreduce).
+  static CollectiveResult collective(CollectiveOp,std::span<const CollectiveRank>,std::uint64_t bytes,std::size_t root,TcpDeadline);
   MemoryReply download_async(std::uint64_t src,std::uint64_t bytes,std::uint64_t stream,TcpDeadline);
   MemoryReply collect_download(std::uint64_t ticket,std::uint64_t bytes,TcpDeadline);
   TransferResult collect_download_batch(std::span<const DownloadRequest>,std::span<std::uint8_t>,TcpDeadline);

@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include <cuda.h>
+#include <stddef.h>
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+// RinFabric-specific synchronous bridge, NOT the NCCL ABI.
+// Rank order is array order. One distinct remote proxy context per rank.
+// All pointers must be live proxy allocations in those contexts.
+typedef enum RinFabricCollectiveOpV1 {
+  RINFABRIC_BROADCAST_V1=0,
+  RINFABRIC_ALLGATHER_V1=1,
+  RINFABRIC_ALLREDUCE_SUM_F32_V1=2,
+  RINFABRIC_REDUCE_SCATTER_SUM_F32_V1=3
+} RinFabricCollectiveOpV1;
+typedef struct RinFabricCollectiveRankV1 {
+  CUcontext context;
+  CUdeviceptr send;
+  CUdeviceptr recv;
+} RinFabricCollectiveRankV1;
+// shard_bytes: full bytes for broadcast/allreduce, per-rank shard
+// bytes for allgather/reduce-scatter. Broadcast requires root send==recv;
+// non-root send ignored. Root must be zero for other ops.
+// Return only after completion, with a full pre-operation context fence.
+// Failed execution can invalidate participating remote allocations.
+CUresult CUDAAPI rinfabricCollectiveV1(RinFabricCollectiveOpV1 op,
+  const RinFabricCollectiveRankV1* ranks,size_t rank_count,uint64_t shard_bytes,size_t root);
+#ifdef __cplusplus
+}
+#endif

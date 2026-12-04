@@ -2,6 +2,7 @@
 #include <rinfabric/remote_pointer.hpp>
 #include <rinfabric/collective.hpp>
 #include <utility>
+#include <limits>
 namespace rinfabric {
 namespace {
 MemoryReply invalid(){return {IoStatus::ok,MemoryStatus::invalid};}
@@ -72,6 +73,44 @@ TransferResult RemotePointers::copy_from(RemotePointers& source,std::uint64_t ds
     invalidate();source.invalidate();
   }
   return {r.io,r.status,r.common_prefix};
+}
+CollectiveResult RemotePointers::collective(CollectiveOp op,std::span<const CollectiveRank> ranks,std::uint64_t bytes,std::size_t root,TcpDeadline d){
+  const auto n=ranks.size();
+  if(!n||n>collective_rank_limit||!bytes||root>=n||bytes>std::numeric_limits<std::uint64_t>::max()/n)return {};
+  if(op!=CollectiveOp::broadcast&&op!=CollectiveOp::allgather&&op!=CollectiveOp::allreduce_f32&&op!=CollectiveOp::reduce_scatter_f32)return {};
+  std::array<TensorView,collective_rank_limit> in{},out{};
+  for(std::size_t i=0;i<n;++i){
+    const auto& rank=ranks[i];auto* p=rank.owner;
+    if(!p||!p->remote_)return {};
+    for(std::size_t j=0;j<i;++j)if(ranks[j].owner==p)return {};
+    const auto send_bytes=op==CollectiveOp::reduce_scatter_f32?bytes*n:bytes;
+    const auto recv_bytes=op==CollectiveOp::allgather?bytes*n:bytes;
+    auto dst=p->space_.resolve(p->session_,rank.recv,recv_bytes);
+    if(!dst)return {};
+    out[i]={p->remote_.get(),dst->handle,dst->offset,recv_bytes};
+    if(op==CollectiveOp::broadcast){
+      if(i==root&&rank.send!=rank.recv)return {}; // V1 in-place root only
+      in[i]=out[i];continue;
+    }
+    auto src=p->space_.resolve(p->session_,rank.send,send_bytes);
+    if(!src)return {};
+    in[i]={p->remote_.get(),src->handle,src->offset,send_bytes};
+  }
+  auto input=std::span(in).first(n),output=std::span(out).first(n);
+  Collective coordinator;
+  CollectiveResult result{};
+  switch(op){
+    case CollectiveOp::broadcast:result=coordinator.broadcast(input,root,d);break;
+    case CollectiveOp::allgather:result=coordinator.allgather(input,output,d);break;
+    case CollectiveOp::allreduce_f32:result=coordinator.allreduce_sum_f32(input,output,d);break;
+    case CollectiveOp::reduce_scatter_f32:result=coordinator.reduce_scatter_sum_f32(input,output,d);break;
+  }
+  // After execution has started, even an acknowledged failure may
+  // leave partial output or an outstanding peer receipt. Retire all
+  // namespaces rather than allowing a caller to replay with stale tokens.
+  if(result.io!=IoStatus::ok||(result.status!=MemoryStatus::ok&&result.phase!=CollectivePhase::validation)||result.write_uncertain)
+    for(const auto& rank:ranks)rank.owner->invalidate();
+  return result;
 }
 MemoryReply RemotePointers::transfer_credits(TransferCredits& out,TcpDeadline d){
   if(!remote_){out={};return invalid();}
