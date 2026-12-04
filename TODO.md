@@ -390,3 +390,5 @@
 
 - [x] Hybrid local broker/external TLS peer transport with per-GPU allowlist, globally configured node-ID ranges and single receive reservation. Add locality RPC (bit 18/opcode 96), mutually confirmed group partition, hierarchical Tree local reduction / leader reduction / reverse distribution with automatic selection and bounded scratch. Extend local integration regression (implementation only).
 - [ ] Verify CI backlog, mixed multi-host hierarchy with unequal groups and real native/external transfers, leader selection based on actual intergroup reachability, coordinated recovery and RDMA/GPUDirect/PyTorch. Dedicated trust domain only.
+
+- [x] Prefer intergroup-reachable representatives in hierarchical tree and add mixed local/native-hook + real external mTLS three-session execution regression with both transfer directions, tile tail, persistent channel reuse and exact outputs (not yet run).

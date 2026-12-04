@@ -451,6 +451,21 @@ TreeSchedule make_tree_schedule(std::size_t n,const std::array<std::size_t,colle
     result.intergroup=result.groups==1?0:result.count;
     return result;
   }
+  // Prefer a group member with reciprocal direct reachability to the
+  // most other groups. Count groups, not individual GPU connections.
+  // Preserve observed-cost order as tie breaker.
+  for(std::size_t g=0;g<result.groups;++g){
+    auto reach=[&](std::size_t rank){
+      std::size_t count=0;
+      for(std::size_t other=0;other<result.groups;++other)if(other!=g){
+        for(std::size_t j=0;j<sizes[other];++j)if(topology->linked(rank,groups[other][j])){++count;break;}
+      }
+      return count;
+    };
+    std::size_t best=0;
+    for(std::size_t j=1;j<sizes[g];++j)if(reach(groups[g][j])>reach(groups[g][best]))best=j;
+    std::swap(groups[g][0],groups[g][best]);
+  }
   for(std::size_t stride=1;stride<n;stride*=2){
     const auto before=result.count;
     for(std::size_t g=0;g<result.groups;++g)
