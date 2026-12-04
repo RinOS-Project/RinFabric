@@ -13,7 +13,10 @@ inline constexpr std::size_t distributed_round_budget=8*1024*1024;
 // tensor for broadcast/allreduce, a per-rank shard for gather/scatter.
 // The aggregate input per TILE fits distributed_round_budget; a
 // logical operation may span multiple tiles under one absolute deadline.
-// Typed reductions support little-endian FP16, BF16, FP32 and FP64.
+// Typed reductions support little-endian integer and floating types.
+// Integer SUM/PROD wrap modulo the element width, signed MAX/MIN
+// compare two's-complement values and AVG truncates the exact mean
+// toward zero without intermediate overflow.
 // Half formats accumulate rank-ordered in FP32 and round once to
 // nearest-even; FP64 is computed in binary64.
 // Stable distributed wire type IDs (not NCCL enum values).
@@ -32,9 +35,7 @@ constexpr unsigned distributed_width(DistributedType type,std::uint32_t op)noexc
   }
 }
 constexpr bool distributed_type_supported(DistributedType type,std::uint32_t op)noexcept{
-  return distributed_width(type,op)&&(op<2||type==DistributedType::legacy||
-    type==DistributedType::f32||type==DistributedType::f16||type==DistributedType::bf16||
-    type==DistributedType::f64);
+  return op<=3&&distributed_width(type,op)!=0;
 }
 enum class DistributedReduction:std::uint32_t {sum=0,prod=1,max=2,min=3,avg=4};
 constexpr bool distributed_reduction_supported(DistributedType type,std::uint32_t op,DistributedReduction red)noexcept{

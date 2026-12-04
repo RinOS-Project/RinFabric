@@ -555,3 +555,5 @@
 - [x] Add typed distributed V4 metadata and SubmitV2/EnqueueV2, integrate NCCL FP16/BF16 SUM AllReduce/ReduceScatter with FP32 accumulation, nearest-even output and typed tile alignment; preserve legacy V1 wrappers and global write confirmation. Three-rank TLS numeric/mismatch regression added; CI/hardware pending.
 
 - [x] Extend typed distributed V5 and NCCL to SUM/PROD/MAX/MIN/AVG on FP16/BF16/FP32/FP64, add SubmitV3/EnqueueV3 preserving V1/V2 SUM wrappers, validate reduction metadata before payload and retain global completion. Numeric/mismatch TLS regressions added; CI/hardware pending. Integer reductions remain pending.
+
+- [x] Extend distributed V6 and NCCL integer SUM/PROD/MAX/MIN/AVG for I8/U8/I32/U32/I64/U64, with defined modular arithmetic and exact portable two-limb AVG, preserving typed V3 ABI and global completion. Three-rank TLS regression added; CI/hardware pending. FP8 remains pending.

@@ -165,8 +165,7 @@ ncclResult_t dispatch(RinFabricCollectiveOpV1 op,const void* send,void* recv,siz
        ((op!=RINFABRIC_BROADCAST_V1||c->rank==root)&&!send))
       return reject(ncclInvalidArgument);
     if(op>=RINFABRIC_ALLREDUCE_SUM_F32_V1&&
-       ((type!=ncclFloat32&&type!=ncclFloat16&&type!=ncclBfloat16&&type!=ncclFloat64)||
-        static_cast<unsigned>(red)>static_cast<unsigned>(ncclAvg)))
+       static_cast<unsigned>(red)>static_cast<unsigned>(ncclAvg))
       return reject(ncclInvalidUsage);
     // Explicit mapping: no assumption about future vendor enum additions.
     RinFabricDistributedReductionV3 reduction=RINFABRIC_DIST_SUM_V3;

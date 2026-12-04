@@ -9,9 +9,9 @@ namespace rinfabric {
 namespace {
 using Bytes=std::span<std::uint8_t>;
 using ConstBytes=std::span<const std::uint8_t>;
-// V5 rejects older peers before any payload exchange; request includes type and reduction.
+// V6 adds integer reductions and rejects older peers before payload.
 // Receipt -> permission to write -> applied -> global confirmation.
-constexpr std::string_view join_tag="RFJOIN05",joined_tag="RFJACK05",round_tag="RFROUND5",receipt_tag="RFRECV05",commit_tag="RFCOMM05",ready_tag="RFREADY5",applied_tag="RFAPPL05",confirmed_tag="RFCONF05";
+constexpr std::string_view join_tag="RFJOIN06",joined_tag="RFJACK06",round_tag="RFROUND6",receipt_tag="RFRECV06",commit_tag="RFCOMM06",ready_tag="RFREADY6",applied_tag="RFAPPL06",confirmed_tag="RFCONF06";
 constexpr std::uint32_t close_op=4;
 void put(Bytes b,std::size_t off,std::uint64_t v,unsigned n){
   for(unsigned i=0;i<n;++i)b[off+i]=static_cast<std::uint8_t>(v>>(8*(n-1-i)));
@@ -91,6 +91,77 @@ template<class F> F combine(F a,F b,DistributedReduction op){
       return a<b?a:b;
   }
   return std::numeric_limits<F>::quiet_NaN();
+}
+bool integer_type(DistributedType type)noexcept{
+  switch(type){
+    case DistributedType::i8:case DistributedType::u8:
+    case DistributedType::i32:case DistributedType::u32:
+    case DistributedType::i64:case DistributedType::u64:return true;
+    default:return false;
+  }
+}
+bool signed_type(DistributedType type)noexcept{
+  return type==DistributedType::i8||type==DistributedType::i32||type==DistributedType::i64;
+}
+std::uint64_t load_integer(ConstBytes b,std::size_t at,unsigned element){
+  std::uint64_t value=0;
+  for(unsigned i=0;i<element;++i)value|=std::uint64_t(b[at+i])<<(8*i);
+  return value;
+}
+void store_integer(Bytes b,std::size_t at,unsigned element,std::uint64_t value){
+  for(unsigned i=0;i<element;++i)b[at+i]=static_cast<std::uint8_t>(value>>(8*i));
+}
+// At most 64 rank values: two unsigned limbs suffice for the exact
+// magnitude sum. No __int128 dependency (MSVC), signed overflow or
+// lossy floating-point conversion. Divide in base 2^32; hi < divisor.
+struct WideMagnitude {
+  std::uint64_t hi=0,lo=0;
+  void add(std::uint64_t v)noexcept{
+    auto before=lo;lo+=v;hi+=lo<before;
+  }
+  bool less(WideMagnitude b)const noexcept{
+    return hi<b.hi||(hi==b.hi&&lo<b.lo);
+  }
+  WideMagnitude minus(WideMagnitude b)const noexcept{
+    return {hi-b.hi-(lo<b.lo),lo-b.lo};
+  }
+  std::uint64_t divide(unsigned divisor)const noexcept{
+    const auto upper=(hi<<32)|(lo>>32);
+    const auto qhi=upper/divisor;
+    const auto lower=((upper%divisor)<<32)|(lo&0xffffffffu);
+    return (qhi<<32)|(lower/divisor);
+  }
+};
+std::uint64_t reduce_integer(ConstBytes b,std::size_t at,std::size_t stride,
+    std::size_t ranks,DistributedType type,DistributedReduction red){
+  const auto element=distributed_width(type,2);
+  const auto mask=std::numeric_limits<std::uint64_t>::max()>>(64-8*element);
+  const auto sign=signed_type(type)?std::uint64_t{1}<<(8*element-1):0;
+  if(red==DistributedReduction::avg){
+    WideMagnitude positive{},negative{};
+    for(std::size_t i=0;i<ranks;++i){
+      auto v=load_integer(b,i*stride+at,element);
+      if(v&sign)negative.add((std::uint64_t{0}-v)&mask);
+      else positive.add(v);
+    }
+    const bool neg=positive.less(negative);
+    const auto magnitude=(neg?negative.minus(positive):positive.minus(negative)).divide(static_cast<unsigned>(ranks));
+    return (neg?std::uint64_t{0}-magnitude:magnitude)&mask;
+  }
+  auto value=load_integer(b,at,element);
+  for(std::size_t i=1;i<ranks;++i){
+    const auto v=load_integer(b,i*stride+at,element);
+    switch(red){
+      case DistributedReduction::sum:value=(value+v)&mask;break;
+      case DistributedReduction::prod:value=(value*v)&mask;break;
+      // Flipping the sign bit maps two's-complement signed order to
+      // unsigned order without implementation-defined signed casts.
+      case DistributedReduction::max:if((value^sign)<(v^sign))value=v;break;
+      case DistributedReduction::min:if((value^sign)>(v^sign))value=v;break;
+      case DistributedReduction::avg:break;
+    }
+  }
+  return value;
 }
 std::uint16_t load16(ConstBytes b,std::size_t at){
   return static_cast<std::uint16_t>(b[at]|(std::uint16_t(b[at+1])<<8));
@@ -306,7 +377,9 @@ IoStatus serve_distributed_group(TcpListener& listener,const TlsConfig& tls,
           // Half/BF16 narrow once after FP32 accumulation; FP64 never
           // passes through float. AVG divides once after the rank sum.
           for(std::size_t j=0;j<width;j+=element){
-            if(req.type==DistributedType::f64){
+            if(integer_type(req.type)){
+              store_integer(data,j,element,reduce_integer(data,j,width,n,req.type,req.reduction));
+            }else if(req.type==DistributedType::f64){
               double value=load_f64(data,j);
               for(std::size_t i=1;i<n;++i)value=combine(value,load_f64(data,i*width+j),req.reduction);
               if(req.reduction==DistributedReduction::avg)value/=static_cast<double>(n);

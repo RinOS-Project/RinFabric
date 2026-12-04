@@ -2593,6 +2593,64 @@ bool distributed_reduction_roundtrip(const TlsConfig& client,const TlsConfig& se
   const bool r0=rank(0),other=r1.get();
   return r0&&other&&service.get()==(mismatch?IoStatus::invalid_frame:IoStatus::ok);
 }
+bool distributed_integer_roundtrip(const TlsConfig& client,const TlsConfig& server){
+  auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
+  std::array<DistributedTicket,3> tickets{};for(std::size_t i=0;i<3;++i)tickets[i].fill(static_cast<std::uint8_t>(51+i));
+  auto deadline=std::chrono::steady_clock::now()+15s;
+  auto service=std::async(std::launch::async,[&]{return serve_distributed_group(*listener,server,tickets,deadline,10s);});
+  auto rank=[&](std::size_t i){
+    IoStatus io;auto r=DistributedRank::connect("127.0.0.1",listener->port(),client,i,3,tickets[i],deadline,io);
+    if(!r)return false;
+    using T=DistributedType;using R=DistributedReduction;
+    const std::array<R,5> ops{R::sum,R::prod,R::max,R::min,R::avg};
+    auto set=[](std::span<std::uint8_t> b,std::uint64_t v){
+      for(std::size_t j=0;j<b.size();++j)b[j]=static_cast<std::uint8_t>(v>>(8*j));
+    };
+    auto equal=[](std::span<const std::uint8_t> b,std::uint64_t v){
+      for(std::size_t j=0;j<b.size();++j)if(b[j]!=static_cast<std::uint8_t>(v>>(8*j)))return false;
+      return true;
+    };
+    for(auto type:{T::i8,T::u8,T::i32,T::u32,T::i64,T::u64}){
+      const auto w=distributed_width(type,2);
+      const auto mask=std::numeric_limits<std::uint64_t>::max()>>(64-8*w);
+      const auto sign=std::uint64_t{1}<<(8*w-1);
+      const bool is_signed=type==T::i8||type==T::i32||type==T::i64;
+      const auto largest=is_signed?sign-1:mask;
+      const auto smallest=is_signed?sign:0;
+      // Use separate lanes for unsigned overflow, negative signed
+      // ordering, exact wide average and mixed-sign truncation.
+      const std::array<std::array<std::uint64_t,3>,5> values{{
+        {2,3,4},{largest,largest,largest},{smallest,smallest,smallest},
+        {mask,2,0},{mask,mask,0}}};
+      const std::array<std::array<std::uint64_t,5>,5> expected{{
+        {9,24,4,2,3},
+        {(largest+largest+largest)&mask,(largest*largest*largest)&mask,largest,largest,largest},
+        {(smallest+smallest+smallest)&mask,(smallest*smallest*smallest)&mask,smallest,smallest,smallest},
+        {1,0,is_signed?2:mask,is_signed?mask:0,is_signed?0:mask/3+(mask%3+2)/3},
+        {(mask+mask)&mask,0,is_signed?0:mask,is_signed?mask:0,is_signed?0:(mask/3)*2+(mask%3*2)/3}}};
+      std::array<std::uint8_t,40> input{},output{};
+      auto one=std::span(input).first(5*w);auto out=std::span(output).first(5*w);
+      for(std::size_t j=0;j<ops.size();++j){
+        for(std::size_t lane=0;lane<values.size();++lane)set(one.subspan(lane*w,w),values[lane][i]);
+        auto result=r->submit_progress({2,one.size(),0,type,ops[j]},one,out,deadline);
+        if(result.io!=IoStatus::ok||result.completed!=one.size()||result.write_uncertain)return false;
+        for(std::size_t lane=0;lane<values.size();++lane)
+          if(!equal(out.subspan(lane*w,w),expected[lane][j]))return false;
+        // Distinct rank-major shards, exact local alias for scatter.
+        std::array<std::uint8_t,24> scatter{};
+        for(std::size_t shard=0;shard<3;++shard)set(std::span(scatter).subspan(shard*w,w),i+shard+1);
+        auto own=std::span(scatter).subspan(i*w,w);
+        result=r->submit_progress({3,w,0,type,ops[j]},std::span(scatter).first(3*w),own,deadline);
+        const std::array<std::uint64_t,5> shard_values{3*i+6,(i+1)*(i+2)*(i+3),i+3,i+1,i+2};
+        if(result.io!=IoStatus::ok||result.completed!=w||!equal(own,shard_values[j]))return false;
+      }
+    }
+    return r->close(deadline)==IoStatus::ok;
+  };
+  auto r1=std::async(std::launch::async,rank,1),r2=std::async(std::launch::async,rank,2);
+  auto r0=rank(0);auto b=r1.get(),c=r2.get();auto status=service.get();
+  return r0&&b&&c&&status==IoStatus::ok;
+}
 int main(int argc,char** argv){
   if(argc!=7&&argc!=8)return 1;
   TlsConfig client{TlsRole::client,argv[1],argv[2],argv[3],"server.rinfabric.test"};
@@ -2608,6 +2666,7 @@ int main(int argc,char** argv){
       distributed_half_roundtrip(client,server,false)&&distributed_half_roundtrip(client,server,true)?0:96;
     if(mode=="--distributed-reductions")return distributed_reduction_roundtrip(client,server,false)&&
       distributed_reduction_roundtrip(client,server,true)?0:97;
+    if(mode=="--distributed-integers")return distributed_integer_roundtrip(client,server)?0:98;
     if(mode=="--rpc-benchmark")return rpc_batch_benchmark(client,server)?0:11;
     if(mode=="--tls-duplex"){
       if(!handshake_progress_roundtrip(client,server))return 78;
