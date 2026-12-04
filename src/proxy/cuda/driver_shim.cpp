@@ -1391,7 +1391,7 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
            (c->features&submission_staging_features)==submission_staging_features){
           if(upload&&staged_wave_fits(bytes,upload_chunk,frame,false))
             wave_range=s.addresses.resolve(c->id,dst,bytes);
-          else if(download&&!streamed_download&&staged_wave_fits(bytes,download_chunk,frame,true))
+          else if(download&&staged_wave_fits(bytes,download_chunk,frame,true))
             wave_range=s.addresses.resolve(c->id,src,bytes);
         }
         auto queued=c->submission_lane->enqueue(charge,transfer_deadline,[pointers,reply,upload,download,dst,src,bytes,handle,transfer_deadline,download_chunk,reserve_download,wave_range,frame,upload_chunk]{
@@ -1410,6 +1410,13 @@ CUresult submit_native_copy(State& s,AsyncCopyKind kind,CUdeviceptr dst,CUdevice
                   std::this_thread::sleep_until(std::min(stop,std::chrono::steady_clock::now()+std::chrono::milliseconds(1)));
                 }
                 return result;
+              },[&](auto offset,auto wave_bytes,auto ids)->std::optional<TransferResult>{
+                // Credit count bounds the wave. Batch v2 reserves each record
+                // on the server; do not also reserve the wave separately.
+                // Singletons and small frames retain the ordinary path.
+                if(!wave_range||!staged_wave_fits(wave_bytes,download_chunk,frame,true))return {};
+                return submit_staged_waves(wave_range->handle,wave_range->offset+offset,handle,
+                  wave_bytes,download_chunk,frame,{},ids,transfer_deadline,send);
               });
             reply->io=download->reply.io;reply->status=download->reply.status;
             return outcome;

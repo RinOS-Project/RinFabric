@@ -5,6 +5,7 @@
 #include <rinfabric/async_upload_chunks.hpp>
 #include <rinfabric/staged_batch_wave.hpp>
 #include <rinfabric/transfer_completion.hpp>
+#include <type_traits>
 namespace rinfabric {
 // Worker-private metadata only. No destination pointer or ledger access.
 struct QueuedDownload {
@@ -90,9 +91,9 @@ struct QueuedDownload {
  }
  // Collect intermediate waves privately to release bounded remote slots.
  // Leave the final wave for public synchronization, as in the direct path.
- template<class Credit,class Reserve,class Send,class Collect>
+ template<class Credit,class Reserve,class Send,class Collect,class Batch=std::nullptr_t>
  HostSubmissionQueue::Dispatch dispatch_streaming(std::size_t bytes,std::size_t chunk,TcpDeadline deadline,
-    Credit&& credit,Reserve&& reserve,Send&& send,Collect&& collect){
+    Credit&& credit,Reserve&& reserve,Send&& send,Collect&& collect,Batch&& batch=nullptr){
    using Dispatch=HostSubmissionQueue::Dispatch;
    if(started||!streaming||scratch.size()!=bytes||!async_stream_download_fits(bytes,chunk)){
      reply={IoStatus::ok,MemoryStatus::invalid};return Dispatch::rejected;
@@ -111,6 +112,51 @@ struct QueuedDownload {
        reply={IoStatus::ok,credits.download?MemoryStatus::driver_error:MemoryStatus::limit};return failure(true);
      }
      const auto wave=std::min<std::size_t>(credits.download,async_chunk_count(bytes-acknowledged,chunk));
+     // Batch callback returns nullopt only when it has sent nothing and
+     // the ordinary reservation/submission path should be used.
+     bool used_batch=false;
+     if constexpr(!std::is_same_v<std::remove_cvref_t<Batch>,std::nullptr_t>){
+       std::array<std::uint64_t,async_upload_max_chunks> ids{};
+       const auto wave_bytes=std::min(bytes-acknowledged,wave*chunk);
+       const auto base=acknowledged;
+       std::optional<TransferResult> result;
+       try{result=batch(base,wave_bytes,std::span(ids).first(wave));}
+       catch(...){result=TransferResult{IoStatus::error,MemoryStatus::driver_error,0};}
+       if(result){
+         used_batch=true;
+         reply={result->io,result->status};
+         auto prefix=result->completed;
+         const auto prefix_count=async_chunk_count(static_cast<std::size_t>(prefix),chunk);
+         bool valid=prefix<=wave_bytes&&(prefix==wave_bytes||prefix%chunk==0)&&prefix_count<=wave;
+         auto previous=last_id;
+         if(valid)for(std::size_t i=0;i<prefix_count;++i){
+           if(ids[i]<=previous){valid=false;break;}
+           previous=ids[i];
+         }
+         if(valid&&reply.io==IoStatus::ok&&reply.status==MemoryStatus::ok&&prefix!=wave_bytes)valid=false;
+         if(!valid){
+           reply={IoStatus::invalid_frame,MemoryStatus::driver_error};
+           segments[count++]={base,std::min(chunk,bytes-base),0};
+           return Dispatch::uncertain;
+         }
+         for(std::size_t i=0;i<prefix_count;++i){
+           auto n=std::min(chunk,bytes-acknowledged);
+           last_id=ids[i];segments[count++]={acknowledged,n,last_id};acknowledged+=n;
+         }
+         if(reply.io!=IoStatus::ok||reply.status!=MemoryStatus::ok){
+           const bool rejected=reply.io==IoStatus::ok&&(reply.status==MemoryStatus::invalid||
+             reply.status==MemoryStatus::limit||reply.status==MemoryStatus::unavailable);
+           if(rejected)return failure(true);
+           if(count<segments.size()&&acknowledged<bytes&&prefix<wave_bytes)
+             segments[count++]={acknowledged,std::min(chunk,bytes-acknowledged),0};
+           // Defensive: error with a full acknowledged wave is not a
+           // valid result contract. Do not publish a successful fence.
+           if(prefix==wave_bytes){count=1;segments[0]={base,std::min(chunk,bytes-base),0};}
+           return Dispatch::uncertain;
+         }
+       }
+     }
+     if(!used_batch){
      try{reply=reserve(wave);}catch(...){reply={IoStatus::error};}
      if(reply.io!=IoStatus::ok||reply.status!=MemoryStatus::ok)return failure(true);
      for(std::size_t i=0;i<wave;++i){
@@ -126,6 +172,7 @@ struct QueuedDownload {
        segments[count++]={acknowledged,n,0};
        if(reply.io==IoStatus::ok&&reply.status==MemoryStatus::ok)reply.io=IoStatus::invalid_frame;
        return Dispatch::uncertain;
+     }
      }
      if(acknowledged==bytes)return Dispatch::submitted;
      // Remove consumed IDs immediately; on failure the remaining prefix

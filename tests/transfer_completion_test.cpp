@@ -365,6 +365,38 @@ int main(){
    }else if(collected||output[0]!=1||output[mode==1?16:4]||ledger.confirm_context()||
             leases.empty()||entry->leases!=1)return 144;
  }
+ // Streaming batch submission observes credits, skips redundant reserve
+ // RPCs, and validates monotonic download IDs across consumed waves.
+ for(unsigned mode=0;mode<5;++mode){
+   QueuedDownload job;
+   if(!job.prepare_streaming(40))return 145;
+   unsigned batches=0,reserves=0,singles=0,collections=0;
+   auto outcome=job.dispatch_streaming(40,4,HostSubmissionQueue::Clock::now()+std::chrono::seconds(5),
+     [](TransferCredits& c){c.download=3;return MemoryReply{IoStatus::ok,MemoryStatus::ok};},
+     [&](auto n){++reserves;return MemoryReply{IoStatus::ok,n==1?MemoryStatus::ok:MemoryStatus::invalid};},
+     [&](auto offset,auto n){++singles;return MemoryReply{IoStatus::ok,n==4?MemoryStatus::ok:MemoryStatus::invalid,offset/4+1};},
+     [&](auto id,auto n,auto){++collections;return MemoryReply{IoStatus::ok,MemoryStatus::ok,0,std::vector<std::uint8_t>(n,static_cast<std::uint8_t>(id))};},
+     [&](auto offset,auto bytes,auto ids)->std::optional<TransferResult>{
+       if(ids.size()==1)return {};
+       ++batches;
+       if(ids.size()!=3||bytes!=12||offset!=(batches-1)*12)return TransferResult{IoStatus::error,MemoryStatus::driver_error,0};
+       if(batches==2&&mode==1)return TransferResult{IoStatus::error,MemoryStatus::driver_error,0};
+       for(std::size_t i=0;i<ids.size();++i)ids[i]=offset/4+i+1;
+       if(batches==2&&mode==2){ids[1]=ids[2]=0;return TransferResult{IoStatus::ok,MemoryStatus::limit,4};}
+       if(batches==2&&mode==3)ids[0]=3; // duplicate across waves
+       if(batches==2&&mode==4)return TransferResult{IoStatus::ok,MemoryStatus::ok,5}; // invalid prefix
+       return TransferResult{IoStatus::ok,MemoryStatus::ok,bytes};
+     });
+   using D=HostSubmissionQueue::Dispatch;
+   if(!mode){
+     if(outcome!=D::submitted||batches!=3||reserves!=1||singles!=1||collections!=9||
+        job.collected_prefix!=36||job.count!=1||job.segments[0].remote!=10||job.scratch.data()[32]!=9)return 146;
+   }else{
+     if(outcome!=D::uncertain||batches!=2||reserves||singles||collections!=3||job.collected_prefix!=12||
+        job.count!=1||job.segments[0].offset!=12||job.segments[0].remote!=(mode==2?4u:0u)||
+        job.acknowledged!=(mode==2?16u:12u))return 147;
+   }
+ }
  // The dedicated CTest environment supplies a small deterministic budget.
  if(DeferredDownload::used_bytes()!=0)return 73;
  const auto budget=DeferredDownload::configured_limit();
