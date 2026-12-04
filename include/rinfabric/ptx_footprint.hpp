@@ -6,17 +6,18 @@ namespace rinfabric {
 namespace ptx_proof_detail {
 enum class Type {none,u32,u64,f32,pred};
 enum class Value {none,block,width,thread,block_base,index,count,dst,src,
-                  offset,dst_address,src_address,guard,float_data,bit_data};
+                  wide_index,offset,dst_address,src_address,guard,float_data,bit_data};
 struct Register {std::string_view name;Type type=Type::none;Value value=Value::none;};
 // Restricted straight-line abstract interpreter. The only control edge
 // is a verified out-of-bounds branch to the terminal return.
 class Proof {
   std::string_view text_;
   std::array<Register,64> regs_{};
+  std::array<std::array<char,64>,64> names_{};
   std::size_t used_=0;
   std::array<std::string_view,3> params_{};
   std::string_view entry_,exit_;
-  bool guarded_=false,read_src_=false,wrote_dst_=false;
+  bool guarded_=false,early_return_=false,read_src_=false,wrote_dst_=false;
   std::string_view take(){return bounded_detail::token(text_);}
   std::string_view peek()const{auto t=text_;return bounded_detail::token(t);}
   bool expect(std::string_view t){return take()==t;}
@@ -65,12 +66,34 @@ class Proof {
     else if(t==".f32")ty=Type::f32;
     else if(t==".pred")ty=Type::pred;
     else return false;
-    // Explicit declarations only. Register families remain supported
-    // through the existing complete-template proof.
     for(;;){
       auto n=take();
-      if(!name(n,true)||lookup(n)||used_==regs_.size())return false;
-      regs_[used_++]={n,ty,Value::none};
+      if(peek()=="<"){
+        // Expand PTX family names exactly (zero-based decimal suffix).
+        // Never permit an explicit declaration or another family to
+        // alias a generated register.
+        bool prefix=n=="%r"||n=="%rd"||n=="%f"||n=="%p";
+        if(!prefix&&n.starts_with("%rf_")&&n.size()>4&&n.size()<=60){
+          prefix=true;for(char c:n.substr(4))if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||c=='_'))prefix=false;
+        }
+        if(!prefix||!expect("<"))return false;
+        auto digits=take();unsigned count=0;
+        if(digits.empty()||digits.front()=='0'||digits.size()>2)return false;
+        for(char c:digits){if(c<'0'||c>'9')return false;count=count*10+unsigned(c-'0');}
+        if(!count||count>regs_.size()-used_||!expect(">"))return false;
+        for(unsigned i=0;i<count;++i){
+          auto& buf=names_[used_];std::size_t length=0;
+          for(char c:n)buf[length++]=c;
+          if(i>=10)buf[length++]=char('0'+i/10);
+          buf[length++]=char('0'+i%10);
+          std::string_view generated(buf.data(),length);
+          if(lookup(generated))return false;
+          regs_[used_++]={generated,ty,Value::none};
+        }
+      }else{
+        if(!name(n,true)||lookup(n)||used_==regs_.size())return false;
+        regs_[used_++]={n,ty,Value::none};
+      }
       auto sep=take();if(sep==";")return true;if(sep!=",")return false;
     }
   }
@@ -79,7 +102,10 @@ class Proof {
     if(op=="@"){
       if(guarded_)return false;
       auto p=take();
-      if(value(p,Type::pred)!=Value::guard||!expect("bra"))return false;
+      if(value(p,Type::pred)!=Value::guard)return false;
+      auto branch=take();
+      if(branch=="ret"){early_return_=true;guarded_=true;return finish();}
+      if(branch!="bra")return false;
       exit_=take();
       if(!name(exit_)||exit_==entry_)return false;
       for(auto n:params_)if(n==exit_)return false;
@@ -97,6 +123,30 @@ class Proof {
       auto v=a=="%ctaid.x"?Value::block:a=="%ntid.x"?Value::width:
              a=="%tid.x"?Value::thread:value(a,Type::u32);
       return put(d,Type::u32,v);
+    }
+    if(op=="mov.u64"||op=="mov.b64"||op=="cvta.to.global.u64"){
+      auto d=take();if(!expect(","))return false;
+      auto v=value(take(),Type::u64);if(!finish())return false;
+      // CUDA allocation pointers are generic global addresses. Only
+      // proven allocation bases or their proven element addresses may
+      // be converted; never accept a loaded integer as a pointer.
+      if(op=="cvta.to.global.u64"&&v!=Value::dst&&v!=Value::src&&
+         v!=Value::dst_address&&v!=Value::src_address)return false;
+      return put(d,Type::u64,v);
+    }
+    if(op=="cvt.u64.u32"){
+      auto d=take();if(!expect(","))return false;
+      return value(take(),Type::u32)==Value::index&&finish()&&put(d,Type::u64,Value::wide_index);
+    }
+    if(op=="shl.b64"){
+      auto d=take();if(!expect(","))return false;
+      return value(take(),Type::u64)==Value::wide_index&&expect(",")&&expect("2")&&finish()&&put(d,Type::u64,Value::offset);
+    }
+    if(op=="mad.wide.u32"){
+      auto d=take();if(!expect(","))return false;
+      if(value(take(),Type::u32)!=Value::index||!expect(",")||!expect("4")||!expect(","))return false;
+      auto b=value(take(),Type::u64);
+      return finish()&&put(d,Type::u64,b==Value::dst?Value::dst_address:b==Value::src?Value::src_address:Value::none);
     }
     if(op=="mad.lo.u32"||op=="mul.lo.u32"||op=="add.u32"){
       auto d=take();if(!expect(","))return false;
@@ -156,18 +206,28 @@ class Proof {
 public:
   explicit Proof(std::string_view text):text_(text){}
   std::optional<std::string_view> run(){
-    if(text_.size()>8192||!expect(".version")||!expect("6.0")||
-       !expect(".target")||!expect("sm_50")||!expect(".address_size")||!expect("64")||
-       !expect(".visible")||!expect(".entry"))return {};
+    if(text_.size()>8192||!expect(".version"))return {};
+    // Explicit ISA/target allowlists; the driver still validates actual
+    // version/target compatibility. No new instruction semantics are
+    // inferred from a version string.
+    auto version=take();
+    if(version!="6.0"&&version!="6.4"&&version!="7.0"&&version!="7.8"&&
+       version!="8.0"&&version!="8.4"&&version!="8.6"&&version!="8.8")return {};
+    if(!expect(".target"))return {};
+    auto target=take();
+    if(target!="sm_50"&&target!="sm_60"&&target!="sm_70"&&target!="sm_75"&&
+       target!="sm_80"&&target!="sm_86"&&target!="sm_89"&&target!="sm_90"&&
+       target!="sm_100"&&target!="sm_120")return {};
+    if(!expect(".address_size")||!expect("64")||!expect(".visible")||!expect(".entry"))return {};
     entry_=take();
     if(!name(entry_)||!expect("(")||!parameter(0,".u64")||!expect(",")||
        !parameter(1,".u64")||!expect(",")||!parameter(2,".u32")||
        !expect(")")||!expect("{"))return {};
     while(peek()==".reg")if(!declaration())return {};
     for(unsigned n=0;n<128;++n){
-      if(guarded_&&peek()==exit_){
-        if(!expect(exit_)||!expect(":")||!expect("ret")||!finish()||
-           !expect("}")||!take().empty()||!read_src_||!wrote_dst_)return {};
+      if(guarded_&&(early_return_?peek()=="ret":peek()==exit_)){
+        if(!early_return_&&(!expect(exit_)||!expect(":")))return {};
+        if(!expect("ret")||!finish()||!expect("}")||!take().empty()||!read_src_||!wrote_dst_)return {};
         return entry_;
       }
       if(!instruction())return {};
