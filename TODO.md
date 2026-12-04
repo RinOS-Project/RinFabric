@@ -546,3 +546,5 @@
 - [x] Integrate V2 cross-process reference collective transport with remote CUDA proxy rank-local allocation ownership, bounded download/upload callbacks, full pre-context fence, progress/uncertainty and fail-stop connection lifecycle via exported distributed API. GPU-free refusal tests added; CI, positive separate-process CUDA integration and direct GPU/stream paths pending.
 
 - [x] Add distributed V3 per-tile applied receipts and all-rank global confirmation after local writes and optional completion callback, wire CUDA proxy device fence before acknowledgement, preserve globally confirmed prefix and uncertainty on failures. TLS write/fence failure and success regressions added; CI/hardware pending.
+
+- [x] Add distributed explicit-stream host-asynchronous enqueue and shared bounded job lifecycle, validate stream ownership, use scoped dependency retirement when safe, retain V3 all-rank device completion fences and terminal globally confirmed shard progress. GPU-free refusal tests added; positive async integration/CI/hardware pending.

@@ -51,6 +51,8 @@ EXPORTS
     rinfabricCommDestroyV1
     rinfabricDistributedConnectV1
     rinfabricDistributedSubmitV1
+    rinfabricDistributedEnqueueV1
+    rinfabricDistributedJobResultV1
     rinfabricDistributedCloseV1
     rinfabricDistributedAbortV1
     cuMemcpyDtoD_v2

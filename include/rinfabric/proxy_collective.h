@@ -144,6 +144,20 @@ CUresult CUDAAPI rinfabricDistributedConnectV1(CUcontext context,size_t rank,siz
 CUresult CUDAAPI rinfabricDistributedSubmitV1(uint64_t comm,RinFabricCollectiveOpV1 op,
   CUdeviceptr send,CUdeviceptr recv,uint64_t shard_bytes,size_t root,uint32_t timeout_ms,
   RinFabricDistributedProgressV1* progress);
+// Host-asynchronous admission with one explicit stream owned by the
+// rank's context. On success the worker owns the communicator and
+// context until global completion. Later calls on that context may
+// block behind the worker. Selected-stream dependency retirement is
+// used when safe; synchronous memory RPCs and final device fences
+// still serialize device work. No native NCCL stream enqueue.
+CUresult CUDAAPI rinfabricDistributedEnqueueV1(uint64_t comm,RinFabricCollectiveOpV1 op,
+  CUdeviceptr send,CUdeviceptr recv,uint64_t shard_bytes,size_t root,CUstream stream,
+  uint32_t timeout_ms,uint64_t* job);
+// Query/Wait/Release use the shared collective job registry. This
+// additional terminal query preserves globally confirmed shard bytes
+// and uncertainty even on a failed job; non-distributed jobs reject.
+CUresult CUDAAPI rinfabricDistributedJobResultV1(uint64_t job,CUresult* completion,
+  RinFabricDistributedProgressV1* progress);
 CUresult CUDAAPI rinfabricDistributedCloseV1(uint64_t comm,uint32_t timeout_ms);
 CUresult CUDAAPI rinfabricDistributedAbortV1(uint64_t comm);
 #ifdef __cplusplus
