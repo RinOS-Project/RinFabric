@@ -282,7 +282,7 @@ TransferResult rpc_result(const MemoryReply& r)noexcept{return {r.io,r.status,0}
 // One lazily created compute stream per rank for the whole collective.
 // Each rank's lane exclusively owns its slot. Coordinator reads the
 // slots only after joining workers. All user-visible outputs remain
-// synchronous: finish the submitted private work before dependent rounds.
+// synchronous: finish private work before dependent endpoint use or output publication.
 class ReductionStreams {
   struct Slot {std::uint64_t stream=0,submitted=0;bool pending=false,disabled=false;};
   std::array<Slot,collective_rank_limit> slots_{};
@@ -455,8 +455,9 @@ struct DirectEdge {std::size_t source=0,destination=0;TensorView src{},dst{};};
 // prevents publication. Join every lane before reporting any error.
 using EdgeContinuation=std::function<TransferResult(const DirectEdge&)>;
 using EdgeReceive=std::function<TransferResult(const DirectEdge&)>;
+using EdgeReady=std::function<TransferResult(std::size_t)>;
 bool direct_edges(RankTeam& team,std::span<const DirectEdge> edges,DirectTopology& topology,Execution& exec,
-                  const EdgeContinuation& complete_receive={},const EdgeReceive& receive={}){
+                  const EdgeContinuation& complete_receive={},const EdgeReceive& receive={},const EdgeReady& ready={}){
   constexpr auto max_edges=collective_parallel_limit/2;
   std::uint64_t done=0;
   const auto all=edges.size()==64?~std::uint64_t{0}:(std::uint64_t{1}<<edges.size())-1;
@@ -475,6 +476,24 @@ bool direct_edges(RankTeam& team,std::span<const DirectEdge> edges,DirectTopolog
       occupied|=endpoints;selected[count++]=k;
     }
     if(!count){fail(0,IoStatus::error,MemoryStatus::driver_error);return false;}
+    // Only this matching needs completed prior compute. Join all
+    // endpoint fences before preparing any peer ticket, so no blocked
+    // receive can prevent its own producer from completing.
+    if(ready){
+      std::array<Attempt,max_edges*2> readiness{};
+      team.run(count*2,[&](std::size_t lane)noexcept{
+        const auto& e=edges[selected[lane/2]];
+        readiness[lane]=attempt(exec.deadline,[&]{return ready(lane%2?e.source:e.destination);});
+      });
+      bool all_ready=true;
+      for(std::size_t lane=0;lane<count*2;++lane){
+        const auto& r=readiness[lane].transfer;
+        if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok)continue;
+        const auto& e=edges[selected[lane/2]];
+        fail(lane%2?e.source:e.destination,r.io,r.status);all_ready=false;
+      }
+      if(!all_ready)return false;
+    }
     for(std::size_t j=0;j<count;++j){
       const auto& e=edges[selected[j]];
       auto bit=rank_bit(e.destination);
@@ -1029,7 +1048,8 @@ std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::
           const auto next=at+n;
           return prefetch.receive(e.destination,next,std::min<std::uint64_t>(chunk,in[0].bytes-next));
         };
-        if(edge_count&&!direct_edges(*edge_team,std::span(edges).first(edge_count),topology,exec,continuation,receive))return false;
+        if(edge_count&&!direct_edges(*edge_team,std::span(edges).first(edge_count),topology,exec,continuation,receive,
+          [&](std::size_t rank){return reductions.finish(rank);}))return false;
         // Relay pairs are likewise disjoint: one lane owns BOTH sessions
         // for download -> upload -> reduce. Eliminate read-all and
         // upload-all barriers without adding workers or device scratch.
@@ -1046,10 +1066,14 @@ std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::
             const auto i=receivers[first+lane],sender=from[i];
             failed_at[i]=sender;
             relay[i]=attempt(deadline,[&]{
+              auto r=reductions.finish(sender);
+              if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok)return r;
               auto data=std::span(host).subspan(sender*chunk,n);
-              auto r=exact_transfer(in[sender].session->collective_download_all(acc[sender],0,data,deadline),n);
+              r=exact_transfer(in[sender].session->collective_download_all(acc[sender],0,data,deadline),n);
               if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok)return r;
               failed_at[i]=i;
+              r=reductions.finish(i);
+              if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok)return r;
               auto& remote=*in[i].session;
               r=exact_transfer(remote.collective_upload_all(reducing?tmp[i]:acc[i],0,data,deadline),n);
               if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok||!reducing)return r;
@@ -1066,7 +1090,9 @@ std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::
           if(!ok)return false;
           first+=width;
         }
-        return !reducing||reductions.finish_round(team,exec);
+        // Private pending reductions survive the round boundary.
+        // Only a subsequent edge consuming/reusing that rank waits.
+        return true;
       };
       bool ok=true;
       for(std::size_t round=0;round<schedule.rounds;++round)if(!level(round,true)){ok=false;break;}
@@ -1076,6 +1102,8 @@ std::optional<CollectiveResult> tree_reduce(std::span<const TensorView> in,std::
       for(std::size_t round=schedule.rounds;round>0;--round)if(!level(round-1,false)){ok=false;break;}
       if(!ok)break;
       // All input and private result work completes before publication.
+      // Preserve the all-rank failure boundary before any output write.
+      if(!reductions.finish_round(team,exec))break;
       ok=rank_phase(team,exec,ranks,CollectivePhase::write,[&](std::size_t i){
         auto r=out[i].session->collective_copy(out[i].handle,out[i].offset+at,acc[i],0,n,deadline);
         if(r.io==IoStatus::ok&&r.status==MemoryStatus::ok)exec.result.written[i]+=n;
@@ -1248,7 +1276,8 @@ std::optional<CollectiveResult> ring_reduce(std::span<const TensorView> in,std::
           const auto next_bytes=std::min<std::uint64_t>(chunk,remain-delta);
           return prefetch.receive(i,next_source,next_bytes);
         };
-        if(count&&!direct_edges(*edge_team,std::span(edges).first(count),topology,exec,continuation,receive))return false;
+        if(count&&!direct_edges(*edge_team,std::span(edges).first(count),topology,exec,continuation,receive,
+          [&](std::size_t rank){return reductions.finish(rank);}))return false;
         // Relay pairs may share endpoints around the cycle. Choose a
         // matching, so a lane exclusively owns both sessions for its
         // download, upload and optional local addition. Outgoing acc
@@ -1269,10 +1298,14 @@ std::optional<CollectiveResult> ring_reduce(std::span<const TensorView> in,std::
             const auto i=receivers[lane],prev=prev_rank[i],n=length[token[prev]];
             failed_at[lane]=prev;
             results[lane]=attempt(deadline,[&]{
+              auto r=reductions.finish(prev);
+              if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok)return r;
               auto data=std::span(host).subspan(prev*chunk,n);
-              auto r=exact_transfer(in[prev].session->collective_download_all(acc[prev],0,data,deadline),n);
+              r=exact_transfer(in[prev].session->collective_download_all(acc[prev],0,data,deadline),n);
               if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok)return r;
               failed_at[lane]=i;
+              r=reductions.finish(i);
+              if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok)return r;
               r=exact_transfer(in[i].session->collective_upload_all(tmp[i],0,data,deadline),n);
               if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok||!reduce)return r;
               reduced[lane]=true;return accumulate(i);
@@ -1288,9 +1321,9 @@ std::optional<CollectiveResult> ring_reduce(std::span<const TensorView> in,std::
           }
           if(!ok)return false;
         }
-        // All peer RPCs have joined. Fence only the compute streams
-        // with pending reductions before exchanging accumulator roles.
-        if(reduce&&!reductions.finish_round(team,exec))return false;
+        // All peer RPCs have joined. Swap host-side roles only; the
+        // next participating edge positively fences its endpoints
+        // before consuming the new accumulator or reusing scratch.
         std::swap(acc,tmp);rotate(token);
         return true;
       };
@@ -1298,6 +1331,8 @@ std::optional<CollectiveResult> ring_reduce(std::span<const TensorView> in,std::
       if(!success)break;
       // All original input in this stripe has been consumed before the
       // first output write, including exact in-place aliases.
+      // A failure on any private compute stream must precede publication.
+      if(!reductions.finish_round(team,exec)){success=false;break;}
       auto publish=[&]{
         auto ok=rank_phase(team,exec,ranks,CollectivePhase::write,[&](std::size_t i){
           auto k=token[i],n=length[k];if(!n)return TransferResult{IoStatus::ok,MemoryStatus::ok,0};
