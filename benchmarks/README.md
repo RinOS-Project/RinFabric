@@ -24,3 +24,33 @@ For real hardware follow-up, measure identical workloads with batching off/on, r
 ## Queue and memory diagnostics
 
 With `RINFABRIC_RPC_METRICS=1`, collect stderr JSON lines from both client and server. `RINFABRIC_QUEUE_METRICS` describes each joined lane. Compute mean claim wait as `wait_total_ns / claimed`, peak outstanding fraction as `peak_outstanding / capacity`, worker busy fraction as `busy_ns / lifetime_ns`, and batch formation rate as `batch_jobs / eligible_dispatched` (omit ratios with zero denominator). `RINFABRIC_TRANSFER_MEMORY_METRICS` distinguishes retained upload snapshots from process-wide deferred download scratch. `RINFABRIC_PINNED_METRICS` distinguishes server session and process charged pinned memory. These are budget-accounted bytes, not measured physical RSS or GPU VRAM. Global high-water is process lifetime cumulative, not additive across contexts. Run client/server in fresh processes for each comparative sample if isolated peaks are required. Queue and memory correctness is checked by existing GPU-free regression targets; no timing thresholds are used.
+
+## Real GPU and network: direct RPC comparison
+
+Build Release with TLS enabled. Start a mutually authenticated memory server on the allowed GPU with enough device allocation quota (two buffers of commands × bytes per copy). Run from the client:
+
+```sh
+./build/rinfabric-rpc-benchmark SERVER_IP 7443 ca.pem client.pem client.key SERVER_DNS 0 1048576 8 30 5 > rpc.jsonl
+```
+
+Arguments: GPU ordinal, bytes per copy (1 byte–8 MiB), commands (2–16), repetitions (1–1000), warmups (0–100); total logical bytes at most 64 MiB per sample. Both modes run in the same authenticated session, alternating order, with a fresh deterministic input and zeroed destination outside timing. Each sample records actual negotiated features and frame limit, submission-only elapsed time, submission+context-fence elapsed time, exact RPC metrics for both, and byte-for-byte verification. Setup, warmup and verification transfers are not timed. The DtoD logical bytes are GPU-local copy traffic, **not link throughput**. No result if required v2 capabilities are absent; no silent fallback.
+
+## Real GPU and network: application-facing CUDA proxy
+
+Build with RINFABRIC_BUILD_CUDA_PROXY=ON and TLS. Use remote-only routing, configure RINFABRIC_HOST, RINFABRIC_PORT, RINFABRIC_CA, RINFABRIC_CERT, RINFABRIC_KEY, RINFABRIC_PEER (or RINFABRIC_ENDPOINTS), and enable server pinned staging for roundtrip. Linux example:
+
+```sh
+export RINFABRIC_RPC_METRICS=1 RINFABRIC_HOST_ASYNC_D2D=1
+RINFABRIC_HOST_ASYNC_BATCH=0 ./build/rinfabric-proxy-benchmark 0 dtod 1048576 8 30 5 > proxy-off.jsonl 2> proxy-off.metrics
+RINFABRIC_HOST_ASYNC_BATCH=1 ./build/rinfabric-proxy-benchmark 0 dtod 1048576 8 30 5 > proxy-on.jsonl 2> proxy-on.metrics
+````
+
+For HtoD/DtoD/DtoH roundtrip (one logical copy; larger transfers exercise streaming):
+
+```sh
+export RINFABRIC_REMOTE_LOCKED_HOST=1 RINFABRIC_HOST_ASYNC_H2D=1 RINFABRIC_HOST_ASYNC_D2H=1 RINFABRIC_HOST_ASYNC_STREAM_DOWNLOAD=1
+RINFABRIC_HOST_ASYNC_BATCH=0 RINFABRIC_HOST_ASYNC_BATCH_STAGING=0 RINFABRIC_HOST_ASYNC_BATCH_WAVES=0 RINFABRIC_HOST_ASYNC_BATCH_COLLECT=0 ./build/rinfabric-proxy-benchmark 0 roundtrip 10485760 1 30 5 > roundtrip-off.jsonl 2> roundtrip-off.metrics
+RINFABRIC_HOST_ASYNC_BATCH=1 RINFABRIC_HOST_ASYNC_BATCH_STAGING=1 RINFABRIC_HOST_ASYNC_BATCH_WAVES=1 RINFABRIC_HOST_ASYNC_BATCH_COLLECT=1 ./build/rinfabric-proxy-benchmark 0 roundtrip 10485760 1 30 5 > roundtrip-on.jsonl 2> roundtrip-on.metrics
+```
+
+The roundtrip uses two OS-locked buffers; configure the OS lock limit for their total size, never silently fall back. Proxy bytes per copy <=16 MiB, commands 1–16, total <=64 MiB, roundtrip commands must equal 1. GPU ordinal is the proxy logical index. Requested flags are recorded, not proof of negotiated activation: inspect queue/RPC diagnostics for actual batching. Both modes poison GPU destination before timing, fence before timing, and verify the completed result. Compare submission and stream-fenced time separately. Roundtrip logical bytes is one payload size; it crosses the network in both directions and has an additional GPU-local copy. Do not treat it as one-way link speed. Use fresh processes per variant; collect server diagnostics too. Aggregate metrics include setup/warmup/verification, unlike per-sample timing. Alternate run order over independent runs and record GPU model/driver, OS, build SHA, link capacity and measured RTT separately; the tools do not automatically probe them. Only accept runs with exit 0, final complete marker and all expected verified samples. No real hardware runs are performed by CI.
