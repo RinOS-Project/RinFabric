@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/nccl_compat.h>
 #include <rinfabric/nccl_config_validation.hpp>
+#include <rinfabric/abort_signal.hpp>
 #include <array>
 #include <type_traits>
 #include <thread>
@@ -119,5 +120,21 @@ int main(){
   if(ncclCommInitAll(all.data(),1,negative)!=ncclInvalidArgument||all[0])return 42;
   if(ncclGroupStart()!=ncclSuccess||ncclCommInitAll(all.data(),1,nullptr)!=ncclInvalidUsage||
      all[0]||ncclGroupEnd()!=ncclInvalidUsage)return 43;
+  // A separate requester can cancel while the execution owner is
+  // blocked. Late publication observes the sticky request as well.
+  {
+    rinfabric::AbortSignal<4> signal;
+    std::atomic<unsigned> mask{0};
+    auto cancel=[&](uint64_t id){mask.fetch_or(1u<<id);};
+    signal.publish(1,cancel);
+    auto batch=std::make_shared<rinfabric::AbortBatch<4>>(std::array<uint64_t,4>{1,2,3,0});
+    signal.attach(batch,cancel);
+    std::thread requester([&]{signal.request(cancel);});requester.join();
+    if(!signal.requested()||!batch->requested()||mask.load()!=14)return 44;
+    signal.publish(4,cancel);if(mask.load()!=30)return 45;
+    batch->retire();signal.detach();mask.store(0);
+    batch->request(cancel);if(mask.load())return 46;
+    signal.publish(0,cancel);signal.request(cancel);if(mask.load())return 47;
+  }
   return 0;
 }

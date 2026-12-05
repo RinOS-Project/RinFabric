@@ -5,6 +5,7 @@
 #include <rinfabric/distributed_collective.hpp>
 #include <rinfabric/group_partition.hpp>
 #include <rinfabric/group_phase_plan.hpp>
+#include <rinfabric/abort_signal.hpp>
 #include <openssl/crypto.h>
 #include <openssl/ssl.h>
 #include <future>
@@ -56,7 +57,8 @@ struct Comm {
   uint64_t bridge=0,job=0,init_job=0,close_job=0,close_bridge=0;
   CUcontext context=nullptr;
   int rank=0,ranks=0,device=0;
-  bool finalized=false,closed=false,nonblocking=false,finalizing=false,aborting=false;
+  bool finalized=false,closed=false,nonblocking=false,finalizing=false;
+  rinfabric::AbortSignal<group_comm_limit> abort;
   ncclResult_t error=ncclSuccess;
   unsigned timeout=default_timeout;
   std::shared_ptr<LocalInitAll> local;
@@ -225,6 +227,10 @@ void cancel_init_group(AsyncInitGroup& owner){
   for(auto job:owner.jobs)if(job)rinfabricDistributedConnectCancelV1(job);
   for(auto bridge:owner.bridges)if(bridge)rinfabricDistributedCancelV1(bridge);
 }
+// Publish only monotonic proxy bridge IDs, never raw pointers. The
+// cancellation channel remains valid across synchronous Close admission.
+void cancel_published_bridge(uint64_t id){(void)rinfabricDistributedCancelV1(id);}
+void publish_bridge(Comm& c){c.abort.publish(c.bridge,cancel_published_bridge);}
 ncclResult_t poll_initialization(Comm& c){
   if(c.async_init){
     auto owner=c.async_init;
@@ -255,7 +261,7 @@ ncclResult_t poll_initialization(Comm& c){
     }
     if(c.error==ncclSuccess)c.error=owner->status;
     if(c.error==ncclSuccess){
-      c.bridge=owner->bridges[c.async_index];owner->bridges[c.async_index]=0;
+      c.bridge=owner->bridges[c.async_index];owner->bridges[c.async_index]=0;publish_bridge(c);
       if(!c.bridge)c.error=ncclInternalError;
     }
     c.async_init.reset();
@@ -271,7 +277,7 @@ ncclResult_t poll_initialization(Comm& c){
     if(c.error==ncclSuccess)c.error=convert(rc);
     return c.error;
   }
-  c.init_job=0;c.bridge=bridge;
+  c.init_job=0;c.bridge=bridge;publish_bridge(c);
   if(c.error==ncclSuccess)c.error=completion==CUDA_ERROR_NOT_READY?ncclTimeout:convert(completion);
   if(c.error==ncclSuccess&&!c.bridge)c.error=ncclInternalError;
   return c.error;
@@ -357,14 +363,14 @@ ncclResult_t poll_close(Comm& c){
   if(rc!=CUDA_SUCCESS){
     if(c.error==ncclSuccess)c.error=convert(rc);
     if(rc!=CUDA_ERROR_INVALID_HANDLE)return ncclInProgress;
-    c.close_job=0;c.close_bridge=0;return c.error;
+    c.close_job=0;c.close_bridge=0;publish_bridge(c);return c.error;
   }
   rc=rinfabricCollectiveJobReleaseV1(c.close_job);
   if(rc!=CUDA_SUCCESS&&rc!=CUDA_ERROR_INVALID_HANDLE){
     if(rc!=CUDA_ERROR_NOT_READY&&c.error==ncclSuccess)c.error=convert(rc);
     return ncclInProgress;
   }
-  c.close_job=0;c.close_bridge=0;
+  c.close_job=0;c.close_bridge=0;publish_bridge(c);
   if(c.error==ncclSuccess)c.error=completion==CUDA_ERROR_NOT_READY?ncclTimeout:convert(completion);
   return c.error;
 }
@@ -406,14 +412,14 @@ ncclResult_t retire_local(Comm& c,bool abort){
     auto rc=rinfabricDistributedAbortV1(c.bridge);
     if(rc==CUDA_ERROR_NOT_READY)return ncclInProgress;
     if(rc!=CUDA_SUCCESS&&rc!=CUDA_ERROR_INVALID_HANDLE)return convert(rc);
-    c.bridge=0;
+    c.bridge=0;publish_bridge(c);
   }
   const auto release=release_primary(c);
   if(c.primary_owned)return release;
   local.failed=local.failed||abort||release!=ncclSuccess;
   local.bridges[c.rank]=c.bridge;
   local.timeouts[c.rank]=c.timeout;
-  c.bridge=0;
+  c.bridge=0;publish_bridge(c);
   if(++local.retired<local.count)return release;
   ncclResult_t result=release;
   if(!local.failed){
@@ -470,11 +476,11 @@ RinFabricDistributedTypeV2 wire_type(ncclDataType_t t){
   }
 }
 ncclResult_t submit_locked(Comm& c,const Operation& op){
-  if(c.closed||c.finalized||c.finalizing||c.aborting||c.closing||(c.local&&c.local->retiring.load()))return ncclInvalidUsage;
+  if(c.closed||c.finalized||c.finalizing||c.abort.requested()||c.closing||(c.local&&c.local->retiring.load()))return ncclInvalidUsage;
   auto initial=poll_initialization(c);
   if(initial!=ncclSuccess)return initial==ncclInProgress?ncclInvalidUsage:initial;
   auto prior=reap(c,!c.nonblocking);if(prior!=ncclSuccess)return prior==ncclInProgress&&c.nonblocking?ncclInvalidUsage:prior;
-  if(!c.bridge)return ncclInvalidUsage;
+  if(!c.bridge||c.abort.requested())return ncclInvalidUsage;
   // Explicit streams retain the existing fast admission path. For
   // nonblocking special streams use the context-wide group worker,
   // which admits before executing its conservative full fence.
@@ -492,6 +498,7 @@ ncclResult_t submit_locked(Comm& c,const Operation& op){
     rc=rinfabricDistributedSubmitV4(c.bridge,op.op,op.type,op.reduction,op.send,op.recv,op.bytes,op.root,op.source,c.timeout,&progress);
   }
   if(rc!=CUDA_SUCCESS)c.error=rc==CUDA_ERROR_NOT_READY?ncclTimeout:convert(rc);
+  if(c.abort.requested()&&c.error==ncclSuccess)c.error=ncclRemoteError;
   return c.error;
 }
 ncclResult_t dispatch(RinFabricCollectiveOpV1 op,const void* send,void* recv,size_t count,
@@ -527,7 +534,7 @@ ncclResult_t dispatch(RinFabricCollectiveOpV1 op,const void* send,void* recv,siz
       std::lock_guard lock(c->mutex);
       // The complete group shape and uniform mode are checked before
       // admission; special streams use a context-wide fence.
-      if(c->closed||c->finalized||c->finalizing||c->aborting||c->closing||c->error!=ncclSuccess||
+      if(c->closed||c->finalized||c->finalizing||c->abort.requested()||c->closing||c->error!=ncclSuccess||
          (c->local&&c->local->retiring.load()))
         return reject(ncclInvalidUsage);
       if(!group.partition.add(handle,group.size))return reject(ncclInvalidUsage);
@@ -609,6 +616,7 @@ static ncclResult_t init_rank(ncclComm_t* out,int ranks,ncclUniqueId id,int rank
     }
     rc=rinfabricDistributedConnectV1(ctx,rank,ranks,&boot->config,c->timeout,&c->bridge);
     if(rc!=CUDA_SUCCESS)return rc==CUDA_ERROR_NOT_READY?ncclTimeout:convert(rc);
+    publish_bridge(*c);
     rollback.committed=true;*out=handle;return ncclSuccess;
   });
   return result==ncclSuccess||result==ncclInProgress?result:reject(result);
@@ -630,7 +638,7 @@ ncclResult_t ncclCommCount(ncclComm_t h,int* out){
   if(!out)return ncclInvalidArgument;
   return protect([&]{auto c=find(h);if(!c)return ncclInvalidArgument;std::lock_guard l(c->mutex);
     if(c->closed)return ncclInvalidArgument;
-    if(c->aborting)return ncclInvalidUsage;
+    if(c->abort.requested())return ncclInvalidUsage;
     auto rc=poll_initialization(*c);if(rc!=ncclSuccess)return rc;
     *out=c->ranks;return ncclSuccess;});
 }
@@ -638,7 +646,7 @@ ncclResult_t ncclCommUserRank(ncclComm_t h,int* out){
   if(!out)return ncclInvalidArgument;
   return protect([&]{auto c=find(h);if(!c)return ncclInvalidArgument;std::lock_guard l(c->mutex);
     if(c->closed)return ncclInvalidArgument;
-    if(c->aborting)return ncclInvalidUsage;
+    if(c->abort.requested())return ncclInvalidUsage;
     auto rc=poll_initialization(*c);if(rc!=ncclSuccess)return rc;
     *out=c->rank;return ncclSuccess;});
 }
@@ -646,40 +654,42 @@ ncclResult_t ncclCommCuDevice(ncclComm_t h,int* out){
   if(!out)return ncclInvalidArgument;
   return protect([&]{auto c=find(h);if(!c)return ncclInvalidArgument;std::lock_guard l(c->mutex);
     if(c->closed)return ncclInvalidArgument;
-    if(c->aborting)return ncclInvalidUsage;
+    if(c->abort.requested())return ncclInvalidUsage;
     auto rc=poll_initialization(*c);if(rc!=ncclSuccess)return rc;
     *out=c->device;return ncclSuccess;});
 }
 ncclResult_t ncclCommGetAsyncError(ncclComm_t h,ncclResult_t* out){
   if(!out)return ncclInvalidArgument;
-  return protect([&]{auto c=find(h);if(!c)return ncclInvalidArgument;std::lock_guard l(c->mutex);
+  return protect([&]{auto c=find(h);if(!c)return ncclInvalidArgument;
+    std::unique_lock l(c->mutex,std::try_to_lock);
+    if(!l.owns_lock()){*out=ncclInProgress;return ncclSuccess;}
     if(c->closed)return ncclInvalidArgument;
-    if(c->aborting){
+    if(c->abort.requested()){
       auto requested=request_abort(*c);
       if(requested!=ncclSuccess){*out=requested;return ncclSuccess;}
     }
     auto result=reap(*c,false);
-    if(c->aborting&&(c->init_job||c->async_init||c->async_data||c->job||c->close_job)){
+    if(c->abort.requested()&&(c->init_job||c->async_init||c->async_data||c->job||c->close_job)){
       *out=ncclInProgress;return ncclSuccess;
     }
-    if(c->aborting&&!c->init_job&&!c->async_init&&!c->async_data&&!c->job&&!c->close_job){
+    if(c->abort.requested()&&!c->init_job&&!c->async_init&&!c->async_data&&!c->job&&!c->close_job){
       if(c->bridge){
         auto rc=rinfabricDistributedAbortV1(c->bridge);
         if(rc==CUDA_ERROR_NOT_READY){*out=ncclInProgress;return ncclSuccess;}
         if(rc!=CUDA_SUCCESS&&rc!=CUDA_ERROR_INVALID_HANDLE){*out=convert(rc);return ncclSuccess;}
-        c->bridge=0;
+        c->bridge=0;publish_bridge(*c);
       }
       if(c->error==ncclSuccess)c->error=ncclInvalidUsage;
       result=c->error;
     }
-    if(c->finalizing&&result==ncclSuccess&&!c->aborting){c->finalizing=false;c->finalized=true;}
+    if(c->finalizing&&result==ncclSuccess&&!c->abort.requested()){c->finalizing=false;c->finalized=true;}
     *out=result;return ncclSuccess;});
 }
 ncclResult_t ncclCommFinalize(ncclComm_t h){
   if(group.depth)return reject(ncclInvalidUsage);
   return protect([&]{auto c=find(h);if(!c)return ncclInvalidArgument;std::lock_guard l(c->mutex);
     if(c->closed)return ncclInvalidArgument;
-    if(c->aborting||c->closing)return ncclInvalidUsage;
+    if(c->abort.requested()||c->closing)return ncclInvalidUsage;
     auto initial=poll_initialization(*c);if(initial!=ncclSuccess)return initial;
     if(c->nonblocking)c->finalizing=true;
     auto result=reap(*c,!c->nonblocking);
@@ -690,7 +700,7 @@ ncclResult_t ncclCommDestroy(ncclComm_t h){
   if(group.depth)return reject(ncclInvalidUsage);
   return protect([&]{auto c=find(h);if(!c)return ncclInvalidArgument;std::lock_guard l(c->mutex);
     if(c->closed)return ncclInvalidArgument;
-    if(c->aborting)return ncclInvalidUsage;
+    if(c->abort.requested())return ncclInvalidUsage;
     if(c->closing){
       auto result=poll_close(*c);
       if(c->close_job)return ncclInProgress;
@@ -712,7 +722,7 @@ ncclResult_t ncclCommDestroy(ncclComm_t h){
     if(c->nonblocking&&result==ncclSuccess&&c->bridge){
       auto rc=rinfabricDistributedCloseEnqueueV1(c->bridge,c->timeout,&c->close_job);
       if(rc==CUDA_ERROR_NOT_READY)return ncclInProgress;
-      if(rc==CUDA_ERROR_INVALID_HANDLE){c->bridge=0;c->closed=true;erase(h);return convert(rc);}
+      if(rc==CUDA_ERROR_INVALID_HANDLE){c->bridge=0;publish_bridge(*c);c->closed=true;erase(h);return convert(rc);}
       if(rc!=CUDA_SUCCESS)return convert(rc);
       c->close_bridge=c->bridge;c->bridge=0;c->closing=true;return ncclInProgress;
     }
@@ -722,11 +732,13 @@ ncclResult_t ncclCommDestroy(ncclComm_t h){
 }
 ncclResult_t ncclCommAbort(ncclComm_t h){
   if(group.depth)return reject(ncclInvalidUsage);
-  return protect([&]{auto c=find(h);if(!c)return ncclInvalidArgument;std::lock_guard l(c->mutex);
+  return protect([&]{auto c=find(h);if(!c)return ncclInvalidArgument;
+    // Deliver cancellation before trying the execution mutex. Blocking
+    // submit/GroupEnd/Close may own it while waiting on the network.
+    c->abort.request(cancel_published_bridge);
+    std::unique_lock l(c->mutex,std::try_to_lock);
+    if(!l.owns_lock())return ncclInProgress;
     if(c->closed)return ncclInvalidArgument;
-    // Request transport cancellation before polling; do not free
-    // CUDA buffers or SSL state while an admitted worker owns them.
-    c->aborting=true;
     auto requested=request_abort(*c);if(requested!=ncclSuccess)return requested;
     reap(*c,false);if(c->init_job||c->async_init||c->async_data||c->job||c->close_job)return ncclInProgress;
     if(c->local){
@@ -737,7 +749,7 @@ ncclResult_t ncclCommAbort(ncclComm_t h){
     auto rc=c->bridge?rinfabricDistributedAbortV1(c->bridge):CUDA_SUCCESS;
     if(rc==CUDA_ERROR_NOT_READY)return ncclInProgress;
     if(rc!=CUDA_SUCCESS&&rc!=CUDA_ERROR_INVALID_HANDLE)return convert(rc);
-    c->bridge=0;c->closed=true;erase(h);return ncclSuccess;});
+    c->bridge=0;publish_bridge(*c);c->closed=true;erase(h);return ncclSuccess;});
 }
 ncclResult_t ncclBroadcast(const void* s,void* r,size_t n,ncclDataType_t t,int root,ncclComm_t c,cudaStream_t st){
   return dispatch(RINFABRIC_BROADCAST_V1,s,r,n,t,ncclSum,root,c,st);
@@ -827,6 +839,7 @@ static ncclResult_t execute_init_group(Group& batch){
       const auto rc=rinfabricDistributedConnectV1(c.context,c.rank,c.ranks,
         &item.bootstrap->config,c.timeout,&c.bridge);
       if(rc!=CUDA_SUCCESS)return rc==CUDA_ERROR_NOT_READY?ncclTimeout:convert(rc);
+      publish_bridge(c);
       return c.bridge?ncclSuccess:ncclInternalError;
     });
   },results))return ncclSystemError;
@@ -935,10 +948,19 @@ ncclResult_t ncclGroupEnd(){
     const bool nonblocking=prepared[0].comm->nonblocking;
     for(std::size_t i=0;i<count;++i){
       auto& c=*prepared[i].comm;
-      if(c.closed||c.finalized||c.finalizing||c.aborting||c.closing||c.nonblocking!=nonblocking||
+      if(c.closed||c.finalized||c.finalizing||c.abort.requested()||c.closing||c.nonblocking!=nonblocking||
          (c.local&&c.local->retiring.load()))return ncclInvalidUsage;
       if(c.error!=ncclSuccess)return c.error;
     }
+    std::array<uint64_t,group_comm_limit> targets{};
+    for(std::size_t i=0;i<count;++i)targets[i]=prepared[i].comm->bridge;
+    auto abort_batch=std::make_shared<AbortBatch<group_comm_limit>>(targets);
+    struct BatchScope {
+      decltype(prepared)& ranks;std::size_t count;std::shared_ptr<AbortBatch<group_comm_limit>> batch;
+      ~BatchScope(){batch->retire();for(std::size_t i=0;i<count;++i)ranks[i].comm->abort.detach();}
+    } scope{prepared,count,abort_batch};
+    for(std::size_t i=0;i<count;++i)prepared[i].comm->abort.attach(abort_batch,cancel_published_bridge);
+    if(abort_batch->requested())return ncclRemoteError;
     // No new operation before all prior jobs have terminal success.
     // Each existing job already has its own absolute proxy deadline.
     for(std::size_t i=0;i<count;++i){
@@ -947,6 +969,7 @@ ncclResult_t ncclGroupEnd(){
       if(prior!=ncclSuccess)return nonblocking&&prior==ncclInProgress?ncclInvalidUsage:prior;
       if(!c.bridge)return ncclInvalidUsage;
     }
+    if(abort_batch->requested())return ncclRemoteError;
     if(nonblocking){
       auto owner=std::make_shared<AsyncDataGroup>();
       for(std::size_t i=0;i<count;++i)owner->bridges[i]=prepared[i].comm->bridge;
@@ -980,6 +1003,7 @@ ncclResult_t ncclGroupEnd(){
       },statuses))return ncclSystemError;
       for(std::size_t i=0;i<count;++i)
         if(statuses[i]!=ncclSuccess&&owner->error==ncclSuccess)owner->error=statuses[i];
+      if(abort_batch->requested()&&owner->error==ncclSuccess)owner->error=ncclRemoteError;
       const bool pending=std::any_of(owner->jobs.begin(),owner->jobs.end(),[](auto id){return id!=0;});
       if(!pending){
         for(std::size_t i=0;i<count;++i)prepared[i].comm->error=owner->error;
@@ -998,7 +1022,9 @@ ncclResult_t ncclGroupEnd(){
         // A prior phase may have returned only host admission. Its
         // terminal success (including device fences) is mandatory
         // before using its output or submitting the next descriptor.
+        if(abort_batch->requested())return ncclRemoteError;
         auto prior=reap(c,true);if(prior!=ncclSuccess)return prior;
+        if(abort_batch->requested())return ncclRemoteError;
         if(!phase.peer)return submit_locked(c,batch.ops[part.indices[phase.begin]]);
         const auto streams=std::span(item.streams).subspan(phase.begin,phase.count);
         const auto messages=std::span(item.messages).subspan(phase.begin,phase.count);
@@ -1018,12 +1044,13 @@ ncclResult_t ncclGroupEnd(){
     };
     auto poison=[&](Comm& c,ncclResult_t error){
       if(c.error==ncclSuccess)c.error=error==ncclInProgress?ncclTimeout:error;
-      if(!c.job&&c.bridge&&rinfabricDistributedAbortV1(c.bridge)==CUDA_SUCCESS)c.bridge=0;
+      if(!c.job&&c.bridge&&rinfabricDistributedAbortV1(c.bridge)==CUDA_SUCCESS){c.bridge=0;publish_bridge(c);}
     };
     if(count==1){
       // As before, the final explicit-stream phase can return after
       // admission. Earlier phases must have terminal success.
       auto rc=execute(0);
+      if(abort_batch->requested()&&rc==ncclSuccess)rc=ncclRemoteError;
       if(rc!=ncclSuccess&&prepared[0].phases.mixed){
         poison(*prepared[0].comm,rc);
         return prepared[0].comm->error;
@@ -1039,12 +1066,14 @@ ncclResult_t ncclGroupEnd(){
       return protect([&]{
         auto rc=execute(i);
         if(rc==ncclSuccess)rc=reap(*prepared[i].comm,true);
+        if(rc!=ncclSuccess)abort_batch->request(cancel_published_bridge);
         return rc;
       });
     },results))return ncclSystemError;
     ncclResult_t first=ncclSuccess;
     for(std::size_t i=0;i<count;++i)
       if(results[i]!=ncclSuccess&&first==ncclSuccess)first=results[i]==ncclInProgress?ncclTimeout:results[i];
+    if(abort_batch->requested()&&first==ncclSuccess)first=ncclRemoteError;
     if(first!=ncclSuccess){
       // No transactional rollback: some peers may already have written.
       // Poison all involved local communicators and retire idle bridges.
