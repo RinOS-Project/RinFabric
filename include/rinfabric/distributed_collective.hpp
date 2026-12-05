@@ -114,13 +114,18 @@ using DistributedBatchRead=std::function<bool(std::size_t,std::uint64_t,std::spa
 using DistributedBatchWrite=std::function<bool(std::size_t,std::uint64_t,std::span<const std::uint8_t>)>;
 // Directory and feature bits contain no allocation handle. Tickets
 // are carried only inside the mutually authenticated coordinator TLS.
-inline constexpr unsigned direct_ipc=1,direct_rdma=2,direct_aead=4,direct_fragments=8,direct_mask=15;
+inline constexpr unsigned direct_ipc=1,direct_rdma=2,direct_aead=4,direct_fragments=8,direct_reuse=16,direct_rdma_reuse=32,direct_legacy_mask=15,direct_mask=63;
 struct DistributedDirectPeer {
   PeerDirectory directory{};
   unsigned routes=0;
   std::function<bool(std::uint64_t,std::size_t,std::uint64_t,unsigned,PeerTicket&)> prepare;
   std::function<bool(std::uint64_t,std::size_t,std::uint64_t,const PeerTicket&)> send;
   std::function<bool()> receive;
+  // Probe: 1 healthy, 0 absent, -1 fatal. Reset both endpoints only
+  // before any ticket or payload. Enable is called after the joint gate.
+  std::function<int(std::uint64_t,bool)> probe;
+  std::function<bool(std::uint64_t,bool)> reset;
+  std::function<void()> enable_reuse;
 };
 class DistributedRank {
   std::unique_ptr<TlsStream> stream_;
@@ -128,7 +133,7 @@ class DistributedRank {
   std::uint64_t sequence_=1;
   AdaptiveWindow adaptive_window_;
   AdaptiveTile adaptive_tile_;
-  bool adaptive_tile_group_=false,adaptive_batch_group_=false,direct_peer_group_=false;
+  bool adaptive_tile_group_=false,adaptive_batch_group_=false,direct_peer_group_=false,direct_reuse_group_=false;
   struct BatchTileHistory {
     AdaptiveTile policy;
     std::size_t peer=0;
@@ -137,12 +142,12 @@ class DistributedRank {
   };
   std::array<BatchTileHistory,distributed_batch_limit> adaptive_batch_;
   bool window_group_=false,peer_window_group_=false,cycle_window_group_=false,batch_window_group_=false;
-  DistributedRank(std::unique_ptr<TlsStream> stream,std::size_t rank,std::size_t ranks,bool window,bool peer_window,bool cycle_window,bool batch_window,bool adaptive_tile,bool adaptive_batch,bool direct_peer)
-    :stream_(std::move(stream)),rank_(rank),ranks_(ranks),adaptive_tile_group_(adaptive_tile),adaptive_batch_group_(adaptive_batch),direct_peer_group_(direct_peer),window_group_(window),peer_window_group_(peer_window),cycle_window_group_(cycle_window),batch_window_group_(batch_window){}
+  DistributedRank(std::unique_ptr<TlsStream> stream,std::size_t rank,std::size_t ranks,bool window,bool peer_window,bool cycle_window,bool batch_window,bool adaptive_tile,bool adaptive_batch,bool direct_peer,bool direct_reuse)
+    :stream_(std::move(stream)),rank_(rank),ranks_(ranks),adaptive_tile_group_(adaptive_tile),adaptive_batch_group_(adaptive_batch),direct_peer_group_(direct_peer),direct_reuse_group_(direct_reuse),window_group_(window),peer_window_group_(peer_window),cycle_window_group_(cycle_window),batch_window_group_(batch_window){}
 public:
   static std::unique_ptr<DistributedRank> connect(std::string_view address,std::uint16_t port,
     const TlsConfig&,std::size_t rank,std::size_t ranks,const DistributedTicket&,TcpDeadline,IoStatus&,
-    std::shared_ptr<const IoCancellation> cancel={},bool peer_window=true,bool cycle_window=true,bool batch_window=true,bool adaptive_tile=true,bool adaptive_batch=true,bool direct_peer=true);
+    std::shared_ptr<const IoCancellation> cancel={},bool peer_window=true,bool cycle_window=true,bool batch_window=true,bool adaptive_tile=true,bool adaptive_batch=true,bool direct_peer=true,bool direct_reuse=true);
   bool supports_direct_peer()const noexcept{return direct_peer_group_;}
   // One caller owns this connection. Each tile is written only after
   // all ranks receive it, and confirmed only after all rank writes

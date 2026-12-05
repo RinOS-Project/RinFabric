@@ -1880,7 +1880,7 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
       return backend==CUDA_SUCCESS;
     };
     DistributedDirectPeer direct;
-    bool prepared=false;
+    bool prepared=false,reuse=false;
     struct CancelPrepared {
       RemotePointers& p;bool& prepared;TcpDeadline end;
       ~CancelPrepared(){if(prepared){try{p.direct_cancel(end);}catch(...){}}}
@@ -1890,15 +1890,27 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
       if(reply.io!=IoStatus::ok)return status(reply.io,reply.status);
       if(reply.status!=MemoryStatus::ok&&reply.status!=MemoryStatus::unavailable)return status(reply.io,reply.status);
       if(reply.status==MemoryStatus::ok&&direct.directory.id&&direct.directory.allowed){
+        direct.probe=[&](auto peer,bool outgoing){
+          if(group->cancel->requested())return -1;
+          auto r=c->pointers->direct_channel(peer,outgoing,false,end);
+          if(r.io==IoStatus::ok&&r.status==MemoryStatus::unavailable)return 0;
+          backend=status(r.io,r.status);return backend==CUDA_SUCCESS?1:-1;
+        };
+        direct.reset=[&](auto peer,bool outgoing){
+          if(group->cancel->requested())return false;
+          auto r=c->pointers->direct_channel(peer,outgoing,true,end);
+          backend=status(r.io,r.status);return backend==CUDA_SUCCESS;
+        };
+        direct.enable_reuse=[&]{reuse=true;};
         direct.prepare=[&](auto off,auto len,auto peer,auto routes,PeerTicket& ticket){
           if(!output||group->cancel->requested())return false;
-          auto r=c->pointers->direct_prepare(*output,out_bytes,off,len,peer,routes,ticket,end);
+          auto r=c->pointers->direct_prepare(*output,out_bytes,off,len,peer,routes,ticket,end,reuse);
           backend=status(r.io,r.status);prepared=backend==CUDA_SUCCESS;return prepared;
         };
         direct.send=[&](auto off,auto len,auto peer,const PeerTicket& ticket){
           if(!input||group->cancel->requested())return false;
           const bool prior=leases.begin_io();
-          auto r=c->pointers->direct_send(*input,in_bytes,off,len,peer,ticket,end);
+          auto r=c->pointers->direct_send(*input,in_bytes,off,len,peer,ticket,end,reuse);
           backend=status(r.io,r.status);if(backend==CUDA_SUCCESS)leases.restore_prior(prior);
           return backend==CUDA_SUCCESS;
         };

@@ -96,20 +96,27 @@ MemoryReply RemotePointers::direct_directory(PeerDirectory& dir,unsigned& routes
   if(r.io!=IoStatus::ok||!remote_->active()){invalidate();return r;}
   if(r.status==MemoryStatus::ok)routes=(remote_->supports_peer_ipc_consent()?direct_ipc:0u)|
     (remote_->supports_peer_rdma()?direct_rdma:0u)|(remote_->supports_peer_gdr_aead()?direct_aead:0u)|
-    (remote_->supports_peer_rdma_fragments()?direct_fragments:0u);
+    (remote_->supports_peer_rdma_fragments()?direct_fragments:0u)|
+    (remote_->supports_peer_reuse()&&remote_->supports_peer_recovery()?direct_reuse:0u)|
+    (remote_->supports_peer_rdma_reuse()?direct_rdma_reuse:0u);
   return r;
 }
+MemoryReply RemotePointers::direct_channel(std::uint64_t peer,bool outgoing,bool reset,TcpDeadline d){
+  if(!active()||!remote_->supports_peer_recovery())return invalid();
+  auto r=reset?remote_->peer_channel_reset(peer,outgoing,d):remote_->peer_channel_probe(peer,outgoing,d);
+  if(r.io!=IoStatus::ok||!remote_->active())invalidate();return r;
+}
 MemoryReply RemotePointers::direct_prepare(const RemoteRange& r,std::uint64_t extent,std::uint64_t off,std::size_t bytes,
-    std::uint64_t source,unsigned routes,PeerTicket& ticket,TcpDeadline d){
+    std::uint64_t source,unsigned routes,PeerTicket& ticket,TcpDeadline d,bool reuse){
   if(!active()||!valid_resolved(r,session_,extent,off,bytes))return invalid();
-  auto reply=remote_->peer_prepare(r.handle,r.offset+off,bytes,ticket,d,source,false,
-    routes&direct_ipc,routes&direct_rdma,false,false,false,routes&direct_aead,routes&direct_fragments);
+  auto reply=remote_->peer_prepare(r.handle,r.offset+off,bytes,ticket,d,source,reuse,
+    routes&direct_ipc,routes&direct_rdma,reuse&&(routes&direct_rdma_reuse),false,false,routes&direct_aead,routes&direct_fragments);
   if(reply.io!=IoStatus::ok||!remote_->active())invalidate();return reply;
 }
 MemoryReply RemotePointers::direct_send(const RemoteRange& r,std::uint64_t extent,std::uint64_t off,std::size_t bytes,
-    std::uint64_t destination,const PeerTicket& ticket,TcpDeadline d){
+    std::uint64_t destination,const PeerTicket& ticket,TcpDeadline d,bool reuse){
   if(!active()||!valid_resolved(r,session_,extent,off,bytes))return invalid();
-  auto reply=remote_->peer_send(r.handle,r.offset+off,bytes,ticket,d,destination,false);
+  auto reply=remote_->peer_send(r.handle,r.offset+off,bytes,ticket,d,destination,reuse);
   if(reply.io!=IoStatus::ok||!remote_->active())invalidate();return reply;
 }
 MemoryReply RemotePointers::direct_receive(TcpDeadline d){
