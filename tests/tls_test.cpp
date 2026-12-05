@@ -4,6 +4,7 @@
 #include <rinfabric/memory_rpc.hpp>
 #include <rinfabric/collective.hpp>
 #include <rinfabric/distributed_collective.hpp>
+#include <rinfabric/tile_prefetch.hpp>
 #include <rinfabric/group_phase_plan.hpp>
 #include <rinfabric/async_collective.hpp>
 #include <rinfabric/optimization_policy.hpp>
@@ -2382,6 +2383,31 @@ bool tls_write_progress_roundtrip(const TlsConfig& client,const TlsConfig& serve
 }
 // Independent authenticated rank connections; no shared rank buffer or
 // process-local pointer is used by the distributed coordinator.
+bool tile_prefetch_lifecycle(){
+  std::array<std::uint8_t,4> buf{};
+  std::atomic<bool> entered{false},stopped{false},finished{false};
+  auto load=[&](std::uint64_t off,std::size_t n,std::span<std::uint8_t> b){
+    if(off==0){b[0]=static_cast<std::uint8_t>(n);return true;}
+    if(off==1)return false;
+    if(off==2)throw std::runtime_error("test");
+    entered.store(true);
+    while(!stopped.load())std::this_thread::yield();
+    finished.store(true);return false;
+  };
+  auto stop=[&]{stopped.store(true);};
+  {
+    TilePrefetch worker(load,stop);
+    if(worker.wait()||worker.start(0,0,buf)||!worker.start(0,4,buf)||
+       worker.start(0,4,buf)||!worker.wait()||buf[0]!=4||
+       !worker.start(1,4,buf)||worker.wait()||!worker.start(2,4,buf)||worker.wait())return false;
+    if(!worker.start(3,4,buf))return false;
+    auto end=std::chrono::steady_clock::now()+2s;
+    while(!entered.load()&&std::chrono::steady_clock::now()<end)std::this_thread::yield();
+    if(!entered.load())return false;
+    // Destructor must signal an executing read and join it.
+  }
+  return stopped.load()&&finished.load();
+}
 bool distributed_roundtrip(const TlsConfig& client,const TlsConfig& server,bool mismatch=false,bool bad_ticket=false,bool tiled=false,bool fault=false,unsigned write_fault=0){
   auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
   std::array<DistributedTicket,2> tickets{};tickets[0].fill(13);tickets[1].fill(27);
@@ -2460,9 +2486,16 @@ bool distributed_roundtrip(const TlsConfig& client,const TlsConfig& server,bool 
         std::atomic<bool> reading{false},stopped{false};
         std::atomic<unsigned> read_count{0};
         unsigned writes=0;
+        std::thread::id worker_id{};
+        const auto caller=std::this_thread::get_id();
         auto result=r->submit_tiles({2,bytes,0},
           [&](std::uint64_t off,std::span<std::uint8_t> b){
             if(reading.exchange(true))return false;
+            const auto id=std::this_thread::get_id();
+            if(off){
+              if(id==caller||(worker_id!=std::thread::id{}&&worker_id!=id)){reading.store(false);return false;}
+              worker_id=id;
+            }else if(id!=caller){reading.store(false);return false;}
             std::copy_n(data.begin()+off,b.size(),b.begin());
             ++read_count;reading.store(false);return true;
           },[&](std::uint64_t off,std::span<const std::uint8_t> b){
@@ -2470,7 +2503,7 @@ bool distributed_roundtrip(const TlsConfig& client,const TlsConfig& server,bool 
             std::copy(b.begin(),b.end(),data.begin()+off);++writes;return true;
           },deadline,{}, {}, {},[&]{stopped.store(true);});
         if(result.io!=IoStatus::ok||result.completed!=bytes||result.write_uncertain||
-           reading.load()||stopped.load()||read_count.load()!=3||writes!=3||!check_words(data,3))return false;
+           reading.load()||stopped.load()||read_count.load()!=3||writes!=3||worker_id==std::thread::id{}||!check_words(data,3))return false;
       }
       // Different values on either side of the tile boundary expose
       // erroneous offsets, not just successful transfer sizes.
@@ -3135,7 +3168,7 @@ int main(int argc,char** argv){
   TlsConfig server{TlsRole::server,argv[1],argv[4],argv[5],"client.rinfabric.test"};
   if(argc==8){
     const std::string_view mode=argv[7];
-    if(mode=="--distributed-collective")return distributed_roundtrip(client,server)&&
+    if(mode=="--distributed-collective")return tile_prefetch_lifecycle()&&distributed_roundtrip(client,server)&&
       distributed_roundtrip(client,server,true)&&distributed_roundtrip(client,server,false,true)&&
       distributed_roundtrip(client,server,false,false,true)&&distributed_roundtrip(client,server,false,false,true,true)&&
       distributed_roundtrip(client,server,false,false,false,false,1)&&

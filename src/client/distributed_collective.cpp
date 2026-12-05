@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/distributed_collective.hpp>
+#include <rinfabric/tile_prefetch.hpp>
 #include <rinfabric/fp8.hpp>
 #include <openssl/crypto.h>
 #include <openssl/hmac.h>
@@ -366,24 +367,19 @@ DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const D
       if(in_shards>1)return packed_read(off,req.bytes,n,buf.first(n*in_shards));
       return read(off,buf.first(n));
     };
-    // Future is destroyed before either scratch buffer and load closure. On early wire
-    // failure, request cancellation and join before returning to the
-    // caller that owns the GPU session, leases and callback captures.
-    struct Prefetch {
-      const DistributedPrefetchStop& stop;
-      std::future<bool> future;
-      ~Prefetch(){
-        if(future.valid()){
-          try{stop();}catch(...){}
-          future.wait();
-        }
-      }
-    } prefetch{stop_prefetch,{}};
-    bool prefetched=false;
+    // Exactly one worker per eligible phase, not one per tile.
+    // Destroy it before either scratch buffer and the load closure.
+    std::optional<TilePrefetch<decltype(load),DistributedPrefetchStop>> prefetch;
+    bool prefetched=false,scheduled=false;
     stream_->set_deadline(d);
     auto io=stream_->write_exact(request_wire(req,sequence_));if(io!=IoStatus::ok)return fail(io);
     // The full logical shape must match on every rank before payload.
     io=expect(*stream_,ready_tag,sequence_);if(io!=IoStatus::ok)return fail(io);
+    if(pipeline){
+      try{prefetch.emplace(load,stop_prefetch);}
+      catch(const std::system_error&){pipeline=false;}
+      catch(const std::bad_alloc&){pipeline=false;}
+    }
     while(result.completed<req.bytes){
       const auto off=result.completed;
       const auto n=static_cast<std::size_t>(std::min<std::uint64_t>(tile,req.bytes-off));
@@ -393,12 +389,8 @@ DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const D
         if(pipeline&&req.bytes-off>n){
           const auto following=off+n;
           const auto length=static_cast<std::size_t>(std::min<std::uint64_t>(tile,req.bytes-following));
-          try{
-            prefetch.future=std::async(std::launch::async,[&,following,length]{
-              return load(following,length,next);
-            });
-          }catch(const std::system_error&){pipeline=false;}
-           catch(const std::bad_alloc&){pipeline=false;}
+          scheduled=prefetch->start(following,length,next);
+          if(!scheduled)return fail(IoStatus::error);
         }
         io=stream_->write_exact(std::span(scratch).first(n*in_shards));
         if(io!=IoStatus::ok)return fail(io);
@@ -420,8 +412,9 @@ DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const D
       // The memory TLS connection is single-owner. Join the next
       // read before current GPU writes or completion fencing. No
       // speculative writes, no next tile on the wire before confirm.
-      if(prefetch.future.valid()){
-        if(!prefetch.future.get())return fail(IoStatus::error);
+      if(scheduled){
+        const bool ok=prefetch->wait();scheduled=false;
+        if(!ok)return fail(IoStatus::error);
         prefetched=true;
       }
       result.write_uncertain=out_shards!=0;
