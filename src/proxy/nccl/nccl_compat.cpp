@@ -3,6 +3,7 @@
 #include <rinfabric/proxy_collective.h>
 #include <rinfabric/distributed_collective.hpp>
 #include <rinfabric/group_partition.hpp>
+#include <rinfabric/group_phase_plan.hpp>
 #include <openssl/crypto.h>
 #include <openssl/ssl.h>
 #include <future>
@@ -401,7 +402,7 @@ ncclResult_t ncclGroupEnd(){
     auto is_peer=[](RinFabricCollectiveOpV1 op){return op==RINFABRIC_SEND_V3||op==RINFABRIC_RECV_V3;};
     struct Prepared {
       std::shared_ptr<Comm> comm;
-      bool p2p=false,explicit_stream=false;
+      GroupPhasePlan<group_limit> phases{};
       std::array<RinFabricDistributedPeerMessageV1,group_limit> messages{};
       std::array<CUstream,group_limit> streams{};
     };
@@ -415,13 +416,14 @@ ncclResult_t ncclGroupEnd(){
       auto& out=prepared[i];
       out.comm=find(part.key);if(!out.comm)return ncclInvalidArgument;
       contexts[i]=out.comm->context;order[i]=i;
-      out.p2p=is_peer(batch.ops[part.indices[0]].op);
+      out.phases=plan_group_phases<group_limit>(part.count,[&](std::size_t j){
+        return is_peer(batch.ops[part.indices[j]].op);
+      });
+      if(!out.phases.valid)return ncclInvalidUsage;
       for(std::size_t j=0;j<part.count;++j){
         const auto& op=batch.ops[part.indices[j]];
-        if(is_peer(op.op)!=out.p2p)return ncclInvalidUsage;
-        if(out.p2p)out.messages[j]={op.op,op.type,op.op==RINFABRIC_SEND_V3?op.send:op.recv,op.bytes,op.root};
+        if(is_peer(op.op))out.messages[j]={op.op,op.type,op.op==RINFABRIC_SEND_V3?op.send:op.recv,op.bytes,op.root};
         out.streams[j]=reinterpret_cast<CUstream>(op.stream);
-        out.explicit_stream|=reinterpret_cast<std::uintptr_t>(out.streams[j])>2;
       }
     }
     // Each proxy worker owns its context mutex for the entire remote
@@ -447,25 +449,42 @@ ncclResult_t ncclGroupEnd(){
     auto execute=[&](std::size_t i)->ncclResult_t{
       const auto& part=batch.partition.parts[i];
       auto& item=prepared[i];auto& c=*item.comm;
-      if(item.p2p){
+      return run_group_phases(item.phases,ncclSuccess,[&](const auto& phase)->ncclResult_t{
+        // A prior phase may have returned only host admission. Its
+        // terminal success (including device fences) is mandatory
+        // before using its output or submitting the next descriptor.
+        auto prior=reap(c,true);if(prior!=ncclSuccess)return prior;
+        if(!phase.peer)return submit_locked(c,batch.ops[part.indices[phase.begin]]);
+        const auto streams=std::span(item.streams).subspan(phase.begin,phase.count);
+        const auto messages=std::span(item.messages).subspan(phase.begin,phase.count);
+        const bool explicit_stream=std::any_of(streams.begin(),streams.end(),
+          [](CUstream stream){return reinterpret_cast<std::uintptr_t>(stream)>2;});
         CUresult rc;
-        if(item.explicit_stream){
-          rc=rinfabricDistributedPeerBatchEnqueueV2(c.bridge,item.messages.data(),part.count,
-            item.streams.data(),c.timeout,&c.job);
+        if(explicit_stream){
+          rc=rinfabricDistributedPeerBatchEnqueueV2(c.bridge,messages.data(),phase.count,
+            streams.data(),c.timeout,&c.job);
         }else{
           RinFabricDistributedProgressV1 progress{};
-          rc=rinfabricDistributedPeerBatchV2(c.bridge,item.messages.data(),part.count,item.streams.data(),c.timeout,&progress);
+          rc=rinfabricDistributedPeerBatchV2(c.bridge,messages.data(),phase.count,streams.data(),c.timeout,&progress);
         }
         if(rc!=CUDA_SUCCESS)c.error=rc==CUDA_ERROR_NOT_READY?ncclTimeout:convert(rc);
-      }else{
-        for(std::size_t j=0;j<part.count;++j){
-          auto rc=submit_locked(c,batch.ops[part.indices[j]]);
-          if(rc!=ncclSuccess)return rc;
-        }
-      }
-      return c.error;
+        return c.error;
+      });
     };
-    if(count==1)return execute(0); // preserve legacy host-asynchronous single-group return
+    auto poison=[&](Comm& c,ncclResult_t error){
+      if(c.error==ncclSuccess)c.error=error==ncclInProgress?ncclTimeout:error;
+      if(!c.job&&c.bridge&&rinfabricDistributedAbortV1(c.bridge)==CUDA_SUCCESS)c.bridge=0;
+    };
+    if(count==1){
+      // As before, the final explicit-stream phase can return after
+      // admission. Earlier phases must have terminal success.
+      auto rc=execute(0);
+      if(rc!=ncclSuccess&&prepared[0].phases.mixed){
+        poison(*prepared[0].comm,rc);
+        return prepared[0].comm->error;
+      }
+      return rc;
+    }
     // All workers are constructed before opening the start gate. Each
     // worker uses an independent context and runs its own ordered
     // communicator sub-batch. Outer GroupEnd joins terminal results.
@@ -488,8 +507,7 @@ ncclResult_t ncclGroupEnd(){
       // reaped; its later success must not clear this group error.
       for(std::size_t i=0;i<count;++i){
         auto& c=*prepared[i].comm;
-        if(c.error==ncclSuccess)c.error=first;
-        if(!c.job&&c.bridge&&rinfabricDistributedAbortV1(c.bridge)==CUDA_SUCCESS)c.bridge=0;
+        poison(c,first);
       }
     }
     return first;

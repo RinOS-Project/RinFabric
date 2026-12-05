@@ -4,6 +4,7 @@
 #include <rinfabric/memory_rpc.hpp>
 #include <rinfabric/collective.hpp>
 #include <rinfabric/distributed_collective.hpp>
+#include <rinfabric/group_phase_plan.hpp>
 #include <rinfabric/async_collective.hpp>
 #include <rinfabric/optimization_policy.hpp>
 #include <future>
@@ -2996,6 +2997,89 @@ bool distributed_batch_overlap(const TlsConfig& client,const TlsConfig& server,b
   auto r0=rank(0),r1=a.get(),r2=b.get(),r3=c.get();auto status=service.get();
   return r0&&r1&&r2&&r3&&(fault?status!=IoStatus::ok:status==IoStatus::ok);
 }
+bool distributed_mixed_group(const TlsConfig& client,const TlsConfig& server,bool mismatch){
+  auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
+  std::array<DistributedTicket,3> tickets{};for(std::size_t i=0;i<3;++i)tickets[i].fill(static_cast<std::uint8_t>(121+i));
+  const auto deadline=std::chrono::steady_clock::now()+10s;
+  auto service=std::async(std::launch::async,[&]{return serve_distributed_group(*listener,server,tickets,deadline,5s);});
+  auto rank=[&](std::size_t rank){
+    IoStatus io;auto r=DistributedRank::connect("127.0.0.1",listener->port(),client,rank,3,tickets[rank],deadline,io);
+    if(!r)return false;
+    using T=DistributedType;
+    enum Step {gather,send_a,recv_a,sum,send_b,recv_b,final_gather};
+    // Rank 2 skips the first P2P phase and rank 0 skips the second.
+    // Their collective ordinals still agree. Local call order for
+    // the two messages of the first P2P phase differs.
+    std::vector<Step> ops;
+    if(rank==0)ops={gather,send_a,recv_a,sum,final_gather};
+    if(rank==1)ops={gather,recv_a,send_a,sum,send_b,final_gather};
+    if(rank==2)ops={gather,sum,recv_b,final_gather};
+    auto plan=plan_group_phases<16>(ops.size(),[&](auto i){
+      return ops[i]==send_a||ops[i]==recv_a||ops[i]==send_b||ops[i]==recv_b;
+    });
+    if(!plan.valid||!plan.mixed)return false;
+    std::array<std::uint8_t,4> send{},recv{};recv.fill(91);
+    std::array<std::uint8_t,3> gathered{};
+    std::array<std::uint8_t,1> input{static_cast<std::uint8_t>(rank+1)},reduced{91},received_b{91};
+    send.fill(input[0]);
+    unsigned successful=0;
+    bool callbacks=false;
+    auto result=run_group_phases(plan,IoStatus::ok,[&](auto phase)->IoStatus{
+      IoStatus rc=IoStatus::invalid_frame;
+      if(!phase.peer){
+        switch(ops[phase.begin]){
+          case gather:
+            rc=r->submit({1,1,0,T::u8},input,gathered,deadline);
+            if(rc==IoStatus::ok&&gathered!=std::array<std::uint8_t,3>{1,2,3})return IoStatus::error;
+            break;
+          case sum:
+            // Consume the earlier P2P output. Rank 2 never participated.
+            input[0]=rank==2?3:recv[0];
+            rc=r->submit({2,1,0,T::u8},input,reduced,deadline);
+            if(rc==IoStatus::ok&&reduced[0]!=6)return IoStatus::error;
+            break;
+          case final_gather:
+            input[0]=rank==2?received_b[0]:reduced[0];
+            rc=r->submit({1,1,0,T::u8},input,gathered,deadline);
+            if(rc==IoStatus::ok&&gathered!=std::array<std::uint8_t,3>{6,6,6})return IoStatus::error;
+            break;
+          default:return IoStatus::invalid_frame;
+        }
+      }else{
+        std::array<DistributedPeerMessage,2> desc{};
+        for(std::size_t j=0;j<phase.count;++j){
+          switch(ops[phase.begin+j]){
+            case send_a:desc[j]={true,1-rank,rank==0?T::u8:T::u32,rank==0?3u:4u};break;
+            case recv_a:desc[j]={false,1-rank,rank==0?T::u32:mismatch?T::i8:T::u8,rank==0?4u:3u};break;
+            case send_b:desc[j]={true,2,T::u8,1};break;
+            case recv_b:desc[j]={false,1,T::u8,1};break;
+            default:return IoStatus::invalid_frame;
+          }
+        }
+        auto p=r->submit_peer_batch(std::span(desc).first(phase.count),
+          [&](std::size_t j,std::uint64_t off,std::span<std::uint8_t> data){
+            callbacks=true;
+            if(ops[phase.begin+j]==send_b)std::copy_n(reduced.begin()+off,data.size(),data.begin());
+            else std::copy_n(send.begin()+off,data.size(),data.begin());
+            return true;
+          },[&](std::size_t j,std::uint64_t off,std::span<const std::uint8_t> data){
+            callbacks=true;
+            if(ops[phase.begin+j]==recv_b)std::copy(data.begin(),data.end(),received_b.begin()+off);
+            else std::copy(data.begin(),data.end(),recv.begin()+off);
+            return true;
+          },deadline);
+        rc=p.io;
+      }
+      if(rc==IoStatus::ok)++successful;
+      return rc;
+    });
+    if(mismatch)return result!=IoStatus::ok&&successful==1&&!callbacks&&reduced[0]==91&&received_b[0]==91&&recv[0]==91;
+    return result==IoStatus::ok&&successful==plan.count&&r->close(deadline)==IoStatus::ok;
+  };
+  auto a=std::async(std::launch::async,rank,1),b=std::async(std::launch::async,rank,2);
+  const auto r0=rank(0),r1=a.get(),r2=b.get();const auto result=service.get();
+  return r0&&r1&&r2&&result==(mismatch?IoStatus::invalid_frame:IoStatus::ok);
+}
 int main(int argc,char** argv){
   if(argc!=7&&argc!=8)return 1;
   TlsConfig client{TlsRole::client,argv[1],argv[2],argv[3],"server.rinfabric.test"};
@@ -3024,6 +3108,8 @@ int main(int argc,char** argv){
       distributed_batch_roundtrip(client,server,true)?0:104;
     if(mode=="--distributed-batch-overlap")return distributed_batch_overlap(client,server,false)&&
       distributed_batch_overlap(client,server,true)?0:105;
+    if(mode=="--distributed-mixed-group")return distributed_mixed_group(client,server,false)&&
+      distributed_mixed_group(client,server,true)?0:106;
     if(mode=="--distributed-fp8")return distributed_fp8_roundtrip(client,server,false)&&
       distributed_fp8_roundtrip(client,server,true)?0:99;
     if(mode=="--rpc-benchmark")return rpc_batch_benchmark(client,server)?0:11;
