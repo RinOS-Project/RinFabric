@@ -2242,6 +2242,53 @@ RF_EXPORT CUresult CUDAAPI rinfabricDistributedCloseV1(std::uint64_t comm,std::u
     group->connection.reset();erase_distributed(comm);return distributed_status(io);
   }catch(...){return CUDA_ERROR_UNKNOWN;}
 }
+// Consume the live bridge after positive close admission, including
+// terminal TLS failure. A busy bridge is never consumed on rejection.
+RF_EXPORT CUresult CUDAAPI rinfabricDistributedCloseEnqueueV1(std::uint64_t comm,
+    std::uint32_t timeout_ms,std::uint64_t* job){
+  if(job)*job=0;
+  if(staged_comm){staged_comm->batch.reject();return CUDA_ERROR_INVALID_VALUE;}
+  if(!job||!timeout_ms||timeout_ms>600000)return CUDA_ERROR_INVALID_VALUE;
+  try{
+    auto group=find_distributed(comm);if(!group)return CUDA_ERROR_INVALID_HANDLE;
+    (void)state();
+    const auto end=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms);
+    auto admission=std::make_shared<std::promise<CUresult>>();auto ready=admission->get_future();
+    auto& registry=collective_jobs();std::uint64_t id=0;
+    {
+      std::lock_guard lock(registry.mutex);
+      if(registry.jobs.size()>=async_collective_limit||registry.next==std::numeric_limits<std::uint64_t>::max())
+        return CUDA_ERROR_OUT_OF_MEMORY;
+      id=registry.next++;auto slot=registry.jobs.try_emplace(id).first;
+      try{
+        slot->second=std::async(std::launch::async,[group,comm,end,admission]{
+          CollectiveJobResult result{};result.distributed=true;
+          std::unique_lock operation(group->mutex,std::try_to_lock);
+          if(!operation.owns_lock()){result.status=CUDA_ERROR_NOT_READY;admission->set_value(result.status);return result;}
+          if(!group->connection){erase_distributed(comm);result.status=CUDA_ERROR_INVALID_HANDLE;admission->set_value(result.status);return result;}
+          if(std::chrono::steady_clock::now()>=end){result.status=CUDA_ERROR_NOT_READY;admission->set_value(result.status);return result;}
+          // Close is now the exclusive owner. The registry no longer
+          // exposes this bridge to new submissions; already-held
+          // shared references cannot acquire its operation mutex.
+          erase_distributed(comm);
+          struct Retire {DistributedCommunicator& group;~Retire(){group.connection.reset();}} retire{*group};
+          admission->set_value(CUDA_SUCCESS);
+          try{result.status=distributed_status(group->connection->close(end));}
+          catch(const std::bad_alloc&){result.status=CUDA_ERROR_OUT_OF_MEMORY;}
+          catch(...){result.status=CUDA_ERROR_UNKNOWN;}
+          result.completed=result.status==CUDA_SUCCESS?1:0;
+          return result;
+        }).share();
+      }catch(...){registry.jobs.erase(slot);throw;}
+    }
+    auto rc=ready.get();
+    if(rc!=CUDA_SUCCESS){
+      auto f=find_collective_job(id);if(f.valid())f.wait();
+      std::lock_guard lock(registry.mutex);registry.jobs.erase(id);return rc;
+    }
+    *job=id;return CUDA_SUCCESS;
+  }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}catch(...){return CUDA_ERROR_UNKNOWN;}
+}
 RF_EXPORT CUresult CUDAAPI rinfabricDistributedAbortV1(std::uint64_t comm){
   try{
     auto group=find_distributed(comm);if(!group)return CUDA_ERROR_INVALID_HANDLE;

@@ -67,6 +67,7 @@ EXPORTS
     rinfabricDistributedGroupEnqueueV1
     rinfabricDistributedJobResultV1
     rinfabricDistributedCloseV1
+    rinfabricDistributedCloseEnqueueV1
     rinfabricDistributedAbortV1
     cuMemcpyDtoD_v2
     cuMemcpyHtoDAsync_v2

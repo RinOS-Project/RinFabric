@@ -594,3 +594,5 @@
 - [x] Add multi-phase nonblocking explicit-stream groups via versioned CUDA proxy group enqueue, full local prevalidation, pinned context/communicator, fused contiguous P2P phases, single deadline and job retirement. Windows export added. GPU integration and CI verification pending.
 
 - [x] Route nonblocking implicit/default, legacy and PTDS NCCL rank/group operations through the context-owned group enqueue worker. All special tokens conservatively fence the entire context, avoiding worker PTDS aliasing; explicit-only old rank ABI and optimized explicit path unchanged. GPU-free ABI negative test added; positive GPU validation pending.
+
+- [x] Add nonblocking communicator close admission through rinfabricDistributedCloseEnqueueV1, terminal job query/release, consume-once bridge ownership and retryable NCCL Destroy; Finalize and Abort honor closing state. Windows export and GPU-free invalid ABI cases added. Forced cancellation and positive integration validation remain pending.

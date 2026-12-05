@@ -31,5 +31,10 @@ int main(){
     op.stream=reinterpret_cast<CUstream>(token);job=123;
     if(rinfabricDistributedGroupEnqueueV1(0,&op,1,100,&job)!=CUDA_ERROR_INVALID_HANDLE||job)return 18;
   }
+  job=123;
+  if(rinfabricDistributedCloseEnqueueV1(0,0,&job)!=CUDA_ERROR_INVALID_VALUE||job)return 19;
+  job=123;
+  if(rinfabricDistributedCloseEnqueueV1(0,100,&job)!=CUDA_ERROR_INVALID_HANDLE||job)return 20;
+  if(rinfabricDistributedCloseEnqueueV1(0,100,nullptr)!=CUDA_ERROR_INVALID_VALUE)return 21;
   return 0;
 }

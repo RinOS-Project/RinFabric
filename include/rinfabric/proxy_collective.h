@@ -259,6 +259,10 @@ typedef struct RinFabricDistributedGroupOpV1 {
 CUresult CUDAAPI rinfabricDistributedGroupEnqueueV1(uint64_t comm,
   const RinFabricDistributedGroupOpV1* ops,size_t count,uint32_t timeout_ms,uint64_t* job);
 CUresult CUDAAPI rinfabricDistributedCloseV1(uint64_t comm,uint32_t timeout_ms);
+// On successful admission the bridge is consumed; the job owns close
+// until terminal query/release. Busy rejection leaves the bridge live.
+// A terminal job CUDA_ERROR_NOT_READY denotes network timeout.
+CUresult CUDAAPI rinfabricDistributedCloseEnqueueV1(uint64_t comm,uint32_t timeout_ms,uint64_t* job);
 CUresult CUDAAPI rinfabricDistributedAbortV1(uint64_t comm);
 #ifdef __cplusplus
 }

@@ -99,7 +99,8 @@ RF_NCCL_API ncclResult_t ncclCommInitAll(ncclComm_t*,int,const int*);
 // poll ncclCommGetAsyncError before using it. Unsupported tuning fails
 // before network IO. Nonblocking groups support ordered phases per communicator. Implicit,
 // legacy and per-thread default streams use conservative context fences.
-// Destroy still performs collective close.
+// Nonblocking Destroy starts collective close, returns ncclInProgress;
+// poll async error then retry Destroy to consume the terminal handle.
 RF_NCCL_API ncclResult_t ncclCommInitRankConfig(ncclComm_t*,int,ncclUniqueId,int,ncclConfig_t*);
 RF_NCCL_API ncclResult_t ncclCommCount(ncclComm_t,int*);
 RF_NCCL_API ncclResult_t ncclCommUserRank(ncclComm_t,int*);

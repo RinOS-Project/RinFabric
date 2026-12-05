@@ -53,7 +53,7 @@ struct AsyncDataGroup {
 };
 struct Comm {
   std::mutex mutex;
-  uint64_t bridge=0,job=0,init_job=0;
+  uint64_t bridge=0,job=0,init_job=0,close_job=0;
   CUcontext context=nullptr;
   int rank=0,ranks=0,device=0;
   bool finalized=false,closed=false,nonblocking=false,finalizing=false,aborting=false;
@@ -61,6 +61,7 @@ struct Comm {
   unsigned timeout=default_timeout;
   std::shared_ptr<LocalInitAll> local;
   bool primary_owned=false;
+  bool closing=false;
   std::shared_ptr<AsyncInitGroup> async_init;
   std::size_t async_index=0;
   std::shared_ptr<AsyncDataGroup> async_data;
@@ -282,7 +283,27 @@ ncclResult_t poll_data_group(Comm& c){
   c.async_data.reset();
   return c.error;
 }
+ncclResult_t poll_close(Comm& c){
+  if(!c.close_job)return c.error;
+  CUresult completion=CUDA_ERROR_UNKNOWN;
+  auto rc=rinfabricCollectiveJobQueryV1(c.close_job,&completion);
+  if(rc==CUDA_ERROR_NOT_READY)return ncclInProgress;
+  if(rc!=CUDA_SUCCESS){
+    if(c.error==ncclSuccess)c.error=convert(rc);
+    if(rc!=CUDA_ERROR_INVALID_HANDLE)return ncclInProgress;
+    c.close_job=0;return c.error;
+  }
+  rc=rinfabricCollectiveJobReleaseV1(c.close_job);
+  if(rc!=CUDA_SUCCESS&&rc!=CUDA_ERROR_INVALID_HANDLE){
+    if(rc!=CUDA_ERROR_NOT_READY&&c.error==ncclSuccess)c.error=convert(rc);
+    return ncclInProgress;
+  }
+  c.close_job=0;
+  if(c.error==ncclSuccess)c.error=completion==CUDA_ERROR_NOT_READY?ncclTimeout:convert(completion);
+  return c.error;
+}
 ncclResult_t reap(Comm& c,bool wait){
+  if(c.closing)return poll_close(c);
   auto initial=poll_initialization(c);
   if(c.init_job||c.async_init)return initial;
   if(c.async_data)return poll_data_group(c);
@@ -383,7 +404,7 @@ RinFabricDistributedTypeV2 wire_type(ncclDataType_t t){
   }
 }
 ncclResult_t submit_locked(Comm& c,const Operation& op){
-  if(c.closed||c.finalized||c.finalizing||c.aborting||(c.local&&c.local->retiring.load()))return ncclInvalidUsage;
+  if(c.closed||c.finalized||c.finalizing||c.aborting||c.closing||(c.local&&c.local->retiring.load()))return ncclInvalidUsage;
   auto initial=poll_initialization(c);
   if(initial!=ncclSuccess)return initial==ncclInProgress?ncclInvalidUsage:initial;
   auto prior=reap(c,!c.nonblocking);if(prior!=ncclSuccess)return prior==ncclInProgress&&c.nonblocking?ncclInvalidUsage:prior;
@@ -440,7 +461,7 @@ ncclResult_t dispatch(RinFabricCollectiveOpV1 op,const void* send,void* recv,siz
       std::lock_guard lock(c->mutex);
       // The complete group shape and uniform mode are checked before
       // admission; special streams use a context-wide fence.
-      if(c->closed||c->finalized||c->finalizing||c->aborting||c->error!=ncclSuccess||
+      if(c->closed||c->finalized||c->finalizing||c->aborting||c->closing||c->error!=ncclSuccess||
          (c->local&&c->local->retiring.load()))
         return reject(ncclInvalidUsage);
       if(!group.partition.add(handle,group.size))return reject(ncclInvalidUsage);
@@ -568,7 +589,7 @@ ncclResult_t ncclCommGetAsyncError(ncclComm_t h,ncclResult_t* out){
   return protect([&]{auto c=find(h);if(!c)return ncclInvalidArgument;std::lock_guard l(c->mutex);
     if(c->closed)return ncclInvalidArgument;
     auto result=reap(*c,false);
-    if(c->aborting&&!c->init_job&&!c->async_init&&!c->async_data&&!c->job){
+    if(c->aborting&&!c->init_job&&!c->async_init&&!c->async_data&&!c->job&&!c->close_job){
       if(c->bridge){
         auto rc=rinfabricDistributedAbortV1(c->bridge);
         if(rc==CUDA_ERROR_NOT_READY){*out=ncclInProgress;return ncclSuccess;}
@@ -585,7 +606,7 @@ ncclResult_t ncclCommFinalize(ncclComm_t h){
   if(group.depth)return reject(ncclInvalidUsage);
   return protect([&]{auto c=find(h);if(!c)return ncclInvalidArgument;std::lock_guard l(c->mutex);
     if(c->closed)return ncclInvalidArgument;
-    if(c->aborting)return ncclInvalidUsage;
+    if(c->aborting||c->closing)return ncclInvalidUsage;
     auto initial=poll_initialization(*c);if(initial!=ncclSuccess)return initial;
     if(c->nonblocking)c->finalizing=true;
     auto result=reap(*c,!c->nonblocking);
@@ -597,6 +618,11 @@ ncclResult_t ncclCommDestroy(ncclComm_t h){
   return protect([&]{auto c=find(h);if(!c)return ncclInvalidArgument;std::lock_guard l(c->mutex);
     if(c->closed)return ncclInvalidArgument;
     if(c->aborting)return ncclInvalidUsage;
+    if(c->closing){
+      auto result=poll_close(*c);
+      if(c->close_job)return ncclInProgress;
+      c->closed=true;erase(h);return result;
+    }
     auto result=reap(*c,!c->nonblocking);
     if(c->init_job||c->async_init||c->async_data||c->job)return result;
     if(c->nonblocking&&result==ncclSuccess&&!c->finalized){
@@ -610,6 +636,13 @@ ncclResult_t ncclCommDestroy(ncclComm_t h){
       c->closed=true;erase(h);
       return result==ncclSuccess?rc:result;
     }
+    if(c->nonblocking&&result==ncclSuccess&&c->bridge){
+      auto rc=rinfabricDistributedCloseEnqueueV1(c->bridge,c->timeout,&c->close_job);
+      if(rc==CUDA_ERROR_NOT_READY)return ncclInProgress;
+      if(rc==CUDA_ERROR_INVALID_HANDLE){c->bridge=0;c->closed=true;erase(h);return convert(rc);}
+      if(rc!=CUDA_SUCCESS)return convert(rc);
+      c->bridge=0;c->closing=true;return ncclInProgress;
+    }
     auto rc=!c->bridge?CUDA_SUCCESS:result==ncclSuccess?rinfabricDistributedCloseV1(c->bridge,c->timeout):rinfabricDistributedAbortV1(c->bridge);
     if(rc==CUDA_ERROR_NOT_READY)return ncclInProgress;
     c->closed=true;erase(h);return result==ncclSuccess?convert(rc):result;});
@@ -622,7 +655,7 @@ ncclResult_t ncclCommAbort(ncclComm_t h){
     // Once abort is requested, forbid all future operations, and
     // retain ownership until both jobs can be positively reaped.
     c->aborting=true;
-    reap(*c,false);if(c->init_job||c->async_init||c->async_data||c->job)return ncclInProgress;
+    reap(*c,false);if(c->init_job||c->async_init||c->async_data||c->job||c->close_job)return ncclInProgress;
     if(c->local){
       auto rc=retire_local(*c,true);
       if(c->primary_owned||rc==ncclInProgress||c->bridge)return rc;
@@ -840,7 +873,7 @@ ncclResult_t ncclGroupEnd(){
     const bool nonblocking=prepared[0].comm->nonblocking;
     for(std::size_t i=0;i<count;++i){
       auto& c=*prepared[i].comm;
-      if(c.closed||c.finalized||c.finalizing||c.aborting||c.nonblocking!=nonblocking||
+      if(c.closed||c.finalized||c.finalizing||c.aborting||c.closing||c.nonblocking!=nonblocking||
          (c.local&&c.local->retiring.load()))return ncclInvalidUsage;
       if(c.error!=ncclSuccess)return c.error;
     }
