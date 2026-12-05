@@ -22,5 +22,9 @@ int main(){
      !collectives.valid||collectives.mixed||collectives.count!=8)return 5;
   if(plan_group_phases<8>(0,[](auto){return true;}).valid||
      plan_group_phases<8>(9,[](auto){return true;}).valid)return 6;
+  const auto single=plan_group_phases<8>(1,[](auto){return false;});
+  if(!single_admission_phase(single)||!single_admission_phase(peers)||
+     single_admission_phase(plan)||single_admission_phase(collectives)||
+     single_admission_phase(plan_group_phases<8>(0,[](auto){return true;})))return 7;
   return 0;
 }

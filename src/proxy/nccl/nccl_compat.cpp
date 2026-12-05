@@ -44,6 +44,13 @@ struct AsyncInitGroup {
   std::future<std::shared_ptr<GroupInitResult>> worker;
   std::shared_ptr<GroupInitResult> result;
 };
+// All admitted job IDs stay owned by this shared batch until terminal
+// query and release. No background NCCL thread or Comm reference cycle.
+struct AsyncDataGroup {
+  std::mutex mutex;
+  std::array<uint64_t,group_comm_limit> jobs{};
+  ncclResult_t error=ncclSuccess;
+};
 struct Comm {
   std::mutex mutex;
   uint64_t bridge=0,job=0,init_job=0;
@@ -56,6 +63,7 @@ struct Comm {
   bool primary_owned=false;
   std::shared_ptr<AsyncInitGroup> async_init;
   std::size_t async_index=0;
+  std::shared_ptr<AsyncDataGroup> async_data;
 };
 struct Registry {
   std::mutex mutex;
@@ -244,9 +252,40 @@ ncclResult_t poll_initialization(Comm& c){
   if(c.error==ncclSuccess&&!c.bridge)c.error=ncclInternalError;
   return c.error;
 }
+ncclResult_t poll_data_group(Comm& c){
+  if(!c.async_data)return c.error;
+  auto owner=c.async_data;
+  std::lock_guard lock(owner->mutex);
+  bool pending=false;
+  for(auto& job:owner->jobs){
+    if(!job)continue;
+    CUresult completion=CUDA_ERROR_UNKNOWN;
+    auto rc=rinfabricCollectiveJobQueryV1(job,&completion);
+    if(rc==CUDA_ERROR_NOT_READY){pending=true;continue;}
+    if(rc!=CUDA_SUCCESS){
+      if(owner->error==ncclSuccess)owner->error=convert(rc);
+      if(rc==CUDA_ERROR_INVALID_HANDLE)job=0;
+      else pending=true;
+      continue;
+    }
+    rc=rinfabricCollectiveJobReleaseV1(job);
+    if(rc!=CUDA_SUCCESS&&rc!=CUDA_ERROR_INVALID_HANDLE){
+      if(rc!=CUDA_ERROR_NOT_READY&&owner->error==ncclSuccess)owner->error=convert(rc);
+      pending=true;continue;
+    }
+    job=0;
+    if(owner->error==ncclSuccess&&completion!=CUDA_SUCCESS)
+      owner->error=completion==CUDA_ERROR_NOT_READY?ncclTimeout:convert(completion);
+  }
+  if(pending)return ncclInProgress;
+  if(c.error==ncclSuccess)c.error=owner->error;
+  c.async_data.reset();
+  return c.error;
+}
 ncclResult_t reap(Comm& c,bool wait){
   auto initial=poll_initialization(c);
   if(c.init_job||c.async_init)return initial;
+  if(c.async_data)return poll_data_group(c);
   if(!c.job)return c.error;
   CUresult completion=CUDA_ERROR_UNKNOWN;
   auto r=wait?rinfabricCollectiveJobWaitV1(c.job,c.timeout,&completion):
@@ -397,10 +436,10 @@ ncclResult_t dispatch(RinFabricCollectiveOpV1 op,const void* send,void* recv,siz
     if(group.depth){
       if(group.size==group.ops.size())return reject(ncclInvalidUsage);
       std::lock_guard lock(c->mutex);
-      // GroupEnd can wait between phases and on multiple workers.
-      // Nonblocking grouped execution needs its own asynchronous
-      // group lifetime; do not silently use the blocking path.
-      if(c->nonblocking||c->closed||c->finalized||c->finalizing||c->aborting||c->error!=ncclSuccess||
+      // Nonblocking submission requires explicit streams and uniform
+      // mode. The complete group shape is checked before admission.
+      if(c->nonblocking&&reinterpret_cast<std::uintptr_t>(stream)<=2)return reject(ncclInvalidUsage);
+      if(c->closed||c->finalized||c->finalizing||c->aborting||c->error!=ncclSuccess||
          (c->local&&c->local->retiring.load()))
         return reject(ncclInvalidUsage);
       if(!group.partition.add(handle,group.size))return reject(ncclInvalidUsage);
@@ -528,7 +567,7 @@ ncclResult_t ncclCommGetAsyncError(ncclComm_t h,ncclResult_t* out){
   return protect([&]{auto c=find(h);if(!c)return ncclInvalidArgument;std::lock_guard l(c->mutex);
     if(c->closed)return ncclInvalidArgument;
     auto result=reap(*c,false);
-    if(c->aborting&&!c->init_job&&!c->async_init&&!c->job){
+    if(c->aborting&&!c->init_job&&!c->async_init&&!c->async_data&&!c->job){
       if(c->bridge){
         auto rc=rinfabricDistributedAbortV1(c->bridge);
         if(rc==CUDA_ERROR_NOT_READY){*out=ncclInProgress;return ncclSuccess;}
@@ -558,7 +597,7 @@ ncclResult_t ncclCommDestroy(ncclComm_t h){
     if(c->closed)return ncclInvalidArgument;
     if(c->aborting)return ncclInvalidUsage;
     auto result=reap(*c,!c->nonblocking);
-    if(c->init_job||c->async_init||c->job)return result;
+    if(c->init_job||c->async_init||c->async_data||c->job)return result;
     if(c->nonblocking&&result==ncclSuccess&&!c->finalized){
       if(!c->finalizing)return ncclInvalidUsage;
       c->finalizing=false;c->finalized=true;
@@ -582,7 +621,7 @@ ncclResult_t ncclCommAbort(ncclComm_t h){
     // Once abort is requested, forbid all future operations, and
     // retain ownership until both jobs can be positively reaped.
     c->aborting=true;
-    reap(*c,false);if(c->init_job||c->async_init||c->job)return ncclInProgress;
+    reap(*c,false);if(c->init_job||c->async_init||c->async_data||c->job)return ncclInProgress;
     if(c->local){
       auto rc=retire_local(*c,true);
       if(c->primary_owned||rc==ncclInProgress||c->bridge)return rc;
@@ -797,16 +836,59 @@ ncclResult_t ncclGroupEnd(){
     });
     std::array<std::unique_lock<std::mutex>,group_comm_limit> locks{};
     for(std::size_t i=0;i<count;++i)locks[i]=std::unique_lock(prepared[order[i]].comm->mutex);
+    const bool nonblocking=prepared[0].comm->nonblocking;
     for(std::size_t i=0;i<count;++i){
       auto& c=*prepared[i].comm;
-      if(c.closed||c.finalized||!c.bridge||(c.local&&c.local->retiring.load()))return ncclInvalidUsage;
+      if(c.closed||c.finalized||c.finalizing||c.aborting||c.nonblocking!=nonblocking||
+         (c.local&&c.local->retiring.load()))return ncclInvalidUsage;
       if(c.error!=ncclSuccess)return c.error;
+      if(nonblocking&&!single_admission_phase(prepared[i].phases))return ncclInvalidUsage;
+      if(nonblocking){
+        const auto& part=batch.partition.parts[i];
+        for(std::size_t j=0;j<part.count;++j)
+          if(reinterpret_cast<std::uintptr_t>(prepared[i].streams[j])<=2)return ncclInvalidUsage;
+      }
     }
     // No new operation before all prior jobs have terminal success.
     // Each existing job already has its own absolute proxy deadline.
     for(std::size_t i=0;i<count;++i){
-      auto prior=reap(*prepared[i].comm,true);
-      if(prior!=ncclSuccess)return prior;
+      auto& c=*prepared[i].comm;
+      auto prior=reap(c,!nonblocking);
+      if(prior!=ncclSuccess)return nonblocking&&prior==ncclInProgress?ncclInvalidUsage:prior;
+      if(!c.bridge)return ncclInvalidUsage;
+    }
+    if(nonblocking){
+      auto owner=std::make_shared<AsyncDataGroup>();
+      std::array<ncclResult_t,group_comm_limit> statuses{};
+      // Wait for local admission (stream validation and dependency
+      // setup), never for successful device/network completion. No
+      // deferred submission can race later caller CUDA operations.
+      if(!run_group_workers(count,[&](std::size_t i)noexcept{
+        return protect([&]{
+          const auto& part=batch.partition.parts[i];auto& item=prepared[i];auto& c=*item.comm;
+          const auto& op=batch.ops[part.indices[0]];
+          CUresult rc;
+          if(item.phases.phases[0].peer)
+            rc=rinfabricDistributedPeerBatchEnqueueV2(c.bridge,item.messages.data(),part.count,
+              item.streams.data(),c.timeout,&owner->jobs[i]);
+          else
+            rc=rinfabricDistributedEnqueueV4(c.bridge,op.op,op.type,op.reduction,op.send,op.recv,
+              op.bytes,op.root,op.source,item.streams[0],c.timeout,&owner->jobs[i]);
+          if(rc!=CUDA_SUCCESS)return rc==CUDA_ERROR_NOT_READY?ncclTimeout:convert(rc);
+          return owner->jobs[i]?ncclSuccess:ncclInternalError;
+        });
+      },statuses))return ncclSystemError;
+      for(std::size_t i=0;i<count;++i)
+        if(statuses[i]!=ncclSuccess&&owner->error==ncclSuccess)owner->error=statuses[i];
+      const bool pending=std::any_of(owner->jobs.begin(),owner->jobs.end(),[](auto id){return id!=0;});
+      if(!pending){
+        for(std::size_t i=0;i<count;++i)prepared[i].comm->error=owner->error;
+        return owner->error;
+      }
+      // Partial admission is not replayable. Even failed local ranks
+      // observe the same pending batch until every admitted job retires.
+      for(std::size_t i=0;i<count;++i)prepared[i].comm->async_data=owner;
+      return ncclInProgress;
     }
     auto execute=[&](std::size_t i)->ncclResult_t{
       const auto& part=batch.partition.parts[i];

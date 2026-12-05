@@ -588,3 +588,5 @@
 - [x] Implement bounded ncclCommInitAll (1..4 distinct proxy devices, default or explicit ordinal list), automatic authenticated rank bootstrap, primary-context retain ownership, all-local publication and rollback, deferred local-rank retirement with concurrent final collective close for sequential Destroy callers. Invalid-argument regressions added; actual GPU and CI validation pending. Native/hybrid collectives and manual ticket InitAll remain unsupported.
 
 - [x] Implement uniform nonblocking init-only NCCL groups with shared terminal status, gated parallel joins, deferred handle readiness and abort/destroy ownership. CI and positive GPU validation pending.
+
+- [x] Add nonblocking explicit-stream NCCL data groups with one admission phase per distinct communicator (single collective or contiguous P2P batch), uniform mode validation, gated parallel admission and shared query/release ownership; partial admission poisons all local participants after terminal retirement. Planner regression added; CI and positive GPU validation pending. Multiphase and default-stream nonblocking groups remain pending.

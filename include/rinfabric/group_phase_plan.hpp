@@ -28,6 +28,12 @@ GroupPhasePlan<Limit> plan_group_phases(std::size_t count,IsPeer&& is_peer){
   plan.mixed=peer_seen&&collective_seen;plan.valid=true;
   return plan;
 }
+// An async group must establish every stream dependency at admission;
+// a later phase cannot be submitted after GroupEnd returns.
+template<std::size_t Limit>
+bool single_admission_phase(const GroupPhasePlan<Limit>& plan){
+  return plan.valid&&plan.count==1;
+}
 // Caller validates plan and owns the communicator. Each callback
 // must order itself after the previous phase, including async jobs.
 template<std::size_t Limit,class Result,class Execute>
