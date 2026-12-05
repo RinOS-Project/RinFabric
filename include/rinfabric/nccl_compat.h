@@ -108,6 +108,7 @@ RF_NCCL_API ncclResult_t ncclCommCuDevice(ncclComm_t,int*);
 RF_NCCL_API ncclResult_t ncclCommGetAsyncError(ncclComm_t,ncclResult_t*);
 RF_NCCL_API ncclResult_t ncclCommFinalize(ncclComm_t);
 RF_NCCL_API ncclResult_t ncclCommDestroy(ncclComm_t);
+// InitAll abort signals all local ranks, including transferred bridges.
 // Requests cancellation of admitted transport I/O, including blocking
 // calls and Close, without waiting for the communicator execution lock.
 // Retry on ncclInProgress until worker ownership is safely retired.

@@ -32,8 +32,12 @@ struct LocalInitAll {
   std::array<uint64_t,group_comm_limit> bridges{};
   std::array<unsigned,group_comm_limit> timeouts{};
   std::size_t count=0,retired=0;
-  bool failed=false;
+  bool failed=false,close_attempted=false;
+  ncclResult_t error=ncclSuccess;
   std::atomic<bool> retiring{false};
+  // Published before any InitAll handle becomes visible. Independent
+  // of the retirement mutex, including during collective Close.
+  std::atomic<std::shared_ptr<rinfabric::AbortBatch<group_comm_limit>>> shutdown;
 };
 struct AsyncInitGroup {
   std::mutex mutex;
@@ -62,7 +66,7 @@ struct Comm {
   ncclResult_t error=ncclSuccess;
   unsigned timeout=default_timeout;
   std::shared_ptr<LocalInitAll> local;
-  bool primary_owned=false;
+  bool primary_owned=false,local_handed_off=false;
   bool closing=false;
   std::shared_ptr<AsyncInitGroup> async_init;
   std::size_t async_index=0;
@@ -404,50 +408,81 @@ ncclResult_t release_primary(Comm& c){
 }
 // Called only after the rank's admitted jobs have been reaped. The
 // caller owns c.mutex; other ranks never acquire it through local.
+// No retirement mutex or Comm execution mutex is needed to wake all
+// InitAll ranks, including bridges transferred by earlier Destroy calls.
+void cancel_local(LocalInitAll& local){
+  local.retiring.store(true);
+  if(auto signal=local.shutdown.load())signal->request(cancel_published_bridge);
+}
 ncclResult_t retire_local(Comm& c,bool abort){
   auto& local=*c.local;
-  std::lock_guard lock(local.mutex);
   local.retiring.store(true);
-  if(abort&&c.bridge){
-    auto rc=rinfabricDistributedAbortV1(c.bridge);
-    if(rc==CUDA_ERROR_NOT_READY)return ncclInProgress;
-    if(rc!=CUDA_SUCCESS&&rc!=CUDA_ERROR_INVALID_HANDLE)return convert(rc);
-    c.bridge=0;publish_bridge(c);
+  auto signal=local.shutdown.load();
+  if(abort)cancel_local(local);
+  // Release our own retain before transferring the bridge. No shared
+  // retirement mutex is held across the CUDA lifecycle call.
+  ncclResult_t release=ncclSuccess;
+  if(!c.local_handed_off){
+    release=release_primary(c);
+    if(c.primary_owned)return release;
+    if(release!=ncclSuccess)cancel_local(local);
   }
-  const auto release=release_primary(c);
-  if(c.primary_owned)return release;
-  local.failed=local.failed||abort||release!=ncclSuccess;
-  local.bridges[c.rank]=c.bridge;
-  local.timeouts[c.rank]=c.timeout;
-  c.bridge=0;publish_bridge(c);
-  if(++local.retired<local.count)return release;
-  ncclResult_t result=release;
-  if(!local.failed){
+  std::lock_guard lock(local.mutex);
+  auto note=[&](ncclResult_t rc){
+    if(rc!=ncclSuccess&&local.error==ncclSuccess)local.error=rc==ncclInProgress?ncclTimeout:rc;
+  };
+  if(!c.local_handed_off){
+    local.failed=local.failed||abort||release!=ncclSuccess;
+    note(release);
+    local.bridges[c.rank]=c.bridge;
+    local.timeouts[c.rank]=c.timeout;
+    c.bridge=0;publish_bridge(c);
+    c.local_handed_off=true;
+    ++local.retired;
+  }
+  if(signal&&signal->requested())local.failed=true;
+  if(local.retired<local.count){
+    return release!=ncclSuccess?release:local.failed&&!abort?ncclRemoteError:ncclSuccess;
+  }
+  // Only the final rank can reach this point: preceding ranks have
+  // committed their transfer of ownership and their handles can retire.
+  // Keep this final handle on any retryable cleanup rejection.
+  if(!local.failed&&!local.close_attempted){
+    local.close_attempted=true;
     std::array<ncclResult_t,group_comm_limit> results{};
     bool launched=false;
     try{
       launched=run_group_workers(local.count,[&](std::size_t i)noexcept{
-        return protect([&]{
+        auto rc=protect([&]{
           if(!local.bridges[i])return ncclInternalError;
-          auto rc=rinfabricDistributedCloseV1(local.bridges[i],local.timeouts[i]);
-          if(rc==CUDA_SUCCESS||rc==CUDA_ERROR_INVALID_HANDLE)local.bridges[i]=0;
-          return rc==CUDA_ERROR_NOT_READY?ncclTimeout:convert(rc);
+          auto status=rinfabricDistributedCloseV1(local.bridges[i],local.timeouts[i]);
+          if(status==CUDA_SUCCESS||status==CUDA_ERROR_INVALID_HANDLE)local.bridges[i]=0;
+          return status==CUDA_ERROR_NOT_READY?ncclTimeout:convert(status);
         });
+        if(rc!=ncclSuccess&&signal)signal->request(cancel_published_bridge);
+        return rc;
       },results);
     }catch(...){launched=false;}
-    if(!launched)result=ncclSystemError;
-    else for(std::size_t i=0;i<local.count;++i)
-      if(result==ncclSuccess&&results[i]!=ncclSuccess)result=results[i];
+    if(!launched){note(ncclSystemError);cancel_local(local);}
+    else for(std::size_t i=0;i<local.count;++i)note(results[i]);
   }
-  // Also retire any idle bridge left by failed close/admission.
+  if(signal&&signal->requested())local.failed=true;
+  // Retryable or ambiguous Abort failure must never drop ownership.
+  // Close may already have consumed a bridge; INVALID_HANDLE is terminal.
+  bool pending=false;
   for(auto& bridge:local.bridges)if(bridge){
     auto rc=rinfabricDistributedAbortV1(bridge);
-    if(rc!=CUDA_SUCCESS&&rc!=CUDA_ERROR_INVALID_HANDLE&&result==ncclSuccess)result=convert(rc);
-    bridge=0;
+    if(rc==CUDA_SUCCESS||rc==CUDA_ERROR_INVALID_HANDLE)bridge=0;
+    else{
+      pending=true;
+      if(rc!=CUDA_ERROR_NOT_READY)note(convert(rc));
+    }
   }
-  if(local.failed&&!abort&&result==ncclSuccess)result=ncclRemoteError;
-  // Retirement has committed: never report a retryable result now.
-  return result==ncclInProgress?ncclTimeout:result;
+  if(pending)return ncclInProgress;
+  if(signal)signal->retire();
+  if(local.error!=ncclSuccess)return local.error;
+  if(local.failed&&!abort)return ncclRemoteError;
+  return ncclSuccess;
 }
 unsigned width(ncclDataType_t t){
   switch(t){
@@ -668,6 +703,11 @@ ncclResult_t ncclCommGetAsyncError(ncclComm_t h,ncclResult_t* out){
       auto requested=request_abort(*c);
       if(requested!=ncclSuccess){*out=requested;return ncclSuccess;}
     }
+    if(c->local&&c->local_handed_off){
+      // A handed-off handle remains published only for final retirement
+      // retries. Do not claim completion or consume ownership via polling.
+      *out=ncclInProgress;return ncclSuccess;
+    }
     auto result=reap(*c,false);
     if(c->abort.requested()&&(c->init_job||c->async_init||c->async_data||c->job||c->close_job)){
       *out=ncclInProgress;return ncclSuccess;
@@ -715,7 +755,7 @@ ncclResult_t ncclCommDestroy(ncclComm_t h){
     if(c->local){
       c->finalized=true;
       auto rc=retire_local(*c,result!=ncclSuccess);
-      if(c->primary_owned||rc==ncclInProgress)return rc;
+      if(c->primary_owned||rc==ncclInProgress||!c->local_handed_off)return rc;
       c->closed=true;erase(h);
       return result==ncclSuccess?rc:result;
     }
@@ -736,6 +776,7 @@ ncclResult_t ncclCommAbort(ncclComm_t h){
     // Deliver cancellation before trying the execution mutex. Blocking
     // submit/GroupEnd/Close may own it while waiting on the network.
     c->abort.request(cancel_published_bridge);
+    if(c->local)cancel_local(*c->local);
     std::unique_lock l(c->mutex,std::try_to_lock);
     if(!l.owns_lock())return ncclInProgress;
     if(c->closed)return ncclInvalidArgument;
@@ -743,7 +784,7 @@ ncclResult_t ncclCommAbort(ncclComm_t h){
     reap(*c,false);if(c->init_job||c->async_init||c->async_data||c->job||c->close_job)return ncclInProgress;
     if(c->local){
       auto rc=retire_local(*c,true);
-      if(c->primary_owned||rc==ncclInProgress||c->bridge)return rc;
+      if(c->primary_owned||rc==ncclInProgress||!c->local_handed_off)return rc;
       c->closed=true;erase(h);return rc;
     }
     auto rc=c->bridge?rinfabricDistributedAbortV1(c->bridge):CUDA_SUCCESS;
@@ -844,6 +885,11 @@ static ncclResult_t execute_init_group(Group& batch){
     });
   },results))return ncclSystemError;
   for(std::size_t i=0;i<count;++i)if(results[i]!=ncclSuccess)return results[i];
+  if(auto local=batch.inits[0].comm->local){
+    std::array<uint64_t,group_comm_limit> targets{};
+    for(std::size_t i=0;i<count;++i)targets[i]=batch.inits[i].comm->bridge;
+    local->shutdown.store(std::make_shared<AbortBatch<group_comm_limit>>(targets));
+  }
   for(std::size_t i=0;i<count;++i)*batch.inits[i].output=handles[i];
   rollback.committed=true;
   return ncclSuccess;
