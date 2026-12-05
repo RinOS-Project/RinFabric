@@ -2169,6 +2169,54 @@ CUresult execute_peer_batch(const std::shared_ptr<DistributedCommunicator>& grou
         if(backend==CUDA_SUCCESS&&r.completed!=size)backend=CUDA_ERROR_UNKNOWN;
         return backend==CUDA_SUCCESS;
       };
+    std::array<DistributedDirectPeer,distributed_batch_limit> directs{};
+    bool prepared=false;
+    std::array<bool,distributed_batch_limit> reuse{};
+    struct CancelPrepared {
+      RemotePointers& p;bool& prepared;TcpDeadline end;
+      ~CancelPrepared(){if(prepared){try{p.direct_cancel(end);}catch(...){}}}
+    } cancel_prepared{*c->pointers,prepared,end};
+    if(group->connection->supports_direct_batch()){
+      auto& first=directs[0];
+      auto reply=c->pointers->direct_directory(first.directory,first.routes,end);
+      if(reply.io!=IoStatus::ok)return status(reply.io,reply.status);
+      if(reply.status!=MemoryStatus::ok&&reply.status!=MemoryStatus::unavailable)return status(reply.io,reply.status);
+      if(reply.status==MemoryStatus::ok&&first.directory.id&&first.directory.allowed){
+        for(std::size_t j=0;j<ops.size();++j){
+          auto& direct=directs[j];direct.directory=first.directory;direct.routes=first.routes;
+            direct.probe=[&](auto peer,bool outgoing){
+              if(group->cancel->requested())return -1;
+              auto r=c->pointers->direct_channel(peer,outgoing,false,end);
+              if(r.io==IoStatus::ok&&r.status==MemoryStatus::unavailable)return 0;
+              backend=status(r.io,r.status);return backend==CUDA_SUCCESS?1:-1;
+            };
+            direct.reset=[&](auto peer,bool outgoing){
+              if(group->cancel->requested())return false;
+              auto r=c->pointers->direct_channel(peer,outgoing,true,end);
+              backend=status(r.io,r.status);return backend==CUDA_SUCCESS;
+            };
+            direct.enable_reuse=[&,j]{reuse[j]=true;};
+            direct.prepare=[&,j](auto off,auto len,auto peer,auto routes,PeerTicket& ticket){
+              if(messages[j].send||group->cancel->requested())return false;
+              auto r=c->pointers->direct_prepare(ranges[j],ops[j].bytes,off,len,peer,routes,ticket,end,reuse[j]);
+              backend=status(r.io,r.status);prepared=backend==CUDA_SUCCESS;return prepared;
+            };
+            direct.send=[&,j](auto off,auto len,auto peer,const PeerTicket& ticket){
+              if(!messages[j].send||group->cancel->requested())return false;
+              const bool prior=leases.begin_io();
+              auto r=c->pointers->direct_send(ranges[j],ops[j].bytes,off,len,peer,ticket,end,reuse[j]);
+              backend=status(r.io,r.status);if(backend==CUDA_SUCCESS)leases.restore_prior(prior);
+              return backend==CUDA_SUCCESS;
+            };
+            direct.receive=[&,j]{
+              if(messages[j].send||!prepared||group->cancel->requested())return false;
+              leases.begin_io();
+              auto r=c->pointers->direct_receive(end);prepared=false;
+              backend=status(r.io,r.status);return backend==CUDA_SUCCESS;
+            };
+        }
+      }
+    }
       auto result=group->connection->submit_peer_batch(std::span(messages).first(ops.size()),
         [&](std::size_t i,std::uint64_t off,std::span<std::uint8_t> data){
           if(i>=ops.size()){backend=CUDA_ERROR_INVALID_VALUE;return false;}
@@ -2183,7 +2231,7 @@ CUresult execute_peer_batch(const std::shared_ptr<DistributedCommunicator>& grou
           leases.begin_io();
           return check(c->pointers->upload_resolved(ranges[i],ops[i].bytes,off,data,end),data.size());
         },end,[&]{backend=sync_context(*c,end);if(backend==CUDA_SUCCESS)leases.confirm_context();return backend==CUDA_SUCCESS;},
-        [&]{group->cancel->request();});
+        [&]{group->cancel->request();},std::span(directs).first(ops.size()));
       progress.completed_shard_bytes=result.completed;
       progress.write_uncertain=result.write_uncertain?1u:0u;
       if(result.io!=IoStatus::ok){
