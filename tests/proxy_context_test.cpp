@@ -114,6 +114,17 @@ int main(){
  if(rinfabricGroupStartMultiV1(1000)!=CUDA_SUCCESS||
     rinfabricDistributedPeerBatchEnqueueV2(0,messages,2,streams,1000,&job)!=CUDA_ERROR_INVALID_VALUE||job||
     rinfabricGroupEndV1(&completed)!=CUDA_ERROR_INVALID_VALUE)return 49;
+ job=123;
+ if(rinfabricDistributedConnectEnqueueV1(nullptr,0,1,&config,1000,&job)!=CUDA_ERROR_NOT_INITIALIZED||job)return 50;
+ job=123;
+ if(rinfabricDistributedConnectEnqueueV1(nullptr,1,1,&config,1000,&job)!=CUDA_ERROR_INVALID_VALUE||job)return 51;
+ completion=CUDA_SUCCESS;distributed=123;
+ if(rinfabricDistributedConnectPollV1(0,&completion,&distributed)!=CUDA_ERROR_INVALID_HANDLE||
+    completion!=CUDA_SUCCESS||distributed!=123)return 52;
+ if(rinfabricDistributedConnectPollV1(0,nullptr,&distributed)!=CUDA_ERROR_INVALID_VALUE)return 53;
+ if(rinfabricGroupStartMultiV1(1000)!=CUDA_SUCCESS||
+    rinfabricDistributedConnectEnqueueV1(nullptr,0,1,&config,1000,&job)!=CUDA_ERROR_INVALID_VALUE||job||
+    rinfabricGroupEndV1(&completed)!=CUDA_ERROR_INVALID_VALUE)return 54;
  std::atomic<int> failures{0};
  auto test=[&]{CUcontext local=nullptr;if(cuCtxGetCurrent(&local)!=CUDA_ERROR_NOT_INITIALIZED)++failures;if(cuCtxSetCurrent(nullptr)!=CUDA_ERROR_NOT_INITIALIZED)++failures;};
  std::thread a(test),b(test);a.join();b.join();

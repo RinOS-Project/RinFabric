@@ -136,6 +136,15 @@ typedef struct RinFabricDistributedProgressV1 {
 } RinFabricDistributedProgressV1;
 CUresult CUDAAPI rinfabricDistributedConnectV1(CUcontext context,size_t rank,size_t rank_count,
   const RinFabricDistributedConfigV1* config,uint32_t timeout_ms,uint64_t* comm);
+// Host-asynchronous authenticated connect. Enqueue copies all config
+// strings and ticket bytes; no caller-thread context binding is used
+// by the worker. Poll consumes terminal result exactly once, returning
+// NOT_READY without changing outputs until then. A successful bridge
+// is transferred to the caller, who must close/abort it. No forced
+// cancellation of an in-flight TLS handshake.
+CUresult CUDAAPI rinfabricDistributedConnectEnqueueV1(CUcontext context,size_t rank,size_t rank_count,
+  const RinFabricDistributedConfigV1* config,uint32_t timeout_ms,uint64_t* job);
+CUresult CUDAAPI rinfabricDistributedConnectPollV1(uint64_t job,CUresult* completion,uint64_t* comm);
 // Uses the rank's bound remote context, positively fences prior work,
 // and streams bounded tiles through the authenticated coordinator.
 // Broadcast: only root send is used. Gather/scatter support exact own

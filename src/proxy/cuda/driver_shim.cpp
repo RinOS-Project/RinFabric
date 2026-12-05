@@ -33,6 +33,9 @@
 #include <rinfabric/proxy_collective.h>
 #include <rinfabric/collective_rendezvous.hpp>
 #include <rinfabric/distributed_collective.hpp>
+#include <rinfabric/connect_jobs.hpp>
+#include <openssl/ssl.h>
+#include <openssl/crypto.h>
 #include <rinfabric/async_collective.hpp>
 #include <rinfabric/proxy_launch.hpp>
 #include <fstream>
@@ -1662,6 +1665,71 @@ RF_EXPORT CUresult CUDAAPI rinfabricDistributedConnectV1(CUcontext context,std::
     reservation.committed=true;*comm=id;return CUDA_SUCCESS;
   }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
   catch(...){return CUDA_ERROR_UNKNOWN;}
+}
+namespace {
+struct ConnectResult {CUresult status=CUDA_ERROR_UNKNOWN;std::uint64_t comm=0;};
+using DistributedConnectJobs=ConnectJobs<ConnectResult,64>;
+DistributedConnectJobs& connect_jobs(){
+  (void)state();
+  (void)OPENSSL_init_ssl(0,nullptr);
+  (void)distributed_communicators();
+  static DistributedConnectJobs jobs;return jobs;
+}
+struct OwnedConnectConfig {
+  std::string address,ca,cert,key,dns;
+  std::uint16_t port=0;
+  DistributedTicket ticket{};
+  ~OwnedConnectConfig(){OPENSSL_cleanse(ticket.data(),ticket.size());}
+  RinFabricDistributedConfigV1 view()const{
+    return {address.c_str(),port,ca.c_str(),cert.c_str(),key.c_str(),dns.c_str(),ticket.data()};
+  }
+};
+}
+RF_EXPORT CUresult CUDAAPI rinfabricDistributedConnectEnqueueV1(CUcontext context,std::size_t rank,std::size_t ranks,
+    const RinFabricDistributedConfigV1* cfg,std::uint32_t timeout_ms,std::uint64_t* job){
+  if(!job)return CUDA_ERROR_INVALID_VALUE;
+  *job=0;
+  if(staged_comm){staged_comm->batch.reject();return CUDA_ERROR_INVALID_VALUE;}
+  if(!cfg||!cfg->address||!cfg->port||!cfg->ca_file||!cfg->certificate_file||!cfg->key_file||
+     !cfg->server_dns_name||!cfg->ticket||!ranks||ranks>collective_rank_limit||rank>=ranks||
+     !timeout_ms||timeout_ms>600000)return CUDA_ERROR_INVALID_VALUE;
+  try{
+    auto& s=state();
+    {
+      auto gate=s.gate.shared();
+      if(!s.initialized)return CUDA_ERROR_NOT_INITIALIZED;
+      if(!find_context(s,context))return CUDA_ERROR_INVALID_CONTEXT;
+    }
+    // Construct dependencies before the job registry so shutdown
+    // joins workers before destroying driver/group/TLS state.
+    if(OPENSSL_init_ssl(0,nullptr)!=1)return CUDA_ERROR_UNKNOWN;
+    (void)distributed_communicators();
+    auto config=std::make_shared<OwnedConnectConfig>();
+    config->address=cfg->address;config->port=cfg->port;config->ca=cfg->ca_file;
+    config->cert=cfg->certificate_file;config->key=cfg->key_file;config->dns=cfg->server_dns_name;
+    std::copy_n(cfg->ticket,config->ticket.size(),config->ticket.begin());
+    auto id=connect_jobs().start([context,rank,ranks,config,timeout_ms]{
+      ConnectResult result{};
+      auto view=config->view();
+      result.status=rinfabricDistributedConnectV1(context,rank,ranks,&view,timeout_ms,&result.comm);
+      return result;
+    });
+    if(!id)return CUDA_ERROR_OUT_OF_MEMORY;
+    *job=id;return CUDA_SUCCESS;
+  }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}catch(...){return CUDA_ERROR_UNKNOWN;}
+}
+RF_EXPORT CUresult CUDAAPI rinfabricDistributedConnectPollV1(std::uint64_t job,CUresult* completion,std::uint64_t* comm){
+  if(!completion||!comm)return CUDA_ERROR_INVALID_VALUE;
+  try{
+    ConnectResult result{};
+    switch(connect_jobs().poll(job,result)){
+      case DistributedConnectJobs::Poll::missing:return CUDA_ERROR_INVALID_HANDLE;
+      case DistributedConnectJobs::Poll::pending:return CUDA_ERROR_NOT_READY;
+      case DistributedConnectJobs::Poll::ready:
+        *completion=result.status;*comm=result.comm;return CUDA_SUCCESS;
+    }
+    return CUDA_ERROR_UNKNOWN;
+  }catch(...){return CUDA_ERROR_UNKNOWN;}
 }
 namespace {
 CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>& group,RinFabricCollectiveOpV1 op,

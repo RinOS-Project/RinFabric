@@ -34,7 +34,8 @@ constexpr std::size_t nccl_config_storage(std::size_t extent)noexcept{
 // Caller supplies a readable config object, as in the C ABI. Only
 // read declared fields of the recognized layout, not tail padding or
 // extensions. Null means defaults. No caller strings are retained.
-inline ncclResult_t validate_nccl_config(const void* raw)noexcept{
+inline ncclResult_t validate_nccl_config(const void* raw,bool* nonblocking=nullptr)noexcept{
+  if(nonblocking)*nonblocking=false;
   if(!raw)return ncclSuccess;
   std::size_t size=0;std::memcpy(&size,raw,sizeof(size));
   if(size<nccl_config_storage(offsetof(ncclConfig_t,blocking)+sizeof(int))||
@@ -47,7 +48,6 @@ inline ncclResult_t validate_nccl_config(const void* raw)noexcept{
   std::memcpy(&cfg,raw,extent);
   constexpr auto unset=NCCL_CONFIG_UNDEF_INT;
   if(cfg.blocking!=unset&&cfg.blocking!=0&&cfg.blocking!=1)return ncclInvalidArgument;
-  if(cfg.blocking==0)return ncclInvalidUsage;
   // Only the existing authenticated RinFabric network is available.
   // Explicitly disabling features that are absent is safe; enabling
   // them or specifying unsupported resource/scheduling policy is not.
@@ -62,6 +62,7 @@ inline ncclResult_t validate_nccl_config(const void* raw)noexcept{
     cfg.maxP2pPeers,cfg.graphStreamOrdering,cfg.launchOrderImplicit,cfg.numRmaSig,
     cfg.rmaEagerInit,cfg.hostCftMode,cfg.nvlsHostMode};
   for(auto value:unsupported)if(value!=unset)return ncclInvalidUsage;
+  if(nonblocking)*nonblocking=cfg.blocking==0;
   return ncclSuccess;
 }
 }

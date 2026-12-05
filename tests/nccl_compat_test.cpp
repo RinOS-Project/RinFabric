@@ -45,7 +45,8 @@ int main(){
   config.blocking=1;config.netName="RinFabric";config.collnetEnable=0;config.splitShare=0;
   if(validate_nccl_config(&config)!=ncclSuccess)return 17;
   config.blocking=0;comm=reinterpret_cast<ncclComm_t>(123);
-  if(ncclCommInitRankConfig(&comm,1,id,0,&config)!=ncclInvalidUsage||comm)return 18;
+  bool nonblocking=false;
+  if(validate_nccl_config(&config,&nonblocking)!=ncclSuccess||!nonblocking)return 18;
   config.blocking=2;
   if(validate_nccl_config(&config)!=ncclInvalidArgument)return 19;
   config=NCCL_CONFIG_INITIALIZER;config.magic=0;
@@ -77,7 +78,8 @@ int main(){
   Legacy old{sizeof(Legacy),NCCL_API_MAGIC,21403u,1};
   if(validate_nccl_config(&old)!=ncclSuccess)return 28;
   old.blocking=0;
-  if(validate_nccl_config(&old)!=ncclInvalidUsage)return 29;
+  nonblocking=false;
+  if(validate_nccl_config(&old,&nonblocking)!=ncclSuccess||!nonblocking)return 29;
   config=NCCL_CONFIG_INITIALIZER;
   if(ncclCommInitRankConfig(&comm,0,id,0,&config)!=ncclInvalidArgument||comm||
      ncclCommInitRankConfig(nullptr,1,id,0,nullptr)!=ncclInvalidArgument)return 30;
@@ -89,5 +91,9 @@ int main(){
   if(plain==ncclSuccess||comm)return 32;
   if(ncclCommInitRankConfig(&comm,1,id,0,&config)!=plain||comm||
      ncclCommInitRankConfig(&comm,1,id,0,nullptr)!=plain||comm)return 33;
+  config.blocking=0;
+  if(ncclCommInitRankConfig(&comm,1,id,0,&config)!=plain||comm)return 34;
+  config.blocking=1;nonblocking=true;
+  if(validate_nccl_config(&config,&nonblocking)!=ncclSuccess||nonblocking)return 35;
   return 0;
 }

@@ -86,8 +86,11 @@ RF_NCCL_API ncclResult_t ncclGetVersion(int*);
 RF_NCCL_API const char* ncclGetErrorString(ncclResult_t);
 RF_NCCL_API ncclResult_t ncclGetUniqueId(ncclUniqueId*);
 RF_NCCL_API ncclResult_t ncclCommInitRank(ncclComm_t*,int,ncclUniqueId,int);
-// Blocking/default configuration uses the same authenticated bootstrap.
-// Unsupported tuning or nonblocking mode is rejected before network IO.
+// Blocking/default config uses the authenticated bootstrap. With
+// blocking=0, a successful launch returns ncclInProgress and a handle;
+// poll ncclCommGetAsyncError before using it. Unsupported tuning fails
+// before network IO. Nonblocking group/default-stream submission is
+// currently unsupported; destroy still performs collective close.
 RF_NCCL_API ncclResult_t ncclCommInitRankConfig(ncclComm_t*,int,ncclUniqueId,int,ncclConfig_t*);
 RF_NCCL_API ncclResult_t ncclCommCount(ncclComm_t,int*);
 RF_NCCL_API ncclResult_t ncclCommUserRank(ncclComm_t,int*);
