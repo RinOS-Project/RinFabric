@@ -2034,6 +2034,49 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
         }else if(r.status!=MemoryStatus::limit&&r.status!=MemoryStatus::unavailable)return status(r.io,r.status);
       }
     }
+    if(n>1&&code==1&&group->connection->supports_direct_gather()){
+      auto dir=c->pointers->direct_directory(scatter.directory,scatter.routes,end);
+      if(dir.io!=IoStatus::ok)return status(dir.io,dir.status);
+      if(dir.status!=MemoryStatus::ok&&dir.status!=MemoryStatus::unavailable)return status(dir.io,dir.status);
+      if(dir.status==MemoryStatus::ok&&scatter.directory.id&&scatter.directory.allowed){
+        scatter.probe=[&](auto peer,bool outgoing){
+          if(group->cancel->requested())return -1;
+          auto r=c->pointers->direct_channel(peer,outgoing,false,end);
+          if(r.io==IoStatus::ok&&r.status==MemoryStatus::unavailable)return 0;
+          backend=status(r.io,r.status);return backend==CUDA_SUCCESS?1:-1;
+        };
+        scatter.reset=[&](auto peer,bool outgoing){
+          if(group->cancel->requested())return false;
+          auto r=c->pointers->direct_channel(peer,outgoing,true,end);
+          backend=status(r.io,r.status);return backend==CUDA_SUCCESS;
+        };
+        scatter.select_reuse=[&](bool enabled){scatter_reuse=enabled;};
+        scatter.local=[&](auto off,auto len,bool){
+          if(group->cancel->requested()||off<i*bytes||off-i*bytes>bytes||len>bytes-(off-i*bytes))return false;
+          leases.begin_io();
+          auto r=c->pointers->direct_local_copy(*output,out_bytes,off,*input,in_bytes,off-i*bytes,len,end);
+          backend=status(r.io,r.status);return backend==CUDA_SUCCESS;
+        };
+        scatter.send=[&](auto off,auto len,auto peer,const PeerTicket& ticket){
+          if(group->cancel->requested())return false;
+          const bool prior=leases.begin_io();
+          auto r=c->pointers->direct_send(*input,in_bytes,off,len,peer,ticket,end,scatter_reuse);
+          backend=status(r.io,r.status);if(backend==CUDA_SUCCESS)leases.restore_prior(prior);
+          return backend==CUDA_SUCCESS;
+        };
+        scatter.gather_prepare=[&](auto off,auto len,auto peer,auto routes,PeerTicket& ticket){
+          if(group->cancel->requested())return false;
+          auto r=c->pointers->direct_prepare(*output,out_bytes,off,len,peer,routes,ticket,end,scatter_reuse);
+          backend=status(r.io,r.status);prepared=backend==CUDA_SUCCESS;return prepared;
+        };
+        scatter.receive=[&](auto,bool){
+          if(!prepared||group->cancel->requested())return false;
+          leases.begin_io();
+          auto r=c->pointers->direct_receive(end);prepared=false;
+          backend=status(r.io,r.status);return backend==CUDA_SUCCESS;
+        };
+      }
+    }
     const auto result=group->connection->submit_tiles({code,bytes,root,type,reduction,source},
       [&](std::uint64_t off,std::span<std::uint8_t> data){
         if(!input||off>in_bytes||data.size()>in_bytes-off){backend=CUDA_ERROR_INVALID_VALUE;return false;}

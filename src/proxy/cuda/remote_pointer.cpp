@@ -285,6 +285,22 @@ MemoryReply RemotePointers::commit_gpu_scatter(const RemoteRange& output,std::ui
   if(r.status==MemoryStatus::ok)reduce_bytes_=0;
   return r;
 }
+MemoryReply RemotePointers::direct_local_copy(const RemoteRange& dst,std::uint64_t dst_extent,std::uint64_t dst_off,
+    const RemoteRange& src,std::uint64_t src_extent,std::uint64_t src_off,std::size_t bytes,TcpDeadline d){
+  if(!active()||!bytes||!valid_resolved(dst,session_,dst_extent,dst_off,bytes)||
+     !valid_resolved(src,session_,src_extent,src_off,bytes))return invalid();
+  const auto a=dst.offset+dst_off,b=src.offset+src_off;
+  if(dst.handle==src.handle){
+    if(a==b)return {IoStatus::ok,MemoryStatus::ok};
+    if((a>b?a-b:b-a)<bytes)return invalid();
+  }
+  auto r=remote_->collective_copy(dst.handle,a,src.handle,b,bytes,d);
+  if(r.io!=IoStatus::ok||!remote_->active()){invalidate();return {IoStatus::error,MemoryStatus::driver_error};}
+  if(r.status!=MemoryStatus::ok)return r;
+  r=remote_->context_sync(d);
+  if(r.io!=IoStatus::ok||!remote_->active()){invalidate();return {IoStatus::error,MemoryStatus::driver_error};}
+  return r;
+}
 MemoryReply RemotePointers::copy(std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,TcpDeadline d){
   auto a=space_.resolve(session_,dst,bytes),b=space_.resolve(session_,src,bytes);
   if(!remote_||!a||!b)return invalid();

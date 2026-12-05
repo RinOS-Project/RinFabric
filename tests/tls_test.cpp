@@ -3456,6 +3456,79 @@ bool distributed_direct_scatter_roundtrip(const TlsConfig& client,const TlsConfi
   bool ok=true;for(auto& job:jobs)ok=job.get()&&ok;const auto rc=service.get();
   return ok&&((mode==4||mode==5)?rc!=IoStatus::ok:rc==IoStatus::ok);
 }
+bool distributed_direct_gather_roundtrip(const TlsConfig& client,const TlsConfig& server,unsigned mode){
+  constexpr std::size_t ranks=4,bytes=distributed_gpu_reduce_tile+8;
+  auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
+  std::array<DistributedTicket,ranks> tickets{};for(std::size_t i=0;i<ranks;++i)tickets[i].fill(static_cast<std::uint8_t>(201+i));
+  const auto deadline=std::chrono::steady_clock::now()+15s;
+  auto service=std::async(std::launch::async,[&]{return serve_distributed_group(*listener,server,tickets,deadline,10s);});
+  std::array<std::vector<std::uint8_t>,ranks> mail;
+  for(auto& b:mail)b.resize(distributed_gpu_reduce_tile);
+  std::array<std::atomic<unsigned>,ranks> available{};
+  std::promise<void> a,b;auto af=a.get_future().share(),bf=b.get_future().share();
+  auto rank=[&](std::size_t i){
+    IoStatus io;auto r=DistributedRank::connect("127.0.0.1",listener->port(),client,i,ranks,tickets[i],deadline,io,{},true,true,true,true,true,true,true,true,true,true,true,true,mode!=2||i!=1);
+    if(!r)return false;
+    const bool inplace=mode!=1;
+    std::vector<std::uint8_t> output(bytes*ranks,0),source(bytes);
+    for(std::size_t j=0;j<bytes;++j)source[j]=static_cast<std::uint8_t>((i+1)*17+j%13);
+    auto own=std::span(output).subspan(i*bytes,bytes);
+    if(inplace)std::copy(source.begin(),source.end(),own.begin());
+    const auto input=inplace?std::span<const std::uint8_t>(own):std::span<const std::uint8_t>(source);
+    unsigned sent=0,prepared=0,received=0,local=0,host=0,fences=0,probes=0,resets=0,reuses=0;
+    std::uint64_t recv_off=0;std::size_t recv_len=0;
+    bool reuse=false;
+    DistributedDirectScatter d;d.directory={i+1,(std::uint64_t{15}&~peer_bit(i+1))};d.routes=direct_rdma|direct_reuse;
+    if(mode==3&&i==1)d.directory.allowed=peer_bit(1);
+    d.probe=[&](auto peer,bool outgoing){++probes;return peer!=i+1?(outgoing?0:1):-1;};
+    d.reset=[&](auto peer,bool){++resets;return peer!=i+1;};
+    d.select_reuse=[&](bool x){reuse=x;if(x)++reuses;};
+    d.local=[&](auto off,auto len,bool){
+      if(off!=i*bytes+std::uint64_t(fences)*distributed_gpu_reduce_tile||len!=std::min<std::uint64_t>(distributed_gpu_reduce_tile,bytes-(off-i*bytes)))return false;
+      ++local;if(!inplace)std::copy_n(input.begin()+off-i*bytes,len,output.begin()+off);return true;
+    };
+    d.send=[&](auto off,auto len,auto peer,const PeerTicket& t){
+      const auto dst=static_cast<std::size_t>(peer-1);
+      if(!reuse||dst>=ranks||dst==i||off!=std::uint64_t(fences)*distributed_gpu_reduce_tile||t.port!=190+dst||
+         len!=std::min<std::uint64_t>(distributed_gpu_reduce_tile,bytes-off))return false;
+      if(!fences&&mode<=1){
+        if(i==0&&dst==3){a.set_value();if(bf.wait_until(deadline)!=std::future_status::ready)return false;}
+        if(i==1&&dst==2){b.set_value();if(af.wait_until(deadline)!=std::future_status::ready)return false;}
+      }
+      std::copy_n(input.begin()+off,len,mail[dst].begin());
+      ++sent;available[dst].fetch_add(1);return true;
+    };
+    d.gather_prepare=[&](auto off,auto len,auto peer,auto routes,PeerTicket& t){
+      if(!reuse||peer==i+1||peer<1||peer>ranks||off!=(peer-1)*bytes+std::uint64_t(fences)*distributed_gpu_reduce_tile||
+         len!=std::min<std::uint64_t>(distributed_gpu_reduce_tile,bytes-std::uint64_t(fences)*distributed_gpu_reduce_tile)||routes!=d.routes)return false;
+      recv_off=off;recv_len=len;++prepared;t.port=static_cast<std::uint16_t>(190+i);t.token.fill(static_cast<std::uint8_t>(prepared));return true;
+    };
+    d.receive=[&](auto len,bool){
+      if(len!=recv_len)return false;
+      while(available[i].load()<prepared&&std::chrono::steady_clock::now()<deadline)std::this_thread::sleep_for(1ms);
+      if(available[i].load()!=prepared)return false;
+      std::copy_n(mail[i].begin(),len,output.begin()+recv_off);++received;
+      return mode!=4||i!=1||fences!=1;
+    };
+    auto result=r->submit_tiles({1,bytes,0,DistributedType::f64,DistributedReduction::sum},
+      [&](auto off,std::span<std::uint8_t> b){++host;std::copy_n(input.begin()+off,b.size(),b.begin());return true;},
+      [&](auto off,std::span<const std::uint8_t> b){++host;std::copy(b.begin(),b.end(),output.begin()+off);return true;},
+      deadline,[&]{++fences;return mode!=5||i!=1||fences!=2;},{},{},{},false,nullptr,nullptr,mode==6&&i==1?nullptr:&d);
+    auto correct=[&](std::size_t prefix){
+      for(std::size_t src=0;src<ranks;++src)for(std::size_t off=0;off<prefix;++off)
+        if(output[src*bytes+off]!=static_cast<std::uint8_t>((src+1)*17+off%13))return false;
+      return true;
+    };
+    if(mode==4||mode==5)return result.io!=IoStatus::ok&&result.completed==distributed_gpu_reduce_tile&&correct(distributed_gpu_reduce_tile)&&!host&&(i!=1||result.write_uncertain);
+    if(result.io!=IoStatus::ok||result.completed!=bytes||result.write_uncertain||!correct(bytes))return false;
+    if(mode<=1){if(host||local!=2||sent!=6||prepared!=6||received!=6||probes!=6||resets!=6||reuses!=12||fences!=2)return false;}
+    else if(!host||local||sent||prepared||received||probes||resets||reuses)return false;
+    return r->close(deadline)==IoStatus::ok;
+  };
+  std::array<std::future<bool>,ranks> jobs;for(std::size_t i=0;i<ranks;++i)jobs[i]=std::async(std::launch::async,rank,i);
+  bool ok=true;for(auto& job:jobs)ok=job.get()&&ok;const auto rc=service.get();
+  return ok&&((mode==4||mode==5)?rc!=IoStatus::ok:rc==IoStatus::ok);
+}
 bool distributed_cycle_roundtrip(const TlsConfig& client,const TlsConfig& server,unsigned fault,unsigned window=0){
   auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
   std::array<DistributedTicket,4> tickets{};for(std::size_t i=0;i<4;++i)tickets[i].fill(static_cast<std::uint8_t>(91+i));
@@ -3794,7 +3867,11 @@ int main(int argc,char** argv){
       distributed_direct_scatter_roundtrip(client,server,2)&&distributed_direct_scatter_roundtrip(client,server,3)&&
       distributed_direct_scatter_roundtrip(client,server,4)&&distributed_direct_scatter_roundtrip(client,server,5)&&
       distributed_direct_scatter_roundtrip(client,server,6)&&distributed_direct_scatter_roundtrip(client,server,7)&&
-      distributed_direct_scatter_roundtrip(client,server,8)&&distributed_direct_scatter_roundtrip(client,server,9)?0:103;
+      distributed_direct_scatter_roundtrip(client,server,8)&&distributed_direct_scatter_roundtrip(client,server,9)&&
+      distributed_direct_gather_roundtrip(client,server,0)&&distributed_direct_gather_roundtrip(client,server,1)&&
+      distributed_direct_gather_roundtrip(client,server,2)&&distributed_direct_gather_roundtrip(client,server,3)&&
+      distributed_direct_gather_roundtrip(client,server,4)&&distributed_direct_gather_roundtrip(client,server,5)&&
+      distributed_direct_gather_roundtrip(client,server,6)?0:103;
     if(mode=="--distributed-batch")return adaptive_batch_roundtrip(client,server,false)&&adaptive_batch_roundtrip(client,server,true)&&distributed_batch_roundtrip(client,server,false)&&
       distributed_batch_roundtrip(client,server,true)&&distributed_batch_roundtrip(client,server,false,1)&&
       distributed_batch_roundtrip(client,server,false,2)&&distributed_batch_roundtrip(client,server,false,3)?0:104;
