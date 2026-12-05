@@ -253,10 +253,10 @@ MemoryReply RemotePointers::local_gpu_scatter(const RemoteRange& input,std::uint
   if(r.io!=IoStatus::ok||!remote_->active()){invalidate();return {IoStatus::error,MemoryStatus::driver_error};}
   return r;
 }
-MemoryReply RemotePointers::prepare_gpu_scatter(std::size_t bytes,std::uint64_t source,unsigned routes,PeerTicket& ticket,TcpDeadline d){
-  if(!active()||!reduce_acc_||!reduce_tmp_||!bytes||bytes%4||bytes>reduce_capacity_||(routes&~direct_legacy_mask))return invalid();
-  auto r=remote_->peer_prepare(reduce_tmp_,0,bytes,ticket,d,source,false,
-    routes&direct_ipc,routes&direct_rdma,false,false,false,routes&direct_aead,routes&direct_fragments);
+MemoryReply RemotePointers::prepare_gpu_scatter(std::size_t bytes,std::uint64_t source,unsigned routes,PeerTicket& ticket,TcpDeadline d,bool reuse){
+  if(!active()||!reduce_acc_||!reduce_tmp_||!bytes||bytes%4||bytes>reduce_capacity_||(routes&~(reuse?direct_mask:direct_legacy_mask)))return invalid();
+  auto r=remote_->peer_prepare(reduce_tmp_,0,bytes,ticket,d,source,reuse,
+    routes&direct_ipc,routes&direct_rdma,reuse&&(routes&direct_rdma_reuse),false,false,routes&direct_aead,routes&direct_fragments);
   if(r.io!=IoStatus::ok||!remote_->active()){invalidate();return {IoStatus::error,MemoryStatus::driver_error};}
   return r;
 }

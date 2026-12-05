@@ -53,7 +53,7 @@ public:
   MemoryReply read_gpu_reduce(std::span<std::uint8_t>,TcpDeadline);
   MemoryReply release_gpu_reduce(TcpDeadline,bool completed) noexcept;
   MemoryReply local_gpu_scatter(const RemoteRange&,std::uint64_t,std::uint64_t,std::size_t,bool,TcpDeadline);
-  MemoryReply prepare_gpu_scatter(std::size_t,std::uint64_t,unsigned,PeerTicket&,TcpDeadline);
+  MemoryReply prepare_gpu_scatter(std::size_t,std::uint64_t,unsigned,PeerTicket&,TcpDeadline,bool reuse=false);
   MemoryReply receive_gpu_scatter(std::size_t,bool,TcpDeadline);
   MemoryReply commit_gpu_scatter(const RemoteRange&,std::uint64_t,std::uint64_t,std::size_t,TcpDeadline);
   MemoryReply copy(std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,TcpDeadline);
