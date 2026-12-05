@@ -85,9 +85,10 @@ typedef struct ncclConfig_v23100 {
 RF_NCCL_API ncclResult_t ncclGetVersion(int*);
 RF_NCCL_API const char* ncclGetErrorString(ncclResult_t);
 RF_NCCL_API ncclResult_t ncclGetUniqueId(ncclUniqueId*);
-// In a blocking init-only group, capture the current remote context
+// In an init-only group, capture the current remote context
 // at each call. Keep output storage valid through the outer GroupEnd;
-// handles are null until all local connections succeed (max four).
+// blocking handles publish on success; nonblocking handles publish at
+// outer GroupEnd with ncclInProgress (max four, uniform blocking mode).
 RF_NCCL_API ncclResult_t ncclCommInitRank(ncclComm_t*,int,ncclUniqueId,int);
 // Automatic authenticated bootstrap, one distinct proxy primary
 // context per device (1..4). NULL devlist selects ordinals 0..n-1.

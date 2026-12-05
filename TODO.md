@@ -586,3 +586,5 @@
 - [x] Add blocking init-only NCCL Group admission for up to four distinct captured remote contexts, owned bootstrap settings, duplicate output/rank validation, pre-reserved local handles and gated parallel connect, publish only on all-local success and abort successful idle bridges on group failure. Negative ABI regressions added; positive real-GPU/CI validation pending. ncclCommInitAll, nonblocking init groups and mixed init/data groups remain unsupported.
 
 - [x] Implement bounded ncclCommInitAll (1..4 distinct proxy devices, default or explicit ordinal list), automatic authenticated rank bootstrap, primary-context retain ownership, all-local publication and rollback, deferred local-rank retirement with concurrent final collective close for sequential Destroy callers. Invalid-argument regressions added; actual GPU and CI validation pending. Native/hybrid collectives and manual ticket InitAll remain unsupported.
+
+- [x] Implement uniform nonblocking init-only NCCL groups with shared terminal status, gated parallel joins, deferred handle readiness and abort/destroy ownership. CI and positive GPU validation pending.

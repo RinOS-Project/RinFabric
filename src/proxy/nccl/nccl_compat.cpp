@@ -34,6 +34,16 @@ struct LocalInitAll {
   bool failed=false;
   std::atomic<bool> retiring{false};
 };
+struct GroupInitResult {
+  ncclResult_t status=ncclSuccess;
+  std::array<uint64_t,group_comm_limit> bridges{};
+  ~GroupInitResult(){for(auto bridge:bridges)if(bridge)rinfabricDistributedAbortV1(bridge);}
+};
+struct AsyncInitGroup {
+  std::mutex mutex;
+  std::future<std::shared_ptr<GroupInitResult>> worker;
+  std::shared_ptr<GroupInitResult> result;
+};
 struct Comm {
   std::mutex mutex;
   uint64_t bridge=0,job=0,init_job=0;
@@ -44,6 +54,8 @@ struct Comm {
   unsigned timeout=default_timeout;
   std::shared_ptr<LocalInitAll> local;
   bool primary_owned=false;
+  std::shared_ptr<AsyncInitGroup> async_init;
+  std::size_t async_index=0;
 };
 struct Registry {
   std::mutex mutex;
@@ -198,6 +210,25 @@ ncclResult_t reject(ncclResult_t r){if(group.depth)group.invalid=true;return r;}
 // Job registry remains owner of the async worker until positive terminal
 // status. A polling timeout never discards it or permits a replay.
 ncclResult_t poll_initialization(Comm& c){
+  if(c.async_init){
+    auto owner=c.async_init;
+    std::lock_guard lock(owner->mutex);
+    if(!owner->result){
+      if(!owner->worker.valid()){c.error=ncclInternalError;c.async_init.reset();return c.error;}
+      if(owner->worker.wait_for(std::chrono::milliseconds(0))!=std::future_status::ready)return ncclInProgress;
+      try{owner->result=owner->worker.get();}
+      catch(...){c.error=ncclInternalError;c.async_init.reset();return c.error;}
+    }
+    if(!owner->result){c.error=ncclInternalError;c.async_init.reset();return c.error;}
+    auto& result=*owner->result;
+    if(c.error==ncclSuccess)c.error=result.status;
+    if(c.error==ncclSuccess){
+      c.bridge=result.bridges[c.async_index];result.bridges[c.async_index]=0;
+      if(!c.bridge)c.error=ncclInternalError;
+    }
+    c.async_init.reset();
+    return c.error;
+  }
   if(!c.init_job)return c.error;
   CUresult completion=CUDA_ERROR_UNKNOWN;uint64_t bridge=0;
   const auto rc=rinfabricDistributedConnectPollV1(c.init_job,&completion,&bridge);
@@ -215,7 +246,7 @@ ncclResult_t poll_initialization(Comm& c){
 }
 ncclResult_t reap(Comm& c,bool wait){
   auto initial=poll_initialization(c);
-  if(c.init_job)return initial;
+  if(c.init_job||c.async_init)return initial;
   if(!c.job)return c.error;
   CUresult completion=CUDA_ERROR_UNKNOWN;
   auto r=wait?rinfabricCollectiveJobWaitV1(c.job,c.timeout,&completion):
@@ -410,7 +441,7 @@ ncclResult_t ncclGetUniqueId(ncclUniqueId* out){
 static ncclResult_t init_rank(ncclComm_t* out,int ranks,ncclUniqueId id,int rank,bool nonblocking){
   if(!out)return reject(ncclInvalidArgument);
   *out=nullptr;
-  if(group.depth&&(group.invalid||group.size||nonblocking||group.init_size==group.inits.size()))
+  if(group.depth&&(group.invalid||group.size||group.init_size==group.inits.size()))
     return reject(ncclInvalidUsage);
   if(ranks<1||ranks>static_cast<int>(rank_limit)||rank<0||rank>=ranks)return reject(ncclInvalidArgument);
   auto result=protect([&]{
@@ -425,7 +456,7 @@ static ncclResult_t init_rank(ncclComm_t* out,int ranks,ncclUniqueId id,int rank
     if(group.depth){
       for(std::size_t i=0;i<group.init_size;++i){
         const auto& prev=group.inits[i];
-        if(prev.output==out||prev.comm->context==ctx)return ncclInvalidUsage;
+        if(prev.output==out||prev.comm->context==ctx||prev.comm->nonblocking!=nonblocking)return ncclInvalidUsage;
         if(CRYPTO_memcmp(prev.bootstrap->id.data(),boot->id.data(),boot->id.size())==0&&
            (prev.comm->ranks!=ranks||prev.comm->rank==rank))return ncclInvalidUsage;
       }
@@ -497,7 +528,7 @@ ncclResult_t ncclCommGetAsyncError(ncclComm_t h,ncclResult_t* out){
   return protect([&]{auto c=find(h);if(!c)return ncclInvalidArgument;std::lock_guard l(c->mutex);
     if(c->closed)return ncclInvalidArgument;
     auto result=reap(*c,false);
-    if(c->aborting&&!c->init_job&&!c->job){
+    if(c->aborting&&!c->init_job&&!c->async_init&&!c->job){
       if(c->bridge){
         auto rc=rinfabricDistributedAbortV1(c->bridge);
         if(rc==CUDA_ERROR_NOT_READY){*out=ncclInProgress;return ncclSuccess;}
@@ -527,7 +558,7 @@ ncclResult_t ncclCommDestroy(ncclComm_t h){
     if(c->closed)return ncclInvalidArgument;
     if(c->aborting)return ncclInvalidUsage;
     auto result=reap(*c,!c->nonblocking);
-    if(c->init_job||c->job)return result;
+    if(c->init_job||c->async_init||c->job)return result;
     if(c->nonblocking&&result==ncclSuccess&&!c->finalized){
       if(!c->finalizing)return ncclInvalidUsage;
       c->finalizing=false;c->finalized=true;
@@ -551,7 +582,7 @@ ncclResult_t ncclCommAbort(ncclComm_t h){
     // Once abort is requested, forbid all future operations, and
     // retain ownership until both jobs can be positively reaped.
     c->aborting=true;
-    reap(*c,false);if(c->init_job||c->job)return ncclInProgress;
+    reap(*c,false);if(c->init_job||c->async_init||c->job)return ncclInProgress;
     if(c->local){
       auto rc=retire_local(*c,true);
       if(c->primary_owned||rc==ncclInProgress||c->bridge)return rc;
@@ -617,6 +648,42 @@ static ncclResult_t execute_init_group(Group& batch){
       r.comms.emplace(token,batch.inits[i].comm);
       handles[i]=reinterpret_cast<ncclComm_t>(token);
     }
+  }
+  if(batch.inits[0].comm->nonblocking){
+    auto owner=std::make_shared<AsyncInitGroup>();
+    auto result=std::make_shared<GroupInitResult>();
+    // Capture only immutable request inputs, never Comm or output slots.
+    struct Input {CUcontext context;int rank,ranks;unsigned timeout;std::shared_ptr<Bootstrap> boot;};
+    std::array<Input,group_comm_limit> inputs{};
+    for(std::size_t i=0;i<count;++i){
+      auto& item=batch.inits[i];auto& c=*item.comm;
+      inputs[i]={c.context,c.rank,c.ranks,c.timeout,item.bootstrap};
+    }
+    owner->worker=std::async(std::launch::async,[inputs=std::move(inputs),count,result]{
+      std::array<ncclResult_t,group_comm_limit> statuses{};
+      result->status=protect([&]{
+        if(!run_group_workers(count,[&](std::size_t i)noexcept{
+          return protect([&]{
+            const auto& in=inputs[i];
+            auto rc=rinfabricDistributedConnectV1(in.context,in.rank,in.ranks,&in.boot->config,in.timeout,&result->bridges[i]);
+            if(rc!=CUDA_SUCCESS)return rc==CUDA_ERROR_NOT_READY?ncclTimeout:convert(rc);
+            return result->bridges[i]?ncclSuccess:ncclInternalError;
+          });
+        },statuses))return ncclSystemError;
+        for(std::size_t i=0;i<count;++i)if(statuses[i]!=ncclSuccess)return statuses[i];
+        return ncclSuccess;
+      });
+      if(result->status!=ncclSuccess)for(auto& bridge:result->bridges)if(bridge){
+        if(rinfabricDistributedAbortV1(bridge)==CUDA_SUCCESS)bridge=0;
+      }
+      return result;
+    });
+    for(std::size_t i=0;i<count;++i){
+      auto& c=*batch.inits[i].comm;c.async_init=owner;c.async_index=i;
+      *batch.inits[i].output=handles[i];
+    }
+    rollback.committed=true;
+    return ncclInProgress;
   }
   std::array<ncclResult_t,group_comm_limit> results{};
   if(!run_group_workers(count,[&](std::size_t i)noexcept{
