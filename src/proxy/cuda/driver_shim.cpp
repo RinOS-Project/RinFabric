@@ -9,6 +9,7 @@
 #include <rinfabric/native_launch.hpp>
 #include <rinfabric/stream_tokens.hpp>
 #include <rinfabric/group_stream_plan.hpp>
+#include <rinfabric/group_phase_plan.hpp>
 #include <rinfabric/thread_streams.hpp>
 #include <rinfabric/staged_copy.hpp>
 #include <rinfabric/context_gate.hpp>
@@ -1734,11 +1735,18 @@ RF_EXPORT CUresult CUDAAPI rinfabricDistributedConnectPollV1(std::uint64_t job,C
 namespace {
 CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>& group,RinFabricCollectiveOpV1 op,
     DistributedType type,DistributedReduction reduction,CUdeviceptr send,CUdeviceptr recv,std::uint64_t bytes,std::size_t root,std::size_t source,TcpDeadline end,
-    RinFabricDistributedProgressV1* progress,CUstream stream={},const std::function<void()>& admitted={}){
+    RinFabricDistributedProgressV1* progress,CUstream stream={},const std::function<void()>& admitted={},
+    Context* owned=nullptr,bool validate_only=false){
   if(progress)*progress={};
   try{
-    std::unique_lock operation(group->mutex,std::try_to_lock);
-    if(!operation.owns_lock())return CUDA_ERROR_NOT_READY;
+    if(!owned){
+      std::unique_lock operation(group->mutex,std::try_to_lock);
+      if(!operation.owns_lock())return CUDA_ERROR_NOT_READY;
+      auto& s=state();auto gate=s.gate.shared();
+      auto* c=find_context(s,group->context);if(!c)return CUDA_ERROR_INVALID_CONTEXT;
+      std::lock_guard lock(c->operation_mutex);
+      return execute_distributed_rank(group,op,type,reduction,send,recv,bytes,root,source,end,progress,stream,admitted,c,validate_only);
+    }
     if(!group->connection)return CUDA_ERROR_INVALID_HANDLE;
     // On every failure after exclusive admission, disconnect so the
     // other ranks cannot accidentally join a later mismatched round.
@@ -1757,9 +1765,7 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
       return CUDA_ERROR_INVALID_VALUE;
     const auto in_bytes=code==distributed_recv_op?0:code==0?(i==root?bytes:0):code==3?bytes*n:bytes;
     const auto out_bytes=code==distributed_send_op?0:code==1?bytes*n:bytes;
-    auto& s=state();auto gate=s.gate.shared();
-    auto* c=find_context(s,group->context);if(!c)return CUDA_ERROR_INVALID_CONTEXT;
-    std::lock_guard lock(c->operation_mutex);
+    auto& s=state();auto* c=owned;
     finish_queued_copy(s,*c,true);
     if(auto rc=take_copy_error(*c);rc!=CUDA_SUCCESS)return rc;
     if(!live(c))return CUDA_ERROR_INVALID_CONTEXT;
@@ -1784,6 +1790,7 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
         !c->transfers.untracked_legacy_writeback(identity,c->transfers.snapshot_dependencies(identity));
     }
     if(std::chrono::steady_clock::now()>=end)return CUDA_ERROR_NOT_READY;
+    if(validate_only){retire.success=true;return CUDA_SUCCESS;}
     // Admission is signaled only under both exclusive owners. Publish
     // delayed failures before unlocking either context or communicator.
     CUresult terminal=CUDA_ERROR_UNKNOWN;
@@ -1933,19 +1940,24 @@ namespace {
 CUresult execute_peer_batch(const std::shared_ptr<DistributedCommunicator>& group,
     std::span<const RinFabricDistributedPeerMessageV1> ops,TcpDeadline end,
     RinFabricDistributedProgressV1& progress,std::span<const CUstream> streams={},
-    bool explicit_only=false,const std::function<void()>& admitted={}){
+    bool explicit_only=false,const std::function<void()>& admitted={},
+    Context* owned=nullptr,bool validate_only=false){
   progress={};
   try{
-    std::unique_lock operation(group->mutex,std::try_to_lock);
-    if(!operation.owns_lock())return CUDA_ERROR_NOT_READY;
+    if(!owned){
+      std::unique_lock operation(group->mutex,std::try_to_lock);
+      if(!operation.owns_lock())return CUDA_ERROR_NOT_READY;
+      auto& s=state();auto gate=s.gate.shared();
+      auto* c=find_context(s,group->context);if(!c)return CUDA_ERROR_INVALID_CONTEXT;
+      std::lock_guard lock(c->operation_mutex);
+      return execute_peer_batch(group,ops,end,progress,streams,explicit_only,admitted,c,validate_only);
+    }
     if(!group->connection)return CUDA_ERROR_INVALID_HANDLE;
     struct Retire {DistributedCommunicator& group;bool success=false;
       ~Retire(){if(!success)group.connection.reset();}} retire{*group};
     if(ops.empty()||ops.size()>distributed_batch_limit||
        (!streams.empty()&&streams.size()!=ops.size())||(explicit_only&&streams.empty()))return CUDA_ERROR_INVALID_VALUE;
-    auto& s=state();auto gate=s.gate.shared();
-    auto* c=find_context(s,group->context);if(!c)return CUDA_ERROR_INVALID_CONTEXT;
-    std::lock_guard lock(c->operation_mutex);
+    auto& s=state();auto* c=owned;
     finish_queued_copy(s,*c,true);
     if(auto rc=take_copy_error(*c);rc!=CUDA_SUCCESS)return rc;
     if(!live(c))return CUDA_ERROR_INVALID_CONTEXT;
@@ -1985,6 +1997,7 @@ CUresult execute_peer_batch(const std::shared_ptr<DistributedCommunicator>& grou
       },can_scope,explicit_only);
     if(!plan)return CUDA_ERROR_INVALID_HANDLE;
     if(std::chrono::steady_clock::now()>=end)return CUDA_ERROR_NOT_READY;
+    if(validate_only){retire.success=true;return CUDA_SUCCESS;}
     CUresult terminal=CUDA_ERROR_UNKNOWN;
     struct Publish {Context& c;CUresult& rc;bool active=false;
       ~Publish(){if(active&&rc!=CUDA_SUCCESS){if(c.pending_copy_error==CUDA_SUCCESS)c.pending_copy_error=rc;c.writeback_order_uncertain=true;}}} publish{*c,terminal};
@@ -2107,6 +2120,103 @@ RF_EXPORT CUresult CUDAAPI rinfabricDistributedPeerBatchEnqueueV2(std::uint64_t 
     const RinFabricDistributedPeerMessageV1* messages,std::size_t count,const CUstream* streams,
     std::uint32_t timeout_ms,std::uint64_t* job){
   return enqueue_peer_batch(comm,messages,count,streams,false,timeout_ms,job);
+}
+namespace {
+// Hold the same context and communicator owners across validation,
+// admission and every ordered phase. No later CUDA call can overtake
+// a phase that has not yet reached the network.
+CUresult execute_distributed_group(const std::shared_ptr<DistributedCommunicator>& group,
+    std::span<const RinFabricDistributedGroupOpV1> ops,TcpDeadline end,
+    const std::function<void()>& admitted,CollectiveJobResult& result){
+  try{
+    std::unique_lock operation(group->mutex,std::try_to_lock);
+    if(!operation.owns_lock())return CUDA_ERROR_NOT_READY;
+    if(!group->connection)return CUDA_ERROR_INVALID_HANDLE;
+    auto& s=state();auto gate=s.gate.shared();
+    auto* c=find_context(s,group->context);if(!c)return CUDA_ERROR_INVALID_CONTEXT;
+    std::lock_guard lock(c->operation_mutex);
+    struct Retire {
+      DistributedCommunicator& group;Context& c;bool admitted=false;CUresult status=CUDA_ERROR_UNKNOWN;
+      ~Retire(){if(status!=CUDA_SUCCESS){group.connection.reset();if(admitted){
+        if(c.pending_copy_error==CUDA_SUCCESS)c.pending_copy_error=status;
+        c.writeback_order_uncertain=true;
+      }}}
+    } retire{*group,*c};
+    auto is_peer=[&](std::size_t i){return ops[i].op==RINFABRIC_SEND_V3||ops[i].op==RINFABRIC_RECV_V3;};
+    auto plan=plan_group_phases<distributed_batch_limit>(ops.size(),is_peer);
+    if(!plan.valid){retire.status=CUDA_ERROR_INVALID_VALUE;return retire.status;}
+    std::array<RinFabricDistributedPeerMessageV1,distributed_batch_limit> messages{};
+    std::array<CUstream,distributed_batch_limit> streams{};
+    for(std::size_t i=0;i<ops.size();++i){
+      const auto& op=ops[i];streams[i]=op.stream;
+      if(reinterpret_cast<std::uintptr_t>(op.stream)<=2){retire.status=CUDA_ERROR_INVALID_HANDLE;return retire.status;}
+      if(is_peer(i))messages[i]={op.op,op.type,op.op==RINFABRIC_SEND_V3?op.send:op.recv,op.bytes,op.root};
+    }
+    const std::function<void()> explicit_stream=[]{};
+    auto phase_call=[&](const auto& phase,bool validate){
+      RinFabricDistributedProgressV1 progress{};
+      CUresult rc;
+      if(phase.peer)
+        rc=execute_peer_batch(group,std::span(messages).subspan(phase.begin,phase.count),end,progress,
+          std::span(streams).subspan(phase.begin,phase.count),true,explicit_stream,c,validate);
+      else{
+        const auto& op=ops[phase.begin];
+        rc=execute_distributed_rank(group,op.op,static_cast<DistributedType>(op.type),
+          static_cast<DistributedReduction>(op.reduction),op.send,op.recv,op.bytes,op.root,op.source,
+          end,&progress,op.stream,explicit_stream,c,validate);
+      }
+      if(!validate){
+        result.distributed_progress=progress;
+        if(rc==CUDA_SUCCESS)++result.completed;
+      }
+      return rc;
+    };
+    retire.status=run_group_phases(plan,CUDA_SUCCESS,[&](const auto& phase){return phase_call(phase,true);});
+    if(retire.status!=CUDA_SUCCESS)return retire.status;
+    // Validate the complete local descriptor list before first payload.
+    // One absolute deadline covers admission and all phase execution.
+    retire.status=CUDA_ERROR_UNKNOWN;
+    admitted();retire.admitted=true;
+    retire.status=run_group_phases(plan,CUDA_SUCCESS,[&](const auto& phase){return phase_call(phase,false);});
+    return retire.status;
+  }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
+  catch(...){return CUDA_ERROR_UNKNOWN;}
+}
+}
+RF_EXPORT CUresult CUDAAPI rinfabricDistributedGroupEnqueueV1(std::uint64_t comm,
+    const RinFabricDistributedGroupOpV1* ops,std::size_t count,std::uint32_t timeout_ms,std::uint64_t* job){
+  if(job)*job=0;
+  if(staged_comm){staged_comm->batch.reject();return CUDA_ERROR_INVALID_VALUE;}
+  if(!ops||!count||count>distributed_batch_limit||!job||!timeout_ms||timeout_ms>600000)return CUDA_ERROR_INVALID_VALUE;
+  try{
+    auto group=find_distributed(comm);if(!group)return CUDA_ERROR_INVALID_HANDLE;
+    (void)state();
+    std::array<RinFabricDistributedGroupOpV1,distributed_batch_limit> copy{};
+    std::copy_n(ops,count,copy.begin());
+    auto end=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms);
+    auto admission=std::make_shared<std::promise<CUresult>>();auto ready=admission->get_future();
+    auto& registry=collective_jobs();std::uint64_t id=0;
+    {
+      std::lock_guard lock(registry.mutex);
+      if(registry.jobs.size()>=async_collective_limit||registry.next==std::numeric_limits<std::uint64_t>::max())return CUDA_ERROR_OUT_OF_MEMORY;
+      id=registry.next++;auto slot=registry.jobs.try_emplace(id).first;
+      try{
+        slot->second=std::async(std::launch::async,[group,copy,count,end,admission]{
+          CollectiveJobResult result{};result.distributed=true;bool accepted=false;
+          result.status=execute_distributed_group(group,std::span(copy).first(count),end,
+            [&]{admission->set_value(CUDA_SUCCESS);accepted=true;},result);
+          if(!accepted)admission->set_value(result.status);
+          return result;
+        }).share();
+      }catch(...){registry.jobs.erase(slot);throw;}
+    }
+    auto rc=ready.get();
+    if(rc!=CUDA_SUCCESS){
+      auto f=find_collective_job(id);if(f.valid())f.wait();
+      std::lock_guard lock(registry.mutex);registry.jobs.erase(id);return rc;
+    }
+    *job=id;return CUDA_SUCCESS;
+  }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}catch(...){return CUDA_ERROR_UNKNOWN;}
 }
 RF_EXPORT CUresult CUDAAPI rinfabricDistributedJobResultV1(std::uint64_t job,CUresult* completion,
     RinFabricDistributedProgressV1* progress){

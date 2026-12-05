@@ -242,6 +242,20 @@ CUresult CUDAAPI rinfabricDistributedPeerBatchV2(uint64_t comm,
 CUresult CUDAAPI rinfabricDistributedPeerBatchEnqueueV2(uint64_t comm,
   const RinFabricDistributedPeerMessageV1* messages,size_t count,const CUstream* streams,
   uint32_t timeout_ms,uint64_t* job);
+// Ordered explicit-stream phases; contiguous P2P descriptors are fused.
+// All descriptors validated and copied before admission. A single job
+// owns the context until every phase finishes; timeout covers the group.
+typedef struct RinFabricDistributedGroupOpV1 {
+  RinFabricCollectiveOpV1 op;
+  RinFabricDistributedTypeV2 type;
+  RinFabricDistributedReductionV3 reduction;
+  CUdeviceptr send,recv;
+  uint64_t bytes;
+  size_t root,source;
+  CUstream stream;
+} RinFabricDistributedGroupOpV1;
+CUresult CUDAAPI rinfabricDistributedGroupEnqueueV1(uint64_t comm,
+  const RinFabricDistributedGroupOpV1* ops,size_t count,uint32_t timeout_ms,uint64_t* job);
 CUresult CUDAAPI rinfabricDistributedCloseV1(uint64_t comm,uint32_t timeout_ms);
 CUresult CUDAAPI rinfabricDistributedAbortV1(uint64_t comm);
 #ifdef __cplusplus

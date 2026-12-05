@@ -842,7 +842,6 @@ ncclResult_t ncclGroupEnd(){
       if(c.closed||c.finalized||c.finalizing||c.aborting||c.nonblocking!=nonblocking||
          (c.local&&c.local->retiring.load()))return ncclInvalidUsage;
       if(c.error!=ncclSuccess)return c.error;
-      if(nonblocking&&!single_admission_phase(prepared[i].phases))return ncclInvalidUsage;
       if(nonblocking){
         const auto& part=batch.partition.parts[i];
         for(std::size_t j=0;j<part.count;++j)
@@ -868,7 +867,14 @@ ncclResult_t ncclGroupEnd(){
           const auto& part=batch.partition.parts[i];auto& item=prepared[i];auto& c=*item.comm;
           const auto& op=batch.ops[part.indices[0]];
           CUresult rc;
-          if(item.phases.phases[0].peer)
+          if(item.phases.count>1){
+            std::array<RinFabricDistributedGroupOpV1,group_limit> descriptors{};
+            for(std::size_t j=0;j<part.count;++j){
+              const auto& x=batch.ops[part.indices[j]];
+              descriptors[j]={x.op,x.type,x.reduction,x.send,x.recv,x.bytes,x.root,x.source,item.streams[j]};
+            }
+            rc=rinfabricDistributedGroupEnqueueV1(c.bridge,descriptors.data(),part.count,c.timeout,&owner->jobs[i]);
+          }else if(item.phases.phases[0].peer)
             rc=rinfabricDistributedPeerBatchEnqueueV2(c.bridge,item.messages.data(),part.count,
               item.streams.data(),c.timeout,&owner->jobs[i]);
           else
