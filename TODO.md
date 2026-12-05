@@ -618,3 +618,5 @@
 - [x] ncclGetLastError with thread-local last API failure and atomic first observed communicator failure, stage/raw CUDA code where available, non-consuming diagnostics and GPU-free regressions. CI/hardware verification pending.
 
 - [x] Cache validated registered remote allocation views by exact interval and communicator/session. Collective and P2P phase descriptors resolve once, retain independent operation leases, and use bounded resolved upload/download for tiles; unregistered ranges resolve at admission. No changes to RPC counts, fencing or NIC transport. CI and performance measurement pending.
+
+- [x] Distributed AllGather/ReduceScatter packed multi-shard staging through negotiated bounded memory Bulk Window, legacy sequential fallback before submission, unchanged collective wire/receipts and final fence; GPU-free TLS tests for packed wire, window metrics and fallback. Actual GPU bandwidth and cross-tile overlap pending.

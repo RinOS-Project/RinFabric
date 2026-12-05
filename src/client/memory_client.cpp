@@ -1316,6 +1316,61 @@ MemoryReply RemoteMemory::transfer_bulk_window(std::span<const BulkTransfer> tra
     return {IoStatus::ok,MemoryStatus::ok};
   }catch(...){return fail(IoStatus::error);}
 }
+TransferResult RemoteMemory::transfer_strided(std::uint64_t h,std::uint64_t offset,std::uint64_t stride,
+    std::size_t shard,std::span<const std::uint8_t> upload,std::span<std::uint8_t> download,TcpDeadline d){
+  const bool reading=!download.empty();
+  const auto total=reading?download.size():upload.size();
+  const auto invalid=TransferResult{IoStatus::ok,MemoryStatus::invalid,0};
+  if(!active()||!h||upload.empty()==download.empty()||!shard||total%shard||stride<shard||
+     shard>std::numeric_limits<std::uint64_t>::max()-offset)return invalid;
+  const auto count=total/shard;
+  if(!count||count>64||(count-1)>(std::numeric_limits<std::uint64_t>::max()-offset-shard)/stride)return invalid;
+  TransferResult result{IoStatus::ok,MemoryStatus::ok,0};
+  // The existing single-shard path may have a more efficient read or
+  // write pipeline. Missing capability is resolved before any I/O.
+  if(count==1||!bulk_window_enabled(caps_)||!enabled(caps_)||caps_.frame_limit<=bulk_window_header){
+    for(std::size_t i=0;i<count;++i){
+      auto r=reading?download_all(h,offset+i*stride,download.subspan(i*shard,shard),d):
+        upload_all(h,offset+i*stride,upload.subspan(i*shard,shard),d);
+      result.completed+=r.completed;
+      if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok||r.completed!=shard){
+        result.io=r.io;result.status=r.status==MemoryStatus::ok&&r.io==IoStatus::ok?MemoryStatus::driver_error:r.status;return result;
+      }
+    }
+    return result;
+  }
+  const auto chunk=std::min<std::size_t>(read_pipeline_chunk,caps_.frame_limit-
+    (reading?bulk_window_reply_header:bulk_window_header));
+  const auto chunks=shard/chunk+bool(shard%chunk);
+  if(!next_||chunks>(std::uint64_t(std::numeric_limits<std::uint32_t>::max())-next_+1)/count)
+    return {IoStatus::invalid_frame,MemoryStatus::invalid,0};
+  std::size_t rank=0,at=0;
+  while(rank<count){
+    std::array<BulkTransfer,bulk_window_limit> jobs{};
+    std::array<BulkResult,bulk_window_limit> replies{};
+    std::size_t used=0,tx=0,rx=0;
+    while(rank<count&&used<jobs.size()){
+      const auto n=std::min(chunk,shard-at);
+      const auto send=header_size+bulk_window_header+(reading?0:n);
+      const auto recv=header_size+bulk_window_reply_header+(reading?n:0);
+      if(send>bulk_window_budget-tx||recv>bulk_window_budget-rx)break;
+      auto& job=jobs[used++];job.handle=h;job.offset=offset+rank*stride+at;
+      if(reading)job.download=download.subspan(rank*shard+at,n);
+      else job.upload=upload.subspan(rank*shard+at,n);
+      tx+=send;rx+=recv;at+=n;
+      if(at==shard){at=0;++rank;}
+    }
+    if(!used)return {IoStatus::ok,MemoryStatus::limit,result.completed};
+    auto r=transfer_bulk_window(std::span(jobs).first(used),std::span(replies).first(used),d);
+    if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok)return {r.io,r.status,result.completed};
+    for(std::size_t i=0;i<used;++i){
+      if(!replies[i].attempted||replies[i].status!=MemoryStatus::ok)
+        return {IoStatus::ok,replies[i].attempted?replies[i].status:MemoryStatus::driver_error,result.completed};
+      result.completed+=reading?jobs[i].download.size():jobs[i].upload.size();
+    }
+  }
+  return result;
+}
 TransferResult RemoteMemory::download_all(std::uint64_t h,std::uint64_t offset,std::span<std::uint8_t> data,TcpDeadline d){
   // Read-only groups have less wire overhead and support streaming
   // responses. Mixed bulk envelopes remain useful when that path is

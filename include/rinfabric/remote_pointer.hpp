@@ -31,6 +31,9 @@ public:
     std::span<const std::uint8_t>,TcpDeadline);
   TransferResult download_resolved(const RemoteRange&,std::uint64_t extent,std::uint64_t off,
     std::span<std::uint8_t>,TcpDeadline);
+  TransferResult transfer_strided_resolved(const RemoteRange&,std::uint64_t extent,std::uint64_t off,
+    std::uint64_t stride,std::size_t shard,std::span<const std::uint8_t> upload,
+    std::span<std::uint8_t> download,TcpDeadline);
   MemoryReply copy(std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,TcpDeadline);
   // Both adapters must be exclusively owned and previously fenced.
   TransferResult copy_from(RemotePointers& source,std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,TcpDeadline);

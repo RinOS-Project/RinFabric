@@ -77,6 +77,18 @@ TransferResult RemotePointers::download_resolved(const RemoteRange& r,std::uint6
   auto reply=remote_->download_all(r.handle,r.offset+off,b,d);
   if(reply.io!=IoStatus::ok)invalidate();return reply;
 }
+TransferResult RemotePointers::transfer_strided_resolved(const RemoteRange& r,std::uint64_t extent,
+    std::uint64_t off,std::uint64_t stride,std::size_t shard,std::span<const std::uint8_t> upload,
+    std::span<std::uint8_t> download,TcpDeadline d){
+  const auto total=download.empty()?upload.size():download.size();
+  if(!active()||!shard||!total||total%shard||upload.empty()==download.empty()||
+     stride<shard||off>extent||shard>extent-off||
+     (total/shard-1)>(extent-off-shard)/stride||
+     !valid_resolved(r,session_,extent,off,shard))return invalid_transfer();
+  auto reply=remote_->transfer_strided(r.handle,r.offset+off,stride,shard,upload,download,d);
+  if(reply.io!=IoStatus::ok||!remote_->active())invalidate();
+  return reply;
+}
 MemoryReply RemotePointers::copy(std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,TcpDeadline d){
   auto a=space_.resolve(session_,dst,bytes),b=space_.resolve(session_,src,bytes);
   if(!remote_||!a||!b)return invalid();

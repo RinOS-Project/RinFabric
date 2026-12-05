@@ -339,7 +339,8 @@ DistributedProgress DistributedRank::submit_progress(DistributedRequest req,Cons
   }catch(...){stream_.reset();return {IoStatus::error};}
 }
 DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const DistributedRead& read,
-    const DistributedWrite& write,TcpDeadline d,const DistributedFinish& finish){
+    const DistributedWrite& write,TcpDeadline d,const DistributedFinish& finish,
+    const DistributedPackedRead& packed_read,const DistributedPackedWrite& packed_write){
   DistributedProgress result{};
   auto fail=[&](IoStatus io){stream_.reset();result.io=io;return result;};
   if(!stream_)return {IoStatus::closed};
@@ -350,8 +351,9 @@ DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const D
     const auto tile=static_cast<std::size_t>(std::min<std::uint64_t>(req.bytes,sh->tile));
     const auto in_shards=req.op==3?ranks_:sh->input?std::size_t{1}:0;
     const auto out_shards=(req.op==1||req.op==distributed_split_control_op)?ranks_:sh->output?std::size_t{1}:0;
-    // Reuse one bounded buffer for each input shard and packed output.
-    std::vector<std::uint8_t> scratch(tile*std::max<std::size_t>(1,out_shards));
+    // The packed read is bounded by the existing per-round shape budget.
+    const auto scratch_shards=std::max<std::size_t>({1,out_shards,packed_read?in_shards:0});
+    std::vector<std::uint8_t> scratch(tile*scratch_shards);
     stream_->set_deadline(d);
     auto io=stream_->write_exact(request_wire(req,sequence_));if(io!=IoStatus::ok)return fail(io);
     // The full logical shape must match on every rank before payload.
@@ -359,7 +361,11 @@ DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const D
     while(result.completed<req.bytes){
       const auto off=result.completed;
       const auto n=static_cast<std::size_t>(std::min<std::uint64_t>(tile,req.bytes-off));
-      for(std::size_t i=0;i<in_shards;++i){
+      if(in_shards>1&&packed_read){
+        auto packed=std::span(scratch).first(n*in_shards);
+        if(!packed_read(off,req.bytes,n,packed))return fail(IoStatus::error);
+        io=stream_->write_exact(packed);if(io!=IoStatus::ok)return fail(io);
+      }else for(std::size_t i=0;i<in_shards;++i){
         auto part=std::span(scratch).first(n);
         if(!read(i*req.bytes+off,part))return fail(IoStatus::error);
         io=stream_->write_exact(part);if(io!=IoStatus::ok)return fail(io);
@@ -371,7 +377,9 @@ DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const D
       }
       io=expect_tile(*stream_,commit_tag,sequence_,off);if(io!=IoStatus::ok)return fail(io);
       result.write_uncertain=out_shards!=0;
-      for(std::size_t i=0;i<out_shards;++i)
+      if(out_shards>1&&packed_write){
+        if(!packed_write(off,req.bytes,n,staged))return fail(IoStatus::error);
+      }else for(std::size_t i=0;i<out_shards;++i)
         if(!write(i*req.bytes+off,staged.subspan(i*n,n)))return fail(IoStatus::error);
       if(out_shards&&finish&&!finish())return fail(IoStatus::error);
       // Never advance the visible prefix or start the next tile until

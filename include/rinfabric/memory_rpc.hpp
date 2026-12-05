@@ -423,6 +423,10 @@ public:
   // Caller keeps input immutable, outputs writable, and avoids aliasing
   // the result array with transfer buffers for the duration of this call.
   MemoryReply transfer_bulk_window(std::span<const BulkTransfer>,std::span<BulkResult>,TcpDeadline);
+  // Packed host buffer, equal-sized nonoverlapping remote shards.
+  // Prefer negotiated bounded windows; fallback only before submission.
+  TransferResult transfer_strided(std::uint64_t handle,std::uint64_t offset,std::uint64_t stride,
+    std::size_t shard_bytes,std::span<const std::uint8_t> upload,std::span<std::uint8_t> download,TcpDeadline);
   MemoryReply reset_context(TcpDeadline);
   MemoryReply memory_info(TcpDeadline);
   MemoryReply transfer_credits(TransferCredits&,TcpDeadline);

@@ -1900,6 +1900,16 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
         backend=sync_context(*c,end);
         if(backend==CUDA_SUCCESS)leases.confirm_context();
         return backend==CUDA_SUCCESS;
+      },[&](std::uint64_t off,std::uint64_t stride,std::size_t shard,std::span<std::uint8_t> packed){
+        if(!input||group->cancel->requested()){backend=CUDA_ERROR_UNKNOWN;return false;}
+        const bool prior=leases.begin_io();
+        const bool ok=check(c->pointers->transfer_strided_resolved(*input,in_bytes,off,stride,shard,{},packed,end),packed.size());
+        if(ok)leases.restore_prior(prior);
+        return ok;
+      },[&](std::uint64_t off,std::uint64_t stride,std::size_t shard,std::span<const std::uint8_t> packed){
+        if(!output||group->cancel->requested()){backend=CUDA_ERROR_UNKNOWN;return false;}
+        leases.begin_io();
+        return check(c->pointers->transfer_strided_resolved(*output,out_bytes,off,stride,shard,packed,{},end),packed.size());
       });
     progress->completed_shard_bytes=result.completed;
     progress->write_uncertain=result.write_uncertain?1u:0u;

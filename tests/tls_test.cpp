@@ -1888,6 +1888,17 @@ bool bulk_window_roundtrip(const TlsConfig& client,const TlsConfig& server,unsig
                   std::equal(x.begin(),x.end(),check.begin())&&std::equal(y.begin(),y.end(),check.begin()+x.size());
               }
             }
+            if(mode!=1){
+              std::array<std::uint8_t,8> packed{1,2,3,4,5,6,7,8},roundtrip{};
+              remote.reset_metrics();
+              auto written=remote.transfer_strided(a.handle,9,x.size(),4,packed,{},deadline);
+              auto read=remote.transfer_strided(a.handle,9,x.size(),4,{},roundtrip,deadline);
+              auto metrics=remote.metrics();
+              ok=ok&&is(written)&&written.completed==8&&is(read)&&read.completed==8&&roundtrip==packed&&
+                metrics.bulk_windows==(mode==2?0u:2u);
+              auto invalid=remote.transfer_strided(a.handle,0,2,4,packed,{},deadline);
+              ok=ok&&invalid.status==MemoryStatus::invalid&&!invalid.completed&&remote.metrics().requests==metrics.requests;
+            }
             ok=is(remote.free(a.handle,deadline))&&ok;
           }
           ok=is(remote.close(deadline))&&ok;
@@ -1895,7 +1906,7 @@ bool bulk_window_roundtrip(const TlsConfig& client,const TlsConfig& server,unsig
       }
     }
   }
-  return worker.get()&&ok&&trace.calls==(mode==2?0u:2u);
+  return worker.get()&&ok&&trace.calls==(mode==0?4u:2u);
 }
 // Real v2 dispatcher: the same mixed batch shape emitted by the proxy
 // queue, with owned upload bytes, separate receipt/download namespaces,
@@ -2887,8 +2898,26 @@ bool distributed_cycle_roundtrip(const TlsConfig& client,const TlsConfig& server
     }
     std::array<std::uint8_t,1> one{static_cast<std::uint8_t>(i)};
     std::array<std::uint8_t,4> all{};
-    return r->submit({1,1,0,T::u8},one,all,deadline)==IoStatus::ok&&
-      all==std::array<std::uint8_t,4>{0,1,2,3}&&r->close(deadline)==IoStatus::ok;
+    unsigned writes=0,reads=0;
+    auto gather=r->submit_tiles({1,1,0,T::u8},
+      [&](auto,std::span<std::uint8_t> b){b[0]=one[0];return true;},
+      [](auto,std::span<const std::uint8_t>){return false;},deadline,{}, {},
+      [&](auto off,auto stride,auto shard,std::span<const std::uint8_t> b){
+        if(off||stride!=1||shard!=1||b.size()!=4)return false;
+        std::copy(b.begin(),b.end(),all.begin());++writes;return true;
+      });
+    std::uint8_t reduced=0;
+    auto scatter=r->submit_tiles({3,1,0,T::u8},
+      [](auto,std::span<std::uint8_t>){return false;},
+      [&](auto,std::span<const std::uint8_t> b){reduced=b[0];return true;},deadline,{},
+      [&](auto off,auto stride,auto shard,std::span<std::uint8_t> b){
+        if(off||stride!=1||shard!=1||b.size()!=4)return false;
+        for(std::size_t j=0;j<b.size();++j)b[j]=static_cast<std::uint8_t>(i+j);
+        ++reads;return true;
+      });
+    return gather.io==IoStatus::ok&&gather.completed==1&&writes==1&&
+      all==std::array<std::uint8_t,4>{0,1,2,3}&&scatter.io==IoStatus::ok&&scatter.completed==1&&reads==1&&
+      reduced==6+4*i&&r->close(deadline)==IoStatus::ok;
   };
   auto a=std::async(std::launch::async,rank,1),b=std::async(std::launch::async,rank,2),c=std::async(std::launch::async,rank,3);
   auto r0=rank(0),r1=a.get(),r2=b.get(),r3=c.get();auto status=service.get();
