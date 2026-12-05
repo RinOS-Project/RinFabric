@@ -12,6 +12,7 @@ struct TlsConfig {
   std::string peer_dns_name;
   // Optional distributed-only ALPN offer/selection, legacy peers may omit it.
   bool distributed_window=false;
+  bool distributed_peer_window=false;
 };
 // Bounded caller-owned plaintext buffers; no record/application replay.
 inline constexpr std::size_t tls_exchange_byte_limit=8*1024*1024+4096;
@@ -28,6 +29,7 @@ public:
   TlsStream& operator=(const TlsStream&)=delete;
   void set_deadline(TcpDeadline);
   bool distributed_window()const noexcept;
+  bool distributed_peer_window()const noexcept;
   // Owner-only scoped attachment. A cancelled TLS operation is fatal;
   // removing a token never revives a failed session.
   void set_cancellation(std::shared_ptr<const IoCancellation>) noexcept;

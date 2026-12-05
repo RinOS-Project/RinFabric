@@ -116,10 +116,15 @@ bool TlsStream::export_peer_rdma_key(std::span<const std::uint8_t> header,std::s
 }
 namespace {
 constexpr unsigned char window_alpn[]={10,'r','f','-','w','i','n','d','o','w','2'};
+// Prefer the peer-window extension while retaining the exact V12 offer.
+constexpr unsigned char peer_window_alpn[]={10,'r','f','-','w','i','n','d','o','w','3',
+  10,'r','f','-','w','i','n','d','o','w','2'};
 int select_window_alpn(SSL*,const unsigned char** out,unsigned char* outlen,
-    const unsigned char* in,unsigned int inlen,void*){
+    const unsigned char* in,unsigned int inlen,void* arg){
   unsigned char* selected=nullptr;
-  if(SSL_select_next_proto(&selected,outlen,window_alpn,sizeof(window_alpn),in,inlen)!=OPENSSL_NPN_NEGOTIATED)
+  const auto* offered=arg?peer_window_alpn:window_alpn;
+  const auto size=arg?sizeof(peer_window_alpn):sizeof(window_alpn);
+  if(SSL_select_next_proto(&selected,outlen,offered,static_cast<unsigned int>(size),in,inlen)!=OPENSSL_NPN_NEGOTIATED)
     return SSL_TLSEXT_ERR_NOACK;
   *out=selected;return SSL_TLSEXT_ERR_OK;
 }
@@ -127,7 +132,12 @@ int select_window_alpn(SSL*,const unsigned char** out,unsigned char* outlen,
 bool TlsStream::distributed_window()const noexcept{
   const unsigned char* p=nullptr;unsigned int n=0;
   SSL_get0_alpn_selected(impl_->ssl.get(),&p,&n);
-  return n==sizeof(window_alpn)-1&&p&&std::equal(p,p+n,window_alpn+1);
+  return (n==sizeof(window_alpn)-1&&p&&std::equal(p,p+n,window_alpn+1))||distributed_peer_window();
+}
+bool TlsStream::distributed_peer_window()const noexcept{
+  const unsigned char* p=nullptr;unsigned int n=0;
+  SSL_get0_alpn_selected(impl_->ssl.get(),&p,&n);
+  return n==peer_window_alpn[0]&&p&&std::equal(p,p+n,peer_window_alpn+1);
 }
 std::unique_ptr<TlsStream> TlsStream::authenticate(std::unique_ptr<TcpStream> tcp,const TlsConfig& cfg,TcpDeadline deadline,IoStatus& status){
   return authenticate(std::move(tcp),cfg,deadline,status,{},std::chrono::seconds(1));
@@ -147,9 +157,12 @@ std::unique_ptr<TlsStream> TlsStream::authenticate(std::unique_ptr<TcpStream> tc
      SSL_CTX_use_certificate_chain_file(p->ctx.get(),cfg.certificate_file.c_str())!=1 ||
      SSL_CTX_use_PrivateKey_file(p->ctx.get(),cfg.key_file.c_str(),SSL_FILETYPE_PEM)!=1 ||
      SSL_CTX_check_private_key(p->ctx.get())!=1) return {};
-  if(cfg.distributed_window&&cfg.role==TlsRole::server)SSL_CTX_set_alpn_select_cb(p->ctx.get(),select_window_alpn,nullptr);
+  static int peer_window_marker=0;
+  if(cfg.distributed_window&&cfg.role==TlsRole::server)SSL_CTX_set_alpn_select_cb(p->ctx.get(),select_window_alpn,cfg.distributed_peer_window?&peer_window_marker:nullptr);
   p->ssl.reset(SSL_new(p->ctx.get())); if(!p->ssl) return {};
-  if(cfg.distributed_window&&cfg.role==TlsRole::client&&SSL_set_alpn_protos(p->ssl.get(),window_alpn,sizeof(window_alpn))!=0)return {};
+  if(cfg.distributed_window&&cfg.role==TlsRole::client&&SSL_set_alpn_protos(p->ssl.get(),
+     cfg.distributed_peer_window?peer_window_alpn:window_alpn,
+     static_cast<unsigned int>(cfg.distributed_peer_window?sizeof(peer_window_alpn):sizeof(window_alpn)))!=0)return {};
   auto* param=SSL_get0_param(p->ssl.get());
   X509_VERIFY_PARAM_set_hostflags(param,X509_CHECK_FLAG_NO_WILDCARDS|X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
   if(SSL_set1_host(p->ssl.get(),cfg.peer_dns_name.c_str())!=1) return {};

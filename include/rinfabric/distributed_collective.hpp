@@ -113,13 +113,13 @@ class DistributedRank {
   std::unique_ptr<TlsStream> stream_;
   std::size_t rank_,ranks_;
   std::uint64_t sequence_=1;
-  bool window_group_=false;
-  DistributedRank(std::unique_ptr<TlsStream> stream,std::size_t rank,std::size_t ranks,bool window)
-    :stream_(std::move(stream)),rank_(rank),ranks_(ranks),window_group_(window){}
+  bool window_group_=false,peer_window_group_=false;
+  DistributedRank(std::unique_ptr<TlsStream> stream,std::size_t rank,std::size_t ranks,bool window,bool peer_window)
+    :stream_(std::move(stream)),rank_(rank),ranks_(ranks),window_group_(window),peer_window_group_(peer_window){}
 public:
   static std::unique_ptr<DistributedRank> connect(std::string_view address,std::uint16_t port,
     const TlsConfig&,std::size_t rank,std::size_t ranks,const DistributedTicket&,TcpDeadline,IoStatus&,
-    std::shared_ptr<const IoCancellation> cancel={});
+    std::shared_ptr<const IoCancellation> cancel={},bool peer_window=true);
   // One caller owns this connection. Each tile is written only after
   // all ranks receive it, and confirmed only after all rank writes
   // succeed. Failed operations may have modified output; no replay.
