@@ -34,6 +34,13 @@ public:
   TransferResult transfer_strided_resolved(const RemoteRange&,std::uint64_t extent,std::uint64_t off,
     std::uint64_t stride,std::size_t shard,std::span<const std::uint8_t> upload,
     std::span<std::uint8_t> download,TcpDeadline);
+  MemoryReply direct_directory(PeerDirectory&,unsigned& routes,TcpDeadline);
+  MemoryReply direct_prepare(const RemoteRange&,std::uint64_t extent,std::uint64_t off,std::size_t bytes,
+    std::uint64_t source,unsigned routes,PeerTicket&,TcpDeadline);
+  MemoryReply direct_send(const RemoteRange&,std::uint64_t extent,std::uint64_t off,std::size_t bytes,
+    std::uint64_t destination,const PeerTicket&,TcpDeadline);
+  MemoryReply direct_receive(TcpDeadline);
+  MemoryReply direct_cancel(TcpDeadline);
   MemoryReply copy(std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,TcpDeadline);
   // Both adapters must be exclusively owned and previously fenced.
   TransferResult copy_from(RemotePointers& source,std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,TcpDeadline);

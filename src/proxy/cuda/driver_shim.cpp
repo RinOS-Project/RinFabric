@@ -1879,6 +1879,37 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
       if(backend==CUDA_SUCCESS&&r.completed!=expected)backend=CUDA_ERROR_UNKNOWN;
       return backend==CUDA_SUCCESS;
     };
+    DistributedDirectPeer direct;
+    bool prepared=false;
+    struct CancelPrepared {
+      RemotePointers& p;bool& prepared;TcpDeadline end;
+      ~CancelPrepared(){if(prepared){try{p.direct_cancel(end);}catch(...){}}}
+    } cancel_prepared{*c->pointers,prepared,end};
+    if(group->connection->supports_direct_peer()&&(code==distributed_send_op||code==distributed_recv_op)){
+      auto reply=c->pointers->direct_directory(direct.directory,direct.routes,end);
+      if(reply.io!=IoStatus::ok)return status(reply.io,reply.status);
+      if(reply.status!=MemoryStatus::ok&&reply.status!=MemoryStatus::unavailable)return status(reply.io,reply.status);
+      if(reply.status==MemoryStatus::ok&&direct.directory.id&&direct.directory.allowed){
+        direct.prepare=[&](auto off,auto len,auto peer,auto routes,PeerTicket& ticket){
+          if(!output||group->cancel->requested())return false;
+          auto r=c->pointers->direct_prepare(*output,out_bytes,off,len,peer,routes,ticket,end);
+          backend=status(r.io,r.status);prepared=backend==CUDA_SUCCESS;return prepared;
+        };
+        direct.send=[&](auto off,auto len,auto peer,const PeerTicket& ticket){
+          if(!input||group->cancel->requested())return false;
+          const bool prior=leases.begin_io();
+          auto r=c->pointers->direct_send(*input,in_bytes,off,len,peer,ticket,end);
+          backend=status(r.io,r.status);if(backend==CUDA_SUCCESS)leases.restore_prior(prior);
+          return backend==CUDA_SUCCESS;
+        };
+        direct.receive=[&]{
+          if(!prepared||group->cancel->requested())return false;
+          leases.begin_io();
+          auto r=c->pointers->direct_receive(end);prepared=false;
+          backend=status(r.io,r.status);return backend==CUDA_SUCCESS;
+        };
+      }
+    }
     const auto result=group->connection->submit_tiles({code,bytes,root,type,reduction,source},
       [&](std::uint64_t off,std::span<std::uint8_t> data){
         if(!input||off>in_bytes||data.size()>in_bytes-off){backend=CUDA_ERROR_INVALID_VALUE;return false;}
@@ -1910,7 +1941,7 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
         if(!output||group->cancel->requested()){backend=CUDA_ERROR_UNKNOWN;return false;}
         leases.begin_io();
         return check(c->pointers->transfer_strided_resolved(*output,out_bytes,off,stride,shard,packed,{},end),packed.size());
-      },[&]{group->cancel->request();},true);
+      },[&]{group->cancel->request();},true,&direct);
     // submit_tiles joins every speculative read before returning.
     // The context lock covers both owners and their sequential use
     // of the memory adapter; no callback accesses the collective TLS.

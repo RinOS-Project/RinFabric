@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/remote_pointer.hpp>
 #include <rinfabric/collective.hpp>
+#include <rinfabric/distributed_collective.hpp>
 #include <utility>
 #include <limits>
 namespace rinfabric {
@@ -88,6 +89,36 @@ TransferResult RemotePointers::transfer_strided_resolved(const RemoteRange& r,st
   auto reply=remote_->transfer_strided(r.handle,r.offset+off,stride,shard,upload,download,d);
   if(reply.io!=IoStatus::ok||!remote_->active())invalidate();
   return reply;
+}
+MemoryReply RemotePointers::direct_directory(PeerDirectory& dir,unsigned& routes,TcpDeadline d){
+  dir={};routes=0;if(!active()||!remote_->supports_peer_directory())return {IoStatus::ok,MemoryStatus::unavailable};
+  auto r=remote_->peer_directory(dir,d);
+  if(r.io!=IoStatus::ok||!remote_->active()){invalidate();return r;}
+  if(r.status==MemoryStatus::ok)routes=(remote_->supports_peer_ipc_consent()?direct_ipc:0u)|
+    (remote_->supports_peer_rdma()?direct_rdma:0u)|(remote_->supports_peer_gdr_aead()?direct_aead:0u)|
+    (remote_->supports_peer_rdma_fragments()?direct_fragments:0u);
+  return r;
+}
+MemoryReply RemotePointers::direct_prepare(const RemoteRange& r,std::uint64_t extent,std::uint64_t off,std::size_t bytes,
+    std::uint64_t source,unsigned routes,PeerTicket& ticket,TcpDeadline d){
+  if(!active()||!valid_resolved(r,session_,extent,off,bytes))return invalid();
+  auto reply=remote_->peer_prepare(r.handle,r.offset+off,bytes,ticket,d,source,false,
+    routes&direct_ipc,routes&direct_rdma,false,false,false,routes&direct_aead,routes&direct_fragments);
+  if(reply.io!=IoStatus::ok||!remote_->active())invalidate();return reply;
+}
+MemoryReply RemotePointers::direct_send(const RemoteRange& r,std::uint64_t extent,std::uint64_t off,std::size_t bytes,
+    std::uint64_t destination,const PeerTicket& ticket,TcpDeadline d){
+  if(!active()||!valid_resolved(r,session_,extent,off,bytes))return invalid();
+  auto reply=remote_->peer_send(r.handle,r.offset+off,bytes,ticket,d,destination,false);
+  if(reply.io!=IoStatus::ok||!remote_->active())invalidate();return reply;
+}
+MemoryReply RemotePointers::direct_receive(TcpDeadline d){
+  if(!active())return invalid();auto r=remote_->peer_receive(d);
+  if(r.io!=IoStatus::ok||!remote_->active())invalidate();return r;
+}
+MemoryReply RemotePointers::direct_cancel(TcpDeadline d){
+  if(!active())return invalid();auto r=remote_->peer_cancel(d);
+  if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok||!remote_->active())invalidate();return r;
 }
 MemoryReply RemotePointers::copy(std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,TcpDeadline d){
   auto a=space_.resolve(session_,dst,bytes),b=space_.resolve(session_,src,bytes);

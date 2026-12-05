@@ -4,6 +4,7 @@
 #include <rinfabric/adaptive_window.hpp>
 #include <rinfabric/adaptive_tile.hpp>
 #include <rinfabric/tls.hpp>
+#include <rinfabric/peer_transfer.hpp>
 namespace rinfabric {
 // Dedicated authenticated cross-process reference transport. One fixed
 // rank set per server invocation; no process-local pointer/handle on wire.
@@ -111,13 +112,23 @@ struct DistributedPeerMessage {
 };
 using DistributedBatchRead=std::function<bool(std::size_t,std::uint64_t,std::span<std::uint8_t>)>;
 using DistributedBatchWrite=std::function<bool(std::size_t,std::uint64_t,std::span<const std::uint8_t>)>;
+// Directory and feature bits contain no allocation handle. Tickets
+// are carried only inside the mutually authenticated coordinator TLS.
+inline constexpr unsigned direct_ipc=1,direct_rdma=2,direct_aead=4,direct_fragments=8,direct_mask=15;
+struct DistributedDirectPeer {
+  PeerDirectory directory{};
+  unsigned routes=0;
+  std::function<bool(std::uint64_t,std::size_t,std::uint64_t,unsigned,PeerTicket&)> prepare;
+  std::function<bool(std::uint64_t,std::size_t,std::uint64_t,const PeerTicket&)> send;
+  std::function<bool()> receive;
+};
 class DistributedRank {
   std::unique_ptr<TlsStream> stream_;
   std::size_t rank_,ranks_;
   std::uint64_t sequence_=1;
   AdaptiveWindow adaptive_window_;
   AdaptiveTile adaptive_tile_;
-  bool adaptive_tile_group_=false,adaptive_batch_group_=false;
+  bool adaptive_tile_group_=false,adaptive_batch_group_=false,direct_peer_group_=false;
   struct BatchTileHistory {
     AdaptiveTile policy;
     std::size_t peer=0;
@@ -126,12 +137,13 @@ class DistributedRank {
   };
   std::array<BatchTileHistory,distributed_batch_limit> adaptive_batch_;
   bool window_group_=false,peer_window_group_=false,cycle_window_group_=false,batch_window_group_=false;
-  DistributedRank(std::unique_ptr<TlsStream> stream,std::size_t rank,std::size_t ranks,bool window,bool peer_window,bool cycle_window,bool batch_window,bool adaptive_tile,bool adaptive_batch)
-    :stream_(std::move(stream)),rank_(rank),ranks_(ranks),adaptive_tile_group_(adaptive_tile),adaptive_batch_group_(adaptive_batch),window_group_(window),peer_window_group_(peer_window),cycle_window_group_(cycle_window),batch_window_group_(batch_window){}
+  DistributedRank(std::unique_ptr<TlsStream> stream,std::size_t rank,std::size_t ranks,bool window,bool peer_window,bool cycle_window,bool batch_window,bool adaptive_tile,bool adaptive_batch,bool direct_peer)
+    :stream_(std::move(stream)),rank_(rank),ranks_(ranks),adaptive_tile_group_(adaptive_tile),adaptive_batch_group_(adaptive_batch),direct_peer_group_(direct_peer),window_group_(window),peer_window_group_(peer_window),cycle_window_group_(cycle_window),batch_window_group_(batch_window){}
 public:
   static std::unique_ptr<DistributedRank> connect(std::string_view address,std::uint16_t port,
     const TlsConfig&,std::size_t rank,std::size_t ranks,const DistributedTicket&,TcpDeadline,IoStatus&,
-    std::shared_ptr<const IoCancellation> cancel={},bool peer_window=true,bool cycle_window=true,bool batch_window=true,bool adaptive_tile=true,bool adaptive_batch=true);
+    std::shared_ptr<const IoCancellation> cancel={},bool peer_window=true,bool cycle_window=true,bool batch_window=true,bool adaptive_tile=true,bool adaptive_batch=true,bool direct_peer=true);
+  bool supports_direct_peer()const noexcept{return direct_peer_group_;}
   // One caller owns this connection. Each tile is written only after
   // all ranks receive it, and confirmed only after all rank writes
   // succeed. Failed operations may have modified output; no replay.
@@ -154,7 +166,7 @@ public:
   DistributedProgress submit_tiles(DistributedRequest,const DistributedRead&,
     const DistributedWrite&,TcpDeadline,const DistributedFinish& finish={},
     const DistributedPackedRead& packed_read={},const DistributedPackedWrite& packed_write={},
-    const DistributedPrefetchStop& stop_prefetch={},bool output_window=false);
+    const DistributedPrefetchStop& stop_prefetch={},bool output_window=false,const DistributedDirectPeer* direct=nullptr);
   // Batch of 1..16 send/recv messages, matched FIFO per directed edge.
   // Callbacks must keep all sends readable and receive ranges disjoint.
   // completed counts confirmed LOCAL bytes summed across messages.

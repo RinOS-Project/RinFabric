@@ -2886,6 +2886,37 @@ bool distributed_bootstrap_roundtrip(const TlsConfig& client,const TlsConfig& se
 }
 // V13 peer window, mixed V12 negotiation, per-round offer mismatch,
 // and failed first fence. An unrelated rank never joins the transfer.
+bool distributed_direct_roundtrip(const TlsConfig& client,const TlsConfig& server,bool compatible){
+  auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
+  std::array<DistributedTicket,2> tickets{};tickets[0].fill(171);tickets[1].fill(172);
+  const auto deadline=std::chrono::steady_clock::now()+15s;
+  auto service=std::async(std::launch::async,[&]{return serve_distributed_group(*listener,server,tickets,deadline,10s);});
+  auto rank=[&](std::size_t i){
+    IoStatus io;auto r=DistributedRank::connect("127.0.0.1",listener->port(),client,i,2,tickets[i],deadline,io);
+    if(!r)return false;
+    constexpr auto bytes=peer_transfer_limit+7;
+    unsigned direct_calls=0,host_calls=0,fences=0;
+    DistributedDirectPeer direct;direct.directory={i+1,peer_bit(compatible?2-i:3)};
+    direct.routes=direct_rdma|direct_aead;
+    direct.prepare=[&](auto off,auto n,auto peer,auto routes,PeerTicket& ticket){
+      if(i!=1||peer!=1||routes!=(direct_rdma|direct_aead)||n!=std::min<std::uint64_t>(peer_transfer_limit,bytes-off))return false;
+      ++direct_calls;ticket.port=1234;ticket.token.fill(static_cast<std::uint8_t>(direct_calls));return true;
+    };
+    direct.send=[&](auto off,auto n,auto peer,const PeerTicket& ticket){
+      return i==0&&peer==2&&ticket.port==1234&&ticket.token[0]==++direct_calls&&n==std::min<std::uint64_t>(peer_transfer_limit,bytes-off);
+    };
+    direct.receive=[&]{return i==1&&direct_calls>fences;};
+    DistributedRequest req{i?distributed_recv_op:distributed_send_op,bytes,1-i,DistributedType::u8};
+    auto result=r->submit_tiles(req,[&](auto,std::span<std::uint8_t> b){++host_calls;std::fill(b.begin(),b.end(),19);return true;},
+      [&](auto,std::span<const std::uint8_t> b){++host_calls;return std::all_of(b.begin(),b.end(),[](auto x){return x==19;});},
+      deadline,[&]{++fences;return true;},{},{},{},false,&direct);
+    return result.io==IoStatus::ok&&result.completed==bytes&&!result.write_uncertain&&
+      (compatible?direct_calls==2&&!host_calls:!direct_calls&&host_calls>0)&&
+      (i==0||fences==(compatible?2u:1u))&&r->close(deadline)==IoStatus::ok;
+  };
+  auto other=std::async(std::launch::async,rank,1);
+  const auto x=rank(0),y=other.get();return service.get()==IoStatus::ok&&x&&y;
+}
 bool distributed_peer_window_roundtrip(const TlsConfig& client,const TlsConfig& server,unsigned mode){
   auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
   std::array<DistributedTicket,3> tickets{};for(std::size_t i=0;i<3;++i)tickets[i].fill(static_cast<std::uint8_t>(111+i));
@@ -3369,7 +3400,8 @@ int main(int argc,char** argv){
     if(mode=="--distributed-peer")return distributed_peer_roundtrip(client,server,false)&&
       distributed_peer_roundtrip(client,server,true)&&distributed_peer_roundtrip(client,server,false,true)&&
       distributed_peer_window_roundtrip(client,server,0)&&distributed_peer_window_roundtrip(client,server,1)&&
-      distributed_peer_window_roundtrip(client,server,2)&&distributed_peer_window_roundtrip(client,server,3)?0:101;
+      distributed_peer_window_roundtrip(client,server,2)&&distributed_peer_window_roundtrip(client,server,3)&&
+      distributed_direct_roundtrip(client,server,true)&&distributed_direct_roundtrip(client,server,false)?0:101;
     if(mode=="--distributed-duplex")return distributed_duplex_roundtrip(client,server,false)&&
       distributed_duplex_roundtrip(client,server,true)&&distributed_duplex_roundtrip(client,server,false,true)?0:102;
     if(mode=="--distributed-cycle")return distributed_cycle_roundtrip(client,server,0)&&

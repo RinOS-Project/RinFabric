@@ -17,6 +17,7 @@ struct TlsConfig {
   bool distributed_batch_window=false;
   bool distributed_adaptive_tile=false;
   bool distributed_adaptive_batch=false;
+  bool distributed_direct_peer=false;
 };
 // Bounded caller-owned plaintext buffers; no record/application replay.
 inline constexpr std::size_t tls_exchange_byte_limit=8*1024*1024+4096;
@@ -38,6 +39,7 @@ public:
   bool distributed_batch_window()const noexcept;
   bool distributed_adaptive_tile()const noexcept;
   bool distributed_adaptive_batch()const noexcept;
+  bool distributed_direct_peer()const noexcept;
   // Owner-only scoped attachment. A cancelled TLS operation is fatal;
   // removing a token never revives a failed session.
   void set_cancellation(std::shared_ptr<const IoCancellation>) noexcept;
