@@ -2,6 +2,7 @@
 #pragma once
 #include <cuda_runtime_api.h>
 #include <stddef.h>
+#include <limits.h>
 #if defined(_WIN32)
 # if defined(RINFABRIC_NCCL_BUILD)
 #  define RF_NCCL_API __declspec(dllexport)
@@ -25,10 +26,69 @@ typedef enum {ncclInt8=0,ncclChar=0,ncclUint8=1,ncclInt32=2,ncclInt=2,ncclUint32
   ncclInt64=4,ncclUint64=5,ncclFloat16=6,ncclHalf=6,ncclFloat32=7,ncclFloat=7,
   ncclFloat64=8,ncclDouble=8,ncclBfloat16=9,ncclFloat8e4m3=10,ncclFloat8e5m2=11} ncclDataType_t;
 typedef enum {ncclSum=0,ncclProd=1,ncclMax=2,ncclMin=3,ncclAvg=4,ncclMaxRedOp=0x7fffffff} ncclRedOp_t;
+// Config layout matching the published NCCL 2.32.3 header.
+// The layout version is not a claim of full NCCL version compatibility.
+#define NCCL_CONFIG_UNDEF_INT INT_MIN
+#define NCCL_CONFIG_UNDEF_PTR NULL
+#define NCCL_API_MAGIC 0xcafebeefu
+#define RINFABRIC_NCCL_CONFIG_VERSION 23203u
+typedef struct ncclConfig_v23100 {
+  size_t size;
+  unsigned int magic,version;
+  int blocking,cgaClusterSize,minCTAs,maxCTAs;
+  const char* netName;
+  int splitShare,trafficClass;
+  const char* commName;
+  int collnetEnable;
+  int CTAPolicy;
+  int shrinkShare;
+  int nvlsCTAs;
+  int nChannelsPerNetPeer;
+  int nvlinkCentricSched;
+  int graphUsageMode;
+  int numRmaCtx;
+  int maxP2pPeers;
+  int graphStreamOrdering;
+  int launchOrderImplicit;
+  int numRmaSig;
+  int rmaEagerInit;
+  int hostCftMode;
+  int nvlsHostMode;
+} ncclConfig_t;
+#define NCCL_CONFIG_INITIALIZER { \
+  sizeof(ncclConfig_t), \
+  NCCL_API_MAGIC, \
+  RINFABRIC_NCCL_CONFIG_VERSION, \
+  NCCL_CONFIG_UNDEF_INT, \
+  NCCL_CONFIG_UNDEF_INT, \
+  NCCL_CONFIG_UNDEF_INT, \
+  NCCL_CONFIG_UNDEF_INT, \
+  NCCL_CONFIG_UNDEF_PTR, \
+  NCCL_CONFIG_UNDEF_INT, \
+  NCCL_CONFIG_UNDEF_INT, \
+  NCCL_CONFIG_UNDEF_PTR, \
+  NCCL_CONFIG_UNDEF_INT, \
+  NCCL_CONFIG_UNDEF_INT, \
+  NCCL_CONFIG_UNDEF_INT, \
+  NCCL_CONFIG_UNDEF_INT, \
+  NCCL_CONFIG_UNDEF_INT, \
+  NCCL_CONFIG_UNDEF_INT, \
+  NCCL_CONFIG_UNDEF_INT, \
+  NCCL_CONFIG_UNDEF_INT, \
+  NCCL_CONFIG_UNDEF_INT, \
+  NCCL_CONFIG_UNDEF_INT, \
+  NCCL_CONFIG_UNDEF_INT, \
+  NCCL_CONFIG_UNDEF_INT, \
+  NCCL_CONFIG_UNDEF_INT, \
+  NCCL_CONFIG_UNDEF_INT, \
+  NCCL_CONFIG_UNDEF_INT }
 RF_NCCL_API ncclResult_t ncclGetVersion(int*);
 RF_NCCL_API const char* ncclGetErrorString(ncclResult_t);
 RF_NCCL_API ncclResult_t ncclGetUniqueId(ncclUniqueId*);
 RF_NCCL_API ncclResult_t ncclCommInitRank(ncclComm_t*,int,ncclUniqueId,int);
+// Blocking/default configuration uses the same authenticated bootstrap.
+// Unsupported tuning or nonblocking mode is rejected before network IO.
+RF_NCCL_API ncclResult_t ncclCommInitRankConfig(ncclComm_t*,int,ncclUniqueId,int,ncclConfig_t*);
 RF_NCCL_API ncclResult_t ncclCommCount(ncclComm_t,int*);
 RF_NCCL_API ncclResult_t ncclCommUserRank(ncclComm_t,int*);
 RF_NCCL_API ncclResult_t ncclCommCuDevice(ncclComm_t,int*);

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/nccl_compat.h>
+#include <rinfabric/nccl_config_validation.hpp>
+#include <array>
 #include <type_traits>
 #include <thread>
 #include <atomic>
@@ -34,5 +36,58 @@ int main(){
   worker.join();if(!independent||ncclGroupEnd()!=ncclSuccess)return 14;
   if(ncclSend(nullptr,1,ncclFloat32,0,nullptr,nullptr)!=ncclInvalidArgument||
      ncclRecv(nullptr,1,ncclFloat32,0,nullptr,nullptr)!=ncclInvalidArgument)return 15;
+  using rinfabric::validate_nccl_config;
+  using rinfabric::nccl_config_extent;
+  using rinfabric::nccl_config_storage;
+  ncclConfig_t config=NCCL_CONFIG_INITIALIZER;
+  if(config.size!=sizeof(config)||config.magic!=NCCL_API_MAGIC||
+     validate_nccl_config(&config)!=ncclSuccess||validate_nccl_config(nullptr)!=ncclSuccess)return 16;
+  config.blocking=1;config.netName="RinFabric";config.collnetEnable=0;config.splitShare=0;
+  if(validate_nccl_config(&config)!=ncclSuccess)return 17;
+  config.blocking=0;comm=reinterpret_cast<ncclComm_t>(123);
+  if(ncclCommInitRankConfig(&comm,1,id,0,&config)!=ncclInvalidUsage||comm)return 18;
+  config.blocking=2;
+  if(validate_nccl_config(&config)!=ncclInvalidArgument)return 19;
+  config=NCCL_CONFIG_INITIALIZER;config.magic=0;
+  if(validate_nccl_config(&config)!=ncclInvalidArgument)return 20;
+  config=NCCL_CONFIG_INITIALIZER;config.size=sizeof(config)-1;
+  if(validate_nccl_config(&config)!=ncclInvalidArgument)return 21;
+  config=NCCL_CONFIG_INITIALIZER;config.version=99999;
+  if(validate_nccl_config(&config)!=ncclInvalidArgument)return 22;
+  config=NCCL_CONFIG_INITIALIZER;config.netName="IB";
+  if(validate_nccl_config(&config)!=ncclInvalidUsage)return 23;
+  config=NCCL_CONFIG_INITIALIZER;config.minCTAs=1;
+  if(validate_nccl_config(&config)!=ncclInvalidUsage)return 24;
+  config=NCCL_CONFIG_INITIALIZER;config.nvlsHostMode=1;
+  if(validate_nccl_config(&config)!=ncclInvalidUsage)return 25;
+  // Real shorter ABI prefixes with nonzero tail padding. Version, not
+  // aligned storage length, controls the last field copied.
+  for(unsigned ver:{21403u,21505u,21605u,21701u,21805u,21903u,22005u,22105u,
+      22203u,22304u,22403u,22501u,22602u,22605u,22705u,22707u,22803u,22907u,23004u,23102u,23203u}){
+    config=NCCL_CONFIG_INITIALIZER;config.version=ver;
+    auto extent=nccl_config_extent(ver);config.size=nccl_config_storage(extent);
+    alignas(ncclConfig_t) std::array<unsigned char,sizeof(ncclConfig_t)> old;
+    old.fill(0x55);std::memcpy(old.data(),&config,extent);
+    if(validate_nccl_config(old.data())!=ncclSuccess)return 26;
+    // Deliberately alter the declared size while keeping version valid.
+    auto wrong=config.size+alignof(ncclConfig_t);std::memcpy(old.data(),&wrong,sizeof(wrong));
+    if(validate_nccl_config(old.data())!=ncclInvalidArgument)return 27;
+  }
+  struct Legacy {size_t size;unsigned magic,version;int blocking;};
+  Legacy old{sizeof(Legacy),NCCL_API_MAGIC,21403u,1};
+  if(validate_nccl_config(&old)!=ncclSuccess)return 28;
+  old.blocking=0;
+  if(validate_nccl_config(&old)!=ncclInvalidUsage)return 29;
+  config=NCCL_CONFIG_INITIALIZER;
+  if(ncclCommInitRankConfig(&comm,0,id,0,&config)!=ncclInvalidArgument||comm||
+     ncclCommInitRankConfig(nullptr,1,id,0,nullptr)!=ncclInvalidArgument)return 30;
+  if(ncclGroupStart()!=ncclSuccess||ncclCommInitRankConfig(&comm,1,id,0,&config)!=ncclInvalidUsage||
+     comm||ncclGroupEnd()!=ncclInvalidUsage)return 31;
+  // Config validation must not change the uninitialized-CUDA path:
+  // use the same invalid all-zero bootstrap ID for both entrypoints.
+  auto plain=ncclCommInitRank(&comm,1,id,0);
+  if(plain==ncclSuccess||comm)return 32;
+  if(ncclCommInitRankConfig(&comm,1,id,0,&config)!=plain||comm||
+     ncclCommInitRankConfig(&comm,1,id,0,nullptr)!=plain||comm)return 33;
   return 0;
 }

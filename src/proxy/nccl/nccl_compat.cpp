@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rinfabric/nccl_compat.h>
+#include <rinfabric/nccl_config_validation.hpp>
 #include <rinfabric/proxy_collective.h>
 #include <rinfabric/distributed_collective.hpp>
 #include <rinfabric/group_partition.hpp>
@@ -320,6 +321,17 @@ ncclResult_t ncclCommInitRank(ncclComm_t* out,int ranks,ncclUniqueId id,int rank
     if(rc!=CUDA_SUCCESS)return rc==CUDA_ERROR_NOT_READY?ncclTimeout:convert(rc);
     rollback.committed=true;*out=handle;return ncclSuccess;
   });
+}
+ncclResult_t ncclCommInitRankConfig(ncclComm_t* out,int ranks,ncclUniqueId id,int rank,ncclConfig_t* config){
+  if(!out)return reject(ncclInvalidArgument);
+  *out=nullptr;
+  if(group.depth)return reject(ncclInvalidUsage);
+  if(ranks<1||ranks>static_cast<int>(rank_limit)||rank<0||rank>=ranks)return ncclInvalidArgument;
+  const auto valid=validate_nccl_config(config);
+  if(valid!=ncclSuccess)return valid;
+  // No separate bootstrap path: the validated blocking configuration
+  // reaches the normal live-context, mTLS and rank-ticket admission.
+  return ncclCommInitRank(out,ranks,id,rank);
 }
 ncclResult_t ncclCommCount(ncclComm_t h,int* out){
   if(!out)return ncclInvalidArgument;
