@@ -48,12 +48,13 @@ struct AsyncInitGroup {
 // query and release. No background NCCL thread or Comm reference cycle.
 struct AsyncDataGroup {
   std::mutex mutex;
-  std::array<uint64_t,group_comm_limit> jobs{};
+  std::array<uint64_t,group_comm_limit> jobs{},bridges{};
   ncclResult_t error=ncclSuccess;
+  bool cancel_requested=false;
 };
 struct Comm {
   std::mutex mutex;
-  uint64_t bridge=0,job=0,init_job=0,close_job=0;
+  uint64_t bridge=0,job=0,init_job=0,close_job=0,close_bridge=0;
   CUcontext context=nullptr;
   int rank=0,ranks=0,device=0;
   bool finalized=false,closed=false,nonblocking=false,finalizing=false,aborting=false;
@@ -253,6 +254,35 @@ ncclResult_t poll_initialization(Comm& c){
   if(c.error==ncclSuccess&&!c.bridge)c.error=ncclInternalError;
   return c.error;
 }
+// Caller holds the Comm mutex. No code takes a Comm mutex while
+// owning the shared group mutex. Cancellation never frees an I/O owner.
+ncclResult_t cancel_bridge(uint64_t bridge){
+  if(!bridge)return ncclSuccess;
+  const auto rc=rinfabricDistributedCancelV1(bridge);
+  return rc==CUDA_SUCCESS||rc==CUDA_ERROR_INVALID_HANDLE?ncclSuccess:convert(rc);
+}
+ncclResult_t cancel_data_group(AsyncDataGroup& owner){
+  // Called under the shared batch mutex. Never cancel a bridge after
+  // the shared batch has retired: another rank might have reused it.
+  if(std::none_of(owner.jobs.begin(),owner.jobs.end(),[](auto id){return id!=0;}))return ncclSuccess;
+  owner.cancel_requested=true;
+  if(owner.error==ncclSuccess)owner.error=ncclRemoteError;
+  ncclResult_t first=ncclSuccess;
+  for(std::size_t i=0;i<owner.jobs.size();++i)if(owner.jobs[i]){
+    auto rc=cancel_bridge(owner.bridges[i]);
+    if(first==ncclSuccess&&rc!=ncclSuccess)first=rc;
+  }
+  return first;
+}
+ncclResult_t request_abort(Comm& c){
+  ncclResult_t first=ncclSuccess;
+  if(c.async_data){
+    std::lock_guard lock(c.async_data->mutex);
+    first=cancel_data_group(*c.async_data);
+  }
+  const auto rc=cancel_bridge(c.closing?c.close_bridge:c.bridge);
+  return first==ncclSuccess?rc:first;
+}
 ncclResult_t poll_data_group(Comm& c){
   if(!c.async_data)return c.error;
   auto owner=c.async_data;
@@ -278,7 +308,13 @@ ncclResult_t poll_data_group(Comm& c){
     if(owner->error==ncclSuccess&&completion!=CUDA_SUCCESS)
       owner->error=completion==CUDA_ERROR_NOT_READY?ncclTimeout:convert(completion);
   }
-  if(pending)return ncclInProgress;
+  // A terminal failure in any rank invalidates the rest of this
+  // admitted batch. Wake peers instead of waiting for their deadlines.
+  if(pending){
+    if(owner.error!=ncclSuccess)cancel_data_group(*owner);
+    return ncclInProgress;
+  }
+  owner->bridges={};
   if(c.error==ncclSuccess)c.error=owner->error;
   c.async_data.reset();
   return c.error;
@@ -291,14 +327,14 @@ ncclResult_t poll_close(Comm& c){
   if(rc!=CUDA_SUCCESS){
     if(c.error==ncclSuccess)c.error=convert(rc);
     if(rc!=CUDA_ERROR_INVALID_HANDLE)return ncclInProgress;
-    c.close_job=0;return c.error;
+    c.close_job=0;c.close_bridge=0;return c.error;
   }
   rc=rinfabricCollectiveJobReleaseV1(c.close_job);
   if(rc!=CUDA_SUCCESS&&rc!=CUDA_ERROR_INVALID_HANDLE){
     if(rc!=CUDA_ERROR_NOT_READY&&c.error==ncclSuccess)c.error=convert(rc);
     return ncclInProgress;
   }
-  c.close_job=0;
+  c.close_job=0;c.close_bridge=0;
   if(c.error==ncclSuccess)c.error=completion==CUDA_ERROR_NOT_READY?ncclTimeout:convert(completion);
   return c.error;
 }
@@ -312,9 +348,9 @@ ncclResult_t reap(Comm& c,bool wait){
   auto r=wait?rinfabricCollectiveJobWaitV1(c.job,c.timeout,&completion):
     rinfabricCollectiveJobQueryV1(c.job,&completion);
   if(r==CUDA_ERROR_NOT_READY)return ncclInProgress;
-  if(r!=CUDA_SUCCESS){c.error=convert(r);return c.error;}
+  if(r!=CUDA_SUCCESS){if(c.error==ncclSuccess)c.error=convert(r);if(r==CUDA_ERROR_INVALID_HANDLE)c.job=0;return c.job?ncclInProgress:c.error;}
   auto released=rinfabricCollectiveJobReleaseV1(c.job);
-  if(released!=CUDA_SUCCESS){c.error=convert(released);return c.error;}
+  if(released!=CUDA_SUCCESS&&released!=CUDA_ERROR_INVALID_HANDLE){if(released!=CUDA_ERROR_NOT_READY&&c.error==ncclSuccess)c.error=convert(released);return ncclInProgress;}
   c.job=0;
   if(c.error==ncclSuccess)c.error=completion==CUDA_ERROR_NOT_READY?ncclTimeout:convert(completion);
   return c.error;
@@ -588,7 +624,14 @@ ncclResult_t ncclCommGetAsyncError(ncclComm_t h,ncclResult_t* out){
   if(!out)return ncclInvalidArgument;
   return protect([&]{auto c=find(h);if(!c)return ncclInvalidArgument;std::lock_guard l(c->mutex);
     if(c->closed)return ncclInvalidArgument;
+    if(c->aborting){
+      auto requested=request_abort(*c);
+      if(requested!=ncclSuccess){*out=requested;return ncclSuccess;}
+    }
     auto result=reap(*c,false);
+    if(c->aborting&&(c->init_job||c->async_init||c->async_data||c->job||c->close_job)){
+      *out=ncclInProgress;return ncclSuccess;
+    }
     if(c->aborting&&!c->init_job&&!c->async_init&&!c->async_data&&!c->job&&!c->close_job){
       if(c->bridge){
         auto rc=rinfabricDistributedAbortV1(c->bridge);
@@ -641,7 +684,7 @@ ncclResult_t ncclCommDestroy(ncclComm_t h){
       if(rc==CUDA_ERROR_NOT_READY)return ncclInProgress;
       if(rc==CUDA_ERROR_INVALID_HANDLE){c->bridge=0;c->closed=true;erase(h);return convert(rc);}
       if(rc!=CUDA_SUCCESS)return convert(rc);
-      c->bridge=0;c->closing=true;return ncclInProgress;
+      c->close_bridge=c->bridge;c->bridge=0;c->closing=true;return ncclInProgress;
     }
     auto rc=!c->bridge?CUDA_SUCCESS:result==ncclSuccess?rinfabricDistributedCloseV1(c->bridge,c->timeout):rinfabricDistributedAbortV1(c->bridge);
     if(rc==CUDA_ERROR_NOT_READY)return ncclInProgress;
@@ -651,10 +694,10 @@ ncclResult_t ncclCommAbort(ncclComm_t h){
   if(group.depth)return reject(ncclInvalidUsage);
   return protect([&]{auto c=find(h);if(!c)return ncclInvalidArgument;std::lock_guard l(c->mutex);
     if(c->closed)return ncclInvalidArgument;
-    // No forced cancellation of an admitted TLS/device worker.
-    // Once abort is requested, forbid all future operations, and
-    // retain ownership until both jobs can be positively reaped.
+    // Request transport cancellation before polling; do not free
+    // CUDA buffers or SSL state while an admitted worker owns them.
     c->aborting=true;
+    auto requested=request_abort(*c);if(requested!=ncclSuccess)return requested;
     reap(*c,false);if(c->init_job||c->async_init||c->async_data||c->job||c->close_job)return ncclInProgress;
     if(c->local){
       auto rc=retire_local(*c,true);
@@ -887,6 +930,7 @@ ncclResult_t ncclGroupEnd(){
     }
     if(nonblocking){
       auto owner=std::make_shared<AsyncDataGroup>();
+      for(std::size_t i=0;i<count;++i)owner->bridges[i]=prepared[i].comm->bridge;
       std::array<ncclResult_t,group_comm_limit> statuses{};
       // Wait for local admission (stream validation and dependency
       // setup), never for successful device/network completion. No
@@ -924,6 +968,7 @@ ncclResult_t ncclGroupEnd(){
       }
       // Partial admission is not replayable. Even failed local ranks
       // observe the same pending batch until every admitted job retires.
+      if(owner->error!=ncclSuccess)cancel_data_group(*owner);
       for(std::size_t i=0;i<count;++i)prepared[i].comm->async_data=owner;
       return ncclInProgress;
     }

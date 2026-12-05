@@ -598,3 +598,5 @@
 - [x] Add nonblocking communicator close admission through rinfabricDistributedCloseEnqueueV1, terminal job query/release, consume-once bridge ownership and retryable NCCL Destroy; Finalize and Abort honor closing state. Windows export and GPU-free invalid ABI cases added. Forced cancellation and positive integration validation remain pending.
 
 - [x] Add one-shot shared transport cancellation token, bounded cancellable TCP waits, TLS buffered-I/O cancellation and distributed rank cancellation API, including in-progress close lookup. TCP/TLS loopback regression cases added. NCCL Abort wiring, unpublished init-job cancellation and device/RPC cancellation remain pending. CI pending.
+
+- [x] Wire ncclCommAbort and abort polling to established distributed transport cancellation, including admitted asynchronous close and shared data-group jobs. Partial admission/terminal group errors request peer cancellation; preserve job ownership until terminal release. Unpublished initialization, blocking NCCL mutex wait and in-flight GPU/RPC cancellation remain pending. CI/GPU validation pending.

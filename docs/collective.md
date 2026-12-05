@@ -318,3 +318,8 @@ After finalization and pending job retirement, nonblocking ncclCommDestroy admit
 ### Distributed transport cancellation
 
 DistributedRank accepts an optional token for TCP/TLS handshake, join and established I/O. Each proxy communicator owns its token. rinfabricDistributedCancelV1 requests cancellation without acquiring the operation mutex or freeing resources. A close worker retains registry lookup until terminal cleanup. Pending jobs must still be reaped. NCCL Abort integration and cancellation of unpublished initialization jobs remain separate work.
+
+
+### NCCL Abort transport integration
+
+Abort requests one-shot cancellation before polling admitted established rank jobs. A shared asynchronous data batch retains its bridge IDs while jobs are pending; explicit Abort or a partial admission/terminal error requests cancellation of remaining jobs. IDs are cleared after terminal retirement to avoid cancelling a bridge that another participant has reused. Nonblocking Close retains a separate cancellation lookup ID until terminal job release. Abort remains retryable with ncclInProgress until the worker has exited; the calling thread never frees worker-owned buffers or SSL state. A pending initialization without a published bridge still waits for its existing deadline; blocking calls holding the NCCL communicator mutex and in-flight device/RPC callbacks are not forcibly interrupted. Positive GPU testing pending.

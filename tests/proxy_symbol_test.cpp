@@ -36,5 +36,7 @@ int main(){
   job=123;
   if(rinfabricDistributedCloseEnqueueV1(0,100,&job)!=CUDA_ERROR_INVALID_HANDLE||job)return 20;
   if(rinfabricDistributedCloseEnqueueV1(0,100,nullptr)!=CUDA_ERROR_INVALID_VALUE)return 21;
+  if(rinfabricDistributedCancelV1(0)!=CUDA_ERROR_INVALID_HANDLE)return 22;
+  if(rinfabricDistributedCancelV1(UINT64_MAX)!=CUDA_ERROR_INVALID_HANDLE)return 23;
   return 0;
 }

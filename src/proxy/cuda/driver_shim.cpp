@@ -1749,6 +1749,7 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
       return execute_distributed_rank(group,op,type,reduction,send,recv,bytes,root,source,end,progress,stream,admitted,c,validate_only,allow_special);
     }
     if(!group->connection)return CUDA_ERROR_INVALID_HANDLE;
+    if(group->cancel->requested())return CUDA_ERROR_UNKNOWN;
     // On every failure after exclusive admission, disconnect so the
     // other ranks cannot accidentally join a later mismatched round.
     struct RetireOnFailure {
@@ -1812,6 +1813,7 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
     // and every output tile still requires a positive full device fence.
     auto run=[&]() -> CUresult {
     if(auto rc=scoped?sync_stream_context(s,*c,remote_stream,identity,end):sync_context(*c,end);rc!=CUDA_SUCCESS)return rc;
+    if(group->cancel->requested())return CUDA_ERROR_UNKNOWN;
     CUresult backend=CUDA_SUCCESS;
     auto check=[&](TransferResult r,std::size_t expected){
       backend=status(r.io,r.status);
@@ -1958,6 +1960,7 @@ CUresult execute_peer_batch(const std::shared_ptr<DistributedCommunicator>& grou
       return execute_peer_batch(group,ops,end,progress,streams,explicit_only,admitted,c,validate_only);
     }
     if(!group->connection)return CUDA_ERROR_INVALID_HANDLE;
+    if(group->cancel->requested())return CUDA_ERROR_UNKNOWN;
     struct Retire {DistributedCommunicator& group;bool success=false;
       ~Retire(){if(!success)group.connection.reset();}} retire{*group};
     if(ops.empty()||ops.size()>distributed_batch_limit||
@@ -2024,7 +2027,8 @@ CUresult execute_peer_batch(const std::shared_ptr<DistributedCommunicator>& grou
           if(auto rc=sync_stream_context(s,*c,entry.remote,CompletionStream::object(entry.token),end);rc!=CUDA_SUCCESS)return rc;
         }
       }
-      CUresult backend=CUDA_SUCCESS;
+      if(group->cancel->requested())return CUDA_ERROR_UNKNOWN;
+    CUresult backend=CUDA_SUCCESS;
       auto check=[&](TransferResult r,std::size_t size){
         backend=status(r.io,r.status);
         if(backend==CUDA_SUCCESS&&r.completed!=size)backend=CUDA_ERROR_UNKNOWN;
@@ -2137,6 +2141,7 @@ CUresult execute_distributed_group(const std::shared_ptr<DistributedCommunicator
     std::unique_lock operation(group->mutex,std::try_to_lock);
     if(!operation.owns_lock())return CUDA_ERROR_NOT_READY;
     if(!group->connection)return CUDA_ERROR_INVALID_HANDLE;
+    if(group->cancel->requested())return CUDA_ERROR_UNKNOWN;
     auto& s=state();auto gate=s.gate.shared();
     auto* c=find_context(s,group->context);if(!c)return CUDA_ERROR_INVALID_CONTEXT;
     std::lock_guard lock(c->operation_mutex);
