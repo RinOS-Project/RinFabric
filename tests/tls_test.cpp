@@ -3529,6 +3529,74 @@ bool distributed_direct_gather_roundtrip(const TlsConfig& client,const TlsConfig
   bool ok=true;for(auto& job:jobs)ok=job.get()&&ok;const auto rc=service.get();
   return ok&&((mode==4||mode==5)?rc!=IoStatus::ok:rc==IoStatus::ok);
 }
+bool distributed_direct_allreduce_roundtrip(const TlsConfig& client,const TlsConfig& server,unsigned mode){
+  constexpr std::size_t ranks=3,cap=distributed_gpu_reduce_tile;
+  const std::size_t bytes=mode==6?4:ranks*cap+8;
+  auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
+  std::array<DistributedTicket,ranks> tickets{};for(std::size_t i=0;i<ranks;++i)tickets[i].fill(static_cast<std::uint8_t>(211+i));
+  const auto deadline=std::chrono::steady_clock::now()+20s;
+  auto service=std::async(std::launch::async,[&]{return serve_distributed_group(*listener,server,tickets,deadline,15s);});
+  std::array<std::vector<float>,ranks> mail;
+  for(auto& b:mail)b.resize(cap/4);
+  std::array<std::atomic<unsigned>,ranks> ready{};
+  auto rank=[&](std::size_t i){
+    IoStatus io;auto r=DistributedRank::connect("127.0.0.1",listener->port(),client,i,ranks,tickets[i],deadline,io,{},true,true,true,true,true,true,true,true,true,true,true,true,true,mode!=2||i!=1);
+    if(!r)return false;
+    std::vector<float> in(bytes/4),out(bytes/4,-999),acc;
+    for(std::size_t j=0;j<in.size();++j)in[j]=i==0?16777216.f:i==1?1.f:-16777216.f+static_cast<float>(2*(j%13));
+    if(mode!=1)out=in;
+    const auto& input=mode==1?in:out;
+    unsigned sent=0,prepared=0,host=0,commits=0,distribution=0;std::size_t receive_at=0,receive_n=0;unsigned next=0;
+    DistributedDirectScatter d;d.directory={i+1,std::uint64_t{7}&~peer_bit(i+1)};d.routes=direct_rdma;
+    if(mode==3&&i==1)d.directory.allowed=peer_bit(1);
+    auto put=[&](std::uint64_t off,std::size_t len,std::uint64_t peer,const PeerTicket& ticket,const std::vector<float>& data){
+      const auto dst=static_cast<std::size_t>(peer-1);
+      if(dst>=ranks||dst==i||ticket.port!=210+dst||off+len>bytes)return false;
+      std::copy_n(data.begin()+off/4,len/4,mail[dst].begin());++sent;ready[dst].fetch_add(1);return true;
+    };
+    auto wait=[&]{while(ready[i].load()<prepared&&std::chrono::steady_clock::now()<deadline)std::this_thread::sleep_for(1ms);return ready[i].load()==prepared;};
+    auto add=[&](std::span<const float> data,bool first){
+      if(first!=(next==0))return false;
+      if(first)acc.assign(data.begin(),data.end());
+      else{if(acc.size()!=data.size())return false;for(std::size_t j=0;j<data.size();++j)acc[j]+=data[j];}
+      ++next;return true;
+    };
+    d.local=[&](auto off,auto len,bool first){return next==i&&off+len<=bytes&&add(std::span(input).subspan(off/4,len/4),first);};
+    d.send=[&](auto off,auto len,auto peer,const PeerTicket& t){return put(off,len,peer,t,input);};
+    d.prepare=[&](auto len,auto peer,auto routes,PeerTicket& t){
+      if(peer!=next+1||routes!=d.routes)return false;
+      receive_n=len;++prepared;t.port=static_cast<std::uint16_t>(210+i);t.token.fill(1);return true;
+    };
+    d.receive=[&](auto len,bool first){return wait()&&len==receive_n&&!(mode==4&&i==1&&commits==1)&&add(std::span(mail[i]).first(len/4),first);};
+    d.commit=[&](auto off,auto len){
+      if(next!=ranks||acc.size()*4!=len||off+len>bytes)return false;
+      std::copy(acc.begin(),acc.end(),out.begin()+off/4);++commits;next=0;return true;
+    };
+    d.reduced_send=[&](auto off,auto len,auto peer,const PeerTicket& t){return put(off,len,peer,t,out);};
+    d.gather_prepare=[&](auto off,auto len,auto peer,auto routes,PeerTicket& t){
+      if(peer==i+1||routes!=d.routes||off+len>bytes)return false;
+      receive_at=off;receive_n=len;++prepared;t.port=static_cast<std::uint16_t>(210+i);t.token.fill(2);return true;
+    };
+    d.gather_receive=[&]{
+      if(!wait())return false;
+      std::copy_n(mail[i].begin(),receive_n/4,out.begin()+receive_at/4);++distribution;
+      return !(mode==5&&i==1&&receive_at>=ranks*cap);
+    };
+    auto result=r->submit_tiles({2,bytes,0,DistributedType::f32,DistributedReduction::sum},
+      [&](auto off,std::span<std::uint8_t> b){++host;std::memcpy(b.data(),input.data()+off/4,b.size());return true;},
+      [&](auto off,std::span<const std::uint8_t> b){++host;std::memcpy(out.data()+off/4,b.data(),b.size());return true;},
+      deadline,[]{return true;},{},{},{},false,nullptr,nullptr,&d);
+    auto correct=[&](std::size_t prefix){for(std::size_t j=0;j<prefix/4;++j)if(out[j]!=2.f*(j%13))return false;return true;};
+    if(mode==4||mode==5)return result.io!=IoStatus::ok&&result.completed==ranks*cap&&correct(ranks*cap)&&!host&&(mode==4?!result.write_uncertain:(i!=1||result.write_uncertain));
+    if(result.io!=IoStatus::ok||result.completed!=bytes||result.write_uncertain||!correct(bytes))return false;
+    if(mode==2||mode==3){if(!host||commits||sent||distribution)return false;}
+    else if(host||!sent||!distribution&&i!=0)return false;
+    return r->close(deadline)==IoStatus::ok;
+  };
+  std::array<std::future<bool>,ranks> jobs;for(std::size_t i=0;i<ranks;++i)jobs[i]=std::async(std::launch::async,rank,i);
+  bool ok=true;for(auto& job:jobs)ok=job.get()&&ok;const auto rc=service.get();
+  return ok&&((mode==4||mode==5)?rc!=IoStatus::ok:rc==IoStatus::ok);
+}
 bool distributed_cycle_roundtrip(const TlsConfig& client,const TlsConfig& server,unsigned fault,unsigned window=0){
   auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
   std::array<DistributedTicket,4> tickets{};for(std::size_t i=0;i<4;++i)tickets[i].fill(static_cast<std::uint8_t>(91+i));
@@ -3871,7 +3939,11 @@ int main(int argc,char** argv){
       distributed_direct_gather_roundtrip(client,server,0)&&distributed_direct_gather_roundtrip(client,server,1)&&
       distributed_direct_gather_roundtrip(client,server,2)&&distributed_direct_gather_roundtrip(client,server,3)&&
       distributed_direct_gather_roundtrip(client,server,4)&&distributed_direct_gather_roundtrip(client,server,5)&&
-      distributed_direct_gather_roundtrip(client,server,6)?0:103;
+      distributed_direct_gather_roundtrip(client,server,6)&&
+      distributed_direct_allreduce_roundtrip(client,server,0)&&distributed_direct_allreduce_roundtrip(client,server,1)&&
+      distributed_direct_allreduce_roundtrip(client,server,2)&&distributed_direct_allreduce_roundtrip(client,server,3)&&
+      distributed_direct_allreduce_roundtrip(client,server,4)&&distributed_direct_allreduce_roundtrip(client,server,5)&&
+      distributed_direct_allreduce_roundtrip(client,server,6)?0:103;
     if(mode=="--distributed-batch")return adaptive_batch_roundtrip(client,server,false)&&adaptive_batch_roundtrip(client,server,true)&&distributed_batch_roundtrip(client,server,false)&&
       distributed_batch_roundtrip(client,server,true)&&distributed_batch_roundtrip(client,server,false,1)&&
       distributed_batch_roundtrip(client,server,false,2)&&distributed_batch_roundtrip(client,server,false,3)?0:104;

@@ -1979,13 +1979,15 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
     }
     DistributedDirectScatter scatter;
     bool scatter_reuse=false;
-    if(n>1&&code==3&&reduction==DistributedReduction::sum&&
+    const bool direct_allreduce=code==2&&group->connection->supports_direct_allreduce();
+    if(n>1&&(code==3||direct_allreduce)&&reduction==DistributedReduction::sum&&
        (type==DistributedType::f32||type==DistributedType::legacy)&&group->connection->supports_direct_scatter()){
       auto dir=c->pointers->direct_directory(scatter.directory,scatter.routes,end);
       if(dir.io!=IoStatus::ok)return status(dir.io,dir.status);
       if(dir.status!=MemoryStatus::ok&&dir.status!=MemoryStatus::unavailable)return status(dir.io,dir.status);
       if(dir.status==MemoryStatus::ok&&scatter.directory.id&&scatter.directory.allowed){
-        auto r=c->pointers->reserve_gpu_reduce(static_cast<std::size_t>(std::min<std::uint64_t>(bytes,distributed_gpu_reduce_tile)),end);
+        auto r=reduction_scratch?MemoryReply{IoStatus::ok,MemoryStatus::ok}:
+          c->pointers->reserve_gpu_reduce(static_cast<std::size_t>(std::min<std::uint64_t>(bytes,distributed_gpu_reduce_tile)),end);
         if(r.io!=IoStatus::ok)return status(r.io,r.status);
         if(r.status==MemoryStatus::ok){
           reduction_scratch=true;
@@ -2025,6 +2027,26 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
             auto r=c->pointers->receive_gpu_scatter(len,first,end);prepared=false;
             backend=status(r.io,r.status);return backend==CUDA_SUCCESS;
           };
+          if(direct_allreduce){
+            scatter.reduced_send=[&](auto off,auto len,auto peer,const PeerTicket& ticket){
+              if(group->cancel->requested())return false;
+              const bool prior=leases.begin_io();
+              auto r=c->pointers->direct_send(*output,out_bytes,off,len,peer,ticket,end,scatter_reuse);
+              backend=status(r.io,r.status);if(backend==CUDA_SUCCESS)leases.restore_prior(prior);
+              return backend==CUDA_SUCCESS;
+            };
+            scatter.gather_prepare=[&](auto off,auto len,auto peer,auto routes,PeerTicket& ticket){
+              if(group->cancel->requested())return false;
+              auto r=c->pointers->direct_prepare(*output,out_bytes,off,len,peer,routes,ticket,end,scatter_reuse);
+              backend=status(r.io,r.status);prepared=backend==CUDA_SUCCESS;return prepared;
+            };
+            scatter.gather_receive=[&]{
+              if(!prepared||group->cancel->requested())return false;
+              leases.begin_io();
+              auto r=c->pointers->direct_receive(end);prepared=false;
+              backend=status(r.io,r.status);return backend==CUDA_SUCCESS;
+            };
+          }
           scatter.commit=[&](auto off,auto len){
             if(group->cancel->requested())return false;
             leases.begin_io();
