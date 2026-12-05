@@ -340,7 +340,8 @@ DistributedProgress DistributedRank::submit_progress(DistributedRequest req,Cons
 }
 DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const DistributedRead& read,
     const DistributedWrite& write,TcpDeadline d,const DistributedFinish& finish,
-    const DistributedPackedRead& packed_read,const DistributedPackedWrite& packed_write){
+    const DistributedPackedRead& packed_read,const DistributedPackedWrite& packed_write,
+    const DistributedPrefetchStop& stop_prefetch){
   DistributedProgress result{};
   auto fail=[&](IoStatus io){stream_.reset();result.io=io;return result;};
   if(!stream_)return {IoStatus::closed};
@@ -354,6 +355,31 @@ DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const D
     // The packed read is bounded by the existing per-round shape budget.
     const auto scratch_shards=std::max<std::size_t>({1,out_shards,packed_read?in_shards:0});
     std::vector<std::uint8_t> scratch(tile*scratch_shards);
+    bool pipeline=stop_prefetch&&in_shards&&(in_shards==1||packed_read)&&
+      tile>=distributed_prefetch_min_tile&&req.bytes>tile;
+    std::vector<std::uint8_t> next;
+    if(pipeline){
+      try{next.resize(scratch.size());}
+      catch(const std::bad_alloc&){pipeline=false;}
+    }
+    auto load=[&](std::uint64_t off,std::size_t n,std::span<std::uint8_t> buf){
+      if(in_shards>1)return packed_read(off,req.bytes,n,buf.first(n*in_shards));
+      return read(off,buf.first(n));
+    };
+    // Future is destroyed before either scratch buffer and load closure. On early wire
+    // failure, request cancellation and join before returning to the
+    // caller that owns the GPU session, leases and callback captures.
+    struct Prefetch {
+      const DistributedPrefetchStop& stop;
+      std::future<bool> future;
+      ~Prefetch(){
+        if(future.valid()){
+          try{stop();}catch(...){}
+          future.wait();
+        }
+      }
+    } prefetch{stop_prefetch,{}};
+    bool prefetched=false;
     stream_->set_deadline(d);
     auto io=stream_->write_exact(request_wire(req,sequence_));if(io!=IoStatus::ok)return fail(io);
     // The full logical shape must match on every rank before payload.
@@ -361,7 +387,22 @@ DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const D
     while(result.completed<req.bytes){
       const auto off=result.completed;
       const auto n=static_cast<std::size_t>(std::min<std::uint64_t>(tile,req.bytes-off));
-      if(in_shards>1&&packed_read){
+      if(pipeline||prefetched){
+        if(!prefetched&&!load(off,n,scratch))return fail(IoStatus::error);
+        prefetched=false;
+        if(pipeline&&req.bytes-off>n){
+          const auto following=off+n;
+          const auto length=static_cast<std::size_t>(std::min<std::uint64_t>(tile,req.bytes-following));
+          try{
+            prefetch.future=std::async(std::launch::async,[&,following,length]{
+              return load(following,length,next);
+            });
+          }catch(const std::system_error&){pipeline=false;}
+           catch(const std::bad_alloc&){pipeline=false;}
+        }
+        io=stream_->write_exact(std::span(scratch).first(n*in_shards));
+        if(io!=IoStatus::ok)return fail(io);
+      }else if(in_shards>1&&packed_read){
         auto packed=std::span(scratch).first(n*in_shards);
         if(!packed_read(off,req.bytes,n,packed))return fail(IoStatus::error);
         io=stream_->write_exact(packed);if(io!=IoStatus::ok)return fail(io);
@@ -376,6 +417,13 @@ DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const D
         io=stream_->write_exact(tile_marker(receipt_tag,sequence_,off));if(io!=IoStatus::ok)return fail(io);
       }
       io=expect_tile(*stream_,commit_tag,sequence_,off);if(io!=IoStatus::ok)return fail(io);
+      // The memory TLS connection is single-owner. Join the next
+      // read before current GPU writes or completion fencing. No
+      // speculative writes, no next tile on the wire before confirm.
+      if(prefetch.future.valid()){
+        if(!prefetch.future.get())return fail(IoStatus::error);
+        prefetched=true;
+      }
       result.write_uncertain=out_shards!=0;
       if(out_shards>1&&packed_write){
         if(!packed_write(off,req.bytes,n,staged))return fail(IoStatus::error);
@@ -388,6 +436,7 @@ DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const D
       io=expect_tile(*stream_,confirmed_tag,sequence_,off);if(io!=IoStatus::ok)return fail(io);
       result.write_uncertain=false;
       result.completed+=n;
+      if(prefetched)scratch.swap(next);
     }
     ++sequence_;result.io=IoStatus::ok;return result;
   }catch(...){return fail(IoStatus::error);}

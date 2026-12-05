@@ -2452,6 +2452,26 @@ bool distributed_roundtrip(const TlsConfig& client,const TlsConfig& server,bool 
         },deadline);
         return result.io!=IoStatus::ok&&result.completed==tile&&!result.write_uncertain;
       }
+      // Opt-in read-ahead: verify the next tile has already been
+      // staged when the current write begins, even for exact in-place.
+      {
+        std::vector<std::uint8_t> data(bytes);
+        fill_words(data,float(i+1));
+        std::atomic<bool> reading{false},stopped{false};
+        std::atomic<unsigned> read_count{0};
+        unsigned writes=0;
+        auto result=r->submit_tiles({2,bytes,0},
+          [&](std::uint64_t off,std::span<std::uint8_t> b){
+            if(reading.exchange(true))return false;
+            std::copy_n(data.begin()+off,b.size(),b.begin());
+            ++read_count;reading.store(false);return true;
+          },[&](std::uint64_t off,std::span<const std::uint8_t> b){
+            if(reading.load()||read_count.load()!=std::min<unsigned>(writes+2,3)||!check_words(b,3))return false;
+            std::copy(b.begin(),b.end(),data.begin()+off);++writes;return true;
+          },deadline,{}, {}, {},[&]{stopped.store(true);});
+        if(result.io!=IoStatus::ok||result.completed!=bytes||result.write_uncertain||
+           reading.load()||stopped.load()||read_count.load()!=3||writes!=3||!check_words(data,3))return false;
+      }
       // Different values on either side of the tile boundary expose
       // erroneous offsets, not just successful transfer sizes.
       std::vector<std::uint8_t> big(bytes),gather(bytes*2);

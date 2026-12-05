@@ -620,3 +620,5 @@
 - [x] Cache validated registered remote allocation views by exact interval and communicator/session. Collective and P2P phase descriptors resolve once, retain independent operation leases, and use bounded resolved upload/download for tiles; unregistered ranges resolve at admission. No changes to RPC counts, fencing or NIC transport. CI and performance measurement pending.
 
 - [x] Distributed AllGather/ReduceScatter packed multi-shard staging through negotiated bounded memory Bulk Window, legacy sequential fallback before submission, unchanged collective wire/receipts and final fence; GPU-free TLS tests for packed wire, window metrics and fallback. Actual GPU bandwidth and cross-tile overlap pending.
+
+- [x] One-tile double-buffered distributed input prefetch over separate GPU memory RPC and collective TLS sessions. Join speculative read before current output/fence, cancel/join on early wire failure, bounded scratch, default proxy selection for multi-tile operations >=64 KiB tiles. Existing receipt order and leases preserved. Output overlap, worker reuse and measured throughput remain pending.

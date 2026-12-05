@@ -91,6 +91,13 @@ using DistributedFinish=std::function<bool()>;
 // size and each packed slice contains the same tile extent.
 using DistributedPackedRead=std::function<bool(std::uint64_t,std::uint64_t,std::size_t,std::span<std::uint8_t>)>;
 using DistributedPackedWrite=std::function<bool(std::uint64_t,std::uint64_t,std::size_t,std::span<const std::uint8_t>)>;
+// Optional separate memory-transport owner. Supplying a cancellation
+// callback opts in to one-tile read-ahead: reads may run on another
+// thread, never concurrently with write/finish. Caller guarantees
+// future input is independent of current output. Stop must be a
+// nonblocking signal, safe to invoke while a read is executing.
+using DistributedPrefetchStop=std::function<void()>;
+inline constexpr std::size_t distributed_prefetch_min_tile=64*1024;
 inline constexpr std::size_t distributed_batch_limit=16;
 inline constexpr std::size_t distributed_batch_parallelism=4;
 inline constexpr std::size_t distributed_batch_tile_budget=distributed_round_budget/distributed_batch_parallelism;
@@ -133,7 +140,8 @@ public:
   // scratch is borrowed only during the call.
   DistributedProgress submit_tiles(DistributedRequest,const DistributedRead&,
     const DistributedWrite&,TcpDeadline,const DistributedFinish& finish={},
-    const DistributedPackedRead& packed_read={},const DistributedPackedWrite& packed_write={});
+    const DistributedPackedRead& packed_read={},const DistributedPackedWrite& packed_write={},
+    const DistributedPrefetchStop& stop_prefetch={});
   // Batch of 1..16 send/recv messages, matched FIFO per directed edge.
   // Callbacks must keep all sends readable and receive ranges disjoint.
   // completed counts confirmed LOCAL bytes summed across messages.

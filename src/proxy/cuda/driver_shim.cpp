@@ -1910,7 +1910,10 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
         if(!output||group->cancel->requested()){backend=CUDA_ERROR_UNKNOWN;return false;}
         leases.begin_io();
         return check(c->pointers->transfer_strided_resolved(*output,out_bytes,off,stride,shard,packed,{},end),packed.size());
-      });
+      },[&]{group->cancel->request();});
+    // submit_tiles joins every speculative read before returning.
+    // The context lock covers both owners and their sequential use
+    // of the memory adapter; no callback accesses the collective TLS.
     progress->completed_shard_bytes=result.completed;
     progress->write_uncertain=result.write_uncertain?1u:0u;
     if(result.io!=IoStatus::ok){
