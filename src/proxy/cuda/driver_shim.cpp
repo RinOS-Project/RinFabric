@@ -84,6 +84,9 @@ using namespace std::chrono_literals;
 struct Context {
   std::mutex operation_mutex;
   DeviceLeases device_leases;
+  // Failed distributed GPU RPCs may have submitted work. Keep leases
+  // alive independently of the network job until a positive full fence.
+  DeviceLeaseBatch<distributed_batch_limit> distributed_quarantine;
   // Destroy completion resources before their context-owned device ledger.
   TransferCompletion transfers;
   NativeCompletionEvents native_events;
@@ -931,7 +934,7 @@ RF_EXPORT CUresult CUDAAPI cuMemcpyDtoH_v2(void* dst,CUdeviceptr src,std::size_t
 namespace {
 // For future queued transfers. The caller holds the context operation lock
 // and keeps the lease until confirmed completion, not merely RPC submission.
-DeviceLeases::Lease acquire_device_lease(State& s,Context& c,CUdeviceptr p,std::size_t bytes){
+DeviceLeases::Lease acquire_device_lease(State& s,Context& c,CUdeviceptr p,std::uint64_t bytes){
   return c.device_leases.acquire(p,bytes,[&](std::uint64_t address,std::uint64_t length)->std::optional<std::uint64_t>{
     if(c.native)return s.native_ranges.resolve_base(c.id,address,length);
     auto range=s.addresses.resolve(c.id,address,length);
@@ -1005,7 +1008,7 @@ CUresult sync_context(Context& c,TcpDeadline d){
   // Only a successful backend fence may release transfer leases.
   auto& s=state();
   std::lock_guard lock(s.host_lease_mutex);
-  if(rc==CUDA_SUCCESS){c.transfers.confirm_context();c.writeback_order_uncertain=false;}
+  if(rc==CUDA_SUCCESS){c.transfers.confirm_context();c.distributed_quarantine.clear();c.writeback_order_uncertain=false;}
   else c.transfers.mark_uncertain();
   return rc;
 }
@@ -1812,7 +1815,11 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
       // worker's thread identity or create a synthetic worker stream.
     }
     if(std::chrono::steady_clock::now()>=end)return CUDA_ERROR_NOT_READY;
+    if(!c->distributed_quarantine.empty())return CUDA_ERROR_NOT_READY;
     if(validate_only){retire.success=true;return CUDA_SUCCESS;}
+    DevicePhaseLeases<distributed_batch_limit> leases(c->distributed_quarantine);
+    if((in_bytes&&!leases.add(acquire_device_lease(s,*c,send,in_bytes)))||
+       (out_bytes&&!leases.add(acquire_device_lease(s,*c,recv,out_bytes))))return CUDA_ERROR_OUT_OF_MEMORY;
     // Admission is signaled only under both exclusive owners. Publish
     // delayed failures before unlocking either context or communicator.
     CUresult terminal=CUDA_ERROR_UNKNOWN;
@@ -1839,15 +1846,23 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
     const auto result=group->connection->submit_tiles({code,bytes,root,type,reduction,source},
       [&](std::uint64_t off,std::span<std::uint8_t> data){
         if(off>in_bytes||data.size()>in_bytes-off){backend=CUDA_ERROR_INVALID_VALUE;return false;}
-        return check(c->pointers->download(send+off,data,end),data.size());
+        if(group->cancel->requested()){backend=CUDA_ERROR_UNKNOWN;return false;}
+        const bool prior=leases.begin_io();
+        const bool ok=check(c->pointers->download(send+off,data,end),data.size());
+        // A positive synchronous download completes its own device read.
+        if(ok)leases.restore_prior(prior);
+        return ok;
       },
       [&](std::uint64_t off,std::span<const std::uint8_t> data){
         if(off>out_bytes||data.size()>out_bytes-off){backend=CUDA_ERROR_INVALID_VALUE;return false;}
+        if(group->cancel->requested()){backend=CUDA_ERROR_UNKNOWN;return false;}
+        leases.begin_io();
         return check(c->pointers->upload(recv+off,data,end),data.size());
       },end,[&]{
         // The final receipt certifies device completion, not merely
         // network upload acceptance. Fence once per complete tile.
         backend=sync_context(*c,end);
+        if(backend==CUDA_SUCCESS)leases.confirm_context();
         return backend==CUDA_SUCCESS;
       });
     progress->completed_shard_bytes=result.completed;
@@ -1861,6 +1876,7 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
     try{terminal=run();}
     catch(const std::bad_alloc&){terminal=CUDA_ERROR_OUT_OF_MEMORY;}
     catch(...){terminal=CUDA_ERROR_UNKNOWN;}
+    if(terminal!=CUDA_SUCCESS)c->writeback_order_uncertain=true;
     retire.success=terminal==CUDA_SUCCESS;
     return terminal;
   }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
@@ -2021,7 +2037,11 @@ CUresult execute_peer_batch(const std::shared_ptr<DistributedCommunicator>& grou
       },can_scope,explicit_only);
     if(!plan)return CUDA_ERROR_INVALID_HANDLE;
     if(std::chrono::steady_clock::now()>=end)return CUDA_ERROR_NOT_READY;
+    if(!c->distributed_quarantine.empty())return CUDA_ERROR_NOT_READY;
     if(validate_only){retire.success=true;return CUDA_SUCCESS;}
+    DevicePhaseLeases<distributed_batch_limit> leases(c->distributed_quarantine);
+    for(const auto& op:ops)
+      if(!leases.add(acquire_device_lease(s,*c,op.buffer,op.bytes)))return CUDA_ERROR_OUT_OF_MEMORY;
     CUresult terminal=CUDA_ERROR_UNKNOWN;
     struct Publish {Context& c;CUresult& rc;bool active=false;
       ~Publish(){if(active&&rc!=CUDA_SUCCESS){if(c.pending_copy_error==CUDA_SUCCESS)c.pending_copy_error=rc;c.writeback_order_uncertain=true;}}} publish{*c,terminal};
@@ -2052,10 +2072,16 @@ CUresult execute_peer_batch(const std::shared_ptr<DistributedCommunicator>& grou
       };
       auto result=group->connection->submit_peer_batch(std::span(messages).first(ops.size()),
         [&](std::size_t i,std::uint64_t off,std::span<std::uint8_t> data){
-          return check(c->pointers->download(ops[i].buffer+off,data,end),data.size());
+          if(group->cancel->requested()){backend=CUDA_ERROR_UNKNOWN;return false;}
+        const bool prior=leases.begin_io();
+        const bool ok=check(c->pointers->download(ops[i].buffer+off,data,end),data.size());
+        if(ok)leases.restore_prior(prior);
+        return ok;
         },[&](std::size_t i,std::uint64_t off,std::span<const std::uint8_t> data){
+          if(group->cancel->requested()){backend=CUDA_ERROR_UNKNOWN;return false;}
+          leases.begin_io();
           return check(c->pointers->upload(ops[i].buffer+off,data,end),data.size());
-        },end,[&]{backend=sync_context(*c,end);return backend==CUDA_SUCCESS;});
+        },end,[&]{backend=sync_context(*c,end);if(backend==CUDA_SUCCESS)leases.confirm_context();return backend==CUDA_SUCCESS;});
       progress.completed_shard_bytes=result.completed;
       progress.write_uncertain=result.write_uncertain?1u:0u;
       if(result.io!=IoStatus::ok){
@@ -2065,6 +2091,7 @@ CUresult execute_peer_batch(const std::shared_ptr<DistributedCommunicator>& grou
       return CUDA_SUCCESS;
     };
     try{terminal=run();}catch(const std::bad_alloc&){terminal=CUDA_ERROR_OUT_OF_MEMORY;}catch(...){terminal=CUDA_ERROR_UNKNOWN;}
+    if(terminal!=CUDA_SUCCESS)c->writeback_order_uncertain=true;
     retire.success=terminal==CUDA_SUCCESS;return terminal;
   }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}catch(...){return CUDA_ERROR_UNKNOWN;}
 }

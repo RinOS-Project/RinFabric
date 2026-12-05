@@ -28,5 +28,39 @@ int main(){
  for(std::size_t i=0;i<all.size();++i){all[i]=ledger.acquire(i+1,1,identity);if(!all[i])return 11;}
  if(ledger.acquire(999,1,identity))return 12;
  all[0].reset();if(!ledger.acquire(999,1,identity))return 13;
+ // Free existing capacity-test leases before testing phase quarantine.
+ for(auto& item:all)item.reset();
+ DeviceLeaseBatch<2> quarantine;
+ {
+   DevicePhaseLeases<2> phase(quarantine);
+   if(!phase.add(ledger.acquire(1,1,identity))||!phase.add(ledger.acquire(2,1,identity))||
+      phase.add(ledger.acquire(3,1,identity)))return 14;
+   phase.begin_io(); // failed/uncertain device RPC
+ }
+ if(quarantine.empty()||!ledger.busy(1)||!ledger.busy(2)||ledger.busy(3))return 15;
+ {
+   DevicePhaseLeases<2> blocked(quarantine);
+   if(blocked.add(ledger.acquire(3,1,identity)))return 16;
+ }
+ quarantine.clear();if(!ledger.empty())return 17;
+ {
+   DevicePhaseLeases<2> phase(quarantine);
+   if(!phase.add(ledger.acquire(4,1,identity)))return 18;
+   auto prior=phase.begin_io();phase.restore_prior(prior); // confirmed download
+ }
+ if(!quarantine.empty()||!ledger.empty())return 19;
+ {
+   DevicePhaseLeases<2> phase(quarantine);
+   if(!phase.add(ledger.acquire(5,1,identity)))return 20;
+   phase.begin_io();phase.confirm_context(); // positive full fence
+ }
+ if(!quarantine.empty()||!ledger.empty())return 21;
+ {
+   DevicePhaseLeases<2> phase(quarantine);
+   if(!phase.add(ledger.acquire(6,1,identity)))return 22;
+   phase.begin_io();auto prior=phase.begin_io();phase.restore_prior(prior);
+ }
+ if(!ledger.busy(6)||quarantine.empty())return 23;
+ quarantine.clear();if(!ledger.empty())return 24;
  return 0;
 }
