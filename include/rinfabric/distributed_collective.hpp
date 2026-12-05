@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <rinfabric/collective_rendezvous.hpp>
+#include <rinfabric/adaptive_window.hpp>
 #include <rinfabric/tls.hpp>
 namespace rinfabric {
 // Dedicated authenticated cross-process reference transport. One fixed
@@ -113,6 +114,7 @@ class DistributedRank {
   std::unique_ptr<TlsStream> stream_;
   std::size_t rank_,ranks_;
   std::uint64_t sequence_=1;
+  AdaptiveWindow adaptive_window_;
   bool window_group_=false,peer_window_group_=false,cycle_window_group_=false,batch_window_group_=false;
   DistributedRank(std::unique_ptr<TlsStream> stream,std::size_t rank,std::size_t ranks,bool window,bool peer_window,bool cycle_window,bool batch_window)
     :stream_(std::move(stream)),rank_(rank),ranks_(ranks),window_group_(window),peer_window_group_(peer_window),cycle_window_group_(cycle_window),batch_window_group_(batch_window){}

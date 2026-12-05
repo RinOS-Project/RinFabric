@@ -385,6 +385,7 @@ DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const D
     const bool peer_pair=req.op==distributed_send_op||req.op==distributed_recv_op||req.op==distributed_exchange_op;
     bool offer=window_group_&&output_window&&stop_prefetch&&(req.op<=3||(peer_pair&&peer_window_group_)||(req.op==distributed_cycle_op&&cycle_window_group_))&&
       req.bytes>tile&&tile>=distributed_prefetch_min_tile&&(in_shards<=1||packed_read);
+    if(offer&&out_shards&&!adaptive_window_.offer(req.op,req.bytes,tile))offer=false;
     if(offer&&next.empty()){
       try{next.resize(scratch.size());}catch(const std::bad_alloc&){offer=false;}
     }
@@ -395,6 +396,8 @@ DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const D
     const bool window=offer&&ready==marker(window_ready_tag,sequence_);
     if(!window&&ready!=marker(ready_tag,sequence_))return fail(IoStatus::invalid_frame);
     if(window){
+      WindowTiming timing;
+      double write_us=0;
       auto stage=[&](std::uint64_t off,std::size_t n,std::span<std::uint8_t> buf,bool loaded){
         if(in_shards){
           if(!loaded&&!load(off,n,buf))return IoStatus::error;
@@ -407,12 +410,14 @@ DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const D
         return IoStatus::ok;
       };
       auto apply=[&](std::uint64_t off,std::size_t n,std::span<std::uint8_t> buf){
+        const auto started=WindowTiming::Clock::now();
         auto staged=buf.first(n*out_shards);
         if(out_shards>1&&packed_write){
           if(!packed_write(off,req.bytes,n,staged))return false;
         }else for(std::size_t i=0;i<out_shards;++i)
           if(!write(i*req.bytes+off,staged.subspan(i*n,n)))return false;
-        return !out_shards||!finish||finish();
+        const bool ok=!out_shards||!finish||finish();
+        write_us=WindowTiming::elapsed(started);return ok;
       };
       auto confirm=[&](std::uint64_t off,std::size_t n){
         auto rc=stream_->write_exact(tile_marker(applied_tag,sequence_,off));
@@ -435,13 +440,20 @@ DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const D
         if(length&&in_shards&&!load(following,length,next))return fail(IoStatus::error);
         result.write_uncertain=out_shards!=0;
         bool running=false;
+        const auto overlap_started=WindowTiming::Clock::now();
         if(length&&writer&&out_shards){
           running=writer->start(off,n,scratch);if(!running)return fail(IoStatus::error);
         }else if(!apply(off,n,scratch))return fail(IoStatus::error);
+        double network_us=0;
         if(length){
+          const auto network_started=WindowTiming::Clock::now();
           io=stage(following,length,next,true);if(io!=IoStatus::ok)return fail(io);
+          network_us=WindowTiming::elapsed(network_started);
         }
-        if(running&&!writer->wait())return fail(IoStatus::error);
+        if(running){
+          if(!writer->wait())return fail(IoStatus::error);
+          timing.add(network_us,write_us,WindowTiming::elapsed(overlap_started));
+        }
         io=confirm(off,n);if(io!=IoStatus::ok)return fail(io);
         if(length){
           io=expect_tile(*stream_,commit_tag,sequence_,following);if(io!=IoStatus::ok)return fail(io);
@@ -450,6 +462,7 @@ DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const D
           io=confirm(following,length);if(io!=IoStatus::ok)return fail(io);
         }
       }
+      adaptive_window_.observe(req.op,req.bytes,tile,timing);
       ++sequence_;result.io=IoStatus::ok;return result;
     }
     if(pipeline){
@@ -519,16 +532,19 @@ DistributedProgress DistributedRank::submit_peer_batch(std::span<const Distribut
   if(!stream_)return {IoStatus::closed};
   if(messages.empty()||messages.size()>distributed_batch_limit||sequence_==std::numeric_limits<std::uint64_t>::max())
     return fail(IoStatus::invalid_frame);
-  std::uint64_t total=0;std::size_t capacity=0;
+  std::uint64_t total=0,largest_receive=0;std::size_t capacity=0;
   for(auto m:messages){
     if(!valid_message(m,rank_,ranks_)||(m.send?!read:!write)||m.bytes>std::numeric_limits<std::uint64_t>::max()-total)
       return fail(IoStatus::invalid_frame);
     total+=m.bytes;capacity=std::max(capacity,static_cast<std::size_t>(std::min<std::uint64_t>(m.bytes,distributed_round_budget)));
+    if(!m.send)largest_receive=std::max(largest_receive,m.bytes);
   }
   try{
     std::array<std::uint64_t,distributed_batch_limit> offsets{};
     std::vector<std::uint8_t> scratch(capacity),next;
     bool offer=batch_window_group_&&stop_writer;
+    if(offer&&largest_receive>distributed_batch_tile_budget&&
+       !adaptive_window_.offer(batch_op,largest_receive,distributed_batch_tile_budget))offer=false;
     if(offer){try{next.resize(std::min(capacity,distributed_batch_tile_budget));}catch(const std::bad_alloc&){offer=false;}}
     stream_->set_deadline(d);
     auto header=request_wire({batch_op,messages.size(),0},sequence_);if(offer)put(header,44,1,4);
@@ -540,8 +556,12 @@ DistributedProgress DistributedRank::submit_peer_batch(std::span<const Distribut
     const bool window=offer&&ready==marker(window_ready_tag,sequence_);
     if(!window&&ready!=marker(ready_tag,sequence_))return fail(IoStatus::invalid_frame);
     std::size_t write_index=0;
+    WindowTiming timing;
+    double write_us=0;
     auto apply=[&](std::uint64_t off,std::size_t n,std::span<std::uint8_t> b){
-      return write(write_index,off,b.first(n))&&(!finish||finish());
+      const auto started=WindowTiming::Clock::now();
+      const bool ok=write(write_index,off,b.first(n))&&(!finish||finish());
+      write_us=WindowTiming::elapsed(started);return ok;
     };
     std::optional<TilePrefetch<decltype(apply),DistributedPrefetchStop>> writer;
     if(window&&std::any_of(messages.begin(),messages.end(),[](auto m){return !m.send&&m.bytes>distributed_batch_tile_budget;})){
@@ -551,6 +571,7 @@ DistributedProgress DistributedRank::submit_peer_batch(std::span<const Distribut
       std::array<std::uint8_t,40> cmd{};io=stream_->read_exact(cmd);if(io!=IoStatus::ok)return fail(io);
       if(tagged(cmd,batch_end_tag)){
         if(cmd!=batch_command(batch_end_tag,sequence_)||result.completed!=total)return fail(IoStatus::invalid_frame);
+        adaptive_window_.observe(batch_op,largest_receive,distributed_batch_tile_budget,timing);
         ++sequence_;result.io=IoStatus::ok;return result;
       }
       const auto index=get(cmd,16,4),off=get(cmd,24,8),count=get(cmd,32,8);
@@ -581,6 +602,7 @@ DistributedProgress DistributedRank::submit_peer_batch(std::span<const Distribut
       };
       io=stage(off,part);if(io!=IoStatus::ok)return fail(io);
       bool running=false;
+      const auto overlap_started=WindowTiming::Clock::now();
       if(!sending){
         write_index=index;result.write_uncertain=true;
         if(tail&&writer){
@@ -588,15 +610,21 @@ DistributedProgress DistributedRank::submit_peer_batch(std::span<const Distribut
           if(!running)return fail(IoStatus::error);
         }else if(!apply(off,static_cast<std::size_t>(count),part))return fail(IoStatus::error);
       }
+      double network_us=0;
       if(tail){
+        const auto network_started=WindowTiming::Clock::now();
         io=stream_->read_exact(cmd);if(io!=IoStatus::ok)return fail(io);
         // The lookahead is restricted to the same matched message.
         if(cmd!=batch_command(batch_tile_tag,sequence_,index,following,tail)||tail>next.size())
           return fail(IoStatus::invalid_frame);
         io=stage(following,std::span(next).first(static_cast<std::size_t>(tail)));
         if(io!=IoStatus::ok)return fail(io);
+        network_us=WindowTiming::elapsed(network_started);
       }
-      if(running&&!writer->wait())return fail(IoStatus::error);
+      if(running){
+        if(!writer->wait())return fail(IoStatus::error);
+        timing.add(network_us,write_us,WindowTiming::elapsed(overlap_started));
+      }
       io=confirm(off,count);if(io!=IoStatus::ok)return fail(io);
       if(tail){
         if(!sending){

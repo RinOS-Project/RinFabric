@@ -2383,6 +2383,33 @@ bool tls_write_progress_roundtrip(const TlsConfig& client,const TlsConfig& serve
 }
 // Independent authenticated rank connections; no shared rank buffer or
 // process-local pointer is used by the distributed coordinator.
+bool adaptive_window_policy(){
+  AdaptiveWindow policy;
+  constexpr std::uint64_t tile=1024,large=tile*3,short_tail=tile+16;
+  WindowTiming bad;bad.add(100,10,115);
+  WindowTiming good;good.add(100,100,110);
+  WindowTiming empty;
+  for(unsigned i=0;i<AdaptiveWindow::min_samples;++i){
+    if(!policy.offer(2,large,tile))return false;
+    policy.observe(2,large,tile,bad);
+  }
+  // The veto cannot affect a different operation or extent bucket.
+  if(!policy.offer(1,large,tile)||!policy.offer(2,short_tail,tile))return false;
+  for(unsigned i=0;i<AdaptiveWindow::skip_rounds;++i)
+    if(policy.offer(2,large,tile))return false;
+  // A declined group or missing worker yields no sample; offers
+  // remain enabled rather than oscillating out of phase with peers.
+  for(unsigned i=0;i<8;++i){
+    if(!policy.offer(2,large,tile))return false;
+    policy.observe(2,large,tile,empty);
+  }
+  policy.observe(2,large,tile,good);
+  if(!policy.offer(2,large,tile))return false;
+  policy.observe(2,large,tile,good);
+  if(!policy.offer(2,large,tile))return false;
+  // Sender-only/single tile and unsupported key do not poison history.
+  return policy.offer(2,tile,tile)&&policy.offer(99,large,tile);
+}
 bool tile_prefetch_lifecycle(){
   std::array<std::uint8_t,4> buf{};
   std::atomic<bool> entered{false},stopped{false},finished{false};
@@ -3250,7 +3277,7 @@ int main(int argc,char** argv){
   TlsConfig server{TlsRole::server,argv[1],argv[4],argv[5],"client.rinfabric.test"};
   if(argc==8){
     const std::string_view mode=argv[7];
-    if(mode=="--distributed-collective")return tile_prefetch_lifecycle()&&distributed_roundtrip(client,server)&&
+    if(mode=="--distributed-collective")return adaptive_window_policy()&&tile_prefetch_lifecycle()&&distributed_roundtrip(client,server)&&
       distributed_roundtrip(client,server,true)&&distributed_roundtrip(client,server,false,true)&&
       distributed_roundtrip(client,server,false,false,true)&&distributed_roundtrip(client,server,false,false,true,true)&&
       distributed_roundtrip(client,server,false,false,false,false,1)&&
