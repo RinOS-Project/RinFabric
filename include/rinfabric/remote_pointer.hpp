@@ -39,7 +39,10 @@ public:
   MemoryReply upload_async(std::uint64_t dst,std::span<const std::uint8_t>,std::uint64_t stream,TcpDeadline);
   MemoryReply copy_async(std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,std::uint64_t stream,TcpDeadline);
   std::optional<KernelArg> buffer_arg(std::uint64_t) const;
-  bool active() const noexcept{return bool(remote_);}
+  bool active() const noexcept{return remote_&&remote_->active();}
+  // Owner-only; caller holds the logical context lock. Detach after
+  // the distributed phase so healthy unrelated RPCs remain usable.
+  void set_cancellation(std::shared_ptr<const IoCancellation>) noexcept;
   MemoryReply stream_create(TcpDeadline);
   MemoryReply stream_destroy(std::uint64_t,TcpDeadline);
   MemoryReply stream_sync(std::uint64_t,TcpDeadline);

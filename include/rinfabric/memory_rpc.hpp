@@ -409,6 +409,8 @@ class RemoteMemory {
 public:
   RemoteMemory(std::unique_ptr<TlsStream>,Capabilities,std::uint32_t first_request=2);
   ~RemoteMemory();
+  bool active()const noexcept{return bool(stream_);}
+  void set_cancellation(std::shared_ptr<const IoCancellation>) noexcept;
   // Read/reset only on the session owner, never concurrently with RPCs.
   RpcMetrics metrics()const noexcept{return metrics_;}
   void reset_metrics()noexcept{metrics_={};}

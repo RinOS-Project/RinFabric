@@ -95,6 +95,7 @@ void TlsStream::set_read_maintenance(std::function<bool()> callback,std::chrono:
   impl_->read_maintenance=std::move(callback);
 }
 void TlsStream::set_deadline(TcpDeadline d){impl_->deadline=d;impl_->tcp->set_deadline(d);}
+void TlsStream::set_cancellation(std::shared_ptr<const IoCancellation> token)noexcept{impl_->tcp->set_cancellation(std::move(token));}
 bool TlsStream::export_peer_gdr_key(std::span<const std::uint8_t> header,std::span<std::uint8_t> key){
   constexpr char label[]="EXPORTER-RinFabric-peer-gdr-chacha20-poly1305-v1";
   return !impl_->failed&&header.size()==40&&key.size()==32&&

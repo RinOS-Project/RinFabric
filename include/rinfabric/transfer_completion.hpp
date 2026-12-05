@@ -510,6 +510,12 @@ public:
    for(auto& s:slots_)if(s.ticket.value&&s.phase!=Phase::reserved&&!s.writeback){clear(s);++n;}
    return n;
  }
+ // Only for a permanently disconnected REMOTE session, after all
+ // local submission owners have joined. No more host writebacks can
+ // arrive; discard pending bytes without publishing or claiming a fence.
+ std::size_t discard_disconnected_remote()noexcept{
+   std::size_t n=0;for(auto& s:slots_)if(s.ticket.value){clear(s);++n;}return n;
+ }
  // A queued event error cannot turn its unexecuted suffix into DMA.
  void mark_dispatched_uncertain()noexcept{
    for(auto& s:slots_)if(s.ticket.value&&s.phase!=Phase::reserved)s.phase=Phase::uncertain;

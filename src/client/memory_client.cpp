@@ -65,6 +65,9 @@ RemoteMemory::RemoteMemory(std::unique_ptr<TlsStream> s,Capabilities c,std::uint
   prefer_bulk_window_=optimization_enabled("RINFABRIC_RPC_BULK_WINDOW");
   force_bulk_window_=optimization_enabled("RINFABRIC_RPC_BULK_WINDOW",false);
 }
+void RemoteMemory::set_cancellation(std::shared_ptr<const IoCancellation> token)noexcept{
+  if(stream_)stream_->set_cancellation(std::move(token));
+}
 RemoteMemory::~RemoteMemory(){
   if(report_metrics_)try{
     auto json=metrics_.json();std::fprintf(stderr,"RINFABRIC_RPC_METRICS %s\n",json.c_str());

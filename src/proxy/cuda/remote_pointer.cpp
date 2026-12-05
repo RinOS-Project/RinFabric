@@ -13,6 +13,9 @@ RemotePointers::RemotePointers(std::unique_ptr<RemoteMemory> r,VirtualAddressSpa
 }
 RemotePointers::~RemotePointers(){invalidate();}
 void RemotePointers::invalidate() noexcept{remote_.reset();space_.invalidate(session_);}
+void RemotePointers::set_cancellation(std::shared_ptr<const IoCancellation> token)noexcept{
+  if(remote_){if(!remote_->active()){invalidate();return;}remote_->set_cancellation(std::move(token));}
+}
 MemoryReply RemotePointers::reset_context(TcpDeadline d){
   if(!remote_)return invalid();
   auto r=remote_->reset_context(d);

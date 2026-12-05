@@ -487,6 +487,21 @@ int main(){
         other[0]!=21||singles!=1||ledger.confirm_context()!=1||!leases.empty())return 163;
    }
  }
+ // A dead remote session can never publish an outstanding host write.
+ // Discard releases local leases but is not positive completion.
+ {
+   HostAllocations host;DeviceLeases device;TransferCompletion ledger;
+   unsigned char data[8]{};auto* entry=host.reserve(1,sizeof(data),HostAllocations::Kind::os_locked);
+   if(!entry)return 164;entry->pointer=data;
+   auto resolve=[](auto p,auto)->std::optional<std::uint64_t>{return p;};
+   TransferCompletion::Resources resources{};
+   resources.host=host.acquire(1,data,sizeof(data));
+   resources.source=device.acquire(1,1,resolve);
+   auto ticket=ledger.reserve(CompletionStream::object(1),std::move(resources));
+   if(!ticket||!ledger.uncertain(*ticket))return 165;
+   if(ledger.discard_disconnected_remote()!=1||!ledger.empty()||!device.empty()||entry->leases||data[0])return 166;
+   if(ledger.discard_disconnected_remote()!=0||!host.release(*entry))return 167;
+ }
  // The dedicated CTest environment supplies a small deterministic budget.
  if(DeferredDownload::used_bytes()!=0)return 73;
  const auto budget=DeferredDownload::configured_limit();

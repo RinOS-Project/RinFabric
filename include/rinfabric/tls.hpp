@@ -25,6 +25,9 @@ public:
   TlsStream(const TlsStream&)=delete;
   TlsStream& operator=(const TlsStream&)=delete;
   void set_deadline(TcpDeadline);
+  // Owner-only scoped attachment. A cancelled TLS operation is fatal;
+  // removing a token never revives a failed session.
+  void set_cancellation(std::shared_ptr<const IoCancellation>) noexcept;
   // A distinct per-ticket key, bound to the mutually authenticated TLS session.
   bool export_peer_rdma_key(std::span<const std::uint8_t> ticket_header,std::span<std::uint8_t> key);
   bool export_peer_rdma_fragment_key(std::span<const std::uint8_t> ticket_header,std::uint32_t index,std::span<std::uint8_t> key);

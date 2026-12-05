@@ -286,6 +286,14 @@ void finish_queued_copy(State& s,Context& c,bool wait){
   if(c.pending_copy_error!=CUDA_SUCCESS)c.submission_lane.reset();
 }
 CUresult take_copy_error(Context& c)noexcept{return std::exchange(c.pending_copy_error,CUDA_SUCCESS);}
+// Exclusive process gate, drained lane, no distributed context owner.
+// Remote staging never DMA-writes client OS host allocations directly.
+void discard_disconnected_remote(State& s,Context& c)noexcept{
+  if(c.native||!c.pointers||c.pointers->active()||c.pending_copy())return;
+  std::lock_guard lock(s.host_lease_mutex);
+  c.transfers.discard_disconnected_remote();
+  c.distributed_quarantine.clear();
+}
 template<class F> CUresult guarded(F&& f) noexcept{
   try {auto& s=state();auto lock=s.gate.exclusive();
     // Exclusive lifecycle operations may inspect any context. Drain all lanes
@@ -293,6 +301,7 @@ template<class F> CUresult guarded(F&& f) noexcept{
     CUresult delayed=CUDA_SUCCESS;
     for(auto& [id,c]:s.contexts){
       finish_queued_copy(s,*c,true);
+      discard_disconnected_remote(s,*c);
       if(delayed==CUDA_SUCCESS)delayed=take_copy_error(*c);
     }
     if(delayed!=CUDA_SUCCESS)return delayed;
@@ -640,6 +649,13 @@ CUresult close_context(State& s,std::uintptr_t id){
     if(c.primary&&!c.native_events.empty())return CUDA_ERROR_UNKNOWN;
     auto rc=c.native->close();if(rc!=CUDA_SUCCESS)return rc;
     s.native_ranges.invalidate(id);s.contexts.erase(i);
+    if(s.contexts.empty())s.idle_progress.stop();
+    std::erase(context_stack,token(id));return CUDA_SUCCESS;
+  }
+  if(!i->second->pointers->active()){
+    // Local tokens are permanently invalid; server session teardown
+    // owns device cleanup. No positive remote completion is implied.
+    s.contexts.erase(i);
     if(s.contexts.empty())s.idle_progress.stop();
     std::erase(context_stack,token(id));return CUDA_SUCCESS;
   }
@@ -1753,6 +1769,15 @@ RF_EXPORT CUresult CUDAAPI rinfabricDistributedConnectPollV1(std::uint64_t job,C
   }catch(...){return CUDA_ERROR_UNKNOWN;}
 }
 namespace {
+// Scope the cancellation to GPU memory RPCs of this phase. The
+// adapter remains alive under the context lock even if its session dies.
+struct DistributedRpcCancellation {
+  RemotePointers& pointers;
+  DistributedRpcCancellation(RemotePointers& p,std::shared_ptr<const IoCancellation> token):pointers(p){
+    pointers.set_cancellation(std::move(token));
+  }
+  ~DistributedRpcCancellation(){pointers.set_cancellation({});}
+};
 CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>& group,RinFabricCollectiveOpV1 op,
     DistributedType type,DistributedReduction reduction,CUdeviceptr send,CUdeviceptr recv,std::uint64_t bytes,std::size_t root,std::size_t source,TcpDeadline end,
     RinFabricDistributedProgressV1* progress,CUstream stream={},const std::function<void()>& admitted={},
@@ -1835,6 +1860,8 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
     // synchronous memory RPCs can themselves fence other device work,
     // and every output tile still requires a positive full device fence.
     auto run=[&]() -> CUresult {
+    if(group->cancel->requested())return CUDA_ERROR_UNKNOWN;
+    DistributedRpcCancellation rpc_cancel(*c->pointers,group->cancel);
     if(auto rc=scoped?sync_stream_context(s,*c,remote_stream,identity,end):sync_context(*c,end);rc!=CUDA_SUCCESS)return rc;
     if(group->cancel->requested())return CUDA_ERROR_UNKNOWN;
     CUresult backend=CUDA_SUCCESS;
@@ -2047,6 +2074,8 @@ CUresult execute_peer_batch(const std::shared_ptr<DistributedCommunicator>& grou
       ~Publish(){if(active&&rc!=CUDA_SUCCESS){if(c.pending_copy_error==CUDA_SUCCESS)c.pending_copy_error=rc;c.writeback_order_uncertain=true;}}} publish{*c,terminal};
     if(admitted){admitted();publish.active=true;}
     auto run=[&]()->CUresult{
+      if(group->cancel->requested())return CUDA_ERROR_UNKNOWN;
+      DistributedRpcCancellation rpc_cancel(*c->pointers,group->cancel);
       // All participating streams become one conservative admission
       // boundary. The context mutex remains held until the whole batch
       // finishes, including positive fences for every receive tile.
