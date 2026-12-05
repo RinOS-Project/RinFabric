@@ -73,5 +73,16 @@ int main(){
    if(!registrations.insert(3,3,ledger.acquire(22,1,identity)))return 28;
    registrations.clear();if(!ledger.empty()||registrations.erase(3,3))return 29;
  }
+ {
+   DeviceRegistrations registrations;
+   RemoteRange range{7,11,0x10000,4096,32};
+   if(!registrations.insert(1,100,ledger.acquire(0x10020,128,resolve),range,128))return 30;
+   auto view=registrations.resolve(1,7,0x10030,112);
+   if(!view||view->offset!=48||view->handle!=11)return 31;
+   if(registrations.resolve(2,7,0x10030,1)||registrations.resolve(1,8,0x10030,1)||
+      registrations.resolve(1,7,0x1001f,1)||registrations.resolve(1,7,0x10030,113)||
+      registrations.resolve(1,7,0x100a0,1)||registrations.resolve(1,7,0x10020,0))return 32;
+   registrations.retire(1);if(registrations.resolve(1,7,0x10030,1)||!ledger.empty())return 33;
+ }
  return 0;
 }

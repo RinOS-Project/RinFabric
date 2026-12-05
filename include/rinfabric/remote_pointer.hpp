@@ -24,6 +24,13 @@ public:
   MemoryReply free(std::uint64_t,TcpDeadline);
   TransferResult upload(std::uint64_t,std::span<const std::uint8_t>,TcpDeadline);
   TransferResult download(std::uint64_t,std::span<std::uint8_t>,TcpDeadline);
+  // Internal cached range path. Only use a view validated and pinned
+  // by the context owner, with an independent operation lease. Never
+  // retain a view across a context reset or transport invalidation.
+  TransferResult upload_resolved(const RemoteRange&,std::uint64_t extent,std::uint64_t off,
+    std::span<const std::uint8_t>,TcpDeadline);
+  TransferResult download_resolved(const RemoteRange&,std::uint64_t extent,std::uint64_t off,
+    std::span<std::uint8_t>,TcpDeadline);
   MemoryReply copy(std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,TcpDeadline);
   // Both adapters must be exclusively owned and previously fenced.
   TransferResult copy_from(RemotePointers& source,std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,TcpDeadline);

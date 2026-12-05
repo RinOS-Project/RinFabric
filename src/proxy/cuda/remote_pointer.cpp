@@ -58,6 +58,25 @@ TransferResult RemotePointers::download(std::uint64_t ptr,std::span<std::uint8_t
   auto reply=remote_->download_all(r->handle,r->offset,b,d);
   if(reply.io!=IoStatus::ok)invalidate();return reply;
 }
+namespace {
+bool valid_resolved(const RemoteRange& r,std::uint64_t session,std::uint64_t extent,
+    std::uint64_t off,std::size_t bytes)noexcept{
+  return r.session==session&&r.handle&&r.offset<=r.size&&extent<=r.size-r.offset&&
+    off<=extent&&bytes<=extent-off;
+}
+}
+TransferResult RemotePointers::upload_resolved(const RemoteRange& r,std::uint64_t extent,
+    std::uint64_t off,std::span<const std::uint8_t> b,TcpDeadline d){
+  if(!active()||!valid_resolved(r,session_,extent,off,b.size()))return invalid_transfer();
+  auto reply=remote_->upload_all(r.handle,r.offset+off,b,d);
+  if(reply.io!=IoStatus::ok)invalidate();return reply;
+}
+TransferResult RemotePointers::download_resolved(const RemoteRange& r,std::uint64_t extent,
+    std::uint64_t off,std::span<std::uint8_t> b,TcpDeadline d){
+  if(!active()||!valid_resolved(r,session_,extent,off,b.size()))return invalid_transfer();
+  auto reply=remote_->download_all(r.handle,r.offset+off,b,d);
+  if(reply.io!=IoStatus::ok)invalidate();return reply;
+}
 MemoryReply RemotePointers::copy(std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,TcpDeadline d){
   auto a=space_.resolve(session_,dst,bytes),b=space_.resolve(session_,src,bytes);
   if(!remote_||!a||!b)return invalid();

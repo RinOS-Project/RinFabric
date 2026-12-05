@@ -363,3 +363,8 @@ ncclCommRegister validates the full remote allocation range and pins its allocat
 ### NCCL diagnostics
 
 ncclGetLastError(NULL) returns the last terminal API failure observed on the calling thread; success and in-progress do not erase it. A live communicator returns its first observed sticky failure, including stage and raw CUDA result where available. Shared group errors may only carry NCCL status. Diagnostic reads do not poll or consume jobs or acquire execution locks; they cannot discover errors not yet observed by the normal API. Returned text uses thread-local storage, valid until the next call on that thread. No TLS credentials, peer tickets, pointer values or remote exception text are included. This is a diagnostic subset, not vendor NCCL logging compatibility.
+
+
+### Registered buffer address-resolution fast path
+
+The context registration ledger retains the resolved remote allocation view and exact registered subrange. Distributed phases use cached views only for matching communicator/session/contained intervals; other ranges use the normal virtual-address resolver once at phase admission. Every phase still acquires its own allocation leases, including uncertainty quarantine, and keeps the context lock until completion. Tile RPCs use the resolved handle/offset with local extent checks and live-session checks, avoiding repeated shared virtual-address map lookups for both registered and unregistered buffers. Transport failure still invalidates the session. This is a client-side address translation optimization, not fewer network RPCs, reduced GPU copies, GPUDirect or a measured bandwidth improvement. Always enabled; hardware benchmark pending.

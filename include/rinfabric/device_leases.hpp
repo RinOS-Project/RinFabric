@@ -7,6 +7,7 @@
 #include <utility>
 #include <limits>
 #include <exception>
+#include <rinfabric/virtual_address.hpp>
 namespace rinfabric {
 // One ledger per logical context; all calls and lease destruction must be
 // serialized by that context's operation lock or the exclusive process gate.
@@ -71,18 +72,38 @@ class DeviceRegistrations {
    std::uint64_t owner=0;
    std::uintptr_t token=0;
    DeviceLeases::Lease lease;
+   RemoteRange range{};
+   std::uint64_t bytes=0;
  };
  std::array<Entry,128> entries_{};
 public:
- bool insert(std::uint64_t owner,std::uintptr_t token,DeviceLeases::Lease lease)noexcept{
+ bool insert(std::uint64_t owner,std::uintptr_t token,DeviceLeases::Lease lease,
+     RemoteRange range={},std::uint64_t bytes=0)noexcept{
    if(!owner||!token||!lease)return false;
+   if(bytes&&(!range.session||!range.handle||!range.base||range.offset>range.size||
+       bytes>range.size-range.offset||range.size>std::numeric_limits<std::uint64_t>::max()-range.base))return false;
    Entry* empty=nullptr;
    for(auto& e:entries_){
      if(e.token==token)return false;
      if(!e.token&&!empty)empty=&e;
    }
    if(!empty)return false;
-   empty->owner=owner;empty->token=token;empty->lease=std::move(lease);return true;
+   empty->owner=owner;empty->token=token;empty->lease=std::move(lease);
+   empty->range=range;empty->bytes=bytes;return true;
+ }
+ // Lookup only within the exact registered interval, not merely the
+ // containing allocation. The owner keeps the context/comm locks and
+ // an independent operation lease throughout use of the returned view.
+ std::optional<RemoteRange> resolve(std::uint64_t owner,std::uint64_t session,
+     std::uint64_t ptr,std::uint64_t bytes)const noexcept{
+   if(!owner||!session||!ptr||!bytes)return {};
+   for(const auto& e:entries_){
+     if(e.owner!=owner||!e.token||!e.bytes||e.range.session!=session)continue;
+     const auto start=e.range.base+e.range.offset;
+     if(ptr<start||ptr-start>e.bytes||bytes>e.bytes-(ptr-start))continue;
+     auto result=e.range;result.offset+=ptr-start;return result;
+   }
+   return {};
  }
  bool erase(std::uint64_t owner,std::uintptr_t token)noexcept{
    if(!owner||!token)return false;

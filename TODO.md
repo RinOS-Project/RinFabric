@@ -616,3 +616,5 @@
 - [x] Logical NCCL buffer registration/deregistration with bounded context-owned allocation leases, globally monotonic handles and communicator ownership checks. Release registrations on bridge Close/Abort and before InitAll primary retain release; disconnected sessions drop local registrations. No NIC mapping or registered-buffer fast path. CI/GPU verification pending.
 
 - [x] ncclGetLastError with thread-local last API failure and atomic first observed communicator failure, stage/raw CUDA code where available, non-consuming diagnostics and GPU-free regressions. CI/hardware verification pending.
+
+- [x] Cache validated registered remote allocation views by exact interval and communicator/session. Collective and P2P phase descriptors resolve once, retain independent operation leases, and use bounded resolved upload/download for tiles; unregistered ranges resolve at admission. No changes to RPC counts, fencing or NIC transport. CI and performance measurement pending.
