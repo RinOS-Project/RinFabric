@@ -242,7 +242,9 @@ CUresult CUDAAPI rinfabricDistributedPeerBatchV2(uint64_t comm,
 CUresult CUDAAPI rinfabricDistributedPeerBatchEnqueueV2(uint64_t comm,
   const RinFabricDistributedPeerMessageV1* messages,size_t count,const CUstream* streams,
   uint32_t timeout_ms,uint64_t* job);
-// Ordered explicit-stream phases; contiguous P2P descriptors are fused.
+// Ordered phases; contiguous P2P descriptors are fused. Explicit streams
+// are validated; implicit/legacy/PTDS tokens fence the entire context.
+// No worker-thread PTDS lookup is performed.
 // All descriptors validated and copied before admission. A single job
 // owns the context until every phase finishes; timeout covers the group.
 typedef struct RinFabricDistributedGroupOpV1 {

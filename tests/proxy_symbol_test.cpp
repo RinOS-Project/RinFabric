@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <cuda.h>
+#include <cstdint>
+#include <rinfabric/proxy_collective.h>
 #undef cuGetProcAddress
 extern "C" CUresult CUDAAPI cuGetProcAddress(const char*,void**,int,cuuint64_t);
 int main(){
@@ -19,5 +21,15 @@ int main(){
   if(cuGetProcAddress("cuMemcpyDtoDAsync",&p,3020,0)!=CUDA_SUCCESS||!p)return 13;
   if(cuGetProcAddress("cuStreamQuery",&p,2000,0)!=CUDA_SUCCESS||!p)return 14;
   if(cuGetProcAddress("cuEventQuery",&p,2000,0)!=CUDA_SUCCESS||!p)return 15;
+  // GPU-free bridge ABI validation: output is cleared on all failures.
+  uint64_t job=123;
+  RinFabricDistributedGroupOpV1 op{};
+  if(rinfabricDistributedGroupEnqueueV1(0,nullptr,1,100,&job)!=CUDA_ERROR_INVALID_VALUE||job)return 16;
+  job=123;
+  if(rinfabricDistributedGroupEnqueueV1(0,&op,17,100,&job)!=CUDA_ERROR_INVALID_VALUE||job)return 17;
+  for(std::uintptr_t token=0;token<=2;++token){
+    op.stream=reinterpret_cast<CUstream>(token);job=123;
+    if(rinfabricDistributedGroupEnqueueV1(0,&op,1,100,&job)!=CUDA_ERROR_INVALID_HANDLE||job)return 18;
+  }
   return 0;
 }

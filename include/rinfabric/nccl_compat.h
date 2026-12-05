@@ -97,8 +97,8 @@ RF_NCCL_API ncclResult_t ncclCommInitAll(ncclComm_t*,int,const int*);
 // Blocking/default config uses the authenticated bootstrap. With
 // blocking=0, a successful launch returns ncclInProgress and a handle;
 // poll ncclCommGetAsyncError before using it. Unsupported tuning fails
-// before network IO. Nonblocking groups support ordered explicit-stream phases per communicator;
-// default streams remain unsupported.
+// before network IO. Nonblocking groups support ordered phases per communicator. Implicit,
+// legacy and per-thread default streams use conservative context fences.
 // Destroy still performs collective close.
 RF_NCCL_API ncclResult_t ncclCommInitRankConfig(ncclComm_t*,int,ncclUniqueId,int,ncclConfig_t*);
 RF_NCCL_API ncclResult_t ncclCommCount(ncclComm_t,int*);

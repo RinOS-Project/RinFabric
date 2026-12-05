@@ -592,3 +592,5 @@
 - [x] Add nonblocking explicit-stream NCCL data groups with one admission phase per distinct communicator (single collective or contiguous P2P batch), uniform mode validation, gated parallel admission and shared query/release ownership; partial admission poisons all local participants after terminal retirement. Planner regression added; CI and positive GPU validation pending. Multiphase and default-stream nonblocking groups remain pending.
 
 - [x] Add multi-phase nonblocking explicit-stream groups via versioned CUDA proxy group enqueue, full local prevalidation, pinned context/communicator, fused contiguous P2P phases, single deadline and job retirement. Windows export added. GPU integration and CI verification pending.
+
+- [x] Route nonblocking implicit/default, legacy and PTDS NCCL rank/group operations through the context-owned group enqueue worker. All special tokens conservatively fence the entire context, avoiding worker PTDS aliasing; explicit-only old rank ABI and optimized explicit path unchanged. GPU-free ABI negative test added; positive GPU validation pending.

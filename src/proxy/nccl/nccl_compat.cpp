@@ -388,14 +388,16 @@ ncclResult_t submit_locked(Comm& c,const Operation& op){
   if(initial!=ncclSuccess)return initial==ncclInProgress?ncclInvalidUsage:initial;
   auto prior=reap(c,!c.nonblocking);if(prior!=ncclSuccess)return prior==ncclInProgress&&c.nonblocking?ncclInvalidUsage:prior;
   if(!c.bridge)return ncclInvalidUsage;
-  // The explicit stream path is host-asynchronous. Legacy/default
-  // streams use conservative full-context synchronous execution.
+  // Explicit streams retain the existing fast admission path. For
+  // nonblocking special streams use the context-wide group worker,
+  // which admits before executing its conservative full fence.
   const auto token=reinterpret_cast<std::uintptr_t>(op.stream);
-  // Default/special-stream submit is synchronous in the current
-  // proxy. Do not advertise it as a nonblocking operation.
-  if(c.nonblocking&&token<=2)return ncclInvalidUsage;
   CUresult rc;
-  if(token>2){
+  if(c.nonblocking&&token<=2){
+    const RinFabricDistributedGroupOpV1 descriptor{op.op,op.type,op.reduction,
+      op.send,op.recv,op.bytes,op.root,op.source,reinterpret_cast<CUstream>(op.stream)};
+    rc=rinfabricDistributedGroupEnqueueV1(c.bridge,&descriptor,1,c.timeout,&c.job);
+  }else if(token>2){
     rc=rinfabricDistributedEnqueueV4(c.bridge,op.op,op.type,op.reduction,op.send,op.recv,op.bytes,op.root,op.source,
       reinterpret_cast<CUstream>(op.stream),c.timeout,&c.job);
   }else{
@@ -436,9 +438,8 @@ ncclResult_t dispatch(RinFabricCollectiveOpV1 op,const void* send,void* recv,siz
     if(group.depth){
       if(group.size==group.ops.size())return reject(ncclInvalidUsage);
       std::lock_guard lock(c->mutex);
-      // Nonblocking submission requires explicit streams and uniform
-      // mode. The complete group shape is checked before admission.
-      if(c->nonblocking&&reinterpret_cast<std::uintptr_t>(stream)<=2)return reject(ncclInvalidUsage);
+      // The complete group shape and uniform mode are checked before
+      // admission; special streams use a context-wide fence.
       if(c->closed||c->finalized||c->finalizing||c->aborting||c->error!=ncclSuccess||
          (c->local&&c->local->retiring.load()))
         return reject(ncclInvalidUsage);
@@ -842,11 +843,6 @@ ncclResult_t ncclGroupEnd(){
       if(c.closed||c.finalized||c.finalizing||c.aborting||c.nonblocking!=nonblocking||
          (c.local&&c.local->retiring.load()))return ncclInvalidUsage;
       if(c.error!=ncclSuccess)return c.error;
-      if(nonblocking){
-        const auto& part=batch.partition.parts[i];
-        for(std::size_t j=0;j<part.count;++j)
-          if(reinterpret_cast<std::uintptr_t>(prepared[i].streams[j])<=2)return ncclInvalidUsage;
-      }
     }
     // No new operation before all prior jobs have terminal success.
     // Each existing job already has its own absolute proxy deadline.
@@ -867,7 +863,9 @@ ncclResult_t ncclGroupEnd(){
           const auto& part=batch.partition.parts[i];auto& item=prepared[i];auto& c=*item.comm;
           const auto& op=batch.ops[part.indices[0]];
           CUresult rc;
-          if(item.phases.count>1){
+          const bool special=std::any_of(item.streams.begin(),item.streams.begin()+part.count,
+            [](CUstream stream){return reinterpret_cast<std::uintptr_t>(stream)<=2;});
+          if(item.phases.count>1||special){
             std::array<RinFabricDistributedGroupOpV1,group_limit> descriptors{};
             for(std::size_t j=0;j<part.count;++j){
               const auto& x=batch.ops[part.indices[j]];

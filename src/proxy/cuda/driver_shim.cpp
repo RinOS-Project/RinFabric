@@ -1736,7 +1736,7 @@ namespace {
 CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>& group,RinFabricCollectiveOpV1 op,
     DistributedType type,DistributedReduction reduction,CUdeviceptr send,CUdeviceptr recv,std::uint64_t bytes,std::size_t root,std::size_t source,TcpDeadline end,
     RinFabricDistributedProgressV1* progress,CUstream stream={},const std::function<void()>& admitted={},
-    Context* owned=nullptr,bool validate_only=false){
+    Context* owned=nullptr,bool validate_only=false,bool allow_special=false){
   if(progress)*progress={};
   try{
     if(!owned){
@@ -1745,7 +1745,7 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
       auto& s=state();auto gate=s.gate.shared();
       auto* c=find_context(s,group->context);if(!c)return CUDA_ERROR_INVALID_CONTEXT;
       std::lock_guard lock(c->operation_mutex);
-      return execute_distributed_rank(group,op,type,reduction,send,recv,bytes,root,source,end,progress,stream,admitted,c,validate_only);
+      return execute_distributed_rank(group,op,type,reduction,send,recv,bytes,root,source,end,progress,stream,admitted,c,validate_only,allow_special);
     }
     if(!group->connection)return CUDA_ERROR_INVALID_HANDLE;
     // On every failure after exclusive admission, disconnect so the
@@ -1781,13 +1781,17 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
     bool scoped=false;
     if(admitted){
       const auto token=reinterpret_cast<std::uintptr_t>(stream);
-      if(token<=2)return CUDA_ERROR_INVALID_HANDLE;
-      auto it=c->objects.find(token);
-      if(it==c->objects.end()||it->second.kind!=SyncKind::stream||!it->second.remote)
-        return CUDA_ERROR_INVALID_HANDLE;
-      remote_stream=it->second.remote;identity=CompletionStream::object(token);
-      scoped=(c->features&feature_dependency_retire)&&!c->writeback_order_uncertain&&
-        !c->transfers.untracked_legacy_writeback(identity,c->transfers.snapshot_dependencies(identity));
+      if(stream_token_kind(token)==StreamTokenKind::explicit_object){
+        auto it=c->objects.find(token);
+        if(it==c->objects.end()||it->second.kind!=SyncKind::stream||!it->second.remote)
+          return CUDA_ERROR_INVALID_HANDLE;
+        remote_stream=it->second.remote;identity=CompletionStream::object(token);
+        scoped=(c->features&feature_dependency_retire)&&!c->writeback_order_uncertain&&
+          !c->transfers.untracked_legacy_writeback(identity,c->transfers.snapshot_dependencies(identity));
+      }else if(!allow_special)return CUDA_ERROR_INVALID_HANDLE;
+      // Special streams use a full context fence, including every
+      // pending per-thread stream. Never resolve PTDS against the
+      // worker's thread identity or create a synthetic worker stream.
     }
     if(std::chrono::steady_clock::now()>=end)return CUDA_ERROR_NOT_READY;
     if(validate_only){retire.success=true;return CUDA_SUCCESS;}
@@ -2149,21 +2153,20 @@ CUresult execute_distributed_group(const std::shared_ptr<DistributedCommunicator
     std::array<CUstream,distributed_batch_limit> streams{};
     for(std::size_t i=0;i<ops.size();++i){
       const auto& op=ops[i];streams[i]=op.stream;
-      if(reinterpret_cast<std::uintptr_t>(op.stream)<=2){retire.status=CUDA_ERROR_INVALID_HANDLE;return retire.status;}
       if(is_peer(i))messages[i]={op.op,op.type,op.op==RINFABRIC_SEND_V3?op.send:op.recv,op.bytes,op.root};
     }
-    const std::function<void()> explicit_stream=[]{};
+    const std::function<void()> phase_admission=[]{};
     auto phase_call=[&](const auto& phase,bool validate){
       RinFabricDistributedProgressV1 progress{};
       CUresult rc;
       if(phase.peer)
         rc=execute_peer_batch(group,std::span(messages).subspan(phase.begin,phase.count),end,progress,
-          std::span(streams).subspan(phase.begin,phase.count),true,explicit_stream,c,validate);
+          std::span(streams).subspan(phase.begin,phase.count),false,phase_admission,c,validate);
       else{
         const auto& op=ops[phase.begin];
         rc=execute_distributed_rank(group,op.op,static_cast<DistributedType>(op.type),
           static_cast<DistributedReduction>(op.reduction),op.send,op.recv,op.bytes,op.root,op.source,
-          end,&progress,op.stream,explicit_stream,c,validate);
+          end,&progress,op.stream,phase_admission,c,validate,true);
       }
       if(!validate){
         result.distributed_progress=progress;
