@@ -2045,6 +2045,7 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
                 return backend==CUDA_SUCCESS;
               };
               scatter.ring_advance=[&](auto len){return c->pointers->advance_gpu_ring(len);};
+              scatter.tree_enabled=group->connection->supports_tree_allreduce();
             }
             scatter.reduced_send=[&](auto off,auto len,auto peer,const PeerTicket& ticket){
               if(group->cancel->requested())return false;
