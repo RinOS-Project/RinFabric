@@ -2505,6 +2505,24 @@ bool distributed_roundtrip(const TlsConfig& client,const TlsConfig& server,bool 
         if(result.io!=IoStatus::ok||result.completed!=bytes||result.write_uncertain||
            reading.load()||stopped.load()||read_count.load()!=3||writes!=3||worker_id==std::thread::id{}||!check_words(data,3))return false;
       }
+      // V12 two-tile window: validate exact in-place result and odd tail.
+      // All ranks offer the window; the first output runs on a worker.
+      {
+        std::vector<std::uint8_t> data(bytes);
+        fill_words(data,float(i+1));
+        const auto caller=std::this_thread::get_id();
+        std::atomic<unsigned> writes{0},worker_writes{0};
+        auto result=r->submit_tiles({2,bytes,0},
+          [&](auto off,std::span<std::uint8_t> b){
+            std::copy_n(data.begin()+off,b.size(),b.begin());return true;
+          },[&](auto off,std::span<const std::uint8_t> b){
+            if(!check_words(b,3))return false;
+            if(std::this_thread::get_id()!=caller)++worker_writes;
+            std::copy(b.begin(),b.end(),data.begin()+off);++writes;return true;
+          },deadline,{}, {}, {},[]{},true);
+        if(result.io!=IoStatus::ok||result.completed!=bytes||result.write_uncertain||
+           writes!=3||worker_writes!=1||!check_words(data,3))return false;
+      }
       // Different values on either side of the tile boundary expose
       // erroneous offsets, not just successful transfer sizes.
       std::vector<std::uint8_t> big(bytes),gather(bytes*2);

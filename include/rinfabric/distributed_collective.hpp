@@ -113,8 +113,9 @@ class DistributedRank {
   std::unique_ptr<TlsStream> stream_;
   std::size_t rank_,ranks_;
   std::uint64_t sequence_=1;
-  DistributedRank(std::unique_ptr<TlsStream> stream,std::size_t rank,std::size_t ranks)
-    :stream_(std::move(stream)),rank_(rank),ranks_(ranks){}
+  bool window_group_=false;
+  DistributedRank(std::unique_ptr<TlsStream> stream,std::size_t rank,std::size_t ranks,bool window)
+    :stream_(std::move(stream)),rank_(rank),ranks_(ranks),window_group_(window){}
 public:
   static std::unique_ptr<DistributedRank> connect(std::string_view address,std::uint16_t port,
     const TlsConfig&,std::size_t rank,std::size_t ranks,const DistributedTicket&,TcpDeadline,IoStatus&,
@@ -141,7 +142,7 @@ public:
   DistributedProgress submit_tiles(DistributedRequest,const DistributedRead&,
     const DistributedWrite&,TcpDeadline,const DistributedFinish& finish={},
     const DistributedPackedRead& packed_read={},const DistributedPackedWrite& packed_write={},
-    const DistributedPrefetchStop& stop_prefetch={});
+    const DistributedPrefetchStop& stop_prefetch={},bool output_window=false);
   // Batch of 1..16 send/recv messages, matched FIFO per directed edge.
   // Callbacks must keep all sends readable and receive ranges disjoint.
   // completed counts confirmed LOCAL bytes summed across messages.
