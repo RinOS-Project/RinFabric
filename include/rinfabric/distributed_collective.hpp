@@ -103,7 +103,8 @@ class DistributedRank {
     :stream_(std::move(stream)),rank_(rank),ranks_(ranks){}
 public:
   static std::unique_ptr<DistributedRank> connect(std::string_view address,std::uint16_t port,
-    const TlsConfig&,std::size_t rank,std::size_t ranks,const DistributedTicket&,TcpDeadline,IoStatus&);
+    const TlsConfig&,std::size_t rank,std::size_t ranks,const DistributedTicket&,TcpDeadline,IoStatus&,
+    std::shared_ptr<const IoCancellation> cancel={});
   // One caller owns this connection. Each tile is written only after
   // all ranks receive it, and confirmed only after all rank writes
   // succeed. Failed operations may have modified output; no replay.

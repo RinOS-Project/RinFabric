@@ -596,3 +596,5 @@
 - [x] Route nonblocking implicit/default, legacy and PTDS NCCL rank/group operations through the context-owned group enqueue worker. All special tokens conservatively fence the entire context, avoiding worker PTDS aliasing; explicit-only old rank ABI and optimized explicit path unchanged. GPU-free ABI negative test added; positive GPU validation pending.
 
 - [x] Add nonblocking communicator close admission through rinfabricDistributedCloseEnqueueV1, terminal job query/release, consume-once bridge ownership and retryable NCCL Destroy; Finalize and Abort honor closing state. Windows export and GPU-free invalid ABI cases added. Forced cancellation and positive integration validation remain pending.
+
+- [x] Add one-shot shared transport cancellation token, bounded cancellable TCP waits, TLS buffered-I/O cancellation and distributed rank cancellation API, including in-progress close lookup. TCP/TLS loopback regression cases added. NCCL Abort wiring, unpublished init-job cancellation and device/RPC cancellation remain pending. CI pending.

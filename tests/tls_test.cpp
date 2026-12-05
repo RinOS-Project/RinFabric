@@ -3243,6 +3243,25 @@ int main(int argc,char** argv){
   if(ok)ok=write_frame(*stream,Frame{{3,99,1},{7}})==IoStatus::ok;
   stream.reset();
   if(!worker.get()||!ok)return 6;
+  {
+    auto sockets=make_loopback_pair();if(!sockets.client||!sockets.server)return 90;
+    auto token=std::make_shared<IoCancellation>();
+    sockets.client->set_cancellation(token);
+    auto end=std::chrono::steady_clock::now()+5s;
+    auto peer=std::async(std::launch::async,[&]{
+      IoStatus rc;return TlsStream::authenticate(std::move(sockets.server),server,end,rc);
+    });
+    IoStatus rc;auto local=TlsStream::authenticate(std::move(sockets.client),client,end,rc);
+    auto remote=peer.get();if(!local||!remote)return 91;
+    std::promise<void> entered;auto ready=entered.get_future();
+    auto reader=std::async(std::launch::async,[&]{
+      std::array<std::uint8_t,1> b{};entered.set_value();return local->read_exact(b);
+    });
+    ready.get();token->request();
+    if(reader.wait_for(1s)!=std::future_status::ready||reader.get()!=IoStatus::error)return 92;
+    std::array<std::uint8_t,1> b{};
+    if(local->read_exact(b)==IoStatus::ok||local->write_exact(b)==IoStatus::ok)return 93;
+  }
   if(!staging_roundtrip(client,server,true))return 7;
   if(!staging_roundtrip(client,server,false))return 8;
   if(!receipt_chunks_roundtrip(client,server,false))return 9;

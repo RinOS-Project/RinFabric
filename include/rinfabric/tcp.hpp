@@ -2,10 +2,18 @@
 #pragma once
 #include <rinfabric/frame.hpp>
 #include <chrono>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string_view>
 namespace rinfabric {
+// One-shot cancellation; only the I/O owner accesses the socket.
+class IoCancellation {
+  std::atomic<bool> requested_{false};
+public:
+  void request() noexcept {requested_.store(true,std::memory_order_release);}
+  bool requested() const noexcept {return requested_.load(std::memory_order_acquire);}
+};
 // Raw TCP transport. Authentication and encryption are the caller's responsibility.
 class TcpStream final : public ByteStream {
 public:
@@ -23,6 +31,9 @@ public:
   // Wait for either requested direction using the existing absolute deadline.
   IoStatus wait_io(bool reading,bool writing);
   void set_deadline(std::chrono::steady_clock::time_point);
+  // Owner-only attachment before I/O.
+  void set_cancellation(std::shared_ptr<const IoCancellation>);
+  bool cancelled() const noexcept;
   IoStatus read_exact(std::span<std::uint8_t>) override;
   IoStatus write_exact(std::span<const std::uint8_t>) override;
   // Owner-only idle progress; retain the partial write cursor and deadline.

@@ -313,3 +313,8 @@ NCCL nonblocking calls with stream tokens 0 (implicit), 1 (legacy) and 2 (per-th
 ### Nonblocking communicator close
 
 After finalization and pending job retirement, nonblocking ncclCommDestroy admits a versioned CUDA proxy Close job and returns ncclInProgress. On admission the bridge is removed from the distributed registry and exclusively owned by the close worker until TLS collective close completes or fails; a busy admission rejection leaves the bridge owned by the communicator for retry. Poll ncclCommGetAsyncError, then retry Destroy to consume the terminal handle, including on error. Terminal network timeout is reported as ncclTimeout, not an endlessly pending job. Abort during admitted Close retains the job until terminal status, then retires the handle; forced cancellation is not yet supported. Finalize remains a drain operation, Blocking Destroy retains its synchronous path. Positive multi-rank GPU validation pending.
+
+
+### Distributed transport cancellation
+
+DistributedRank accepts an optional token for TCP/TLS handshake, join and established I/O. Each proxy communicator owns its token. rinfabricDistributedCancelV1 requests cancellation without acquiring the operation mutex or freeing resources. A close worker retains registry lookup until terminal cleanup. Pending jobs must still be reaped. NCCL Abort integration and cancellation of unpublished initialization jobs remain separate work.

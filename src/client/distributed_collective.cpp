@@ -283,11 +283,15 @@ void store_sum(Bytes b,std::size_t at,float value,DistributedType type){
 }
 }
 std::unique_ptr<DistributedRank> DistributedRank::connect(std::string_view address,std::uint16_t port,
-    const TlsConfig& tls,std::size_t rank,std::size_t ranks,const DistributedTicket& ticket,TcpDeadline d,IoStatus& io){
+    const TlsConfig& tls,std::size_t rank,std::size_t ranks,const DistributedTicket& ticket,TcpDeadline d,IoStatus& io,
+    std::shared_ptr<const IoCancellation> cancel){
   io=IoStatus::invalid_frame;
   if(tls.role!=TlsRole::client||!ranks||ranks>collective_rank_limit||rank>=ranks||!nonzero(ticket))return {};
   try{
-    auto tcp=connect_tcp(address,port,d);io=tcp.status;if(io!=IoStatus::ok)return {};
+    if(cancel&&cancel->requested()){io=IoStatus::error;return {};}
+    auto tcp=cancel?connect_tcp(address,port,d,[&]{return !cancel->requested();},std::chrono::milliseconds(20)):connect_tcp(address,port,d);
+    io=tcp.status;if(io!=IoStatus::ok)return {};
+    tcp.stream->set_cancellation(std::move(cancel));
     auto stream=TlsStream::authenticate(std::move(tcp.stream),tls,d,io);if(!stream)return {};
     std::array<std::uint8_t,48> b{};tag(b,join_tag);put(b,8,rank,4);put(b,12,ranks,4);
     std::copy(ticket.begin(),ticket.end(),b.begin()+16);

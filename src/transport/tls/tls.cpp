@@ -33,6 +33,7 @@ struct TlsStream::Impl {
     std::array<std::uint8_t,16384> buf{};
     auto* bio=SSL_get_wbio(ssl.get());
     while(BIO_ctrl_pending(bio)){
+      if(tcp->cancelled())return IoStatus::error;
       int n=BIO_read(bio,buf.data(),static_cast<int>(buf.size()));
       if(n<=0) return IoStatus::error;
       auto bytes=std::span<const std::uint8_t>(buf.data(),static_cast<std::size_t>(n));
@@ -69,12 +70,14 @@ struct TlsStream::Impl {
   template<class Call> IoStatus run(Call call){
     if(failed) return IoStatus::error;
     for(;;){
+      if(tcp->cancelled()){failed=true;return IoStatus::error;}
       if(std::chrono::steady_clock::now()>=deadline){failed=true;return IoStatus::timeout;}
       ERR_clear_error();
       int ret=call();
       int error=ret>0?SSL_ERROR_NONE:SSL_get_error(ssl.get(),ret);
       auto status=flush();
       if(status!=IoStatus::ok){failed=true;return status;}
+      if(tcp->cancelled()){failed=true;return IoStatus::error;}
       if(ret>0) return IoStatus::ok;
       if(error==SSL_ERROR_ZERO_RETURN){failed=true;return IoStatus::closed;}
       if(error==SSL_ERROR_WANT_READ) status=feed();
@@ -176,6 +179,7 @@ TlsExchangeResult TlsStream::exchange_exact(std::span<const std::span<const std:
   // write retry or renegotiation-like states fail closed.
   auto pending_out=[&](){return out_size-out_at+static_cast<std::size_t>(BIO_ctrl_pending(wbio));};
   for(;;){
+    if(p.tcp->cancelled())return fail(IoStatus::error);
     if(std::chrono::steady_clock::now()>=p.deadline)return fail(IoStatus::timeout);
     if(pending_out()>encrypted_limit||BIO_ctrl_pending(rbio)>encrypted_limit)return fail(IoStatus::error);
     bool progress=false;
@@ -224,6 +228,7 @@ TlsExchangeResult TlsStream::exchange_exact(std::span<const std::span<const std:
     }
     if(pending_out()>encrypted_limit||BIO_ctrl_pending(rbio)>encrypted_limit)return fail(IoStatus::error);
     if(result.accepted==total&&result.received==incoming.size()&&!pending_out()){
+      if(p.tcp->cancelled())return fail(IoStatus::error);
       result.status=IoStatus::ok;return result;
     }
     if(!progress){
@@ -235,6 +240,7 @@ TlsExchangeResult TlsStream::exchange_exact(std::span<const std::span<const std:
   }
 }
 IoStatus TlsStream::read_exact(std::span<std::uint8_t> b){
+  if(impl_->tcp->cancelled()){impl_->failed=true;return IoStatus::error;}
   while(!b.empty()){
     std::size_t n=0;
     auto status=impl_->run([&]{return SSL_read_ex(impl_->ssl.get(),b.data(),std::min<std::size_t>(b.size(),16384),&n);});
@@ -251,6 +257,7 @@ IoStatus TlsStream::write_exact(std::span<const std::uint8_t> bytes,const std::f
   return write_exact(bytes);
 }
 IoStatus TlsStream::write_exact(std::span<const std::uint8_t> b){
+  if(impl_->tcp->cancelled()){impl_->failed=true;return IoStatus::error;}
   while(!b.empty()){
     std::size_t n=0;
     auto status=impl_->run([&]{return SSL_write_ex(impl_->ssl.get(),b.data(),std::min<std::size_t>(b.size(),16384),&n);});

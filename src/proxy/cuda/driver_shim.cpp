@@ -1205,6 +1205,7 @@ struct DistributedCommunicator {
   CUcontext context;
   std::size_t rank,ranks;
   std::unique_ptr<DistributedRank> connection;
+  const std::shared_ptr<IoCancellation> cancel=std::make_shared<IoCancellation>();
   DistributedCommunicator(CUcontext c,std::size_t r,std::size_t n):context(c),rank(r),ranks(n){}
 };
 struct DistributedCommunicators {
@@ -1661,7 +1662,7 @@ RF_EXPORT CUresult CUDAAPI rinfabricDistributedConnectV1(CUcontext context,std::
     } reservation{id};
     IoStatus io;
     const auto end=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms);
-    group->connection=DistributedRank::connect(cfg->address,cfg->port,tls,rank,ranks,ticket,end,io);
+    group->connection=DistributedRank::connect(cfg->address,cfg->port,tls,rank,ranks,ticket,end,io,group->cancel);
     if(!group->connection)return distributed_status(io);
     reservation.committed=true;*comm=id;return CUDA_SUCCESS;
   }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
@@ -2267,11 +2268,9 @@ RF_EXPORT CUresult CUDAAPI rinfabricDistributedCloseEnqueueV1(std::uint64_t comm
           if(!operation.owns_lock()){result.status=CUDA_ERROR_NOT_READY;admission->set_value(result.status);return result;}
           if(!group->connection){erase_distributed(comm);result.status=CUDA_ERROR_INVALID_HANDLE;admission->set_value(result.status);return result;}
           if(std::chrono::steady_clock::now()>=end){result.status=CUDA_ERROR_NOT_READY;admission->set_value(result.status);return result;}
-          // Close is now the exclusive owner. The registry no longer
-          // exposes this bridge to new submissions; already-held
-          // shared references cannot acquire its operation mutex.
-          erase_distributed(comm);
-          struct Retire {DistributedCommunicator& group;~Retire(){group.connection.reset();}} retire{*group};
+          // Retain lookup for cancellation until terminal close.
+          struct Retire {DistributedCommunicator& group;std::uint64_t id;
+            ~Retire(){group.connection.reset();erase_distributed(id);}} retire{*group,comm};
           admission->set_value(CUDA_SUCCESS);
           try{result.status=distributed_status(group->connection->close(end));}
           catch(const std::bad_alloc&){result.status=CUDA_ERROR_OUT_OF_MEMORY;}
@@ -2288,6 +2287,13 @@ RF_EXPORT CUresult CUDAAPI rinfabricDistributedCloseEnqueueV1(std::uint64_t comm
     }
     *job=id;return CUDA_SUCCESS;
   }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}catch(...){return CUDA_ERROR_UNKNOWN;}
+}
+// Request only: no SSL access or resource destruction on this thread.
+RF_EXPORT CUresult CUDAAPI rinfabricDistributedCancelV1(std::uint64_t comm){
+  try{
+    auto group=find_distributed(comm);if(!group)return CUDA_ERROR_INVALID_HANDLE;
+    group->cancel->request();return CUDA_SUCCESS;
+  }catch(...){return CUDA_ERROR_UNKNOWN;}
 }
 RF_EXPORT CUresult CUDAAPI rinfabricDistributedAbortV1(std::uint64_t comm){
   try{

@@ -42,15 +42,16 @@ struct Handle {
   Sock release(){return std::exchange(s,invalid);}
 };
 using Clock=std::chrono::steady_clock;
-IoStatus wait_ready(Sock s,bool writing,Clock::time_point deadline) {
+IoStatus wait_ready(Sock s,bool writing,Clock::time_point deadline,const IoCancellation* cancel=nullptr) {
 #ifndef _WIN32
   if(s>=FD_SETSIZE) return IoStatus::error;
 #endif
   for (;;) {
+    if(cancel&&cancel->requested())return IoStatus::error;
     auto now=Clock::now();
     if(now>=deadline) return IoStatus::timeout;
     auto us=std::chrono::duration_cast<std::chrono::microseconds>(deadline-now).count();
-    us=std::clamp<decltype(us)>(us,1,1000000);
+    us=std::clamp<decltype(us)>(us,1,cancel?20000:1000000);
     timeval tv{static_cast<long>(us/1000000),static_cast<long>(us%1000000)};
     fd_set f, errors; FD_ZERO(&f); FD_ZERO(&errors); FD_SET(s,&f); FD_SET(s,&errors);
 #ifdef _WIN32
@@ -58,16 +59,17 @@ IoStatus wait_ready(Sock s,bool writing,Clock::time_point deadline) {
 #else
     int n=select(s+1,writing?nullptr:&f,writing?&f:nullptr,&errors,&tv);
 #endif
+    if(cancel&&cancel->requested())return IoStatus::error;
     if(n>0) return IoStatus::ok;
     if(n<0 && !retry()) return IoStatus::error;
   }
 }
-IoStatus wait_progress(Sock s,bool writing,TcpDeadline deadline,const std::function<bool()>& progress,std::chrono::milliseconds interval){
-  if(!progress)return wait_ready(s,writing,deadline);
+IoStatus wait_progress(Sock s,bool writing,TcpDeadline deadline,const std::function<bool()>& progress,std::chrono::milliseconds interval,const IoCancellation* cancel=nullptr){
+  if(!progress)return wait_ready(s,writing,deadline,cancel);
   interval=std::clamp(interval,std::chrono::milliseconds(1),std::chrono::milliseconds(1000));
   for(;;){
     const auto now=Clock::now();if(now>=deadline)return IoStatus::timeout;
-    auto status=wait_ready(s,writing,std::min(deadline,now+interval));
+    auto status=wait_ready(s,writing,std::min(deadline,now+interval),cancel);
     if(status!=IoStatus::timeout||Clock::now()>=deadline)return status;
     try{if(!progress())return IoStatus::error;}catch(...){return IoStatus::error;}
   }
@@ -77,12 +79,15 @@ struct TcpStream::Impl {
   std::shared_ptr<Network> network;
   Handle handle;
   Clock::time_point deadline=Clock::now();
+  std::shared_ptr<const IoCancellation> cancel;
 };
 TcpStream::TcpStream(std::unique_ptr<Impl> p):impl_(std::move(p)){}
 TcpStream::~TcpStream()=default;
 void TcpStream::set_deadline(Clock::time_point d){impl_->deadline=d;}
+void TcpStream::set_cancellation(std::shared_ptr<const IoCancellation> token){impl_->cancel=std::move(token);}
+bool TcpStream::cancelled()const noexcept{return impl_->cancel&&impl_->cancel->requested();}
 IoStatus TcpStream::try_read(std::span<std::uint8_t> b,std::size_t& count){
-  count=0;if(b.empty())return IoStatus::ok;
+  count=0;if(cancelled())return IoStatus::error;if(b.empty())return IoStatus::ok;
   if(Clock::now()>=impl_->deadline)return IoStatus::timeout;
   auto n=recv(impl_->handle.s,reinterpret_cast<char*>(b.data()),static_cast<int>(std::min<std::size_t>(b.size(),INT_MAX)),0);
   if(n==0)return IoStatus::closed;
@@ -90,7 +95,7 @@ IoStatus TcpStream::try_read(std::span<std::uint8_t> b,std::size_t& count){
   count=static_cast<std::size_t>(n);return IoStatus::ok;
 }
 IoStatus TcpStream::try_write(std::span<const std::uint8_t> b,std::size_t& count){
-  count=0;if(b.empty())return IoStatus::ok;
+  count=0;if(cancelled())return IoStatus::error;if(b.empty())return IoStatus::ok;
   if(Clock::now()>=impl_->deadline)return IoStatus::timeout;
 #ifdef _WIN32
   constexpr int flags=0;
@@ -109,9 +114,10 @@ IoStatus TcpStream::wait_io(bool reading,bool writing){
   if(s>=FD_SETSIZE)return IoStatus::error;
 #endif
   for(;;){
+    if(cancelled())return IoStatus::error;
     auto now=Clock::now();if(now>=impl_->deadline)return IoStatus::timeout;
     auto us=std::chrono::duration_cast<std::chrono::microseconds>(impl_->deadline-now).count();
-    us=std::clamp<decltype(us)>(us,1,1000000);
+    us=std::clamp<decltype(us)>(us,1,impl_->cancel?20000:1000000);
     timeval tv{static_cast<long>(us/1000000),static_cast<long>(us%1000000)};
     fd_set rd,wr,errors;FD_ZERO(&rd);FD_ZERO(&wr);FD_ZERO(&errors);
     if(reading)FD_SET(s,&rd);if(writing)FD_SET(s,&wr);FD_SET(s,&errors);
@@ -120,15 +126,17 @@ IoStatus TcpStream::wait_io(bool reading,bool writing){
 #else
     auto n=select(s+1,reading?&rd:nullptr,writing?&wr:nullptr,&errors,&tv);
 #endif
+    if(cancelled())return IoStatus::error;
     if(n>0)return FD_ISSET(s,&errors)?IoStatus::error:IoStatus::ok;
     if(n<0&&!retry())return IoStatus::error;
   }
 }
 IoStatus TcpStream::read_some(std::span<std::uint8_t> b,std::size_t& count){
   count=0;
+  if(cancelled())return IoStatus::error;
   if(b.empty()) return IoStatus::ok;
   for(;;){
-    auto status=wait_ready(impl_->handle.s,false,impl_->deadline);
+    auto status=wait_ready(impl_->handle.s,false,impl_->deadline,impl_->cancel.get());
     if(status!=IoStatus::ok) return status;
     auto n=recv(impl_->handle.s,reinterpret_cast<char*>(b.data()),static_cast<int>(std::min<std::size_t>(b.size(),INT_MAX)),0);
     if(n==0) return IoStatus::closed;
@@ -137,8 +145,9 @@ IoStatus TcpStream::read_some(std::span<std::uint8_t> b,std::size_t& count){
   }
 }
 IoStatus TcpStream::read_exact(std::span<std::uint8_t> b){
+  if(cancelled())return IoStatus::error;
   while(!b.empty()){
-    auto status=wait_ready(impl_->handle.s,false,impl_->deadline);
+    auto status=wait_ready(impl_->handle.s,false,impl_->deadline,impl_->cancel.get());
     if(status!=IoStatus::ok) return status;
     auto n=recv(impl_->handle.s,reinterpret_cast<char*>(b.data()),static_cast<int>(std::min<std::size_t>(b.size(),INT_MAX)),0);
     if(n==0) return IoStatus::closed;
@@ -149,8 +158,9 @@ IoStatus TcpStream::read_exact(std::span<std::uint8_t> b){
 }
 IoStatus TcpStream::write_exact(std::span<const std::uint8_t> b){return write_exact(b,{},std::chrono::seconds(1));}
 IoStatus TcpStream::write_exact(std::span<const std::uint8_t> b,const std::function<bool()>& progress,std::chrono::milliseconds interval){
+  if(cancelled())return IoStatus::error;
   while(!b.empty()){
-    auto status=wait_progress(impl_->handle.s,true,impl_->deadline,progress,interval);
+    auto status=wait_progress(impl_->handle.s,true,impl_->deadline,progress,interval,impl_->cancel.get());
     if(status!=IoStatus::ok) return status;
 #ifdef _WIN32
     constexpr int flags=0;
