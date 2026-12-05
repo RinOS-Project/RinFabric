@@ -8,6 +8,7 @@
 #include <openssl/crypto.h>
 #include <openssl/ssl.h>
 #include <future>
+#include <atomic>
 #include <vector>
 #include <array>
 #include <charconv>
@@ -23,6 +24,16 @@
 #include <chrono>
 namespace {
 constexpr unsigned default_timeout=60000,rank_limit=64,group_limit=16,depth_limit=8,group_comm_limit=4;
+// All ranks of InitAll are local. Retired ranks transfer their idle
+// bridges here; the last retirement closes all ranks concurrently.
+struct LocalInitAll {
+  std::mutex mutex;
+  std::array<uint64_t,group_comm_limit> bridges{};
+  std::array<unsigned,group_comm_limit> timeouts{};
+  std::size_t count=0,retired=0;
+  bool failed=false;
+  std::atomic<bool> retiring{false};
+};
 struct Comm {
   std::mutex mutex;
   uint64_t bridge=0,job=0,init_job=0;
@@ -31,6 +42,8 @@ struct Comm {
   bool finalized=false,closed=false,nonblocking=false,finalizing=false,aborting=false;
   ncclResult_t error=ncclSuccess;
   unsigned timeout=default_timeout;
+  std::shared_ptr<LocalInitAll> local;
+  bool primary_owned=false;
 };
 struct Registry {
   std::mutex mutex;
@@ -215,6 +228,64 @@ ncclResult_t reap(Comm& c,bool wait){
   if(c.error==ncclSuccess)c.error=completion==CUDA_ERROR_NOT_READY?ncclTimeout:convert(completion);
   return c.error;
 }
+// Release only our own primary-context retain, never reset the device.
+// NOT_READY/NOT_SUPPORTED from the remote proxy mean no release was
+// performed. Other terminal failures may already have consumed it.
+ncclResult_t release_primary(Comm& c){
+  if(!c.primary_owned)return ncclSuccess;
+  auto rc=cuDevicePrimaryCtxRelease(c.device);
+  if(rc==CUDA_ERROR_NOT_READY)return ncclInProgress;
+  if(rc==CUDA_ERROR_NOT_SUPPORTED)return ncclInvalidUsage;
+  c.primary_owned=false;
+  return convert(rc);
+}
+// Called only after the rank's admitted jobs have been reaped. The
+// caller owns c.mutex; other ranks never acquire it through local.
+ncclResult_t retire_local(Comm& c,bool abort){
+  auto& local=*c.local;
+  std::lock_guard lock(local.mutex);
+  local.retiring.store(true);
+  if(abort&&c.bridge){
+    auto rc=rinfabricDistributedAbortV1(c.bridge);
+    if(rc==CUDA_ERROR_NOT_READY)return ncclInProgress;
+    if(rc!=CUDA_SUCCESS&&rc!=CUDA_ERROR_INVALID_HANDLE)return convert(rc);
+    c.bridge=0;
+  }
+  const auto release=release_primary(c);
+  if(c.primary_owned)return release;
+  local.failed=local.failed||abort||release!=ncclSuccess;
+  local.bridges[c.rank]=c.bridge;
+  local.timeouts[c.rank]=c.timeout;
+  c.bridge=0;
+  if(++local.retired<local.count)return release;
+  ncclResult_t result=release;
+  if(!local.failed){
+    std::array<ncclResult_t,group_comm_limit> results{};
+    bool launched=false;
+    try{
+      launched=run_group_workers(local.count,[&](std::size_t i)noexcept{
+        return protect([&]{
+          if(!local.bridges[i])return ncclInternalError;
+          auto rc=rinfabricDistributedCloseV1(local.bridges[i],local.timeouts[i]);
+          if(rc==CUDA_SUCCESS||rc==CUDA_ERROR_INVALID_HANDLE)local.bridges[i]=0;
+          return rc==CUDA_ERROR_NOT_READY?ncclTimeout:convert(rc);
+        });
+      },results);
+    }catch(...){launched=false;}
+    if(!launched)result=ncclSystemError;
+    else for(std::size_t i=0;i<local.count;++i)
+      if(result==ncclSuccess&&results[i]!=ncclSuccess)result=results[i];
+  }
+  // Also retire any idle bridge left by failed close/admission.
+  for(auto& bridge:local.bridges)if(bridge){
+    auto rc=rinfabricDistributedAbortV1(bridge);
+    if(rc!=CUDA_SUCCESS&&rc!=CUDA_ERROR_INVALID_HANDLE&&result==ncclSuccess)result=convert(rc);
+    bridge=0;
+  }
+  if(local.failed&&!abort&&result==ncclSuccess)result=ncclRemoteError;
+  // Retirement has committed: never report a retryable result now.
+  return result==ncclInProgress?ncclTimeout:result;
+}
 unsigned width(ncclDataType_t t){
   switch(t){
     case ncclInt8:case ncclUint8:case ncclFloat8e4m3:case ncclFloat8e5m2:return 1;
@@ -242,7 +313,7 @@ RinFabricDistributedTypeV2 wire_type(ncclDataType_t t){
   }
 }
 ncclResult_t submit_locked(Comm& c,const Operation& op){
-  if(c.closed||c.finalized||c.finalizing||c.aborting)return ncclInvalidUsage;
+  if(c.closed||c.finalized||c.finalizing||c.aborting||(c.local&&c.local->retiring.load()))return ncclInvalidUsage;
   auto initial=poll_initialization(c);
   if(initial!=ncclSuccess)return initial==ncclInProgress?ncclInvalidUsage:initial;
   auto prior=reap(c,!c.nonblocking);if(prior!=ncclSuccess)return prior==ncclInProgress&&c.nonblocking?ncclInvalidUsage:prior;
@@ -298,7 +369,8 @@ ncclResult_t dispatch(RinFabricCollectiveOpV1 op,const void* send,void* recv,siz
       // GroupEnd can wait between phases and on multiple workers.
       // Nonblocking grouped execution needs its own asynchronous
       // group lifetime; do not silently use the blocking path.
-      if(c->nonblocking||c->closed||c->finalized||c->finalizing||c->aborting||c->error!=ncclSuccess)
+      if(c->nonblocking||c->closed||c->finalized||c->finalizing||c->aborting||c->error!=ncclSuccess||
+         (c->local&&c->local->retiring.load()))
         return reject(ncclInvalidUsage);
       if(!group.partition.add(handle,group.size))return reject(ncclInvalidUsage);
       group.ops[group.size++]=value;return ncclSuccess;
@@ -460,6 +532,13 @@ ncclResult_t ncclCommDestroy(ncclComm_t h){
       if(!c->finalizing)return ncclInvalidUsage;
       c->finalizing=false;c->finalized=true;
     }
+    if(c->local){
+      c->finalized=true;
+      auto rc=retire_local(*c,result!=ncclSuccess);
+      if(c->primary_owned||rc==ncclInProgress)return rc;
+      c->closed=true;erase(h);
+      return result==ncclSuccess?rc:result;
+    }
     auto rc=!c->bridge?CUDA_SUCCESS:result==ncclSuccess?rinfabricDistributedCloseV1(c->bridge,c->timeout):rinfabricDistributedAbortV1(c->bridge);
     if(rc==CUDA_ERROR_NOT_READY)return ncclInProgress;
     c->closed=true;erase(h);return result==ncclSuccess?convert(rc):result;});
@@ -473,6 +552,11 @@ ncclResult_t ncclCommAbort(ncclComm_t h){
     // retain ownership until both jobs can be positively reaped.
     c->aborting=true;
     reap(*c,false);if(c->init_job||c->job)return ncclInProgress;
+    if(c->local){
+      auto rc=retire_local(*c,true);
+      if(c->primary_owned||rc==ncclInProgress||c->bridge)return rc;
+      c->closed=true;erase(h);return rc;
+    }
     auto rc=c->bridge?rinfabricDistributedAbortV1(c->bridge):CUDA_SUCCESS;
     if(rc==CUDA_ERROR_NOT_READY)return ncclInProgress;
     if(rc!=CUDA_SUCCESS&&rc!=CUDA_ERROR_INVALID_HANDLE)return convert(rc);
@@ -549,6 +633,57 @@ static ncclResult_t execute_init_group(Group& batch){
   rollback.committed=true;
   return ncclSuccess;
 }
+ncclResult_t ncclCommInitAll(ncclComm_t* out,int count,const int* devices){
+  if(!out||count<1||count>static_cast<int>(group_comm_limit))return reject(ncclInvalidArgument);
+  // Copy the ordinal list before initializing the output array.
+  std::array<int,group_comm_limit> ordinals{};
+  for(int i=0;i<count;++i)ordinals[i]=devices?devices[i]:i;
+  for(int i=0;i<count;++i)out[i]=nullptr;
+  if(group.depth)return reject(ncclInvalidUsage);
+  // Manual mode provisions one ticket per process and cannot derive
+  // independent rank credentials. Use the authenticated automatic ID.
+  if(std::getenv("RINFABRIC_NCCL_ID_FILE"))return ncclInvalidUsage;
+  return protect([&]{
+    for(int i=0;i<count;++i){
+      if(ordinals[i]<0)return ncclInvalidArgument;
+      for(int j=0;j<i;++j)if(ordinals[j]==ordinals[i])return ncclInvalidArgument;
+    }
+    auto rc=cuInit(0);if(rc!=CUDA_SUCCESS)return convert(rc);
+    std::array<CUdevice,group_comm_limit> devs{};
+    for(int i=0;i<count;++i){
+      rc=cuDeviceGet(&devs[i],ordinals[i]);if(rc!=CUDA_SUCCESS)return convert(rc);
+    }
+    auto local=std::make_shared<LocalInitAll>();local->count=count;
+    Group batch{};
+    // This RAII owner covers allocation/preparation/connect failures.
+    // execute_init_group already rolls back connected bridges.
+    struct Retains {
+      Group& batch;bool committed=false;
+      ~Retains(){if(!committed)for(std::size_t i=0;i<batch.init_size;++i)
+        release_primary(*batch.inits[i].comm);}
+    } retains{batch};
+    // Retain the primary contexts used by the application; do not
+    // replace or push the caller's current context on its stack.
+    for(int i=0;i<count;++i){
+      auto c=std::make_shared<Comm>();c->rank=i;c->ranks=count;c->device=devs[i];c->local=local;
+      rc=cuDevicePrimaryCtxRetain(&c->context,devs[i]);if(rc!=CUDA_SUCCESS)return convert(rc);
+      c->primary_owned=true;
+      batch.inits[batch.init_size++]={out+i,std::move(c),{}};
+    }
+    ncclUniqueId id{};
+    struct CleanId {ncclUniqueId& id;~CleanId(){OPENSSL_cleanse(id.internal,sizeof(id.internal));}} clean{id};
+    auto result=create_bootstrap(&id);if(result!=ncclSuccess)return result;
+    for(int i=0;i<count;++i){
+      auto boot=std::make_shared<Bootstrap>();
+      if(!boot->load(id,i,count))return ncclInvalidUsage;
+      batch.inits[i].comm->timeout=boot->timeout;
+      batch.inits[i].bootstrap=std::move(boot);
+    }
+    result=execute_init_group(batch);
+    if(result==ncclSuccess)retains.committed=true;
+    return result;
+  });
+}
 ncclResult_t ncclGroupEnd(){
   if(!group.depth)return ncclInvalidUsage;
   if(--group.depth)return group.invalid?ncclInvalidUsage:ncclSuccess;
@@ -597,7 +732,7 @@ ncclResult_t ncclGroupEnd(){
     for(std::size_t i=0;i<count;++i)locks[i]=std::unique_lock(prepared[order[i]].comm->mutex);
     for(std::size_t i=0;i<count;++i){
       auto& c=*prepared[i].comm;
-      if(c.closed||c.finalized||!c.bridge)return ncclInvalidUsage;
+      if(c.closed||c.finalized||!c.bridge||(c.local&&c.local->retiring.load()))return ncclInvalidUsage;
       if(c.error!=ncclSuccess)return c.error;
     }
     // No new operation before all prior jobs have terminal success.

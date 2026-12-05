@@ -89,6 +89,10 @@ RF_NCCL_API ncclResult_t ncclGetUniqueId(ncclUniqueId*);
 // at each call. Keep output storage valid through the outer GroupEnd;
 // handles are null until all local connections succeed (max four).
 RF_NCCL_API ncclResult_t ncclCommInitRank(ncclComm_t*,int,ncclUniqueId,int);
+// Automatic authenticated bootstrap, one distinct proxy primary
+// context per device (1..4). NULL devlist selects ordinals 0..n-1.
+// All output slots are published together on success.
+RF_NCCL_API ncclResult_t ncclCommInitAll(ncclComm_t*,int,const int*);
 // Blocking/default config uses the authenticated bootstrap. With
 // blocking=0, a successful launch returns ncclInProgress and a handle;
 // poll ncclCommGetAsyncError before using it. Unsupported tuning fails

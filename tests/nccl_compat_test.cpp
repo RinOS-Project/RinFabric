@@ -107,5 +107,17 @@ int main(){
      ncclCommInitRankConfig(&comm,1,id,0,&config)!=ncclInvalidUsage||
      comm||ncclGroupEnd()!=ncclInvalidUsage||ncclGroupEnd()!=ncclInvalidUsage)return 38;
   if(ncclGroupStart()!=ncclSuccess||ncclGroupEnd()!=ncclSuccess)return 39;
+  std::array<ncclComm_t,4> all{};
+  if(ncclCommInitAll(nullptr,1,nullptr)!=ncclInvalidArgument||
+     ncclCommInitAll(all.data(),0,nullptr)!=ncclInvalidArgument||
+     ncclCommInitAll(all.data(),5,nullptr)!=ncclInvalidArgument)return 40;
+  const int duplicate[]{0,0},negative[]{-1};
+  // No CUDA or network I/O for invalid local ordinals (manual mode
+  // is separately rejected; the test environment uses automatic).
+  all.fill(reinterpret_cast<ncclComm_t>(123));
+  if(ncclCommInitAll(all.data(),2,duplicate)!=ncclInvalidArgument||all[0]||all[1])return 41;
+  if(ncclCommInitAll(all.data(),1,negative)!=ncclInvalidArgument||all[0])return 42;
+  if(ncclGroupStart()!=ncclSuccess||ncclCommInitAll(all.data(),1,nullptr)!=ncclInvalidUsage||
+     all[0]||ncclGroupEnd()!=ncclInvalidUsage)return 43;
   return 0;
 }
