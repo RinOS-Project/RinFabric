@@ -4026,24 +4026,24 @@ int main(int argc,char** argv){
       distributed_direct_cycle_parallel(client,server,10,false)&&distributed_direct_cycle_parallel(client,server,4,true)&&
       distributed_inplace_cycle(client,server,0)&&distributed_inplace_cycle(client,server,1)&&
       distributed_inplace_cycle(client,server,2)&&distributed_inplace_cycle(client,server,3)&&
-      distributed_inplace_cycle(client,server,4)&&distributed_inplace_cycle(client,server,5)&&
-      distributed_gpu_reduce_roundtrip(client,server,0)&&distributed_gpu_reduce_roundtrip(client,server,1)&&
+      distributed_inplace_cycle(client,server,4)&&distributed_inplace_cycle(client,server,5)?0:103;
+    if(mode=="--distributed-gpu-reduce")return distributed_gpu_reduce_roundtrip(client,server,0)&&distributed_gpu_reduce_roundtrip(client,server,1)&&
       distributed_gpu_reduce_roundtrip(client,server,2)&&distributed_gpu_reduce_roundtrip(client,server,3)&&
-      distributed_gpu_reduce_roundtrip(client,server,4)&&
-      distributed_direct_scatter_roundtrip(client,server,0)&&distributed_direct_scatter_roundtrip(client,server,1)&&
+      distributed_gpu_reduce_roundtrip(client,server,4)?0:103;
+    if(mode=="--distributed-direct-scatter")return distributed_direct_scatter_roundtrip(client,server,0)&&distributed_direct_scatter_roundtrip(client,server,1)&&
       distributed_direct_scatter_roundtrip(client,server,2)&&distributed_direct_scatter_roundtrip(client,server,3)&&
       distributed_direct_scatter_roundtrip(client,server,4)&&distributed_direct_scatter_roundtrip(client,server,5)&&
       distributed_direct_scatter_roundtrip(client,server,6)&&distributed_direct_scatter_roundtrip(client,server,7)&&
-      distributed_direct_scatter_roundtrip(client,server,8)&&distributed_direct_scatter_roundtrip(client,server,9)&&
-      distributed_direct_gather_roundtrip(client,server,0)&&distributed_direct_gather_roundtrip(client,server,1)&&
+      distributed_direct_scatter_roundtrip(client,server,8)&&distributed_direct_scatter_roundtrip(client,server,9)?0:103;
+    if(mode=="--distributed-direct-gather")return distributed_direct_gather_roundtrip(client,server,0)&&distributed_direct_gather_roundtrip(client,server,1)&&
       distributed_direct_gather_roundtrip(client,server,2)&&distributed_direct_gather_roundtrip(client,server,3)&&
       distributed_direct_gather_roundtrip(client,server,4)&&distributed_direct_gather_roundtrip(client,server,5)&&
-      distributed_direct_gather_roundtrip(client,server,6)&&
-      distributed_direct_allreduce_roundtrip(client,server,0)&&distributed_direct_allreduce_roundtrip(client,server,1)&&
+      distributed_direct_gather_roundtrip(client,server,6)?0:103;
+    if(mode=="--distributed-direct-allreduce")return distributed_direct_allreduce_roundtrip(client,server,0)&&distributed_direct_allreduce_roundtrip(client,server,1)&&
       distributed_direct_allreduce_roundtrip(client,server,2)&&distributed_direct_allreduce_roundtrip(client,server,3)&&
       distributed_direct_allreduce_roundtrip(client,server,4)&&distributed_direct_allreduce_roundtrip(client,server,5)&&
-      distributed_direct_allreduce_roundtrip(client,server,6)&&
-      distributed_ring_allreduce_roundtrip(client,server,0)&&distributed_ring_allreduce_roundtrip(client,server,1)&&
+      distributed_direct_allreduce_roundtrip(client,server,6)?0:103;
+    if(mode=="--distributed-ring-allreduce")return distributed_ring_allreduce_roundtrip(client,server,0)&&distributed_ring_allreduce_roundtrip(client,server,1)&&
       distributed_ring_allreduce_roundtrip(client,server,2)&&distributed_ring_allreduce_roundtrip(client,server,3)&&
       distributed_ring_allreduce_roundtrip(client,server,4)&&distributed_ring_allreduce_roundtrip(client,server,5)&&
       distributed_ring_allreduce_roundtrip(client,server,6)&&
