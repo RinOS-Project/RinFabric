@@ -13,7 +13,7 @@ RemotePointers::RemotePointers(std::unique_ptr<RemoteMemory> r,VirtualAddressSpa
   if(!session_)remote_.reset();
 }
 RemotePointers::~RemotePointers(){invalidate();}
-void RemotePointers::invalidate() noexcept{remote_.reset();space_.invalidate(session_);}
+void RemotePointers::invalidate() noexcept{remote_.reset();space_.invalidate(session_);cycle_scratch_=0;cycle_scratch_bytes_=cycle_staged_bytes_=0;}
 void RemotePointers::set_cancellation(std::shared_ptr<const IoCancellation> token)noexcept{
   if(remote_){if(!remote_->active()){invalidate();return;}remote_->set_cancellation(std::move(token));}
 }
@@ -126,6 +126,51 @@ MemoryReply RemotePointers::direct_receive(TcpDeadline d){
 MemoryReply RemotePointers::direct_cancel(TcpDeadline d){
   if(!active())return invalid();auto r=remote_->peer_cancel(d);
   if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok||!remote_->active())invalidate();return r;
+}
+MemoryReply RemotePointers::reserve_cycle_scratch(std::size_t bytes,TcpDeadline d){
+  if(!active()||cycle_scratch_||!bytes||bytes>peer_transfer_limit)return invalid();
+  auto r=remote_->allocate(bytes,d);
+  if(r.io!=IoStatus::ok||!remote_->active()){invalidate();if(r.io==IoStatus::ok)r.io=IoStatus::error;return r;}
+  if(r.status==MemoryStatus::ok){
+    if(!r.handle){invalidate();return {IoStatus::invalid_frame,MemoryStatus::invalid};}
+    cycle_scratch_=r.handle;cycle_scratch_bytes_=bytes;
+  }
+  return r;
+}
+MemoryReply RemotePointers::stage_cycle_scratch(const RemoteRange& source,std::uint64_t extent,
+    std::uint64_t off,std::size_t bytes,TcpDeadline d){
+  if(!active()||!cycle_scratch_||!bytes||bytes>cycle_scratch_bytes_||
+     !valid_resolved(source,session_,extent,off,bytes))return invalid();
+  cycle_staged_bytes_=0;
+  auto r=remote_->collective_copy(cycle_scratch_,0,source.handle,source.offset+off,bytes,d);
+  if(r.io!=IoStatus::ok||!remote_->active()){invalidate();if(r.io==IoStatus::ok)r.io=IoStatus::error;return r;}
+  if(r.status!=MemoryStatus::ok)return r;
+  // collective_copy may fall back to the original copy opcode. Require
+  // positive completion even with a legacy memory server.
+  r=remote_->context_sync(d);
+  if(r.io!=IoStatus::ok||!remote_->active()){invalidate();if(r.io==IoStatus::ok)r.io=IoStatus::error;return r;}
+  if(r.status==MemoryStatus::ok)cycle_staged_bytes_=bytes;
+  return r;
+}
+MemoryReply RemotePointers::send_cycle_scratch(std::size_t bytes,std::uint64_t destination,
+    const PeerTicket& ticket,TcpDeadline d,bool reuse){
+  if(!active()||!cycle_scratch_||!bytes||bytes!=cycle_staged_bytes_)return invalid();
+  cycle_staged_bytes_=0;
+  auto r=remote_->peer_send(cycle_scratch_,0,bytes,ticket,d,destination,reuse);
+  if(r.io!=IoStatus::ok||!remote_->active()){invalidate();if(r.io==IoStatus::ok)r.io=IoStatus::error;}
+  return r;
+}
+MemoryReply RemotePointers::release_cycle_scratch(TcpDeadline d,bool completed) noexcept{
+  if(!cycle_scratch_)return {IoStatus::ok,MemoryStatus::ok};
+  if(!completed||!active()){invalidate();return {IoStatus::error,MemoryStatus::driver_error};}
+  try{
+    auto r=remote_->free(cycle_scratch_,d);
+    if(r.io!=IoStatus::ok||r.status!=MemoryStatus::ok||!remote_->active()){
+      const bool lost=!remote_->active();invalidate();if(lost&&r.io==IoStatus::ok)r.io=IoStatus::error;
+    }
+    else {cycle_scratch_=0;cycle_scratch_bytes_=cycle_staged_bytes_=0;}
+    return r;
+  }catch(...){invalidate();return {IoStatus::error,MemoryStatus::driver_error};}
 }
 MemoryReply RemotePointers::copy(std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,TcpDeadline d){
   auto a=space_.resolve(session_,dst,bytes),b=space_.resolve(session_,src,bytes);

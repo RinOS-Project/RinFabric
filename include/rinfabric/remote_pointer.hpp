@@ -42,6 +42,11 @@ public:
     std::uint64_t destination,const PeerTicket&,TcpDeadline,bool reuse=false);
   MemoryReply direct_receive(TcpDeadline);
   MemoryReply direct_cancel(TcpDeadline);
+  MemoryReply reserve_cycle_scratch(std::size_t,TcpDeadline);
+  MemoryReply stage_cycle_scratch(const RemoteRange&,std::uint64_t extent,std::uint64_t off,std::size_t,TcpDeadline);
+  MemoryReply send_cycle_scratch(std::size_t,std::uint64_t destination,const PeerTicket&,TcpDeadline,bool reuse);
+  // On failure, do not free potentially in-flight device storage; disconnect.
+  MemoryReply release_cycle_scratch(TcpDeadline,bool completed) noexcept;
   MemoryReply copy(std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,TcpDeadline);
   // Both adapters must be exclusively owned and previously fenced.
   TransferResult copy_from(RemotePointers& source,std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,TcpDeadline);
@@ -85,5 +90,7 @@ private:
   std::unique_ptr<RemoteMemory> remote_;
   VirtualAddressSpace& space_;
   std::uint64_t session_;
+  std::uint64_t cycle_scratch_=0;
+  std::size_t cycle_scratch_bytes_=0,cycle_staged_bytes_=0;
 };
 }

@@ -1880,17 +1880,37 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
       return backend==CUDA_SUCCESS;
     };
     DistributedDirectPeer direct;
-    bool prepared=false,reuse=false;
+    bool prepared=false,reuse=false,scratch=false;
+    struct RetireScratch {
+      RemotePointers& p;bool& reserved;TcpDeadline end;
+      ~RetireScratch(){if(reserved)p.release_cycle_scratch(end,false);}
+    } retire_scratch{*c->pointers,scratch,end};
     struct CancelPrepared {
       RemotePointers& p;bool& prepared;TcpDeadline end;
       ~CancelPrepared(){if(prepared){try{p.direct_cancel(end);}catch(...){}}}
     } cancel_prepared{*c->pointers,prepared,end};
     direct.cycle_disjoint=code==distributed_cycle_op&&!overlap&&group->connection->supports_direct_cycle();
-    if(group->connection->supports_direct_peer()&&(code==distributed_send_op||code==distributed_recv_op||direct.cycle_disjoint)){
+    const bool stage_candidate=code==distributed_cycle_op&&overlap&&send==recv&&group->connection->supports_cycle_stage();
+    if(group->connection->supports_direct_peer()&&(code==distributed_send_op||code==distributed_recv_op||direct.cycle_disjoint||stage_candidate)){
       auto reply=c->pointers->direct_directory(direct.directory,direct.routes,end);
       if(reply.io!=IoStatus::ok)return status(reply.io,reply.status);
       if(reply.status!=MemoryStatus::ok&&reply.status!=MemoryStatus::unavailable)return status(reply.io,reply.status);
       if(reply.status==MemoryStatus::ok&&direct.directory.id&&direct.directory.allowed){
+        if(stage_candidate){
+          auto r=c->pointers->reserve_cycle_scratch(static_cast<std::size_t>(std::min<std::uint64_t>(bytes,peer_transfer_limit)),end);
+          if(r.io!=IoStatus::ok)return status(r.io,r.status);
+          if(r.status==MemoryStatus::ok){
+            scratch=true;
+            direct.cycle_stage=[&](auto off,auto len){
+              if(group->cancel->requested())return false;
+              const bool prior=leases.begin_io();
+              auto r=c->pointers->stage_cycle_scratch(*input,in_bytes,off,len,end);
+              backend=status(r.io,r.status);
+              if(backend==CUDA_SUCCESS)leases.restore_prior(prior);
+              return backend==CUDA_SUCCESS;
+            };
+          }else if(r.status!=MemoryStatus::limit&&r.status!=MemoryStatus::unavailable)return status(r.io,r.status);
+        }
         direct.probe=[&](auto peer,bool outgoing){
           if(group->cancel->requested())return -1;
           auto r=c->pointers->direct_channel(peer,outgoing,false,end);
@@ -1911,7 +1931,8 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
         direct.send=[&](auto off,auto len,auto peer,const PeerTicket& ticket){
           if(!input||group->cancel->requested())return false;
           const bool prior=leases.begin_io();
-          auto r=c->pointers->direct_send(*input,in_bytes,off,len,peer,ticket,end,reuse);
+          auto r=scratch?c->pointers->send_cycle_scratch(len,peer,ticket,end,reuse):
+            c->pointers->direct_send(*input,in_bytes,off,len,peer,ticket,end,reuse);
           backend=status(r.io,r.status);if(backend==CUDA_SUCCESS)leases.restore_prior(prior);
           return backend==CUDA_SUCCESS;
         };
@@ -1960,6 +1981,10 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
     // of the memory adapter; no callback accesses the collective TLS.
     progress->completed_shard_bytes=result.completed;
     progress->write_uncertain=result.write_uncertain?1u:0u;
+    if(result.io==IoStatus::ok&&scratch){
+      auto released=c->pointers->release_cycle_scratch(end,true);scratch=false;
+      if(auto rc=status(released.io,released.status);rc!=CUDA_SUCCESS)return rc;
+    }
     if(result.io!=IoStatus::ok){
       if(result.write_uncertain||!c->pointers->active())c->writeback_order_uncertain=true;
       return backend==CUDA_SUCCESS?distributed_status(result.io):backend;
