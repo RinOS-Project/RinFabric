@@ -1284,25 +1284,80 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
             }
             for(auto rank:cycle){auto io=peers[rank]->write_exact(marker(reuse_go_tag,sequences[rank]));if(io!=IoStatus::ok)return io;}
           }
+          auto transfer_edge=[&](std::size_t j,std::uint64_t off)->IoStatus{
+            if(stopped->load())return IoStatus::closed;
+            const auto from=cycle[j],to=cycle[(j+1)%cycle.size()];
+            auto& src=*peers[from];auto& dst=*peers[to];
+            const auto ss=sequences[from],rs=sequences[to];
+            auto io=src.write_exact(tile_marker(cycle_send_tag,ss,off));if(io!=IoStatus::ok)return io;
+            io=dst.write_exact(tile_marker(cycle_recv_tag,rs,off));if(io!=IoStatus::ok)return io;
+            std::array<std::uint8_t,34> ticket{};
+            struct Clean {std::array<std::uint8_t,34>& b;~Clean(){OPENSSL_cleanse(b.data(),b.size());}} clean{ticket};
+            io=dst.read_exact(ticket);if(io!=IoStatus::ok)return io;
+            if(!get(ticket,0,2))return IoStatus::invalid_frame;
+            io=src.write_exact(ticket);if(io!=IoStatus::ok)return io;
+            io=expect_tile(src,applied_tag,ss,off);if(io!=IoStatus::ok)return io;
+            io=expect_tile(dst,applied_tag,rs,off);if(io!=IoStatus::ok)return io;
+
+            return IoStatus::ok;
+          };
+          // Colour the directed ring into disjoint matchings. Even rings
+          // need two colours; odd rings reserve the wrap edge for a third.
+          // No rank can own more than one TLS stream/RPC at any instant.
+          // V21 clients already accept either local command order, so
+          // this is a coordinator-only optimization, not a wire change.
+          const auto paired=cycle.size()-(cycle.size()%2);
+          auto run_wave=[&](std::span<const std::size_t> edges,std::uint64_t off)->IoStatus{
+            if(edges.empty())return IoStatus::ok;
+            if(edges.size()==1)return transfer_edge(edges.front(),off);
+            std::array<std::future<IoStatus>,distributed_cycle_parallelism> jobs{};
+            auto fail=[&](IoStatus io){
+              std::lock_guard guard(mutex);fail_locked(io);
+            };
+            std::size_t launched=0;
+            try{
+              for(auto index:edges){
+                if(stopped->load())break;
+                jobs[launched]=std::async(std::launch::async,[&,index,off]{
+                  IoStatus io=IoStatus::error;
+                  try{io=transfer_edge(index,off);}catch(...){}
+                  if(io!=IoStatus::ok)fail(io);
+                  return io;
+                });
+                ++launched;
+              }
+            }catch(...){fail(IoStatus::error);}
+            // Every started worker is joined before reusing a rank or
+            // issuing the global confirmation. Preserve the first error.
+            for(std::size_t k=0;k<launched;++k){
+              try{const auto io=jobs[k].get();if(io!=IoStatus::ok)fail(io);}
+              catch(...){fail(IoStatus::error);}
+            }
+            if(stopped->load()){
+              std::lock_guard guard(mutex);
+              return failure==IoStatus::ok?IoStatus::closed:failure;
+            }
+            return launched==edges.size()?IoStatus::ok:IoStatus::error;
+          };
           for(std::uint64_t off=0;off<req.bytes;){
             if(stopped->load())return IoStatus::closed;
-            // Disjoint buffers allow directed edges to be serialized
-            // without overwriting unsent inputs. Never hold two RPCs
-            // on a rank; retain an all-member fence for every tile.
-            for(std::size_t j=0;j<cycle.size();++j){
-              if(stopped->load())return IoStatus::closed;
-              const auto from=cycle[j],to=cycle[(j+1)%cycle.size()];
-              auto& src=*peers[from];auto& dst=*peers[to];
-              const auto ss=sequences[from],rs=sequences[to];
-              auto io=src.write_exact(tile_marker(cycle_send_tag,ss,off));if(io!=IoStatus::ok)return io;
-              io=dst.write_exact(tile_marker(cycle_recv_tag,rs,off));if(io!=IoStatus::ok)return io;
-              std::array<std::uint8_t,34> ticket{};
-              struct Clean {std::array<std::uint8_t,34>& b;~Clean(){OPENSSL_cleanse(b.data(),b.size());}} clean{ticket};
-              io=dst.read_exact(ticket);if(io!=IoStatus::ok)return io;
-              if(!get(ticket,0,2))return IoStatus::invalid_frame;
-              io=src.write_exact(ticket);if(io!=IoStatus::ok)return io;
-              io=expect_tile(src,applied_tag,ss,off);if(io!=IoStatus::ok)return io;
-              io=expect_tile(dst,applied_tag,rs,off);if(io!=IoStatus::ok)return io;
+            for(std::size_t colour=0;colour<2;++colour){
+              std::array<std::size_t,distributed_cycle_parallelism> wave{};
+              std::size_t used=0;
+              for(std::size_t index=colour;index<paired;index+=2){
+                wave[used++]=index;
+                if(used==wave.size()){
+                  auto io=run_wave(std::span(wave).first(used),off);
+                  if(io!=IoStatus::ok)return io;
+                  used=0;
+                }
+              }
+              auto io=run_wave(std::span(wave).first(used),off);
+              if(io!=IoStatus::ok)return io;
+            }
+            if(paired!=cycle.size()){
+              auto io=transfer_edge(cycle.size()-1,off);
+              if(io!=IoStatus::ok)return io;
             }
             if(stopped->load())return IoStatus::closed;
             for(auto rank:cycle){auto io=peers[rank]->write_exact(tile_marker(confirmed_tag,sequences[rank],off));if(io!=IoStatus::ok)return io;}

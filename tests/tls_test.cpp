@@ -3188,6 +3188,65 @@ bool distributed_direct_cycle_roundtrip(const TlsConfig& client,const TlsConfig&
   const auto x=rank(0),y=a.get(),z=b.get();const auto rc=service.get();
   return x&&y&&z&&(mode==4?rc!=IoStatus::ok:rc==IoStatus::ok);
 }
+bool distributed_direct_cycle_parallel(const TlsConfig& client,const TlsConfig& server,std::size_t ranks,bool fault){
+  auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
+  std::vector<DistributedTicket> tickets(ranks);
+  for(std::size_t i=0;i<ranks;++i)tickets[i].fill(static_cast<std::uint8_t>(201+i));
+  const auto deadline=std::chrono::steady_clock::now()+15s;
+  auto service=std::async(std::launch::async,[&]{return serve_distributed_group(*listener,server,tickets,deadline,10s);});
+  std::promise<void> one,three;
+  auto first=one.get_future().share(),other=three.get_future().share();
+  std::atomic<std::uint64_t> fenced{0},second_wave_sends{0};
+  std::atomic<unsigned> active{0},peak{0};
+  const auto all=(std::uint64_t{1}<<ranks)-1;
+  auto rank=[&](std::size_t i){
+    IoStatus io;auto r=DistributedRank::connect("127.0.0.1",listener->port(),client,i,ranks,tickets[i],deadline,io);
+    if(!r)return false;
+    constexpr auto bytes=peer_transfer_limit+7;
+    const auto dst=(i+1)%ranks,src=(i+ranks-1)%ranks;
+    unsigned sends=0,receives=0,prepares=0;
+    DistributedDirectPeer d;
+    d.directory={i+1,peer_bit(dst+1)|peer_bit(src+1)};d.routes=direct_rdma|direct_aead;
+    d.cycle_disjoint=true;
+    d.prepare=[&](auto off,auto n,auto peer,auto routes,PeerTicket& t){
+      if(peer!=src+1||routes!=d.routes||off!=std::uint64_t(prepares)*peer_transfer_limit||
+         n!=std::min<std::uint64_t>(peer_transfer_limit,bytes-off))return false;
+      if(off&&fenced.load()!=all)return false;
+      ++prepares;t.port=static_cast<std::uint16_t>(150+i);t.token.fill(static_cast<std::uint8_t>(prepares));return true;
+    };
+    d.send=[&](auto off,auto n,auto peer,const PeerTicket& t){
+      if(peer!=dst+1||t.port!=150+dst||t.token[0]!=sends+1||off!=std::uint64_t(sends)*peer_transfer_limit||
+         n!=std::min<std::uint64_t>(peer_transfer_limit,bytes-off))return false;
+      if(off&&fenced.load()!=all)return false;
+      if(off&&(i%2||i==ranks-1))second_wave_sends.fetch_or(std::uint64_t{1}<<i);
+      ++sends;return true;
+    };
+    d.receive=[&]{return ++receives==prepares;};
+    auto result=r->submit_tiles({distributed_cycle_op,bytes,dst,DistributedType::u8,DistributedReduction::sum,src},
+      [](auto,std::span<std::uint8_t>){return false;},[](auto,std::span<const std::uint8_t>){return false;},
+      deadline,[&]{
+        const auto concurrent=active.fetch_add(1)+1;
+        struct Leave {std::atomic<unsigned>& active;~Leave(){active.fetch_sub(1);}} leave{active};
+        auto seen=peak.load();while(seen<concurrent&&!peak.compare_exchange_weak(seen,concurrent)){}
+        if(receives==1){
+          if(i==1){one.set_value();if(other.wait_until(deadline)!=std::future_status::ready)return false;}
+          if(i==3){three.set_value();if(first.wait_until(deadline)!=std::future_status::ready)return false;}
+          fenced.fetch_or(std::uint64_t{1}<<i);
+        }
+        return !fault||i!=1||receives!=2;
+      },{},{},{},false,&d);
+    if(fault)return result.io!=IoStatus::ok&&result.completed==peer_transfer_limit&&
+      (i!=1||result.write_uncertain);
+    return result.io==IoStatus::ok&&result.completed==bytes&&!result.write_uncertain&&sends==2&&receives==2&&prepares==2&&
+      r->close(deadline)==IoStatus::ok;
+  };
+  std::vector<std::future<bool>> workers;
+  for(std::size_t i=0;i<ranks;++i)workers.push_back(std::async(std::launch::async,rank,i));
+  bool ok=true;for(auto& worker:workers)ok=worker.get()&&ok;
+  const auto rc=service.get();
+  return ok&&peak.load()>=2&&peak.load()<=distributed_cycle_parallelism&&
+    (fault?rc!=IoStatus::ok&&!second_wave_sends.load():rc==IoStatus::ok);
+}
 bool distributed_cycle_roundtrip(const TlsConfig& client,const TlsConfig& server,unsigned fault,unsigned window=0){
   auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
   std::array<DistributedTicket,4> tickets{};for(std::size_t i=0;i<4;++i)tickets[i].fill(static_cast<std::uint8_t>(91+i));
@@ -3513,7 +3572,9 @@ int main(int argc,char** argv){
       distributed_cycle_roundtrip(client,server,0,3)&&distributed_cycle_roundtrip(client,server,3,1)&&
       distributed_direct_cycle_roundtrip(client,server,0)&&distributed_direct_cycle_roundtrip(client,server,1)&&
       distributed_direct_cycle_roundtrip(client,server,2)&&distributed_direct_cycle_roundtrip(client,server,3)&&
-      distributed_direct_cycle_roundtrip(client,server,4)?0:103;
+      distributed_direct_cycle_roundtrip(client,server,4)&&
+      distributed_direct_cycle_parallel(client,server,4,false)&&distributed_direct_cycle_parallel(client,server,5,false)&&
+      distributed_direct_cycle_parallel(client,server,10,false)&&distributed_direct_cycle_parallel(client,server,4,true)?0:103;
     if(mode=="--distributed-batch")return adaptive_batch_roundtrip(client,server,false)&&adaptive_batch_roundtrip(client,server,true)&&distributed_batch_roundtrip(client,server,false)&&
       distributed_batch_roundtrip(client,server,true)&&distributed_batch_roundtrip(client,server,false,1)&&
       distributed_batch_roundtrip(client,server,false,2)&&distributed_batch_roundtrip(client,server,false,3)?0:104;
