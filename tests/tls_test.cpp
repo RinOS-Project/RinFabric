@@ -3125,6 +3125,38 @@ bool distributed_cycle_roundtrip(const TlsConfig& client,const TlsConfig& server
   auto r0=rank(0),r1=a.get(),r2=b.get(),r3=c.get();auto status=service.get();
   return r0&&r1&&r2&&r3&&(fault==1?status==IoStatus::invalid_frame:fault>=2?status!=IoStatus::ok:status==IoStatus::ok);
 }
+bool adaptive_batch_roundtrip(const TlsConfig& client,const TlsConfig& server,bool legacy){
+  auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
+  std::array<DistributedTicket,2> tickets{};tickets[0].fill(161);tickets[1].fill(162);
+  const auto deadline=std::chrono::steady_clock::now()+25s;
+  auto service=std::async(std::launch::async,[&]{return serve_distributed_group(*listener,server,tickets,deadline,20s);});
+  auto rank=[&](std::size_t i){
+    IoStatus io;auto r=DistributedRank::connect("127.0.0.1",listener->port(),client,i,2,tickets[i],deadline,io,{},true,true,true,true,!legacy||i==0);
+    if(!r)return false;
+    using T=DistributedType;
+    constexpr auto tile=distributed_batch_tile_budget;
+    constexpr auto bytes=tile+12;
+    std::array<DistributedPeerMessage,2> messages{{{i==0,1-i,T::u32,bytes},{i==0,1-i,T::u8,7}}};
+    for(unsigned round=0;round<=AdaptiveTile::warmup;++round){
+      const auto wanted=round==AdaptiveTile::warmup&&!legacy?tile/2:tile;
+      unsigned calls=0;
+      auto validate=[&](std::size_t j,std::uint64_t off,std::size_t n){
+        ++calls;return j==0?n==std::min<std::uint64_t>(wanted,bytes-off):j==1&&!off&&n==7;
+      };
+      auto result=r->submit_peer_batch(messages,
+        [&](auto j,auto off,std::span<std::uint8_t> b){
+          if(!validate(j,off,b.size()))return false;std::fill(b.begin(),b.end(),static_cast<std::uint8_t>(j+17));return true;
+        },[&](auto j,auto off,std::span<const std::uint8_t> b){
+          return validate(j,off,b.size())&&std::all_of(b.begin(),b.end(),[&](auto x){return x==j+17;});
+        },deadline,{},[]{});
+      if(result.io!=IoStatus::ok||result.completed!=bytes+7||result.write_uncertain||
+         calls!=(bytes+wanted-1)/wanted+1)return false;
+    }
+    return r->close(deadline)==IoStatus::ok;
+  };
+  auto other=std::async(std::launch::async,rank,1);
+  const auto x=rank(0),y=other.get();return service.get()==IoStatus::ok&&x&&y;
+}
 bool distributed_batch_roundtrip(const TlsConfig& client,const TlsConfig& server,bool mismatch,unsigned window=0){
   auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
   std::array<DistributedTicket,4> tickets{};for(std::size_t i=0;i<4;++i)tickets[i].fill(static_cast<std::uint8_t>(101+i));
@@ -3344,7 +3376,7 @@ int main(int argc,char** argv){
       distributed_cycle_roundtrip(client,server,1)&&distributed_cycle_roundtrip(client,server,2)&&
       distributed_cycle_roundtrip(client,server,0,1)&&distributed_cycle_roundtrip(client,server,0,2)&&
       distributed_cycle_roundtrip(client,server,0,3)&&distributed_cycle_roundtrip(client,server,3,1)?0:103;
-    if(mode=="--distributed-batch")return distributed_batch_roundtrip(client,server,false)&&
+    if(mode=="--distributed-batch")return adaptive_batch_roundtrip(client,server,false)&&adaptive_batch_roundtrip(client,server,true)&&distributed_batch_roundtrip(client,server,false)&&
       distributed_batch_roundtrip(client,server,true)&&distributed_batch_roundtrip(client,server,false,1)&&
       distributed_batch_roundtrip(client,server,false,2)&&distributed_batch_roundtrip(client,server,false,3)?0:104;
     if(mode=="--distributed-batch-overlap")return distributed_batch_overlap(client,server,false)&&

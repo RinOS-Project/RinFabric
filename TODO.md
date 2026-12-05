@@ -636,3 +636,5 @@
 - [x] Adaptive local depth-1/depth-2 offer policy for V12–V15 tensor/peer/grouped windows: successful observed network and output/fence overlap timings, per-op/extent bounded EWMA, cold-start enabled, bounded cooldown and continuous re-probe after cooldown. No protocol change or failure replay; input prefetch and fixed tile geometry remain unchanged. Actual GPU measurements and adaptive tile geometry pending.
 
 - [x] V16 negotiated adaptive tensor tile geometry for Collective, peer pairs and cycles. Cold-start full tiles, bounded half-tile exploration and elapsed-operation EWMA keyed by exact extent, coordinator chooses smaller offered geometry; old peers retain existing tile size. Grouped batch geometry, larger window depths and GPU measurement pending.
+
+- [x] V17 adaptive grouped peer geometry: receiver-owned bounded per-slot timing history, descriptor hint and explicit tile command bit, same-message geometry validation and original edge FIFO/parallelism. V16 mixed-group fallback, successful-only samples. GPU-free repeated large/small message test added; CI and hardware measurement pending.
