@@ -2383,6 +2383,51 @@ bool tls_write_progress_roundtrip(const TlsConfig& client,const TlsConfig& serve
 }
 // Independent authenticated rank connections; no shared rank buffer or
 // process-local pointer is used by the distributed coordinator.
+bool adaptive_tile_policy(){
+  AdaptiveTile policy;
+  constexpr std::size_t tile=1024*1024;constexpr std::uint64_t bytes=tile+4;
+  for(unsigned i=0;i<AdaptiveTile::warmup;++i){
+    if(policy.propose(2,bytes,tile,4))return false;
+    policy.observe(2,bytes,tile,false,100);
+  }
+  if(!policy.propose(2,bytes,tile,4))return false;
+  policy.observe(2,bytes,tile,true,80);
+  for(unsigned i=1;i<AdaptiveTile::probe_interval;++i)
+    if(!policy.propose(2,bytes,tile,4))return false;
+  if(policy.propose(2,bytes,tile,4))return false;
+  if(policy.propose(1,bytes,tile,4)||policy.propose(2,bytes+4,tile,4))return false;
+  return AdaptiveTile::half(131080,8)==65536&&!policy.propose(2,bytes,65536,4);
+}
+bool adaptive_tile_roundtrip(const TlsConfig& client,const TlsConfig& server,bool legacy){
+  auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
+  std::array<DistributedTicket,2> tickets{};tickets[0].fill(151);tickets[1].fill(152);
+  const auto deadline=std::chrono::steady_clock::now()+25s;
+  auto service=std::async(std::launch::async,[&]{return serve_distributed_group(*listener,server,tickets,deadline,20s);});
+  auto rank=[&](std::size_t i){
+    IoStatus io;auto r=DistributedRank::connect("127.0.0.1",listener->port(),client,i,2,tickets[i],deadline,io,{},true,true,true,!legacy||i==0);
+    if(!r)return false;
+    constexpr auto tile=distributed_round_budget/2;
+    constexpr auto bytes=tile+7;
+    for(unsigned round=0;round<=AdaptiveTile::warmup;++round){
+      const auto wanted=round==AdaptiveTile::warmup&&!legacy?tile/2:tile;
+      unsigned writes=0;
+      auto result=r->submit_tiles({1,bytes,0,DistributedType::u8},
+        [&](auto off,std::span<std::uint8_t> b){
+          if(b.size()!=std::min<std::uint64_t>(wanted,bytes-off))return false;
+          std::fill(b.begin(),b.end(),static_cast<std::uint8_t>(i+1));return true;
+        },[&](auto off,std::span<const std::uint8_t> b){
+          auto shard=off/bytes;
+          if(shard>1||b.size()!=std::min<std::uint64_t>(wanted,bytes-off%bytes))return false;
+          ++writes;return std::all_of(b.begin(),b.end(),[&](auto x){return x==shard+1;});
+        },deadline,{}, {}, {},[]{},i==0);
+      if(result.io!=IoStatus::ok||result.completed!=bytes||result.write_uncertain||
+         writes!=2*((bytes+wanted-1)/wanted))return false;
+    }
+    return r->close(deadline)==IoStatus::ok;
+  };
+  auto other=std::async(std::launch::async,rank,1);
+  const auto x=rank(0),y=other.get();return service.get()==IoStatus::ok&&x&&y;
+}
 bool adaptive_window_policy(){
   AdaptiveWindow policy;
   constexpr std::uint64_t tile=1024,large=tile*3,short_tail=tile+16;
@@ -3277,7 +3322,7 @@ int main(int argc,char** argv){
   TlsConfig server{TlsRole::server,argv[1],argv[4],argv[5],"client.rinfabric.test"};
   if(argc==8){
     const std::string_view mode=argv[7];
-    if(mode=="--distributed-collective")return adaptive_window_policy()&&tile_prefetch_lifecycle()&&distributed_roundtrip(client,server)&&
+    if(mode=="--distributed-collective")return adaptive_tile_policy()&&adaptive_tile_roundtrip(client,server,false)&&adaptive_tile_roundtrip(client,server,true)&&adaptive_window_policy()&&tile_prefetch_lifecycle()&&distributed_roundtrip(client,server)&&
       distributed_roundtrip(client,server,true)&&distributed_roundtrip(client,server,false,true)&&
       distributed_roundtrip(client,server,false,false,true)&&distributed_roundtrip(client,server,false,false,true,true)&&
       distributed_roundtrip(client,server,false,false,false,false,1)&&

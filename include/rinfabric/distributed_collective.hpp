@@ -2,6 +2,7 @@
 #pragma once
 #include <rinfabric/collective_rendezvous.hpp>
 #include <rinfabric/adaptive_window.hpp>
+#include <rinfabric/adaptive_tile.hpp>
 #include <rinfabric/tls.hpp>
 namespace rinfabric {
 // Dedicated authenticated cross-process reference transport. One fixed
@@ -115,13 +116,15 @@ class DistributedRank {
   std::size_t rank_,ranks_;
   std::uint64_t sequence_=1;
   AdaptiveWindow adaptive_window_;
+  AdaptiveTile adaptive_tile_;
+  bool adaptive_tile_group_=false;
   bool window_group_=false,peer_window_group_=false,cycle_window_group_=false,batch_window_group_=false;
-  DistributedRank(std::unique_ptr<TlsStream> stream,std::size_t rank,std::size_t ranks,bool window,bool peer_window,bool cycle_window,bool batch_window)
-    :stream_(std::move(stream)),rank_(rank),ranks_(ranks),window_group_(window),peer_window_group_(peer_window),cycle_window_group_(cycle_window),batch_window_group_(batch_window){}
+  DistributedRank(std::unique_ptr<TlsStream> stream,std::size_t rank,std::size_t ranks,bool window,bool peer_window,bool cycle_window,bool batch_window,bool adaptive_tile)
+    :stream_(std::move(stream)),rank_(rank),ranks_(ranks),adaptive_tile_group_(adaptive_tile),window_group_(window),peer_window_group_(peer_window),cycle_window_group_(cycle_window),batch_window_group_(batch_window){}
 public:
   static std::unique_ptr<DistributedRank> connect(std::string_view address,std::uint16_t port,
     const TlsConfig&,std::size_t rank,std::size_t ranks,const DistributedTicket&,TcpDeadline,IoStatus&,
-    std::shared_ptr<const IoCancellation> cancel={},bool peer_window=true,bool cycle_window=true,bool batch_window=true);
+    std::shared_ptr<const IoCancellation> cancel={},bool peer_window=true,bool cycle_window=true,bool batch_window=true,bool adaptive_tile=true);
   // One caller owns this connection. Each tile is written only after
   // all ranks receive it, and confirmed only after all rank writes
   // succeed. Failed operations may have modified output; no replay.

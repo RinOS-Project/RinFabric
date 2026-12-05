@@ -634,3 +634,5 @@
 - [x] V15 grouped P2P two-tile windows with component-wide offer agreement, same-message bounded lookahead, receiver write/fence overlap and ordered confirmations. Existing directed FIFO and disjoint edge scheduling preserved. GPU-free TLS tests cover mixed V14, offer disagreement, repeated edges, concurrent edges and first-fence failure. CI/GPU performance pending.
 
 - [x] Adaptive local depth-1/depth-2 offer policy for V12–V15 tensor/peer/grouped windows: successful observed network and output/fence overlap timings, per-op/extent bounded EWMA, cold-start enabled, bounded cooldown and continuous re-probe after cooldown. No protocol change or failure replay; input prefetch and fixed tile geometry remain unchanged. Actual GPU measurements and adaptive tile geometry pending.
+
+- [x] V16 negotiated adaptive tensor tile geometry for Collective, peer pairs and cycles. Cold-start full tiles, bounded half-tile exploration and elapsed-operation EWMA keyed by exact extent, coordinator chooses smaller offered geometry; old peers retain existing tile size. Grouped batch geometry, larger window depths and GPU measurement pending.
