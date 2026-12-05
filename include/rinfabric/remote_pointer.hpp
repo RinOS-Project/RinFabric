@@ -55,6 +55,9 @@ public:
   MemoryReply local_gpu_scatter(const RemoteRange&,std::uint64_t,std::uint64_t,std::size_t,bool,TcpDeadline);
   MemoryReply prepare_gpu_scatter(std::size_t,std::uint64_t,unsigned,PeerTicket&,TcpDeadline,bool reuse=false);
   MemoryReply receive_gpu_scatter(std::size_t,bool,TcpDeadline);
+  MemoryReply send_gpu_ring(std::size_t,std::uint64_t,const PeerTicket&,TcpDeadline,bool reuse);
+  MemoryReply receive_gpu_ring(const RemoteRange&,std::uint64_t,std::uint64_t,std::size_t,TcpDeadline);
+  bool advance_gpu_ring(std::size_t) noexcept;
   MemoryReply commit_gpu_scatter(const RemoteRange&,std::uint64_t,std::uint64_t,std::size_t,TcpDeadline);
   MemoryReply direct_local_copy(const RemoteRange& dst,std::uint64_t dst_extent,std::uint64_t dst_off,
     const RemoteRange& src,std::uint64_t src_extent,std::uint64_t src_off,std::size_t,TcpDeadline);
@@ -104,6 +107,6 @@ private:
   std::uint64_t cycle_scratch_=0;
   std::size_t cycle_scratch_bytes_=0,cycle_staged_bytes_=0;
   std::uint64_t reduce_acc_=0,reduce_tmp_=0;
-  std::size_t reduce_capacity_=0,reduce_bytes_=0;
+  std::size_t reduce_capacity_=0,reduce_bytes_=0,ring_received_bytes_=0;
 };
 }

@@ -23,6 +23,7 @@ using ConstBytes=std::span<const std::uint8_t>;
 // Receipt -> permission to write -> applied -> global confirmation.
 constexpr std::string_view join_tag="RFJOIN11",joined_tag="RFJACK11",round_tag="RFRND011",receipt_tag="RFRECV11",commit_tag="RFCOMM11",ready_tag="RFRDY011",applied_tag="RFAPPL11",confirmed_tag="RFCONF11";
 constexpr std::string_view window_joined_tag="RFJACK12",peer_window_joined_tag="RFJACK13",cycle_window_joined_tag="RFJACK14",batch_window_joined_tag="RFJACK15",adaptive_tile_joined_tag="RFJACK16",adaptive_batch_joined_tag="RFJACK17",direct_joined_tag="RFJACK18",reuse_joined_tag="RFJACK19",window_ready_tag="RFRDY012";
+constexpr std::string_view ring_joined_tag="RFJACK29",ring_ready_tag="RFRNGY29";
 constexpr std::string_view allreduce_joined_tag="RFJACK28",allreduce_ready_tag="RFARDY28",allreduce_commit_tag="RFACMT28";
 constexpr std::string_view gather_joined_tag="RFJACK27",gather_ready_tag="RFARDY27";
 bool gather_request(DistributedRequest req){return req.op==1&&req.reduction==DistributedReduction::sum&&distributed_width(req.type,req.op);}
@@ -175,6 +176,25 @@ struct ReduceStripe {
   std::size_t count(std::size_t rank)const{return static_cast<std::size_t>(std::min(chunk,remaining-std::min(remaining,chunk*rank)));}
   std::uint64_t size(std::size_t ranks)const{return std::min(remaining,chunk*ranks);}
 };
+// Each directed ring edge is visited once per step. Colour by
+// parity, isolate an odd wrap edge; no two active RPCs share a rank.
+std::vector<ScatterWave> ring_schedule(std::size_t ranks){
+  std::vector<ScatterWave> waves;
+  const auto paired=ranks-ranks%2;
+  for(std::size_t colour=0;colour<2;++colour){
+    ScatterWave w;
+    for(std::size_t src=colour;src<paired;src+=2){
+      w.edges[w.used++]={src,(src+1)%ranks};
+      if(w.used==w.edges.size()){waves.push_back(w);w.used=0;}
+    }
+    if(w.used)waves.push_back(w);
+  }
+  if(paired!=ranks){ScatterWave w;w.edges[0]={ranks-1,0};w.used=1;waves.push_back(w);}
+  return waves;
+}
+std::size_t ring_owner(std::size_t src,std::size_t step,std::size_t ranks,bool distribution){
+  return (src+ranks-step-(distribution?0:1))%ranks;
+}
 float load_f32(ConstBytes b,std::size_t at){
   std::uint32_t bits=0;for(unsigned i=0;i<4;++i)bits|=std::uint32_t(b[at+i])<<(8*i);
   return std::bit_cast<float>(bits);
@@ -342,7 +362,7 @@ void store_sum(Bytes b,std::size_t at,float value,DistributedType type){
 }
 std::unique_ptr<DistributedRank> DistributedRank::connect(std::string_view address,std::uint16_t port,
     const TlsConfig& tls,std::size_t rank,std::size_t ranks,const DistributedTicket& ticket,TcpDeadline d,IoStatus& io,
-    std::shared_ptr<const IoCancellation> cancel,bool peer_window,bool cycle_window,bool batch_window,bool adaptive_tile,bool adaptive_batch,bool direct_peer,bool direct_reuse,bool direct_batch,bool direct_cycle,bool cycle_stage,bool gpu_reduce,bool direct_scatter,bool scatter_parallel,bool direct_gather,bool direct_allreduce){
+    std::shared_ptr<const IoCancellation> cancel,bool peer_window,bool cycle_window,bool batch_window,bool adaptive_tile,bool adaptive_batch,bool direct_peer,bool direct_reuse,bool direct_batch,bool direct_cycle,bool cycle_stage,bool gpu_reduce,bool direct_scatter,bool scatter_parallel,bool direct_gather,bool direct_allreduce,bool ring_allreduce){
   io=IoStatus::invalid_frame;
   if(tls.role!=TlsRole::client||!ranks||ranks>collective_rank_limit||rank>=ranks||!nonzero(ticket))return {};
   try{
@@ -350,7 +370,7 @@ std::unique_ptr<DistributedRank> DistributedRank::connect(std::string_view addre
     auto tcp=cancel?connect_tcp(address,port,d,[&]{return !cancel->requested();},std::chrono::milliseconds(20)):connect_tcp(address,port,d);
     io=tcp.status;if(io!=IoStatus::ok)return {};
     tcp.stream->set_cancellation(std::move(cancel));
-    auto config=tls;config.distributed_window=true;config.distributed_peer_window=peer_window;config.distributed_cycle_window=peer_window&&cycle_window;config.distributed_batch_window=peer_window&&cycle_window&&batch_window;config.distributed_adaptive_tile=config.distributed_batch_window&&adaptive_tile;config.distributed_adaptive_batch=config.distributed_adaptive_tile&&adaptive_batch;config.distributed_direct_peer=config.distributed_adaptive_batch&&direct_peer;config.distributed_direct_reuse=config.distributed_direct_peer&&direct_reuse;config.distributed_direct_batch=config.distributed_direct_reuse&&direct_batch;config.distributed_direct_cycle=config.distributed_direct_batch&&direct_cycle;config.distributed_cycle_stage=config.distributed_direct_cycle&&cycle_stage;config.distributed_gpu_reduce=config.distributed_cycle_stage&&gpu_reduce;config.distributed_direct_scatter=config.distributed_gpu_reduce&&direct_scatter;config.distributed_scatter_parallel=config.distributed_direct_scatter&&scatter_parallel;config.distributed_direct_gather=config.distributed_scatter_parallel&&direct_gather;config.distributed_direct_allreduce=config.distributed_direct_gather&&direct_allreduce;
+    auto config=tls;config.distributed_window=true;config.distributed_peer_window=peer_window;config.distributed_cycle_window=peer_window&&cycle_window;config.distributed_batch_window=peer_window&&cycle_window&&batch_window;config.distributed_adaptive_tile=config.distributed_batch_window&&adaptive_tile;config.distributed_adaptive_batch=config.distributed_adaptive_tile&&adaptive_batch;config.distributed_direct_peer=config.distributed_adaptive_batch&&direct_peer;config.distributed_direct_reuse=config.distributed_direct_peer&&direct_reuse;config.distributed_direct_batch=config.distributed_direct_reuse&&direct_batch;config.distributed_direct_cycle=config.distributed_direct_batch&&direct_cycle;config.distributed_cycle_stage=config.distributed_direct_cycle&&cycle_stage;config.distributed_gpu_reduce=config.distributed_cycle_stage&&gpu_reduce;config.distributed_direct_scatter=config.distributed_gpu_reduce&&direct_scatter;config.distributed_scatter_parallel=config.distributed_direct_scatter&&scatter_parallel;config.distributed_direct_gather=config.distributed_scatter_parallel&&direct_gather;config.distributed_direct_allreduce=config.distributed_direct_gather&&direct_allreduce;config.distributed_ring_allreduce=config.distributed_direct_allreduce&&ring_allreduce;
     auto stream=TlsStream::authenticate(std::move(tcp.stream),config,d,io);if(!stream)return {};
     std::array<std::uint8_t,48> b{};tag(b,join_tag);put(b,8,rank,4);put(b,12,ranks,4);
     std::copy(ticket.begin(),ticket.end(),b.begin()+16);
@@ -358,7 +378,8 @@ std::unique_ptr<DistributedRank> DistributedRank::connect(std::string_view addre
     if(io!=IoStatus::ok)return {};
     std::array<std::uint8_t,16> joined{};
     io=stream->read_exact(joined);if(io!=IoStatus::ok)return {};
-    const bool allreduce_group=stream->distributed_direct_allreduce()&&joined==marker(allreduce_joined_tag,0);
+    const bool ring_group=stream->distributed_ring_allreduce()&&joined==marker(ring_joined_tag,0);
+    const bool allreduce_group=ring_group||(stream->distributed_direct_allreduce()&&joined==marker(allreduce_joined_tag,0));
     const bool gather_group=allreduce_group||(stream->distributed_direct_gather()&&joined==marker(gather_joined_tag,0));
     const bool scatter_parallel_group=gather_group||(stream->distributed_scatter_parallel()&&joined==marker(scatter_parallel_joined_tag,0));
     const bool scatter_group=scatter_parallel_group||(stream->distributed_direct_scatter()&&joined==marker(scatter_joined_tag,0));
@@ -375,7 +396,7 @@ std::unique_ptr<DistributedRank> DistributedRank::connect(std::string_view addre
     const bool peer_group=cycle_group||(stream->distributed_peer_window()&&joined==marker(peer_window_joined_tag,0));
     const bool window=peer_group||(stream->distributed_window()&&joined==marker(window_joined_tag,0));
     if(!window&&joined!=marker(joined_tag,0)){io=IoStatus::invalid_frame;return {};}
-    return std::unique_ptr<DistributedRank>(new DistributedRank(std::move(stream),rank,ranks,window,peer_group,cycle_group,batch_group,adaptive_group,adaptive_batch_group,direct_group,reuse_group,direct_batch_group,direct_cycle_group,cycle_stage_group,gpu_reduce_group,scatter_group,scatter_parallel_group,gather_group,allreduce_group));
+    return std::unique_ptr<DistributedRank>(new DistributedRank(std::move(stream),rank,ranks,window,peer_group,cycle_group,batch_group,adaptive_group,adaptive_batch_group,direct_group,reuse_group,direct_batch_group,direct_cycle_group,cycle_stage_group,gpu_reduce_group,scatter_group,scatter_parallel_group,gather_group,allreduce_group,ring_group));
   }catch(...){io=IoStatus::error;return {};}
 }
 IoStatus DistributedRank::split_control(ConstBytes input,Bytes output,TcpDeadline d){
@@ -477,7 +498,8 @@ DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const D
       peer_bit(scatter->directory.id)&&scatter->directory.allowed&&!(scatter->routes&~direct_mask)&&
       scatter->local&&scatter->send&&scatter->prepare&&scatter->receive&&scatter->commit&&
       scatter->gather_prepare&&scatter->reduced_send&&scatter->gather_receive&&finish;
-    auto wire=request_wire(req,sequence_);put(wire,44,(offer?1u:0u)|(half_offer?2u:0u)|(direct_offer?4u:0u)|(direct_offer&&stage_offer?8u:0u)|(gpu_offer?16u:0u)|(scatter_offer?32u:0u)|(gather_offer?64u:0u)|(allreduce_offer?128u:0u),4);
+    const bool ring_offer=ring_allreduce_group_&&allreduce_offer&&scatter->ring_send&&scatter->ring_receive&&scatter->ring_advance;
+    auto wire=request_wire(req,sequence_);put(wire,44,(offer?1u:0u)|(half_offer?2u:0u)|(direct_offer?4u:0u)|(direct_offer&&stage_offer?8u:0u)|(gpu_offer?16u:0u)|(scatter_offer?32u:0u)|(gather_offer?64u:0u)|(allreduce_offer?128u:0u)|(ring_offer?256u:0u),4);
     auto io=stream_->write_exact(wire);if(io!=IoStatus::ok)return fail(io);
     std::array<std::uint8_t,16> ready{};
     io=stream_->read_exact(ready);if(io!=IoStatus::ok)return fail(io);
@@ -489,10 +511,11 @@ DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const D
       put(info,0,scatter->directory.id,8);put(info,8,scatter->directory.allowed,8);put(info,16,scatter->routes&route_mask,8);
       io=stream_->write_exact(info);if(io!=IoStatus::ok)return fail(io);
       io=stream_->read_exact(ready);if(io!=IoStatus::ok)return fail(io);
-      const bool allreduce=ready==marker(allreduce_ready_tag,sequence_);
+      const bool ring=ready==marker(ring_ready_tag,sequence_);
+      const bool allreduce=ring||ready==marker(allreduce_ready_tag,sequence_);
       const bool gather=ready==marker(gather_ready_tag,sequence_);
       const bool parallel=allreduce||gather||ready==marker(scatter_parallel_ready_tag,sequence_);
-      if((allreduce&&!allreduce_offer)||(gather&&!gather_offer)||(parallel&&!scatter_parallel_group_)||
+      if((ring&&!ring_offer)||(allreduce&&!allreduce_offer)||(gather&&!gather_offer)||(parallel&&!scatter_parallel_group_)||
          (!allreduce&&!gather&&(parallel||ready==marker(scatter_ready_tag,sequence_))&&!scatter_offer))return fail(IoStatus::invalid_frame);
       if(parallel||ready==marker(scatter_ready_tag,sequence_)){
         std::array<std::array<std::uint8_t,24>,collective_rank_limit> dirs{};
@@ -505,22 +528,30 @@ DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const D
         }
         if(dirs[rank_]!=info)return fail(IoStatus::invalid_frame);
         for(std::size_t i=0;i<ranks_;++i){
-          const auto others=ids&~peer_bit(get(dirs[i],0,8));
+          const auto others=ring?(peer_bit(get(dirs[(i+1)%ranks_],0,8))|peer_bit(get(dirs[(i+ranks_-1)%ranks_],0,8))):ids&~peer_bit(get(dirs[i],0,8));
           if((get(dirs[i],8,8)&others)!=others)return fail(IoStatus::invalid_frame);
         }
-        const auto schedule=scatter_schedule(ranks_,parallel);
+        const auto schedule=ring?ring_schedule(ranks_):scatter_schedule(ranks_,parallel);
+        std::array<bool,2> ring_probed{};
         while(result.completed<req.bytes){
           const auto base=result.completed;
           const auto tile_count=static_cast<std::size_t>(std::min<std::uint64_t>(distributed_gpu_reduce_tile,req.bytes-base));
           const ReduceStripe stripe(base,req.bytes,ranks_);
           auto phase=[&](bool distribution)->IoStatus{
+          if(ring&&!distribution){
+            const auto owner=ring_owner(rank_,0,ranks_,false);
+            if(stripe.count(owner)&&!scatter->local(stripe.offset(owner),stripe.count(owner),true))return IoStatus::error;
+            if(!stripe.count(owner)&&!scatter->ring_advance(0))return IoStatus::error;
+          }
+          const auto steps=ring?ranks_-1:std::size_t{1};
+          for(std::size_t step=0;step<steps;++step){
           // All contributions are visited in rank order. A rank owns
           // exactly one RPC at a time, even for the local contribution.
           for(const auto& wave:schedule)for(std::size_t edge=0;edge<wave.used;++edge){
             const auto [src,dst]=wave.edges[edge];
             if(rank_!=src&&rank_!=dst)continue;
             if(allreduce&&distribution&&src==dst)continue;
-            const auto owner=distribution?src:dst;
+            const auto owner=ring?ring_owner(src,step,ranks_,distribution):distribution?src:dst;
             const auto off=allreduce?stripe.offset(owner):base;
             const auto count=allreduce?stripe.count(owner):tile_count;
             if(!count)continue;
@@ -540,7 +571,7 @@ DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const D
                 if(!scatter->probe||!scatter->reset||!scatter->select_reuse)return IoStatus::invalid_frame;
                 // Recover only before the first tile on this directed edge.
                 // The two endpoints probe concurrently after the command.
-                if(!base){
+                if(ring?!ring_probed[outgoing?1:0]:!base){
                   const auto state=scatter->probe(peer,outgoing);
                   if(state<0||state>1)return IoStatus::error;
                   const std::array<std::uint8_t,1> probe{static_cast<std::uint8_t>(state)};
@@ -553,6 +584,7 @@ DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const D
                     io=stream_->read_exact(gate);if(io!=IoStatus::ok)return io;
                   }
                   if(gate!=marker(reuse_go_tag,sequence_))return IoStatus::invalid_frame;
+                  if(ring)ring_probed[outgoing?1:0]=true;
                 }
               }
               if(scatter->select_reuse)scatter->select_reuse(reuse);
@@ -562,7 +594,8 @@ DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const D
                 io=stream_->read_exact(encoded);if(io!=IoStatus::ok)return io;
                 ticket.port=static_cast<std::uint16_t>(get(encoded,0,2));std::copy_n(encoded.begin()+2,ticket.token.size(),ticket.token.begin());
                 if(!ticket.port)return IoStatus::invalid_frame;
-                const bool sent=allreduce&&distribution?scatter->reduced_send(off,count,get(dirs[dst],0,8),ticket):
+                const bool sent=ring&&!distribution?scatter->ring_send(count,get(dirs[dst],0,8),ticket):
+                  allreduce&&distribution?scatter->reduced_send(off,count,get(dirs[dst],0,8),ticket):
                   scatter->send(allreduce||distribution?off:dst*req.bytes+off,count,get(dirs[dst],0,8),ticket);
                 if(!sent)return IoStatus::error;
               }else{
@@ -573,10 +606,18 @@ DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const D
                 if(distribution)result.write_uncertain=true;
                 put(encoded,0,ticket.port,2);std::copy(ticket.token.begin(),ticket.token.end(),encoded.begin()+2);
                 io=stream_->write_exact(encoded);if(io!=IoStatus::ok)return io;
-                if(!(allreduce&&distribution?scatter->gather_receive():scatter->receive(count,src==0)))return IoStatus::error;
+                if(!(ring&&!distribution?scatter->ring_receive(off,count):
+                     allreduce&&distribution?scatter->gather_receive():scatter->receive(count,src==0)))return IoStatus::error;
+                // Forwarding is allowed only after positive output completion.
+                if(ring&&distribution&&!finish())return IoStatus::error;
               }
             }
             io=stream_->write_exact(batch_command(applied_tag,sequence_,index,off,count));if(io!=IoStatus::ok)return io;
+          }
+          if(ring&&!distribution){
+            const auto owner=ring_owner((rank_+ranks_-1)%ranks_,step,ranks_,false);
+            if(!scatter->ring_advance(stripe.count(owner)))return IoStatus::error;
+          }
           }
             return IoStatus::ok;
           };
@@ -1146,7 +1187,7 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
     std::array<std::unique_ptr<TlsStream>,collective_rank_limit> peers{};
     for(std::size_t i=0;i<(n?n:1);++i){
       auto tcp=listener.accept_until(join_deadline);if(tcp.status!=IoStatus::ok)return tcp.status;
-      auto config=tls;config.distributed_window=true;config.distributed_peer_window=true;config.distributed_cycle_window=true;config.distributed_batch_window=true;config.distributed_adaptive_tile=true;config.distributed_adaptive_batch=true;config.distributed_direct_peer=true;config.distributed_direct_reuse=true;config.distributed_direct_batch=true;config.distributed_direct_cycle=true;config.distributed_cycle_stage=true;config.distributed_gpu_reduce=true;config.distributed_direct_scatter=true;config.distributed_scatter_parallel=true;config.distributed_direct_gather=true;config.distributed_direct_allreduce=true;
+      auto config=tls;config.distributed_window=true;config.distributed_peer_window=true;config.distributed_cycle_window=true;config.distributed_batch_window=true;config.distributed_adaptive_tile=true;config.distributed_adaptive_batch=true;config.distributed_direct_peer=true;config.distributed_direct_reuse=true;config.distributed_direct_batch=true;config.distributed_direct_cycle=true;config.distributed_cycle_stage=true;config.distributed_gpu_reduce=true;config.distributed_direct_scatter=true;config.distributed_scatter_parallel=true;config.distributed_direct_gather=true;config.distributed_direct_allreduce=true;config.distributed_ring_allreduce=true;
       IoStatus io;auto stream=TlsStream::authenticate(std::move(tcp.stream),config,join_deadline,io);if(!stream)return io;
       std::array<std::uint8_t,48> b{};io=stream->read_exact(b);
       const auto rank=get(b,8,4),claimed=get(b,12,4);
@@ -1169,7 +1210,7 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
       n=static_cast<std::size_t>(expected);
       peers[rank]=std::move(stream);
     }
-    bool window_group=true,peer_window_group=true,cycle_window_group=true,batch_window_group=true,adaptive_tile_group=true,adaptive_batch_group=true,direct_peer_group=true,direct_reuse_group=true,direct_batch_group=true,direct_cycle_group=true,cycle_stage_group=true,gpu_reduce_group=true,scatter_group=true,scatter_parallel_group=true,gather_group=true,allreduce_group=true;
+    bool window_group=true,peer_window_group=true,cycle_window_group=true,batch_window_group=true,adaptive_tile_group=true,adaptive_batch_group=true,direct_peer_group=true,direct_reuse_group=true,direct_batch_group=true,direct_cycle_group=true,cycle_stage_group=true,gpu_reduce_group=true,scatter_group=true,scatter_parallel_group=true,gather_group=true,allreduce_group=true,ring_group=true;
     for(std::size_t i=0;i<n;++i){
       window_group=window_group&&peers[i]->distributed_window();
       peer_window_group=peer_window_group&&peers[i]->distributed_peer_window();
@@ -1187,9 +1228,10 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
       scatter_parallel_group=scatter_parallel_group&&peers[i]->distributed_scatter_parallel();
       gather_group=gather_group&&peers[i]->distributed_direct_gather();
       allreduce_group=allreduce_group&&peers[i]->distributed_direct_allreduce();
+      ring_group=ring_group&&peers[i]->distributed_ring_allreduce();
     }
     for(std::size_t i=0;i<n;++i){
-      auto io=peers[i]->write_exact(marker(allreduce_group?allreduce_joined_tag:gather_group?gather_joined_tag:scatter_parallel_group?scatter_parallel_joined_tag:scatter_group?scatter_joined_tag:gpu_reduce_group?gpu_reduce_joined_tag:cycle_stage_group?cycle_stage_joined_tag:direct_cycle_group?direct_cycle_joined_tag:direct_batch_group?direct_batch_joined_tag:direct_reuse_group?reuse_joined_tag:direct_peer_group?direct_joined_tag:adaptive_batch_group?adaptive_batch_joined_tag:adaptive_tile_group?adaptive_tile_joined_tag:batch_window_group?batch_window_joined_tag:cycle_window_group?cycle_window_joined_tag:peer_window_group?peer_window_joined_tag:window_group?window_joined_tag:joined_tag,0));if(io!=IoStatus::ok)return io;
+      auto io=peers[i]->write_exact(marker(ring_group?ring_joined_tag:allreduce_group?allreduce_joined_tag:gather_group?gather_joined_tag:scatter_parallel_group?scatter_parallel_joined_tag:scatter_group?scatter_joined_tag:gpu_reduce_group?gpu_reduce_joined_tag:cycle_stage_group?cycle_stage_joined_tag:direct_cycle_group?direct_cycle_joined_tag:direct_batch_group?direct_batch_joined_tag:direct_reuse_group?reuse_joined_tag:direct_peer_group?direct_joined_tag:adaptive_batch_group?adaptive_batch_joined_tag:adaptive_tile_group?adaptive_tile_joined_tag:batch_window_group?batch_window_joined_tag:cycle_window_group?cycle_window_joined_tag:peer_window_group?peer_window_joined_tag:window_group?window_joined_tag:joined_tag,0));if(io!=IoStatus::ok)return io;
     }
     // Per-rank reader owns its TLS connection only until it posts a
     // header, then parks. The dispatcher has exclusive access to posted
@@ -1203,7 +1245,7 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
       std::size_t count=0;
       bool window=false,half=false;
       std::array<bool,distributed_batch_limit> half_messages{};
-      bool direct=false,stage=false,gpu=false,scatter=false,gather=false,allreduce=false;
+      bool direct=false,stage=false,gpu=false,scatter=false,gather=false,allreduce=false,ring=false;
     };
     std::array<Pending,collective_rank_limit> pending{};
     std::array<std::uint64_t,collective_rank_limit> sequences{};
@@ -1281,12 +1323,13 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
             const bool scatter=(flags&32)&&scatter_group&&n>1&&scatter_request(req);
             const bool gather=(flags&64)&&gather_group&&n>1&&gather_request(req);
             const bool allreduce=(flags&128)&&allreduce_group&&n>1&&gpu_reduce_request(req);
-            if(!tagged(wire,round_tag)||get(wire,8,8)!=seq||flags!=((window?1u:0u)|(half?2u:0u)|(direct?4u:0u)|(stage?8u:0u)|(gpu?16u:0u)|(scatter?32u:0u)|(gather?64u:0u)|(allreduce?128u:0u))||
+            const bool ring=(flags&256)&&ring_group&&allreduce;
+            if(!tagged(wire,round_tag)||get(wire,8,8)!=seq||flags!=((window?1u:0u)|(half?2u:0u)|(direct?4u:0u)|(stage?8u:0u)|(gpu?16u:0u)|(scatter?32u:0u)|(gather?64u:0u)|(allreduce?128u:0u)|(ring?256u:0u))||
                (closing?(req.bytes||req.root||req.source||req.type!=DistributedType::legacy||req.reduction!=DistributedReduction::sum):
                 (seq==std::numeric_limits<std::uint64_t>::max()||(batch?!count:!shape(req,n,rank))))){
               fail_locked(IoStatus::invalid_frame);return;
             }
-            pending[rank]={true,req,seq,end,messages,count,window,half,half_messages,direct,stage,gpu,scatter,gather,allreduce};
+            pending[rank]={true,req,seq,end,messages,count,window,half,half_messages,direct,stage,gpu,scatter,gather,allreduce,ring};
             changed.notify_all();
             // The coordinator controls the posted connection until it
             // clears ready. On stop, it will never return this peer to IO.
@@ -1309,7 +1352,8 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
       bool scatter=scatter_group&&scatter_request(req)&&n>1;
       bool gather=gather_group&&gather_request(req)&&n>1;
       bool allreduce=allreduce_group&&gpu_reduce_request(req)&&n>1;
-      for(std::size_t i=0;i<n;++i){scatter=scatter&&pending[i].scatter;gather=gather&&pending[i].gather;allreduce=allreduce&&pending[i].allreduce;}
+      bool ring=ring_group&&allreduce;
+      for(std::size_t i=0;i<n;++i){scatter=scatter&&pending[i].scatter;gather=gather&&pending[i].gather;allreduce=allreduce&&pending[i].allreduce;ring=ring&&pending[i].ring;}
       if(scatter||gather||allreduce){
         std::array<std::array<std::uint8_t,24>,collective_rank_limit> dirs{};
         for(std::size_t i=0;i<n;++i){auto io=peers[i]->write_exact(marker(scatter_probe_tag,sequences[i]));if(io!=IoStatus::ok)return io;}
@@ -1321,13 +1365,17 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
           if(ids&bit)compatible=false;
           ids|=bit;
         }
+        bool ring_compatible=compatible&&ring;
         for(std::size_t i=0;i<n;++i){
           const auto others=ids&~peer_bit(get(dirs[i],0,8));
+          const auto neighbors=peer_bit(get(dirs[(i+1)%n],0,8))|peer_bit(get(dirs[(i+n-1)%n],0,8));
           compatible=compatible&&(get(dirs[i],8,8)&others)==others;
+          ring_compatible=ring_compatible&&(get(dirs[i],8,8)&neighbors)==neighbors;
         }
-        if(compatible){
+        ring=ring_compatible;
+        if(compatible||ring){
           for(std::size_t i=0;i<n;++i){
-            auto io=peers[i]->write_exact(marker(allreduce?allreduce_ready_tag:gather?gather_ready_tag:scatter_parallel_group?scatter_parallel_ready_tag:scatter_ready_tag,sequences[i]));if(io!=IoStatus::ok)return io;
+            auto io=peers[i]->write_exact(marker(ring?ring_ready_tag:allreduce?allreduce_ready_tag:gather?gather_ready_tag:scatter_parallel_group?scatter_parallel_ready_tag:scatter_ready_tag,sequences[i]));if(io!=IoStatus::ok)return io;
             for(std::size_t j=0;j<n;++j){io=peers[i]->write_exact(dirs[j]);if(io!=IoStatus::ok)return io;}
           }
           auto receipt=[&](std::size_t rank,std::size_t index,std::uint64_t off,std::size_t count){
@@ -1335,7 +1383,8 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
             const auto io=peers[rank]->read_exact(b);
             return io!=IoStatus::ok?io:b==batch_command(applied_tag,sequences[rank],index,off,count)?IoStatus::ok:IoStatus::invalid_frame;
           };
-          const auto schedule=scatter_schedule(n,scatter_parallel_group);
+          const auto schedule=ring?ring_schedule(n):scatter_schedule(n,scatter_parallel_group);
+          std::array<bool,collective_rank_limit> ring_probed{};
           auto transfer=[&](ScatterEdge edge,std::uint64_t base,std::uint64_t off,std::size_t count)->IoStatus{
               const auto [src,dst]=edge;
               if(stopped->load())return IoStatus::closed;
@@ -1346,7 +1395,7 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
               auto io=peers[src]->write_exact(batch_command(scatter_send_tag,sequences[src],dst,off,count));if(io!=IoStatus::ok)return io;
               io=peers[dst]->write_exact(batch_command(scatter_recv_tag,sequences[dst],src,off,count));if(io!=IoStatus::ok)return io;
               const bool reuse=scatter_parallel_group&&(get(dirs[src],16,8)&get(dirs[dst],16,8)&direct_reuse);
-              if(reuse&&!base){
+              if(reuse&&(ring?!ring_probed[src]:!base)){
                 std::array<std::uint8_t,1> a{},b{};
                 io=peers[src]->read_exact(a);if(io!=IoStatus::ok)return io;
                 io=peers[dst]->read_exact(b);if(io!=IoStatus::ok)return io;
@@ -1359,6 +1408,7 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
                 }
                 io=peers[src]->write_exact(marker(reuse_go_tag,sequences[src]));if(io!=IoStatus::ok)return io;
                 io=peers[dst]->write_exact(marker(reuse_go_tag,sequences[dst]));if(io!=IoStatus::ok)return io;
+                if(ring)ring_probed[src]=true;
               }
               std::array<std::uint8_t,34> ticket{};
               struct Clean {std::array<std::uint8_t,34>& b;~Clean(){OPENSSL_cleanse(b.data(),b.size());}} clean{ticket};
@@ -1372,9 +1422,11 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
             const auto count=static_cast<std::size_t>(std::min<std::uint64_t>(distributed_gpu_reduce_tile,req.bytes-off));
             const ReduceStripe stripe(off,req.bytes,n);
             auto phase=[&](bool distribution)->IoStatus{
+            const auto steps=ring?n-1:std::size_t{1};
+            for(std::size_t step=0;step<steps;++step){
             auto run_edge=[&](ScatterEdge edge){
               if(allreduce&&distribution&&edge.src==edge.dst)return IoStatus::ok;
-              const auto owner=distribution?edge.src:edge.dst;
+              const auto owner=ring?ring_owner(edge.src,step,n,distribution):distribution?edge.src:edge.dst;
               const auto bytes=allreduce?stripe.count(owner):count;
               if(!bytes)return IoStatus::ok;
               return transfer(edge,off,allreduce?stripe.offset(owner):off,bytes);
@@ -1410,6 +1462,7 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
                 return failure==IoStatus::ok?IoStatus::closed:failure;
               }
               if(launched!=wave.used)return IoStatus::error;
+            }
             }
             return IoStatus::ok;
             };

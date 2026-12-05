@@ -2028,6 +2028,24 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
             backend=status(r.io,r.status);return backend==CUDA_SUCCESS;
           };
           if(direct_allreduce){
+            // Rank-order mode retains V28/V24 semantics. Otherwise the
+            // negotiated ring is enabled by default for FP32 SUM.
+            const auto* order=env("RINFABRIC_ALLREDUCE_ORDER");
+            if(group->connection->supports_ring_allreduce()&&(!order||std::string_view(order)!="rank")){
+              scatter.ring_send=[&](auto len,auto peer,const PeerTicket& ticket){
+                if(group->cancel->requested())return false;
+                auto r=c->pointers->send_gpu_ring(len,peer,ticket,end,scatter_reuse);
+                backend=status(r.io,r.status);return backend==CUDA_SUCCESS;
+              };
+              scatter.ring_receive=[&](auto off,auto len){
+                if(!prepared||group->cancel->requested())return false;
+                const bool prior=leases.begin_io();
+                auto r=c->pointers->receive_gpu_ring(*input,in_bytes,off,len,end);prepared=false;
+                backend=status(r.io,r.status);if(backend==CUDA_SUCCESS)leases.restore_prior(prior);
+                return backend==CUDA_SUCCESS;
+              };
+              scatter.ring_advance=[&](auto len){return c->pointers->advance_gpu_ring(len);};
+            }
             scatter.reduced_send=[&](auto off,auto len,auto peer,const PeerTicket& ticket){
               if(group->cancel->requested())return false;
               const bool prior=leases.begin_io();
