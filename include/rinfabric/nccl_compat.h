@@ -85,6 +85,10 @@ typedef struct ncclConfig_v23100 {
   NCCL_CONFIG_UNDEF_INT }
 RF_NCCL_API ncclResult_t ncclGetVersion(int*);
 RF_NCCL_API const char* ncclGetErrorString(ncclResult_t);
+// First observed communicator failure, or latest failed API on this
+// thread when comm is NULL. No polling or execution-lock acquisition.
+// Returned text is valid until the next call on the same thread.
+RF_NCCL_API const char* ncclGetLastError(ncclComm_t);
 RF_NCCL_API ncclResult_t ncclGetUniqueId(ncclUniqueId*);
 // In an init-only group, capture the current remote context
 // at each call. Keep output storage valid through the outer GroupEnd;

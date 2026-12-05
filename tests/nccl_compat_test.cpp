@@ -2,6 +2,7 @@
 #include <rinfabric/nccl_compat.h>
 #include <rinfabric/nccl_config_validation.hpp>
 #include <rinfabric/abort_signal.hpp>
+#include <rinfabric/nccl_diagnostic.hpp>
 #include <array>
 #include <type_traits>
 #include <thread>
@@ -147,5 +148,25 @@ int main(){
   if(ncclCommDeregister(nullptr,reinterpret_cast<void*>(1))!=ncclInvalidArgument||
      ncclCommDeregister(nullptr,nullptr)!=ncclInvalidArgument)return 53;
   if(ncclCommRegister(nullptr,nullptr,1,&registered)!=ncclInvalidArgument||registered)return 54;
+  if(!std::strstr(ncclGetLastError(nullptr),"ncclCommRegister")||
+     !std::strstr(ncclGetLastError(nullptr),"NCCL=4"))return 55;
+  if(ncclGetVersion(&version)!=ncclSuccess||!std::strstr(ncclGetLastError(nullptr),"ncclCommRegister"))return 56;
+  std::atomic<bool> isolated{false};
+  std::thread diagnostic_reader([&]{
+    if(std::strcmp(ncclGetLastError(nullptr),"no recorded thread error"))return;
+    ncclCommAbort(nullptr);
+    isolated.store(std::strstr(ncclGetLastError(nullptr),"ncclCommAbort")!=nullptr);
+  });diagnostic_reader.join();
+  if(!isolated.load()||!std::strstr(ncclGetLastError(nullptr),"ncclCommRegister")||
+     std::strcmp(ncclGetLastError(reinterpret_cast<ncclComm_t>(123)),"invalid communicator"))return 57;
+  {
+    rinfabric::NcclDiagnostic diagnostic;
+    diagnostic.record(ncclInProgress,rinfabric::NcclStage::close,600);
+    if(diagnostic.get().result)return 58;
+    diagnostic.record(ncclTimeout,rinfabric::NcclStage::collective,600);
+    diagnostic.record(ncclInternalError,rinfabric::NcclStage::close,999);
+    const auto failure=diagnostic.get();
+    if(failure.result!=ncclTimeout||failure.stage!=rinfabric::NcclStage::collective||failure.cuda!=600)return 59;
+  }
   return 0;
 }

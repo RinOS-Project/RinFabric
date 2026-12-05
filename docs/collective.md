@@ -358,3 +358,8 @@ ncclCommSplit uses a dedicated host-only wire opcode with fixed 8/132/4-byte all
 ### Logical communicator buffer registration
 
 ncclCommRegister validates the full remote allocation range and pins its allocation base using the context's DeviceLeases. A bounded context-owned registration ledger issues process-wide monotonic opaque handles associated with the owning communicator. Deregistration validates ownership and releases only that registration, not the allocation or outstanding transfer leases. Close/Abort retire registrations before consuming the bridge; InitAll retires them before releasing its primary retain. A busy context rejects retirement for retry. Disconnected remote contexts discard local registrations without claiming GPU completion. This is logical lifetime registration for the existing staged transport, not physical GPUDirect/NIC registration or a registered-buffer acceleration path. GPU-free ledger/ABI regressions added; positive hardware validation pending.
+
+
+### NCCL diagnostics
+
+ncclGetLastError(NULL) returns the last terminal API failure observed on the calling thread; success and in-progress do not erase it. A live communicator returns its first observed sticky failure, including stage and raw CUDA result where available. Shared group errors may only carry NCCL status. Diagnostic reads do not poll or consume jobs or acquire execution locks; they cannot discover errors not yet observed by the normal API. Returned text uses thread-local storage, valid until the next call on that thread. No TLS credentials, peer tickets, pointer values or remote exception text are included. This is a diagnostic subset, not vendor NCCL logging compatibility.

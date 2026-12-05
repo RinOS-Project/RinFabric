@@ -6,6 +6,8 @@
 #include <rinfabric/group_partition.hpp>
 #include <rinfabric/group_phase_plan.hpp>
 #include <rinfabric/abort_signal.hpp>
+#include <rinfabric/nccl_diagnostic.hpp>
+#include <cstdio>
 #include <openssl/crypto.h>
 #include <openssl/ssl.h>
 #include <future>
@@ -65,6 +67,7 @@ struct Comm {
   int rank=0,ranks=0,device=0;
   bool finalized=false,closed=false,nonblocking=false,finalizing=false;
   rinfabric::AbortSignal<group_comm_limit> abort;
+  rinfabric::NcclDiagnostic diagnostic;
   ncclResult_t error=ncclSuccess;
   unsigned timeout=default_timeout;
   std::shared_ptr<LocalInitAll> local;
@@ -96,6 +99,30 @@ ncclResult_t convert(CUresult r){
     case CUDA_ERROR_NOT_READY:return ncclInProgress;
     case CUDA_ERROR_OUT_OF_MEMORY:return ncclSystemError;
     default:return ncclUnhandledCudaError;
+  }
+}
+using rinfabric::NcclStage;
+void fail_comm(Comm& c,ncclResult_t result,NcclStage stage,int cuda=-1)noexcept{
+  if(c.error==ncclSuccess&&result!=ncclSuccess&&result!=ncclInProgress){
+    c.error=result;c.diagnostic.record(result,stage,cuda);
+  }
+}
+struct ThreadFailure {const char* api=nullptr;ncclResult_t result=ncclSuccess;};
+thread_local ThreadFailure last_api_failure;
+thread_local std::array<char,256> diagnostic_text{};
+void remember_api(const char* api,ncclResult_t result)noexcept{
+  if(result!=ncclSuccess&&result!=ncclInProgress)last_api_failure={api,result};
+}
+const char* stage_name(NcclStage stage)noexcept{
+  switch(stage){
+    case NcclStage::initialize:return "initialize";
+    case NcclStage::group_initialize:return "group initialize";
+    case NcclStage::collective:return "collective";
+    case NcclStage::group_collective:return "group collective";
+    case NcclStage::close:return "close";
+    case NcclStage::split:return "split";
+    case NcclStage::abort:return "abort";
+    default:return "unknown";
   }
 }
 template<class F> ncclResult_t protect(F&& f)noexcept{
@@ -256,7 +283,7 @@ ncclResult_t poll_initialization(Comm& c){
         if(result==ncclSuccess&&!bridge)result=ncclInternalError;
         if(owner->status==ncclSuccess&&result!=ncclSuccess)owner->status=result;
       }
-      if(owner->status!=ncclSuccess)cancel_init_group(*owner);
+      if(owner->status!=ncclSuccess){c.diagnostic.record(owner->status,NcclStage::group_initialize);cancel_init_group(*owner);}
       if(std::any_of(owner->jobs.begin(),owner->jobs.end(),[](auto id){return id!=0;}))return ncclInProgress;
       if(owner->status!=ncclSuccess)for(auto& bridge:owner->bridges)if(bridge){
         auto rc=rinfabricDistributedAbortV1(bridge);
@@ -265,10 +292,10 @@ ncclResult_t poll_initialization(Comm& c){
       }
       owner->terminal=true;
     }
-    if(c.error==ncclSuccess)c.error=owner->status;
+    fail_comm(c,owner->status,NcclStage::group_initialize);
     if(c.error==ncclSuccess){
       c.bridge=owner->bridges[c.async_index];owner->bridges[c.async_index]=0;publish_bridge(c);
-      if(!c.bridge)c.error=ncclInternalError;
+      if(!c.bridge)fail_comm(c,ncclInternalError,NcclStage::initialize);
     }
     c.async_init.reset();
     return c.error;
@@ -280,12 +307,12 @@ ncclResult_t poll_initialization(Comm& c){
   if(rc!=CUDA_SUCCESS){
     // Keep ownership for retry unless the proxy no longer has this job.
     if(rc==CUDA_ERROR_INVALID_HANDLE)c.init_job=0;
-    if(c.error==ncclSuccess)c.error=convert(rc);
+    fail_comm(c,convert(rc),NcclStage::initialize,rc);
     return c.error;
   }
   c.init_job=0;c.bridge=bridge;publish_bridge(c);
-  if(c.error==ncclSuccess)c.error=completion==CUDA_ERROR_NOT_READY?ncclTimeout:convert(completion);
-  if(c.error==ncclSuccess&&!c.bridge)c.error=ncclInternalError;
+  fail_comm(c,completion==CUDA_ERROR_NOT_READY?ncclTimeout:convert(completion),NcclStage::initialize,completion);
+  if(!c.bridge)fail_comm(c,ncclInternalError,NcclStage::initialize);
   return c.error;
 }
 // Caller holds the Comm mutex. No code takes a Comm mutex while
@@ -353,11 +380,11 @@ ncclResult_t poll_data_group(Comm& c){
   // A terminal failure in any rank invalidates the rest of this
   // admitted batch. Wake peers instead of waiting for their deadlines.
   if(pending){
-    if(owner->error!=ncclSuccess)cancel_data_group(*owner);
+    if(owner->error!=ncclSuccess){c.diagnostic.record(owner->error,NcclStage::group_collective);cancel_data_group(*owner);}
     return ncclInProgress;
   }
   owner->bridges={};
-  if(c.error==ncclSuccess)c.error=owner->error;
+  fail_comm(c,owner->error,NcclStage::group_collective);
   c.async_data.reset();
   return c.error;
 }
@@ -367,17 +394,17 @@ ncclResult_t poll_close(Comm& c){
   auto rc=rinfabricCollectiveJobQueryV1(c.close_job,&completion);
   if(rc==CUDA_ERROR_NOT_READY)return ncclInProgress;
   if(rc!=CUDA_SUCCESS){
-    if(c.error==ncclSuccess)c.error=convert(rc);
+    fail_comm(c,convert(rc),NcclStage::close,rc);
     if(rc!=CUDA_ERROR_INVALID_HANDLE)return ncclInProgress;
     c.close_job=0;c.close_bridge=0;publish_bridge(c);return c.error;
   }
   rc=rinfabricCollectiveJobReleaseV1(c.close_job);
   if(rc!=CUDA_SUCCESS&&rc!=CUDA_ERROR_INVALID_HANDLE){
-    if(rc!=CUDA_ERROR_NOT_READY&&c.error==ncclSuccess)c.error=convert(rc);
+    if(rc!=CUDA_ERROR_NOT_READY)fail_comm(c,convert(rc),NcclStage::close,rc);
     return ncclInProgress;
   }
   c.close_job=0;c.close_bridge=0;publish_bridge(c);
-  if(c.error==ncclSuccess)c.error=completion==CUDA_ERROR_NOT_READY?ncclTimeout:convert(completion);
+  fail_comm(c,completion==CUDA_ERROR_NOT_READY?ncclTimeout:convert(completion),NcclStage::close,completion);
   return c.error;
 }
 ncclResult_t reap(Comm& c,bool wait){
@@ -390,11 +417,11 @@ ncclResult_t reap(Comm& c,bool wait){
   auto r=wait?rinfabricCollectiveJobWaitV1(c.job,c.timeout,&completion):
     rinfabricCollectiveJobQueryV1(c.job,&completion);
   if(r==CUDA_ERROR_NOT_READY)return ncclInProgress;
-  if(r!=CUDA_SUCCESS){if(c.error==ncclSuccess)c.error=convert(r);if(r==CUDA_ERROR_INVALID_HANDLE)c.job=0;return c.job?ncclInProgress:c.error;}
+  if(r!=CUDA_SUCCESS){fail_comm(c,convert(r),NcclStage::collective,r);if(r==CUDA_ERROR_INVALID_HANDLE)c.job=0;return c.job?ncclInProgress:c.error;}
   auto released=rinfabricCollectiveJobReleaseV1(c.job);
-  if(released!=CUDA_SUCCESS&&released!=CUDA_ERROR_INVALID_HANDLE){if(released!=CUDA_ERROR_NOT_READY&&c.error==ncclSuccess)c.error=convert(released);return ncclInProgress;}
+  if(released!=CUDA_SUCCESS&&released!=CUDA_ERROR_INVALID_HANDLE){if(released!=CUDA_ERROR_NOT_READY)fail_comm(c,convert(released),NcclStage::collective,released);return ncclInProgress;}
   c.job=0;
-  if(c.error==ncclSuccess)c.error=completion==CUDA_ERROR_NOT_READY?ncclTimeout:convert(completion);
+  fail_comm(c,completion==CUDA_ERROR_NOT_READY?ncclTimeout:convert(completion),NcclStage::collective,completion);
   return c.error;
 }
 // Release only our own primary-context retain, never reset the device.
@@ -538,8 +565,8 @@ ncclResult_t submit_locked(Comm& c,const Operation& op){
     RinFabricDistributedProgressV1 progress{};
     rc=rinfabricDistributedSubmitV4(c.bridge,op.op,op.type,op.reduction,op.send,op.recv,op.bytes,op.root,op.source,c.timeout,&progress);
   }
-  if(rc!=CUDA_SUCCESS)c.error=rc==CUDA_ERROR_NOT_READY?ncclTimeout:convert(rc);
-  if(c.abort.requested()&&c.error==ncclSuccess)c.error=ncclRemoteError;
+  if(rc!=CUDA_SUCCESS)fail_comm(c,rc==CUDA_ERROR_NOT_READY?ncclTimeout:convert(rc),NcclStage::collective,rc);
+  if(c.abort.requested())fail_comm(c,ncclRemoteError,NcclStage::abort);
   return c.error;
 }
 ncclResult_t dispatch(RinFabricCollectiveOpV1 op,const void* send,void* recv,size_t count,
@@ -586,7 +613,7 @@ ncclResult_t dispatch(RinFabricCollectiveOpV1 op,const void* send,void* recv,siz
 }
 }
 extern "C" {
-ncclResult_t ncclGetVersion(int* version){
+static ncclResult_t impl_ncclGetVersion(int* version){
   if(!version)return ncclInvalidArgument;
   *version=0;return ncclSuccess; // subset does not claim a vendor release
 }
@@ -604,7 +631,7 @@ const char* ncclGetErrorString(ncclResult_t r){
     default:return "unknown result";
   }
 }
-ncclResult_t ncclGetUniqueId(ncclUniqueId* out){
+static ncclResult_t impl_ncclGetUniqueId(ncclUniqueId* out){
   if(!out)return ncclInvalidArgument;
   return protect([&]{
     if(!std::getenv("RINFABRIC_NCCL_ID_FILE"))return create_bootstrap(out);
@@ -662,10 +689,10 @@ static ncclResult_t init_rank(ncclComm_t* out,int ranks,ncclUniqueId id,int rank
   });
   return result==ncclSuccess||result==ncclInProgress?result:reject(result);
 }
-ncclResult_t ncclCommInitRank(ncclComm_t* out,int ranks,ncclUniqueId id,int rank){
+static ncclResult_t impl_ncclCommInitRank(ncclComm_t* out,int ranks,ncclUniqueId id,int rank){
   return init_rank(out,ranks,id,rank,false);
 }
-ncclResult_t ncclCommInitRankConfig(ncclComm_t* out,int ranks,ncclUniqueId id,int rank,ncclConfig_t* config){
+static ncclResult_t impl_ncclCommInitRankConfig(ncclComm_t* out,int ranks,ncclUniqueId id,int rank,ncclConfig_t* config){
   if(!out)return reject(ncclInvalidArgument);
   *out=nullptr;
   if(group.depth&&group.invalid)return ncclInvalidUsage;
@@ -675,7 +702,7 @@ ncclResult_t ncclCommInitRankConfig(ncclComm_t* out,int ranks,ncclUniqueId id,in
   if(valid!=ncclSuccess)return reject(valid);
   return init_rank(out,ranks,id,rank,nonblocking);
 }
-ncclResult_t ncclCommSplit(ncclComm_t h,int color,int key,ncclComm_t* out,ncclConfig_t* config){
+static ncclResult_t impl_ncclCommSplit(ncclComm_t h,int color,int key,ncclComm_t* out,ncclConfig_t* config){
   if(!out)return reject(ncclInvalidArgument);
   *out=nullptr;
   if(group.depth)return reject(ncclInvalidUsage);
@@ -696,9 +723,9 @@ ncclResult_t ncclCommSplit(ncclComm_t h,int color,int key,ncclComm_t* out,ncclCo
       return ms>0?static_cast<unsigned>(ms):0;
     };
     auto exchange=[&](const void* send,std::size_t bytes,void* recv)->ncclResult_t{
-      auto timeout=remaining();if(!timeout){p.error=ncclTimeout;cancel_published_bridge(p.bridge);return p.error;}
+      auto timeout=remaining();if(!timeout){fail_comm(p,ncclTimeout,NcclStage::split);cancel_published_bridge(p.bridge);return p.error;}
       auto code=rinfabricDistributedSplitControlV1(p.bridge,send,bytes,recv,bytes*p.ranks,timeout);
-      if(code!=CUDA_SUCCESS)p.error=code==CUDA_ERROR_NOT_READY?ncclTimeout:convert(code);
+      if(code!=CUDA_SUCCESS)fail_comm(p,code==CUDA_ERROR_NOT_READY?ncclTimeout:convert(code),NcclStage::split,code);
       return p.error;
     };
     auto put32=[](unsigned char* b,std::uint32_t value){
@@ -791,7 +818,7 @@ ncclResult_t ncclCommSplit(ncclComm_t h,int color,int key,ncclComm_t* out,ncclCo
     return ncclSuccess;
   });
 }
-ncclResult_t ncclCommRegister(ncclComm_t h,void* buffer,size_t bytes,void** out){
+static ncclResult_t impl_ncclCommRegister(ncclComm_t h,void* buffer,size_t bytes,void** out){
   if(!out)return reject(ncclInvalidArgument);
   *out=nullptr;
   if(group.depth)return reject(ncclInvalidUsage);
@@ -811,7 +838,7 @@ ncclResult_t ncclCommRegister(ncclComm_t h,void* buffer,size_t bytes,void** out)
     *out=reinterpret_cast<void*>(token);return ncclSuccess;
   });
 }
-ncclResult_t ncclCommDeregister(ncclComm_t h,void* handle){
+static ncclResult_t impl_ncclCommDeregister(ncclComm_t h,void* handle){
   if(group.depth)return reject(ncclInvalidUsage);
   if(!handle)return ncclInvalidArgument;
   return protect([&]{
@@ -826,7 +853,7 @@ ncclResult_t ncclCommDeregister(ncclComm_t h,void* handle){
     return convert(rinfabricDistributedDeregisterV1(c->bridge,reinterpret_cast<std::uintptr_t>(handle)));
   });
 }
-ncclResult_t ncclCommCount(ncclComm_t h,int* out){
+static ncclResult_t impl_ncclCommCount(ncclComm_t h,int* out){
   if(!out)return ncclInvalidArgument;
   return protect([&]{auto c=find(h);if(!c)return ncclInvalidArgument;std::lock_guard l(c->mutex);
     if(c->closed)return ncclInvalidArgument;
@@ -834,7 +861,7 @@ ncclResult_t ncclCommCount(ncclComm_t h,int* out){
     auto rc=poll_initialization(*c);if(rc!=ncclSuccess)return rc;
     *out=c->ranks;return ncclSuccess;});
 }
-ncclResult_t ncclCommUserRank(ncclComm_t h,int* out){
+static ncclResult_t impl_ncclCommUserRank(ncclComm_t h,int* out){
   if(!out)return ncclInvalidArgument;
   return protect([&]{auto c=find(h);if(!c)return ncclInvalidArgument;std::lock_guard l(c->mutex);
     if(c->closed)return ncclInvalidArgument;
@@ -842,7 +869,7 @@ ncclResult_t ncclCommUserRank(ncclComm_t h,int* out){
     auto rc=poll_initialization(*c);if(rc!=ncclSuccess)return rc;
     *out=c->rank;return ncclSuccess;});
 }
-ncclResult_t ncclCommCuDevice(ncclComm_t h,int* out){
+static ncclResult_t impl_ncclCommCuDevice(ncclComm_t h,int* out){
   if(!out)return ncclInvalidArgument;
   return protect([&]{auto c=find(h);if(!c)return ncclInvalidArgument;std::lock_guard l(c->mutex);
     if(c->closed)return ncclInvalidArgument;
@@ -850,7 +877,7 @@ ncclResult_t ncclCommCuDevice(ncclComm_t h,int* out){
     auto rc=poll_initialization(*c);if(rc!=ncclSuccess)return rc;
     *out=c->device;return ncclSuccess;});
 }
-ncclResult_t ncclCommGetAsyncError(ncclComm_t h,ncclResult_t* out){
+static ncclResult_t impl_ncclCommGetAsyncError(ncclComm_t h,ncclResult_t* out){
   if(!out)return ncclInvalidArgument;
   return protect([&]{auto c=find(h);if(!c)return ncclInvalidArgument;
     std::unique_lock l(c->mutex,std::try_to_lock);
@@ -876,13 +903,13 @@ ncclResult_t ncclCommGetAsyncError(ncclComm_t h,ncclResult_t* out){
         if(rc!=CUDA_SUCCESS&&rc!=CUDA_ERROR_INVALID_HANDLE){*out=convert(rc);return ncclSuccess;}
         c->bridge=0;publish_bridge(*c);
       }
-      if(c->error==ncclSuccess)c->error=ncclInvalidUsage;
+      fail_comm(*c,ncclInvalidUsage,NcclStage::abort);
       result=c->error;
     }
     if(c->finalizing&&result==ncclSuccess&&!c->abort.requested()){c->finalizing=false;c->finalized=true;}
     *out=result;return ncclSuccess;});
 }
-ncclResult_t ncclCommFinalize(ncclComm_t h){
+static ncclResult_t impl_ncclCommFinalize(ncclComm_t h){
   if(group.depth)return reject(ncclInvalidUsage);
   return protect([&]{auto c=find(h);if(!c)return ncclInvalidArgument;std::lock_guard l(c->mutex);
     if(c->closed)return ncclInvalidArgument;
@@ -893,7 +920,7 @@ ncclResult_t ncclCommFinalize(ncclComm_t h){
     if(result==ncclSuccess){c->finalizing=false;c->finalized=true;}
     return result;});
 }
-ncclResult_t ncclCommDestroy(ncclComm_t h){
+static ncclResult_t impl_ncclCommDestroy(ncclComm_t h){
   if(group.depth)return reject(ncclInvalidUsage);
   return protect([&]{auto c=find(h);if(!c)return ncclInvalidArgument;std::lock_guard l(c->mutex);
     if(c->closed)return ncclInvalidArgument;
@@ -927,7 +954,7 @@ ncclResult_t ncclCommDestroy(ncclComm_t h){
     if(rc==CUDA_ERROR_NOT_READY)return ncclInProgress;
     c->closed=true;erase(h);return result==ncclSuccess?convert(rc):result;});
 }
-ncclResult_t ncclCommAbort(ncclComm_t h){
+static ncclResult_t impl_ncclCommAbort(ncclComm_t h){
   if(group.depth)return reject(ncclInvalidUsage);
   return protect([&]{auto c=find(h);if(!c)return ncclInvalidArgument;
     // Deliver cancellation before trying the execution mutex. Blocking
@@ -949,28 +976,28 @@ ncclResult_t ncclCommAbort(ncclComm_t h){
     if(rc!=CUDA_SUCCESS&&rc!=CUDA_ERROR_INVALID_HANDLE)return convert(rc);
     c->bridge=0;publish_bridge(*c);c->closed=true;erase(h);return ncclSuccess;});
 }
-ncclResult_t ncclBroadcast(const void* s,void* r,size_t n,ncclDataType_t t,int root,ncclComm_t c,cudaStream_t st){
+static ncclResult_t impl_ncclBroadcast(const void* s,void* r,size_t n,ncclDataType_t t,int root,ncclComm_t c,cudaStream_t st){
   return dispatch(RINFABRIC_BROADCAST_V1,s,r,n,t,ncclSum,root,c,st);
 }
-ncclResult_t ncclBcast(void* b,size_t n,ncclDataType_t t,int root,ncclComm_t c,cudaStream_t st){
+static ncclResult_t impl_ncclBcast(void* b,size_t n,ncclDataType_t t,int root,ncclComm_t c,cudaStream_t st){
   return ncclBroadcast(b,b,n,t,root,c,st);
 }
-ncclResult_t ncclAllGather(const void* s,void* r,size_t n,ncclDataType_t t,ncclComm_t c,cudaStream_t st){
+static ncclResult_t impl_ncclAllGather(const void* s,void* r,size_t n,ncclDataType_t t,ncclComm_t c,cudaStream_t st){
   return dispatch(RINFABRIC_ALLGATHER_V1,s,r,n,t,ncclSum,0,c,st);
 }
-ncclResult_t ncclAllReduce(const void* s,void* r,size_t n,ncclDataType_t t,ncclRedOp_t op,ncclComm_t c,cudaStream_t st){
+static ncclResult_t impl_ncclAllReduce(const void* s,void* r,size_t n,ncclDataType_t t,ncclRedOp_t op,ncclComm_t c,cudaStream_t st){
   return dispatch(RINFABRIC_ALLREDUCE_SUM_F32_V1,s,r,n,t,op,0,c,st);
 }
-ncclResult_t ncclReduceScatter(const void* s,void* r,size_t n,ncclDataType_t t,ncclRedOp_t op,ncclComm_t c,cudaStream_t st){
+static ncclResult_t impl_ncclReduceScatter(const void* s,void* r,size_t n,ncclDataType_t t,ncclRedOp_t op,ncclComm_t c,cudaStream_t st){
   return dispatch(RINFABRIC_REDUCE_SCATTER_SUM_F32_V1,s,r,n,t,op,0,c,st);
 }
-ncclResult_t ncclSend(const void* s,size_t n,ncclDataType_t t,int peer,ncclComm_t c,cudaStream_t st){
+static ncclResult_t impl_ncclSend(const void* s,size_t n,ncclDataType_t t,int peer,ncclComm_t c,cudaStream_t st){
   return dispatch(RINFABRIC_SEND_V3,s,nullptr,n,t,ncclSum,peer,c,st);
 }
-ncclResult_t ncclRecv(void* r,size_t n,ncclDataType_t t,int peer,ncclComm_t c,cudaStream_t st){
+static ncclResult_t impl_ncclRecv(void* r,size_t n,ncclDataType_t t,int peer,ncclComm_t c,cudaStream_t st){
   return dispatch(RINFABRIC_RECV_V3,nullptr,r,n,t,ncclSum,peer,c,st);
 }
-ncclResult_t ncclGroupStart(){
+static ncclResult_t impl_ncclGroupStart(){
   if(group.invalid||group.depth==depth_limit)return reject(ncclInvalidUsage);
   ++group.depth;return ncclSuccess;
 }
@@ -1051,7 +1078,7 @@ static ncclResult_t execute_init_group(Group& batch){
   rollback.committed=true;
   return ncclSuccess;
 }
-ncclResult_t ncclCommInitAll(ncclComm_t* out,int count,const int* devices){
+static ncclResult_t impl_ncclCommInitAll(ncclComm_t* out,int count,const int* devices){
   if(!out||count<1||count>static_cast<int>(group_comm_limit))return reject(ncclInvalidArgument);
   // Copy the ordinal list before initializing the output array.
   std::array<int,group_comm_limit> ordinals{};
@@ -1102,7 +1129,7 @@ ncclResult_t ncclCommInitAll(ncclComm_t* out,int count,const int* devices){
     return result;
   });
 }
-ncclResult_t ncclGroupEnd(){
+static ncclResult_t impl_ncclGroupEnd(){
   if(!group.depth)return ncclInvalidUsage;
   if(--group.depth)return group.invalid?ncclInvalidUsage:ncclSuccess;
   auto batch=group;group={};
@@ -1209,7 +1236,7 @@ ncclResult_t ncclGroupEnd(){
       if(abort_batch->requested()&&owner->error==ncclSuccess)owner->error=ncclRemoteError;
       const bool pending=std::any_of(owner->jobs.begin(),owner->jobs.end(),[](auto id){return id!=0;});
       if(!pending){
-        for(std::size_t i=0;i<count;++i)prepared[i].comm->error=owner->error;
+        for(std::size_t i=0;i<count;++i)fail_comm(*prepared[i].comm,owner->error,NcclStage::group_collective);
         return owner->error;
       }
       // Partial admission is not replayable. Even failed local ranks
@@ -1241,12 +1268,12 @@ ncclResult_t ncclGroupEnd(){
           RinFabricDistributedProgressV1 progress{};
           rc=rinfabricDistributedPeerBatchV2(c.bridge,messages.data(),phase.count,streams.data(),c.timeout,&progress);
         }
-        if(rc!=CUDA_SUCCESS)c.error=rc==CUDA_ERROR_NOT_READY?ncclTimeout:convert(rc);
+        if(rc!=CUDA_SUCCESS)fail_comm(c,rc==CUDA_ERROR_NOT_READY?ncclTimeout:convert(rc),NcclStage::group_collective,rc);
         return c.error;
       });
     };
     auto poison=[&](Comm& c,ncclResult_t error){
-      if(c.error==ncclSuccess)c.error=error==ncclInProgress?ncclTimeout:error;
+      fail_comm(c,error==ncclInProgress?ncclTimeout:error,NcclStage::group_collective);
       if(!c.job&&c.bridge&&rinfabricDistributedAbortV1(c.bridge)==CUDA_SUCCESS){c.bridge=0;publish_bridge(c);}
     };
     if(count==1){
@@ -1290,4 +1317,50 @@ ncclResult_t ncclGroupEnd(){
     return first;
   });
 }
+// Public ABI wrappers retain failures without clearing them on success.
+ncclResult_t ncclGetVersion(int* version){auto result=impl_ncclGetVersion(version);remember_api("ncclGetVersion",result);return result;}
+ncclResult_t ncclGetUniqueId(ncclUniqueId* out){auto result=impl_ncclGetUniqueId(out);remember_api("ncclGetUniqueId",result);return result;}
+ncclResult_t ncclCommInitRank(ncclComm_t* out,int ranks,ncclUniqueId id,int rank){auto result=impl_ncclCommInitRank(out,ranks,id,rank);remember_api("ncclCommInitRank",result);return result;}
+ncclResult_t ncclCommInitRankConfig(ncclComm_t* out,int ranks,ncclUniqueId id,int rank,ncclConfig_t* config){auto result=impl_ncclCommInitRankConfig(out,ranks,id,rank,config);remember_api("ncclCommInitRankConfig",result);return result;}
+ncclResult_t ncclCommSplit(ncclComm_t h,int color,int key,ncclComm_t* out,ncclConfig_t* config){auto result=impl_ncclCommSplit(h,color,key,out,config);remember_api("ncclCommSplit",result);return result;}
+ncclResult_t ncclCommRegister(ncclComm_t h,void* buffer,size_t bytes,void** out){auto result=impl_ncclCommRegister(h,buffer,bytes,out);remember_api("ncclCommRegister",result);return result;}
+ncclResult_t ncclCommDeregister(ncclComm_t h,void* handle){auto result=impl_ncclCommDeregister(h,handle);remember_api("ncclCommDeregister",result);return result;}
+ncclResult_t ncclCommCount(ncclComm_t h,int* out){auto result=impl_ncclCommCount(h,out);remember_api("ncclCommCount",result);return result;}
+ncclResult_t ncclCommUserRank(ncclComm_t h,int* out){auto result=impl_ncclCommUserRank(h,out);remember_api("ncclCommUserRank",result);return result;}
+ncclResult_t ncclCommCuDevice(ncclComm_t h,int* out){auto result=impl_ncclCommCuDevice(h,out);remember_api("ncclCommCuDevice",result);return result;}
+ncclResult_t ncclCommGetAsyncError(ncclComm_t h,ncclResult_t* out){auto result=impl_ncclCommGetAsyncError(h,out);remember_api("ncclCommGetAsyncError",result);if(result==ncclSuccess&&out)remember_api("ncclCommGetAsyncError",*out);return result;}
+ncclResult_t ncclCommFinalize(ncclComm_t h){auto result=impl_ncclCommFinalize(h);remember_api("ncclCommFinalize",result);return result;}
+ncclResult_t ncclCommDestroy(ncclComm_t h){auto result=impl_ncclCommDestroy(h);remember_api("ncclCommDestroy",result);return result;}
+ncclResult_t ncclCommAbort(ncclComm_t h){auto result=impl_ncclCommAbort(h);remember_api("ncclCommAbort",result);return result;}
+ncclResult_t ncclBroadcast(const void* s,void* r,size_t n,ncclDataType_t t,int root,ncclComm_t c,cudaStream_t st){auto result=impl_ncclBroadcast(s,r,n,t,root,c,st);remember_api("ncclBroadcast",result);return result;}
+ncclResult_t ncclBcast(void* b,size_t n,ncclDataType_t t,int root,ncclComm_t c,cudaStream_t st){auto result=impl_ncclBcast(b,n,t,root,c,st);remember_api("ncclBcast",result);return result;}
+ncclResult_t ncclAllGather(const void* s,void* r,size_t n,ncclDataType_t t,ncclComm_t c,cudaStream_t st){auto result=impl_ncclAllGather(s,r,n,t,c,st);remember_api("ncclAllGather",result);return result;}
+ncclResult_t ncclAllReduce(const void* s,void* r,size_t n,ncclDataType_t t,ncclRedOp_t op,ncclComm_t c,cudaStream_t st){auto result=impl_ncclAllReduce(s,r,n,t,op,c,st);remember_api("ncclAllReduce",result);return result;}
+ncclResult_t ncclReduceScatter(const void* s,void* r,size_t n,ncclDataType_t t,ncclRedOp_t op,ncclComm_t c,cudaStream_t st){auto result=impl_ncclReduceScatter(s,r,n,t,op,c,st);remember_api("ncclReduceScatter",result);return result;}
+ncclResult_t ncclSend(const void* s,size_t n,ncclDataType_t t,int peer,ncclComm_t c,cudaStream_t st){auto result=impl_ncclSend(s,n,t,peer,c,st);remember_api("ncclSend",result);return result;}
+ncclResult_t ncclRecv(void* r,size_t n,ncclDataType_t t,int peer,ncclComm_t c,cudaStream_t st){auto result=impl_ncclRecv(r,n,t,peer,c,st);remember_api("ncclRecv",result);return result;}
+ncclResult_t ncclGroupStart(){auto result=impl_ncclGroupStart();remember_api("ncclGroupStart",result);return result;}
+ncclResult_t ncclCommInitAll(ncclComm_t* out,int count,const int* devices){auto result=impl_ncclCommInitAll(out,count,devices);remember_api("ncclCommInitAll",result);return result;}
+ncclResult_t ncclGroupEnd(){auto result=impl_ncclGroupEnd();remember_api("ncclGroupEnd",result);return result;}
+const char* ncclGetLastError(ncclComm_t h){
+  try{
+    if(h){
+      auto c=find(h);if(!c)return "invalid communicator";
+      const auto failure=c->diagnostic.get();
+      if(failure.result){
+        if(failure.cuda>=0)std::snprintf(diagnostic_text.data(),diagnostic_text.size(),
+          "%s: %s (NCCL=%u, CUDA=%d)",stage_name(failure.stage),ncclGetErrorString(static_cast<ncclResult_t>(failure.result)),failure.result,failure.cuda);
+        else std::snprintf(diagnostic_text.data(),diagnostic_text.size(),
+          "%s: %s (NCCL=%u)",stage_name(failure.stage),ncclGetErrorString(static_cast<ncclResult_t>(failure.result)),failure.result);
+        return diagnostic_text.data();
+      }
+      return c->abort.requested()?"abort requested":"no recorded communicator error";
+    }
+    if(!last_api_failure.api)return "no recorded thread error";
+    std::snprintf(diagnostic_text.data(),diagnostic_text.size(),"%s: %s (NCCL=%d)",
+      last_api_failure.api,ncclGetErrorString(last_api_failure.result),static_cast<int>(last_api_failure.result));
+    return diagnostic_text.data();
+  }catch(...){return "diagnostic unavailable";}
+}
+
 }
