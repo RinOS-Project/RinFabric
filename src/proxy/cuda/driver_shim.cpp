@@ -2139,7 +2139,8 @@ CUresult execute_peer_batch(const std::shared_ptr<DistributedCommunicator>& grou
           if(group->cancel->requested()){backend=CUDA_ERROR_UNKNOWN;return false;}
           leases.begin_io();
           return check(c->pointers->upload_resolved(ranges[i],ops[i].bytes,off,data,end),data.size());
-        },end,[&]{backend=sync_context(*c,end);if(backend==CUDA_SUCCESS)leases.confirm_context();return backend==CUDA_SUCCESS;});
+        },end,[&]{backend=sync_context(*c,end);if(backend==CUDA_SUCCESS)leases.confirm_context();return backend==CUDA_SUCCESS;},
+        [&]{group->cancel->request();});
       progress.completed_shard_bytes=result.completed;
       progress.write_uncertain=result.write_uncertain?1u:0u;
       if(result.io!=IoStatus::ok){

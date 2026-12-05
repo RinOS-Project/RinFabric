@@ -22,7 +22,7 @@ using ConstBytes=std::span<const std::uint8_t>;
 // V11 adds arbitrary bounded grouped peer message graphs.
 // Receipt -> permission to write -> applied -> global confirmation.
 constexpr std::string_view join_tag="RFJOIN11",joined_tag="RFJACK11",round_tag="RFRND011",receipt_tag="RFRECV11",commit_tag="RFCOMM11",ready_tag="RFRDY011",applied_tag="RFAPPL11",confirmed_tag="RFCONF11";
-constexpr std::string_view window_joined_tag="RFJACK12",peer_window_joined_tag="RFJACK13",cycle_window_joined_tag="RFJACK14",window_ready_tag="RFRDY012";
+constexpr std::string_view window_joined_tag="RFJACK12",peer_window_joined_tag="RFJACK13",cycle_window_joined_tag="RFJACK14",batch_window_joined_tag="RFJACK15",window_ready_tag="RFRDY012";
 constexpr std::string_view batch_tile_tag="RFBTILE1",batch_end_tag="RFBEND01";
 constexpr std::uint32_t batch_op=9;
 constexpr std::uint32_t close_op=4;
@@ -290,7 +290,7 @@ void store_sum(Bytes b,std::size_t at,float value,DistributedType type){
 }
 std::unique_ptr<DistributedRank> DistributedRank::connect(std::string_view address,std::uint16_t port,
     const TlsConfig& tls,std::size_t rank,std::size_t ranks,const DistributedTicket& ticket,TcpDeadline d,IoStatus& io,
-    std::shared_ptr<const IoCancellation> cancel,bool peer_window,bool cycle_window){
+    std::shared_ptr<const IoCancellation> cancel,bool peer_window,bool cycle_window,bool batch_window){
   io=IoStatus::invalid_frame;
   if(tls.role!=TlsRole::client||!ranks||ranks>collective_rank_limit||rank>=ranks||!nonzero(ticket))return {};
   try{
@@ -298,7 +298,7 @@ std::unique_ptr<DistributedRank> DistributedRank::connect(std::string_view addre
     auto tcp=cancel?connect_tcp(address,port,d,[&]{return !cancel->requested();},std::chrono::milliseconds(20)):connect_tcp(address,port,d);
     io=tcp.status;if(io!=IoStatus::ok)return {};
     tcp.stream->set_cancellation(std::move(cancel));
-    auto config=tls;config.distributed_window=true;config.distributed_peer_window=peer_window;config.distributed_cycle_window=peer_window&&cycle_window;
+    auto config=tls;config.distributed_window=true;config.distributed_peer_window=peer_window;config.distributed_cycle_window=peer_window&&cycle_window;config.distributed_batch_window=peer_window&&cycle_window&&batch_window;
     auto stream=TlsStream::authenticate(std::move(tcp.stream),config,d,io);if(!stream)return {};
     std::array<std::uint8_t,48> b{};tag(b,join_tag);put(b,8,rank,4);put(b,12,ranks,4);
     std::copy(ticket.begin(),ticket.end(),b.begin()+16);
@@ -306,11 +306,12 @@ std::unique_ptr<DistributedRank> DistributedRank::connect(std::string_view addre
     if(io!=IoStatus::ok)return {};
     std::array<std::uint8_t,16> joined{};
     io=stream->read_exact(joined);if(io!=IoStatus::ok)return {};
-    const bool cycle_group=stream->distributed_cycle_window()&&joined==marker(cycle_window_joined_tag,0);
+    const bool batch_group=stream->distributed_batch_window()&&joined==marker(batch_window_joined_tag,0);
+    const bool cycle_group=batch_group||(stream->distributed_cycle_window()&&joined==marker(cycle_window_joined_tag,0));
     const bool peer_group=cycle_group||(stream->distributed_peer_window()&&joined==marker(peer_window_joined_tag,0));
     const bool window=peer_group||(stream->distributed_window()&&joined==marker(window_joined_tag,0));
     if(!window&&joined!=marker(joined_tag,0)){io=IoStatus::invalid_frame;return {};}
-    return std::unique_ptr<DistributedRank>(new DistributedRank(std::move(stream),rank,ranks,window,peer_group,cycle_group));
+    return std::unique_ptr<DistributedRank>(new DistributedRank(std::move(stream),rank,ranks,window,peer_group,cycle_group,batch_group));
   }catch(...){io=IoStatus::error;return {};}
 }
 IoStatus DistributedRank::split_control(ConstBytes input,Bytes output,TcpDeadline d){
@@ -511,7 +512,8 @@ DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const D
   }catch(...){return fail(IoStatus::error);}
 }
 DistributedProgress DistributedRank::submit_peer_batch(std::span<const DistributedPeerMessage> messages,
-    const DistributedBatchRead& read,const DistributedBatchWrite& write,TcpDeadline d,const DistributedFinish& finish){
+    const DistributedBatchRead& read,const DistributedBatchWrite& write,TcpDeadline d,const DistributedFinish& finish,
+    const DistributedPrefetchStop& stop_writer){
   DistributedProgress result{};
   auto fail=[&](IoStatus io){stream_.reset();result.io=io;return result;};
   if(!stream_)return {IoStatus::closed};
@@ -525,12 +527,26 @@ DistributedProgress DistributedRank::submit_peer_batch(std::span<const Distribut
   }
   try{
     std::array<std::uint64_t,distributed_batch_limit> offsets{};
-    std::vector<std::uint8_t> scratch(capacity);
+    std::vector<std::uint8_t> scratch(capacity),next;
+    bool offer=batch_window_group_&&stop_writer;
+    if(offer){try{next.resize(std::min(capacity,distributed_batch_tile_budget));}catch(const std::bad_alloc&){offer=false;}}
     stream_->set_deadline(d);
-    auto io=stream_->write_exact(request_wire({batch_op,messages.size(),0},sequence_));
+    auto header=request_wire({batch_op,messages.size(),0},sequence_);if(offer)put(header,44,1,4);
+    auto io=stream_->write_exact(header);
     if(io!=IoStatus::ok)return fail(io);
     for(auto m:messages){io=stream_->write_exact(message_wire(m));if(io!=IoStatus::ok)return fail(io);}
-    io=expect(*stream_,ready_tag,sequence_);if(io!=IoStatus::ok)return fail(io);
+    std::array<std::uint8_t,16> ready{};
+    io=stream_->read_exact(ready);if(io!=IoStatus::ok)return fail(io);
+    const bool window=offer&&ready==marker(window_ready_tag,sequence_);
+    if(!window&&ready!=marker(ready_tag,sequence_))return fail(IoStatus::invalid_frame);
+    std::size_t write_index=0;
+    auto apply=[&](std::uint64_t off,std::size_t n,std::span<std::uint8_t> b){
+      return write(write_index,off,b.first(n))&&(!finish||finish());
+    };
+    std::optional<TilePrefetch<decltype(apply),DistributedPrefetchStop>> writer;
+    if(window&&std::any_of(messages.begin(),messages.end(),[](auto m){return !m.send&&m.bytes>distributed_batch_tile_budget;})){
+      try{writer.emplace(apply,stop_writer);}catch(const std::system_error&){}catch(const std::bad_alloc&){}
+    }
     for(;;){
       std::array<std::uint8_t,40> cmd{};io=stream_->read_exact(cmd);if(io!=IoStatus::ok)return fail(io);
       if(tagged(cmd,batch_end_tag)){
@@ -542,19 +558,53 @@ DistributedProgress DistributedRank::submit_peer_batch(std::span<const Distribut
          index>=messages.size()||off!=offsets[index]||!count||count>capacity||
          off>messages[index].bytes||count>messages[index].bytes-off||
          count%distributed_width(messages[index].type,distributed_send_op))return fail(IoStatus::invalid_frame);
+      const auto limit=std::min<std::uint64_t>(messages[index].bytes-off,distributed_batch_tile_budget);
+      if(window&&count!=limit)return fail(IoStatus::invalid_frame);
+      const auto following=off+count;
+      const auto tail=window?std::min<std::uint64_t>(messages[index].bytes-following,distributed_batch_tile_budget):0;
       auto part=std::span(scratch).first(static_cast<std::size_t>(count));
-      if(messages[index].send){
-        if(!read(index,off,part))return fail(IoStatus::error);
-        io=stream_->write_exact(part);if(io!=IoStatus::ok)return fail(io);
-      }else{
-        io=stream_->read_exact(part);if(io!=IoStatus::ok)return fail(io);
-        result.write_uncertain=true;
-        if(!write(index,off,part)||(finish&&!finish()))return fail(IoStatus::error);
-        io=stream_->write_exact(batch_command(applied_tag,sequence_,index,off,count));if(io!=IoStatus::ok)return fail(io);
+      const bool sending=messages[index].send;
+      auto stage=[&](std::uint64_t offset,std::span<std::uint8_t> b){
+        if(!sending)return stream_->read_exact(b);
+        if(!read(index,offset,b))return IoStatus::error;
+        return stream_->write_exact(b);
+      };
+      auto confirm=[&](std::uint64_t offset,std::uint64_t bytes){
+        if(!sending){
+          auto rc=stream_->write_exact(batch_command(applied_tag,sequence_,index,offset,bytes));
+          if(rc!=IoStatus::ok)return rc;
+        }
+        auto rc=stream_->read_exact(cmd);if(rc!=IoStatus::ok)return rc;
+        if(cmd!=batch_command(confirmed_tag,sequence_,index,offset,bytes))return IoStatus::invalid_frame;
+        result.write_uncertain=false;offsets[index]+=bytes;result.completed+=bytes;
+        return IoStatus::ok;
+      };
+      io=stage(off,part);if(io!=IoStatus::ok)return fail(io);
+      bool running=false;
+      if(!sending){
+        write_index=index;result.write_uncertain=true;
+        if(tail&&writer){
+          running=writer->start(off,static_cast<std::size_t>(count),part);
+          if(!running)return fail(IoStatus::error);
+        }else if(!apply(off,static_cast<std::size_t>(count),part))return fail(IoStatus::error);
       }
-      io=stream_->read_exact(cmd);if(io!=IoStatus::ok)return fail(io);
-      if(cmd!=batch_command(confirmed_tag,sequence_,index,off,count))return fail(IoStatus::invalid_frame);
-      result.write_uncertain=false;offsets[index]+=count;result.completed+=count;
+      if(tail){
+        io=stream_->read_exact(cmd);if(io!=IoStatus::ok)return fail(io);
+        // The lookahead is restricted to the same matched message.
+        if(cmd!=batch_command(batch_tile_tag,sequence_,index,following,tail)||tail>next.size())
+          return fail(IoStatus::invalid_frame);
+        io=stage(following,std::span(next).first(static_cast<std::size_t>(tail)));
+        if(io!=IoStatus::ok)return fail(io);
+      }
+      if(running&&!writer->wait())return fail(IoStatus::error);
+      io=confirm(off,count);if(io!=IoStatus::ok)return fail(io);
+      if(tail){
+        if(!sending){
+          result.write_uncertain=true;
+          if(!apply(following,static_cast<std::size_t>(tail),next))return fail(IoStatus::error);
+        }
+        io=confirm(following,tail);if(io!=IoStatus::ok)return fail(io);
+      }
     }
   }catch(...){return fail(IoStatus::error);}
 }
@@ -604,7 +654,7 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
     std::array<std::unique_ptr<TlsStream>,collective_rank_limit> peers{};
     for(std::size_t i=0;i<(n?n:1);++i){
       auto tcp=listener.accept_until(join_deadline);if(tcp.status!=IoStatus::ok)return tcp.status;
-      auto config=tls;config.distributed_window=true;config.distributed_peer_window=true;config.distributed_cycle_window=true;
+      auto config=tls;config.distributed_window=true;config.distributed_peer_window=true;config.distributed_cycle_window=true;config.distributed_batch_window=true;
       IoStatus io;auto stream=TlsStream::authenticate(std::move(tcp.stream),config,join_deadline,io);if(!stream)return io;
       std::array<std::uint8_t,48> b{};io=stream->read_exact(b);
       const auto rank=get(b,8,4),claimed=get(b,12,4);
@@ -627,14 +677,15 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
       n=static_cast<std::size_t>(expected);
       peers[rank]=std::move(stream);
     }
-    bool window_group=true,peer_window_group=true,cycle_window_group=true;
+    bool window_group=true,peer_window_group=true,cycle_window_group=true,batch_window_group=true;
     for(std::size_t i=0;i<n;++i){
       window_group=window_group&&peers[i]->distributed_window();
       peer_window_group=peer_window_group&&peers[i]->distributed_peer_window();
       cycle_window_group=cycle_window_group&&peers[i]->distributed_cycle_window();
+      batch_window_group=batch_window_group&&peers[i]->distributed_batch_window();
     }
     for(std::size_t i=0;i<n;++i){
-      auto io=peers[i]->write_exact(marker(cycle_window_group?cycle_window_joined_tag:peer_window_group?peer_window_joined_tag:window_group?window_joined_tag:joined_tag,0));if(io!=IoStatus::ok)return io;
+      auto io=peers[i]->write_exact(marker(batch_window_group?batch_window_joined_tag:cycle_window_group?cycle_window_joined_tag:peer_window_group?peer_window_joined_tag:window_group?window_joined_tag:joined_tag,0));if(io!=IoStatus::ok)return io;
     }
     // Per-rank reader owns its TLS connection only until it posts a
     // header, then parks. The dispatcher has exclusive access to posted
@@ -686,7 +737,7 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
             const bool batch=req.op==batch_op;
             std::array<DistributedPeerMessage,distributed_batch_limit> messages{};
             std::size_t count=0;
-            if(io==IoStatus::ok&&batch&&tagged(wire,round_tag)&&get(wire,8,8)==seq&&!get(wire,44,4)&&
+            if(io==IoStatus::ok&&batch&&tagged(wire,round_tag)&&get(wire,8,8)==seq&&(!get(wire,44,4)||(batch_window_group&&get(wire,44,4)==1))&&
                req.bytes&&req.bytes<=distributed_batch_limit&&!req.root&&!req.source&&
                req.type==DistributedType::legacy&&req.reduction==DistributedReduction::sum&&
                seq!=std::numeric_limits<std::uint64_t>::max()){
@@ -710,7 +761,7 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
             const bool closing=req.op==close_op;
             const auto flags=get(wire,44,4);
             const bool pair=req.op==distributed_send_op||req.op==distributed_recv_op||req.op==distributed_exchange_op;
-            const bool window=flags==1&&window_group&&(req.op<=3||(pair&&peer_window_group)||(req.op==distributed_cycle_op&&cycle_window_group));
+            const bool window=flags==1&&window_group&&(req.op<=3||(pair&&peer_window_group)||(req.op==distributed_cycle_op&&cycle_window_group)||(batch&&batch_window_group));
             if(!tagged(wire,round_tag)||get(wire,8,8)!=seq||(flags&&!window)||
                (closing?(req.bytes||req.root||req.source||req.type!=DistributedType::legacy||req.reduction!=DistributedReduction::sum):
                 (seq==std::numeric_limits<std::uint64_t>::max()||(batch?!count:!shape(req,n,rank))))){
@@ -910,7 +961,7 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
       return IoStatus::ok;
     };
     struct BatchEdge {std::size_t from=0,to=0,send_index=0,recv_index=0;std::uint64_t bytes=0;};
-    auto transfer_batch=[&](std::span<const std::size_t> members,std::span<const BatchEdge> edges)->IoStatus{
+    auto transfer_batch=[&](std::span<const std::size_t> members,std::span<const BatchEdge> edges,bool window)->IoStatus{
       // Each worker owns two distinct posted TLS streams. Independent
       // edges can advance even while another receiver fences its GPU.
       // The four private scratch buffers share the original 8 MiB budget.
@@ -919,21 +970,31 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
         std::vector<std::uint8_t> scratch(capacity);
         auto& src=*peers[edge.from];auto& dst=*peers[edge.to];
         const auto ss=sequences[edge.from],rs=sequences[edge.to];
-        for(std::uint64_t off=0;off<edge.bytes;){
+        auto stage=[&](std::uint64_t off,std::size_t count)->IoStatus{
           if(stopped->load())return IoStatus::closed;
-          const auto count=static_cast<std::size_t>(std::min<std::uint64_t>(capacity,edge.bytes-off));
           auto data=std::span(scratch).first(count);
           auto io=src.write_exact(batch_command(batch_tile_tag,ss,edge.send_index,off,count));if(io!=IoStatus::ok)return io;
           io=dst.write_exact(batch_command(batch_tile_tag,rs,edge.recv_index,off,count));if(io!=IoStatus::ok)return io;
           io=src.read_exact(data);if(io!=IoStatus::ok)return io;
-          io=dst.write_exact(data);if(io!=IoStatus::ok)return io;
+          return dst.write_exact(data);
+        };
+        auto confirm=[&](std::uint64_t off,std::size_t count)->IoStatus{
           std::array<std::uint8_t,40> receipt{};
-          io=dst.read_exact(receipt);if(io!=IoStatus::ok)return io;
+          auto io=dst.read_exact(receipt);if(io!=IoStatus::ok)return io;
           if(receipt!=batch_command(applied_tag,rs,edge.recv_index,off,count))return IoStatus::invalid_frame;
           if(stopped->load())return IoStatus::closed;
           io=dst.write_exact(batch_command(confirmed_tag,rs,edge.recv_index,off,count));if(io!=IoStatus::ok)return io;
-          io=src.write_exact(batch_command(confirmed_tag,ss,edge.send_index,off,count));if(io!=IoStatus::ok)return io;
-          off+=count;
+          return src.write_exact(batch_command(confirmed_tag,ss,edge.send_index,off,count));
+        };
+        for(std::uint64_t off=0;off<edge.bytes;){
+          const auto count=static_cast<std::size_t>(std::min<std::uint64_t>(capacity,edge.bytes-off));
+          auto io=stage(off,count);if(io!=IoStatus::ok)return io;
+          const auto next=off+count;
+          const auto tail=window?static_cast<std::size_t>(std::min<std::uint64_t>(capacity,edge.bytes-next)):0;
+          if(tail){io=stage(next,tail);if(io!=IoStatus::ok)return io;}
+          io=confirm(off,count);if(io!=IoStatus::ok)return io;
+          if(tail){io=confirm(next,tail);if(io!=IoStatus::ok)return io;}
+          off=next+tail;
         }
         return IoStatus::ok;
       };
@@ -951,7 +1012,7 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
         std::array<Slot,distributed_batch_parallelism>& slots;
         ~Join(){for(auto& slot:slots)if(slot.job.valid())slot.job.wait();}
       } join{slots};
-      for(auto rank:members){auto io=peers[rank]->write_exact(marker(ready_tag,sequences[rank]));if(io!=IoStatus::ok)return io;}
+      for(auto rank:members){auto io=peers[rank]->write_exact(marker(window?window_ready_tag:ready_tag,sequences[rank]));if(io!=IoStatus::ok)return io;}
       {
         std::unique_lock lock(mutex);
         std::size_t completed=0;
@@ -1093,9 +1154,11 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
             sequences[rank]=pending[rank].seq;
           }
           auto component=std::span(members).first(count);
+          bool window=batch_window_group;
+          for(auto rank:component)window=window&&pending[rank].window;
           lock.unlock();
           for(auto rank:component)peers[rank]->set_deadline(end);
-          auto io=transfer_batch(component,std::span(edges).first(used));
+          auto io=transfer_batch(component,std::span(edges).first(used),window);
           lock.lock();
           if(stopped->load())return failure;
           if(io!=IoStatus::ok)return io;

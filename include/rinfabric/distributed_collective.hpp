@@ -113,13 +113,13 @@ class DistributedRank {
   std::unique_ptr<TlsStream> stream_;
   std::size_t rank_,ranks_;
   std::uint64_t sequence_=1;
-  bool window_group_=false,peer_window_group_=false,cycle_window_group_=false;
-  DistributedRank(std::unique_ptr<TlsStream> stream,std::size_t rank,std::size_t ranks,bool window,bool peer_window,bool cycle_window)
-    :stream_(std::move(stream)),rank_(rank),ranks_(ranks),window_group_(window),peer_window_group_(peer_window),cycle_window_group_(cycle_window){}
+  bool window_group_=false,peer_window_group_=false,cycle_window_group_=false,batch_window_group_=false;
+  DistributedRank(std::unique_ptr<TlsStream> stream,std::size_t rank,std::size_t ranks,bool window,bool peer_window,bool cycle_window,bool batch_window)
+    :stream_(std::move(stream)),rank_(rank),ranks_(ranks),window_group_(window),peer_window_group_(peer_window),cycle_window_group_(cycle_window),batch_window_group_(batch_window){}
 public:
   static std::unique_ptr<DistributedRank> connect(std::string_view address,std::uint16_t port,
     const TlsConfig&,std::size_t rank,std::size_t ranks,const DistributedTicket&,TcpDeadline,IoStatus&,
-    std::shared_ptr<const IoCancellation> cancel={},bool peer_window=true,bool cycle_window=true);
+    std::shared_ptr<const IoCancellation> cancel={},bool peer_window=true,bool cycle_window=true,bool batch_window=true);
   // One caller owns this connection. Each tile is written only after
   // all ranks receive it, and confirmed only after all rank writes
   // succeed. Failed operations may have modified output; no replay.
@@ -148,7 +148,8 @@ public:
   // completed counts confirmed LOCAL bytes summed across messages.
   // Success requires completion of the entire connected component.
   DistributedProgress submit_peer_batch(std::span<const DistributedPeerMessage>,
-    const DistributedBatchRead&,const DistributedBatchWrite&,TcpDeadline,const DistributedFinish& finish={});
+    const DistributedBatchRead&,const DistributedBatchWrite&,TcpDeadline,const DistributedFinish& finish={},
+    const DistributedPrefetchStop& stop_writer={});
   // Fixed split control records, rank-ordered allgather, disjoint spans.
   IoStatus split_control(std::span<const std::uint8_t>,std::span<std::uint8_t>,TcpDeadline);
   // Collective close: every rank must call in matching sequence.

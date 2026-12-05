@@ -121,10 +121,12 @@ constexpr unsigned char peer_window_alpn[]={10,'r','f','-','w','i','n','d','o','
   10,'r','f','-','w','i','n','d','o','w','2'};
 constexpr unsigned char cycle_window_alpn[]={10,'r','f','-','w','i','n','d','o','w','4',
   10,'r','f','-','w','i','n','d','o','w','3',10,'r','f','-','w','i','n','d','o','w','2'};
+constexpr unsigned char batch_window_alpn[]={10,'r','f','-','w','i','n','d','o','w','5',
+  10,'r','f','-','w','i','n','d','o','w','4',10,'r','f','-','w','i','n','d','o','w','3',10,'r','f','-','w','i','n','d','o','w','2'};
 struct WindowOffer {const unsigned char* data;unsigned int size;};
 constexpr WindowOffer window_offers[]={
   {window_alpn,sizeof(window_alpn)},{peer_window_alpn,sizeof(peer_window_alpn)},
-  {cycle_window_alpn,sizeof(cycle_window_alpn)}};
+  {cycle_window_alpn,sizeof(cycle_window_alpn)},{batch_window_alpn,sizeof(batch_window_alpn)}};
 int select_window_alpn(SSL*,const unsigned char** out,unsigned char* outlen,
     const unsigned char* in,unsigned int inlen,void* arg){
   unsigned char* selected=nullptr;
@@ -147,7 +149,12 @@ bool TlsStream::distributed_peer_window()const noexcept{
 bool TlsStream::distributed_cycle_window()const noexcept{
   const unsigned char* p=nullptr;unsigned int n=0;
   SSL_get0_alpn_selected(impl_->ssl.get(),&p,&n);
-  return n==cycle_window_alpn[0]&&p&&std::equal(p,p+n,cycle_window_alpn+1);
+  return (n==cycle_window_alpn[0]&&p&&std::equal(p,p+n,cycle_window_alpn+1))||distributed_batch_window();
+}
+bool TlsStream::distributed_batch_window()const noexcept{
+  const unsigned char* p=nullptr;unsigned int n=0;
+  SSL_get0_alpn_selected(impl_->ssl.get(),&p,&n);
+  return n==batch_window_alpn[0]&&p&&std::equal(p,p+n,batch_window_alpn+1);
 }
 std::unique_ptr<TlsStream> TlsStream::authenticate(std::unique_ptr<TcpStream> tcp,const TlsConfig& cfg,TcpDeadline deadline,IoStatus& status){
   return authenticate(std::move(tcp),cfg,deadline,status,{},std::chrono::seconds(1));
@@ -167,7 +174,7 @@ std::unique_ptr<TlsStream> TlsStream::authenticate(std::unique_ptr<TcpStream> tc
      SSL_CTX_use_certificate_chain_file(p->ctx.get(),cfg.certificate_file.c_str())!=1 ||
      SSL_CTX_use_PrivateKey_file(p->ctx.get(),cfg.key_file.c_str(),SSL_FILETYPE_PEM)!=1 ||
      SSL_CTX_check_private_key(p->ctx.get())!=1) return {};
-  const auto& offer=window_offers[cfg.distributed_peer_window?(cfg.distributed_cycle_window?2:1):0];
+  const auto& offer=window_offers[cfg.distributed_peer_window?(cfg.distributed_cycle_window?(cfg.distributed_batch_window?3:2):1):0];
   if(cfg.distributed_window&&cfg.role==TlsRole::server)SSL_CTX_set_alpn_select_cb(p->ctx.get(),select_window_alpn,const_cast<WindowOffer*>(&offer));
   p->ssl.reset(SSL_new(p->ctx.get())); if(!p->ssl) return {};
   if(cfg.distributed_window&&cfg.role==TlsRole::client&&SSL_set_alpn_protos(p->ssl.get(),offer.data,offer.size)!=0)return {};

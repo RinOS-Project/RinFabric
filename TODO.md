@@ -630,3 +630,5 @@
 - [x] V13 negotiated two-tile P2P pair windows for Send/Recv and reciprocal Exchange, retaining V12 collective negotiation and V11 pair fallback. Both endpoints must offer; existing disjoint pair scheduler and server scratch bound unchanged. GPU-free TLS regressions cover mixed V12, round disagreement, odd tail, independent pairs and first-fence failure. Cycle/grouped batch windows and hardware measurements pending.
 
 - [x] V14 cycle-window capability and two-tile ring staging, unanimous cycle round offers, V13/V12/V11 compatibility and unchanged coordinator scratch budget. GPU-free tests cover odd tail, reverse ring, mixed V13, offer mismatch and first-fence failure. Grouped P2P batch window and adaptive sizing pending; actual GPU performance not measured.
+
+- [x] V15 grouped P2P two-tile windows with component-wide offer agreement, same-message bounded lookahead, receiver write/fence overlap and ordered confirmations. Existing directed FIFO and disjoint edge scheduling preserved. GPU-free TLS tests cover mixed V14, offer disagreement, repeated edges, concurrent edges and first-fence failure. CI/GPU performance pending.
