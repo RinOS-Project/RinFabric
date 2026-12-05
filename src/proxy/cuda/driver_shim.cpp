@@ -1885,7 +1885,8 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
       RemotePointers& p;bool& prepared;TcpDeadline end;
       ~CancelPrepared(){if(prepared){try{p.direct_cancel(end);}catch(...){}}}
     } cancel_prepared{*c->pointers,prepared,end};
-    if(group->connection->supports_direct_peer()&&(code==distributed_send_op||code==distributed_recv_op)){
+    direct.cycle_disjoint=code==distributed_cycle_op&&!overlap&&group->connection->supports_direct_cycle();
+    if(group->connection->supports_direct_peer()&&(code==distributed_send_op||code==distributed_recv_op||direct.cycle_disjoint)){
       auto reply=c->pointers->direct_directory(direct.directory,direct.routes,end);
       if(reply.io!=IoStatus::ok)return status(reply.io,reply.status);
       if(reply.status!=MemoryStatus::ok&&reply.status!=MemoryStatus::unavailable)return status(reply.io,reply.status);
