@@ -1977,6 +1977,50 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
         };
       }else if(r.status!=MemoryStatus::limit&&r.status!=MemoryStatus::unavailable)return status(r.io,r.status);
     }
+    DistributedDirectScatter scatter;
+    if(n>1&&code==3&&reduction==DistributedReduction::sum&&
+       (type==DistributedType::f32||type==DistributedType::legacy)&&group->connection->supports_direct_scatter()){
+      auto dir=c->pointers->direct_directory(scatter.directory,scatter.routes,end);
+      if(dir.io!=IoStatus::ok)return status(dir.io,dir.status);
+      if(dir.status!=MemoryStatus::ok&&dir.status!=MemoryStatus::unavailable)return status(dir.io,dir.status);
+      if(dir.status==MemoryStatus::ok&&scatter.directory.id&&scatter.directory.allowed){
+        auto r=c->pointers->reserve_gpu_reduce(static_cast<std::size_t>(std::min<std::uint64_t>(bytes,distributed_gpu_reduce_tile)),end);
+        if(r.io!=IoStatus::ok)return status(r.io,r.status);
+        if(r.status==MemoryStatus::ok){
+          reduction_scratch=true;
+          scatter.local=[&](auto off,auto len,bool first){
+            if(group->cancel->requested())return false;
+            const bool prior=leases.begin_io();
+            auto r=c->pointers->local_gpu_scatter(*input,in_bytes,off,len,first,end);
+            backend=status(r.io,r.status);if(backend==CUDA_SUCCESS)leases.restore_prior(prior);
+            return backend==CUDA_SUCCESS;
+          };
+          scatter.send=[&](auto off,auto len,auto peer,const PeerTicket& ticket){
+            if(group->cancel->requested())return false;
+            const bool prior=leases.begin_io();
+            auto r=c->pointers->direct_send(*input,in_bytes,off,len,peer,ticket,end,false);
+            backend=status(r.io,r.status);if(backend==CUDA_SUCCESS)leases.restore_prior(prior);
+            return backend==CUDA_SUCCESS;
+          };
+          scatter.prepare=[&](auto len,auto peer,auto routes,PeerTicket& ticket){
+            if(group->cancel->requested())return false;
+            auto r=c->pointers->prepare_gpu_scatter(len,peer,routes,ticket,end);
+            backend=status(r.io,r.status);prepared=backend==CUDA_SUCCESS;return prepared;
+          };
+          scatter.receive=[&](auto len,bool first){
+            if(!prepared||group->cancel->requested())return false;
+            auto r=c->pointers->receive_gpu_scatter(len,first,end);prepared=false;
+            backend=status(r.io,r.status);return backend==CUDA_SUCCESS;
+          };
+          scatter.commit=[&](auto off,auto len){
+            if(group->cancel->requested())return false;
+            leases.begin_io();
+            auto r=c->pointers->commit_gpu_scatter(*output,out_bytes,off,len,end);
+            backend=status(r.io,r.status);return backend==CUDA_SUCCESS;
+          };
+        }else if(r.status!=MemoryStatus::limit&&r.status!=MemoryStatus::unavailable)return status(r.io,r.status);
+      }
+    }
     const auto result=group->connection->submit_tiles({code,bytes,root,type,reduction,source},
       [&](std::uint64_t off,std::span<std::uint8_t> data){
         if(!input||off>in_bytes||data.size()>in_bytes-off){backend=CUDA_ERROR_INVALID_VALUE;return false;}
@@ -2008,7 +2052,7 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
         if(!output||group->cancel->requested()){backend=CUDA_ERROR_UNKNOWN;return false;}
         leases.begin_io();
         return check(c->pointers->transfer_strided_resolved(*output,out_bytes,off,stride,shard,packed,{},end),packed.size());
-      },[&]{group->cancel->request();},true,&direct,&gpu_reduce);
+      },[&]{group->cancel->request();},true,&direct,&gpu_reduce,&scatter);
     // submit_tiles joins every speculative read before returning.
     // The context lock covers both owners and their sequential use
     // of the memory adapter; no callback accesses the collective TLS.

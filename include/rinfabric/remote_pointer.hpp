@@ -52,6 +52,10 @@ public:
   MemoryReply add_gpu_reduce(std::span<const std::uint8_t>,TcpDeadline);
   MemoryReply read_gpu_reduce(std::span<std::uint8_t>,TcpDeadline);
   MemoryReply release_gpu_reduce(TcpDeadline,bool completed) noexcept;
+  MemoryReply local_gpu_scatter(const RemoteRange&,std::uint64_t,std::uint64_t,std::size_t,bool,TcpDeadline);
+  MemoryReply prepare_gpu_scatter(std::size_t,std::uint64_t,unsigned,PeerTicket&,TcpDeadline);
+  MemoryReply receive_gpu_scatter(std::size_t,bool,TcpDeadline);
+  MemoryReply commit_gpu_scatter(const RemoteRange&,std::uint64_t,std::uint64_t,std::size_t,TcpDeadline);
   MemoryReply copy(std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,TcpDeadline);
   // Both adapters must be exclusively owned and previously fenced.
   TransferResult copy_from(RemotePointers& source,std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,TcpDeadline);
