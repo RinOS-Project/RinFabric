@@ -47,6 +47,9 @@ constexpr bool distributed_reduction_supported(DistributedType type,std::uint32_
 // Distributed-only operation codes. P2P root is the remote peer rank.
 inline constexpr std::uint32_t distributed_send_op=5,distributed_recv_op=6,distributed_exchange_op=7,distributed_cycle_op=8;
 inline constexpr std::size_t distributed_pair_parallelism=4;
+// Reserved host-only control op; not a supported GPU tensor request.
+inline constexpr std::uint32_t distributed_split_control_op=10;
+constexpr bool valid_split_control(std::uint64_t bytes)noexcept{return bytes==8||bytes==132||bytes==4;}
 constexpr bool distributed_peer_op(std::uint32_t op)noexcept{
   return op==distributed_send_op||op==distributed_recv_op||op==distributed_exchange_op||op==distributed_cycle_op;
 }
@@ -132,6 +135,8 @@ public:
   // Success requires completion of the entire connected component.
   DistributedProgress submit_peer_batch(std::span<const DistributedPeerMessage>,
     const DistributedBatchRead&,const DistributedBatchWrite&,TcpDeadline,const DistributedFinish& finish={});
+  // Fixed split control records, rank-ordered allgather, disjoint spans.
+  IoStatus split_control(std::span<const std::uint8_t>,std::span<std::uint8_t>,TcpDeadline);
   // Collective close: every rank must call in matching sequence.
   IoStatus close(TcpDeadline);
 };

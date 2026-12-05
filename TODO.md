@@ -610,3 +610,5 @@
 - [x] Out-of-band NCCL abort publication channel for established bridges and active GroupEnd batches; request cancellation before try-locking execution mutex, nonblocking async-error polling, cancel peers on blocking group failure. GPU-free cancellation publication regression test added. Blocking initialization without published handle and local InitAll collective close ownership remain separate limitations. CI/GPU verification pending.
 
 - [x] InitAll shared shutdown cancellation published before handles, per-rank consume-once retirement and final-rank retry ownership, cancellation of remaining ranks on Close failure, and primary release outside shared retirement mutex. Final local handle stays reachable until all bridge cleanup succeeds; no forced GPU completion. CI and positive GPU validation pending.
+
+- [x] Blocking ncclCommSplit on automatic-bootstrap ordinary parents: dedicated host-only control op, rank-ordered color/key exchange, independent child bootstrap, NOCOLOR and child connection status consensus. Grouped/nonblocking/InitAll-parent split, positive multi-rank test and CI pending.

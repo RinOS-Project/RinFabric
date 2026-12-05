@@ -19,6 +19,7 @@ extern "C" {
 // No vendor version or soname is advertised.
 typedef struct ncclComm* ncclComm_t;
 #define NCCL_UNIQUE_ID_BYTES 128
+#define NCCL_SPLIT_NOCOLOR (-1)
 typedef struct {char internal[NCCL_UNIQUE_ID_BYTES];} ncclUniqueId;
 typedef enum {ncclSuccess=0,ncclUnhandledCudaError=1,ncclSystemError=2,ncclInternalError=3,
   ncclInvalidArgument=4,ncclInvalidUsage=5,ncclRemoteError=6,ncclInProgress=7,ncclTimeout=8} ncclResult_t;
@@ -102,6 +103,10 @@ RF_NCCL_API ncclResult_t ncclCommInitAll(ncclComm_t*,int,const int*);
 // Nonblocking Destroy starts collective close, returns ncclInProgress;
 // poll async error then retry Destroy to consume the terminal handle.
 RF_NCCL_API ncclResult_t ncclCommInitRankConfig(ncclComm_t*,int,ncclUniqueId,int,ncclConfig_t*);
+// Blocking independent child, key order with parent rank tie-break.
+// NOCOLOR participates but returns NULL. Automatic bootstrap only;
+// grouped/nonblocking/InitAll-parent split is not supported.
+RF_NCCL_API ncclResult_t ncclCommSplit(ncclComm_t,int,int,ncclComm_t*,ncclConfig_t*);
 RF_NCCL_API ncclResult_t ncclCommCount(ncclComm_t,int*);
 RF_NCCL_API ncclResult_t ncclCommUserRank(ncclComm_t,int*);
 RF_NCCL_API ncclResult_t ncclCommCuDevice(ncclComm_t,int*);

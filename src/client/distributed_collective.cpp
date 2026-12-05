@@ -74,6 +74,10 @@ IoStatus expect(TlsStream& s,std::string_view t,std::uint64_t seq){
 }
 struct Shape {std::uint64_t input=0,output=0;std::size_t tile=0;};
 std::optional<Shape> shape(DistributedRequest req,std::size_t ranks,std::size_t rank){
+  if(req.op==distributed_split_control_op){
+    if(!ranks||ranks>collective_rank_limit||rank>=ranks||req.root||req.source||req.type!=DistributedType::u8||req.reduction!=DistributedReduction::sum||!valid_split_control(req.bytes))return {};
+    return Shape{req.bytes,req.bytes*ranks,static_cast<std::size_t>(req.bytes)};
+  }
   const bool peer=distributed_peer_op(req.op);
   if(!ranks||ranks>collective_rank_limit||rank>=ranks||!req.bytes||req.root>=ranks||
      (peer?req.root==rank:(req.op&&req.root))||
@@ -301,6 +305,10 @@ std::unique_ptr<DistributedRank> DistributedRank::connect(std::string_view addre
     return std::unique_ptr<DistributedRank>(new DistributedRank(std::move(stream),rank,ranks));
   }catch(...){io=IoStatus::error;return {};}
 }
+IoStatus DistributedRank::split_control(ConstBytes input,Bytes output,TcpDeadline d){
+  if(!valid_split_control(input.size())||output.size()!=input.size()*ranks_)return IoStatus::invalid_frame;
+  return submit({distributed_split_control_op,input.size(),0,DistributedType::u8},input,output,d);
+}
 IoStatus DistributedRank::submit(DistributedRequest req,ConstBytes input,Bytes output,TcpDeadline d){
   return submit_progress(req,input,output,d).io;
 }
@@ -315,6 +323,7 @@ DistributedProgress DistributedRank::submit_progress(DistributedRequest req,Cons
   const bool overlap=!input.empty()&&!output.empty()&&(a<=b?b-a<input.size():a-b<output.size());
   const auto shard=rank_*req.bytes; // used only for validated gather/scatter
   if(overlap&&(((req.op<=2&&req.op!=1)||req.op==distributed_exchange_op||req.op==distributed_cycle_op)&&a!=b||
+      req.op==distributed_split_control_op||
       (req.op==1&&(a<b||a-b!=shard))||
       (req.op==3&&(b<a||b-a!=shard)))){
     stream_.reset();return {IoStatus::invalid_frame};
@@ -340,7 +349,7 @@ DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const D
   try{
     const auto tile=static_cast<std::size_t>(std::min<std::uint64_t>(req.bytes,sh->tile));
     const auto in_shards=req.op==3?ranks_:sh->input?std::size_t{1}:0;
-    const auto out_shards=req.op==1?ranks_:sh->output?std::size_t{1}:0;
+    const auto out_shards=(req.op==1||req.op==distributed_split_control_op)?ranks_:sh->output?std::size_t{1}:0;
     // Reuse one bounded buffer for each input shard and packed output.
     std::vector<std::uint8_t> scratch(tile*std::max<std::size_t>(1,out_shards));
     stream_->set_deadline(d);
@@ -605,7 +614,7 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
           }
         }
         const auto width=req.op==3?bytes*n:bytes;
-        if(req.op>=2&&n>1){
+        if(req.op>=2&&req.op!=distributed_split_control_op&&n>1){
           const auto element=distributed_width(req.type,req.op);
           // Half/BF16 narrow once after FP32 accumulation; FP64 never
           // passes through float. AVG divides once after the rank sum.
@@ -627,7 +636,7 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
         }
         for(std::size_t i=0;i<n;++i){
           const auto start=req.op==3?i*bytes:0;
-          auto io=peers[i]->write_exact(std::span<const std::uint8_t>(data).subspan(start,req.op==1?bytes*n:bytes));
+          auto io=peers[i]->write_exact(std::span<const std::uint8_t>(data).subspan(start,(req.op==1||req.op==distributed_split_control_op)?bytes*n:bytes));
           if(io!=IoStatus::ok)return io;
         }
         for(std::size_t i=0;i<n;++i){auto io=expect_tile(*peers[i],receipt_tag,sequences[i],off);if(io!=IoStatus::ok)return io;}

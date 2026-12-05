@@ -260,6 +260,8 @@ typedef struct RinFabricDistributedGroupOpV1 {
 } RinFabricDistributedGroupOpV1;
 CUresult CUDAAPI rinfabricDistributedGroupEnqueueV1(uint64_t comm,
   const RinFabricDistributedGroupOpV1* ops,size_t count,uint32_t timeout_ms,uint64_t* job);
+// Host-only split control, fixed records 8/132/4 bytes.
+CUresult CUDAAPI rinfabricDistributedSplitControlV1(uint64_t comm,const void* input,size_t bytes,void* output,size_t output_bytes,uint32_t timeout_ms);
 CUresult CUDAAPI rinfabricDistributedCloseV1(uint64_t comm,uint32_t timeout_ms);
 // On successful admission the bridge is exclusively owned by the job
 // until terminal query/release. Busy rejection leaves the bridge live.

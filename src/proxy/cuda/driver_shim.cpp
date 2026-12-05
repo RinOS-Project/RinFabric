@@ -2309,6 +2309,22 @@ RF_EXPORT CUresult CUDAAPI rinfabricDistributedJobResultV1(std::uint64_t job,CUr
     *completion=result.status;*progress=result.distributed_progress;return CUDA_SUCCESS;
   }catch(...){return CUDA_ERROR_UNKNOWN;}
 }
+RF_EXPORT CUresult CUDAAPI rinfabricDistributedSplitControlV1(std::uint64_t comm,const void* input,std::size_t bytes,
+    void* output,std::size_t output_bytes,std::uint32_t timeout_ms){
+  if(staged_comm){staged_comm->batch.reject();return CUDA_ERROR_INVALID_VALUE;}
+  if(!input||!output||!valid_split_control(bytes)||!timeout_ms||timeout_ms>600000)return CUDA_ERROR_INVALID_VALUE;
+  try{
+    auto group=find_distributed(comm);if(!group)return CUDA_ERROR_INVALID_HANDLE;
+    std::unique_lock operation(group->mutex,std::try_to_lock);
+    if(!operation.owns_lock())return CUDA_ERROR_NOT_READY;
+    if(!group->connection)return CUDA_ERROR_INVALID_HANDLE;
+    if(output_bytes!=bytes*group->ranks)return CUDA_ERROR_INVALID_VALUE;
+    auto rc=group->connection->split_control({static_cast<const std::uint8_t*>(input),bytes},
+      {static_cast<std::uint8_t*>(output),output_bytes},std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms));
+    if(rc!=IoStatus::ok)group->connection.reset();
+    return distributed_status(rc);
+  }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}catch(...){return CUDA_ERROR_UNKNOWN;}
+}
 RF_EXPORT CUresult CUDAAPI rinfabricDistributedCloseV1(std::uint64_t comm,std::uint32_t timeout_ms){
   if(!timeout_ms||timeout_ms>600000)return CUDA_ERROR_INVALID_VALUE;
   try{

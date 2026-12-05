@@ -136,5 +136,11 @@ int main(){
     batch->request(cancel);if(mask.load())return 46;
     signal.publish(0,cancel);signal.request(cancel);if(mask.load())return 47;
   }
+  comm=reinterpret_cast<ncclComm_t>(123);
+  if(ncclCommSplit(nullptr,0,0,&comm,nullptr)!=ncclInvalidArgument||comm)return 48;
+  if(ncclCommSplit(nullptr,-2,0,&comm,nullptr)!=ncclInvalidArgument||comm)return 49;
+  if(ncclCommSplit(nullptr,0,0,nullptr,nullptr)!=ncclInvalidArgument)return 50;
+  if(ncclGroupStart()!=ncclSuccess||ncclCommSplit(nullptr,NCCL_SPLIT_NOCOLOR,0,&comm,nullptr)!=ncclInvalidUsage||
+     comm||ncclGroupEnd()!=ncclInvalidUsage)return 51;
   return 0;
 }
