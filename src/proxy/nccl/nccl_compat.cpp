@@ -425,6 +425,10 @@ ncclResult_t retire_local(Comm& c,bool abort){
   // retirement mutex is held across the CUDA lifecycle call.
   ncclResult_t release=ncclSuccess;
   if(!c.local_handed_off){
+    if(c.bridge){
+      auto rc=rinfabricDistributedDeregisterAllV1(c.bridge);
+      if(rc!=CUDA_SUCCESS&&rc!=CUDA_ERROR_INVALID_HANDLE)return convert(rc);
+    }
     release=release_primary(c);
     if(c.primary_owned)return release;
     if(release!=ncclSuccess)cancel_local(local);
@@ -785,6 +789,41 @@ ncclResult_t ncclCommSplit(ncclComm_t h,int color,int key,ncclComm_t* out,ncclCo
     if(p.abort.requested())return ncclRemoteError;
     if(child){publish_bridge(*child);rollback.committed=true;*out=handle;}
     return ncclSuccess;
+  });
+}
+ncclResult_t ncclCommRegister(ncclComm_t h,void* buffer,size_t bytes,void** out){
+  if(!out)return reject(ncclInvalidArgument);
+  *out=nullptr;
+  if(group.depth)return reject(ncclInvalidUsage);
+  if(!buffer||!bytes)return ncclInvalidArgument;
+  return protect([&]{
+    auto c=find(h);if(!c)return ncclInvalidArgument;
+    std::unique_lock lock(c->mutex,std::try_to_lock);
+    if(!lock.owns_lock())return ncclInProgress;
+    if(c->closed||c->finalized||c->finalizing||c->closing||c->abort.requested()||
+       (c->local&&c->local->retiring.load()))return ncclInvalidUsage;
+    auto rc=reap(*c,false);if(rc!=ncclSuccess)return rc;
+    if(!c->bridge)return ncclInvalidUsage;
+    std::uintptr_t token=0;
+    auto status=rinfabricDistributedRegisterV1(c->bridge,static_cast<CUdeviceptr>(reinterpret_cast<std::uintptr_t>(buffer)),bytes,&token);
+    if(status!=CUDA_SUCCESS)return convert(status);
+    if(!token)return ncclInternalError;
+    *out=reinterpret_cast<void*>(token);return ncclSuccess;
+  });
+}
+ncclResult_t ncclCommDeregister(ncclComm_t h,void* handle){
+  if(group.depth)return reject(ncclInvalidUsage);
+  if(!handle)return ncclInvalidArgument;
+  return protect([&]{
+    auto c=find(h);if(!c)return ncclInvalidArgument;
+    std::unique_lock lock(c->mutex,std::try_to_lock);
+    if(!lock.owns_lock())return ncclInProgress;
+    if(c->closed||c->closing||c->local_handed_off)return ncclInvalidUsage;
+    auto rc=reap(*c,false);
+    if(rc==ncclInProgress||c->init_job||c->async_init||c->async_data||c->job)return ncclInProgress;
+    if(!c->bridge)return ncclInvalidUsage;
+    // Terminal collective errors do not prevent releasing registrations.
+    return convert(rinfabricDistributedDeregisterV1(c->bridge,reinterpret_cast<std::uintptr_t>(handle)));
   });
 }
 ncclResult_t ncclCommCount(ncclComm_t h,int* out){

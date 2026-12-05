@@ -260,6 +260,10 @@ typedef struct RinFabricDistributedGroupOpV1 {
 } RinFabricDistributedGroupOpV1;
 CUresult CUDAAPI rinfabricDistributedGroupEnqueueV1(uint64_t comm,
   const RinFabricDistributedGroupOpV1* ops,size_t count,uint32_t timeout_ms,uint64_t* job);
+// Logical registration pins a validated remote allocation, not a NIC mapping.
+CUresult CUDAAPI rinfabricDistributedRegisterV1(uint64_t comm,CUdeviceptr ptr,uint64_t bytes,uintptr_t* handle);
+CUresult CUDAAPI rinfabricDistributedDeregisterV1(uint64_t comm,uintptr_t handle);
+CUresult CUDAAPI rinfabricDistributedDeregisterAllV1(uint64_t comm);
 // Host-only split control, fixed records 8/132/4 bytes.
 CUresult CUDAAPI rinfabricDistributedSplitControlV1(uint64_t comm,const void* input,size_t bytes,void* output,size_t output_bytes,uint32_t timeout_ms);
 CUresult CUDAAPI rinfabricDistributedCloseV1(uint64_t comm,uint32_t timeout_ms);

@@ -62,5 +62,16 @@ int main(){
  }
  if(!ledger.busy(6)||quarantine.empty())return 23;
  quarantine.clear();if(!ledger.empty())return 24;
+ {
+   DeviceRegistrations registrations;
+   if(!registrations.insert(1,1,ledger.acquire(20,1,identity))||
+      !registrations.insert(2,2,ledger.acquire(20,1,identity))||
+      registrations.insert(2,1,ledger.acquire(21,1,identity)))return 25;
+   if(registrations.erase(2,1)||registrations.erase(1,0)||!ledger.busy(20)||ledger.busy(21))return 26;
+   registrations.retire(1);
+   if(!ledger.busy(20)||registrations.erase(1,1)||!registrations.erase(2,2)||!ledger.empty())return 27;
+   if(!registrations.insert(3,3,ledger.acquire(22,1,identity)))return 28;
+   registrations.clear();if(!ledger.empty()||registrations.erase(3,3))return 29;
+ }
  return 0;
 }

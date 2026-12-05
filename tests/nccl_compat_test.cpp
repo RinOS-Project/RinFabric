@@ -142,5 +142,10 @@ int main(){
   if(ncclCommSplit(nullptr,0,0,nullptr,nullptr)!=ncclInvalidArgument)return 50;
   if(ncclGroupStart()!=ncclSuccess||ncclCommSplit(nullptr,NCCL_SPLIT_NOCOLOR,0,&comm,nullptr)!=ncclInvalidUsage||
      comm||ncclGroupEnd()!=ncclInvalidUsage)return 51;
+  void* registered=reinterpret_cast<void*>(123);
+  if(ncclCommRegister(nullptr,reinterpret_cast<void*>(1),1,&registered)!=ncclInvalidArgument||registered)return 52;
+  if(ncclCommDeregister(nullptr,reinterpret_cast<void*>(1))!=ncclInvalidArgument||
+     ncclCommDeregister(nullptr,nullptr)!=ncclInvalidArgument)return 53;
+  if(ncclCommRegister(nullptr,nullptr,1,&registered)!=ncclInvalidArgument||registered)return 54;
   return 0;
 }

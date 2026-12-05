@@ -353,3 +353,8 @@ A successful InitAll publishes an immutable cancellation batch containing every 
 ### Blocking communicator split
 
 ncclCommSplit uses a dedicated host-only wire opcode with fixed 8/132/4-byte allgather records, distinct from tensor collectives. All parent ranks exchange color/key (signed keys, parent rank tie-break), subgroup leaders publish automatic bootstrap IDs, and members establish independent authenticated children on inherited contexts. NOCOLOR participates but receives no child. Parent ranks share child connection status before local publication. IDs are bearer credentials shared among the trusted parent group and cleansed locally; automatic bootstrap only. Grouped, nonblocking, InitAll-parent and splitShare modes are rejected. New coordinator required; older coordinators reject the control opcode. Positive multi-rank GPU testing pending.
+
+
+### Logical communicator buffer registration
+
+ncclCommRegister validates the full remote allocation range and pins its allocation base using the context's DeviceLeases. A bounded context-owned registration ledger issues process-wide monotonic opaque handles associated with the owning communicator. Deregistration validates ownership and releases only that registration, not the allocation or outstanding transfer leases. Close/Abort retire registrations before consuming the bridge; InitAll retires them before releasing its primary retain. A busy context rejects retirement for retry. Disconnected remote contexts discard local registrations without claiming GPU completion. This is logical lifetime registration for the existing staged transport, not physical GPUDirect/NIC registration or a registered-buffer acceleration path. GPU-free ledger/ABI regressions added; positive hardware validation pending.

@@ -63,6 +63,37 @@ public:
    return true;
  }
 };
+// Context-owned logical communicator registrations. A globally unique
+// handle is supplied by the caller; no raw allocation pointer is exposed.
+// Every mutation is serialized by the context operation lock.
+class DeviceRegistrations {
+ struct Entry {
+   std::uint64_t owner=0;
+   std::uintptr_t token=0;
+   DeviceLeases::Lease lease;
+ };
+ std::array<Entry,128> entries_{};
+public:
+ bool insert(std::uint64_t owner,std::uintptr_t token,DeviceLeases::Lease lease)noexcept{
+   if(!owner||!token||!lease)return false;
+   Entry* empty=nullptr;
+   for(auto& e:entries_){
+     if(e.token==token)return false;
+     if(!e.token&&!empty)empty=&e;
+   }
+   if(!empty)return false;
+   empty->owner=owner;empty->token=token;empty->lease=std::move(lease);return true;
+ }
+ bool erase(std::uint64_t owner,std::uintptr_t token)noexcept{
+   if(!owner||!token)return false;
+   for(auto& e:entries_)if(e.owner==owner&&e.token==token){e=Entry{};return true;}
+   return false;
+ }
+ void retire(std::uint64_t owner)noexcept{
+   if(owner)for(auto& e:entries_)if(e.owner==owner)e=Entry{};
+ }
+ void clear()noexcept{for(auto& e:entries_)e=Entry{};}
+};
 // A bounded phase-local lease set. Move uncertain leases to the
 // context's quarantine on scope exit without allocating or throwing.
 // Only a positive context fence may clear the quarantine. Callers

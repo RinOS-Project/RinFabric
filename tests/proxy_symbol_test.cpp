@@ -39,5 +39,11 @@ int main(){
   if(rinfabricDistributedCancelV1(0)!=CUDA_ERROR_INVALID_HANDLE)return 22;
   if(rinfabricDistributedCancelV1(UINT64_MAX)!=CUDA_ERROR_INVALID_HANDLE)return 23;
   if(rinfabricDistributedConnectCancelV1(0)!=CUDA_ERROR_INVALID_HANDLE)return 24;
+  std::uintptr_t registration=123;
+  if(rinfabricDistributedRegisterV1(0,0,1,&registration)!=CUDA_ERROR_INVALID_VALUE||registration)return 25;
+  registration=123;
+  if(rinfabricDistributedRegisterV1(0,1,1,&registration)!=CUDA_ERROR_INVALID_HANDLE||registration)return 26;
+  if(rinfabricDistributedDeregisterV1(0,1)!=CUDA_ERROR_INVALID_HANDLE||
+     rinfabricDistributedDeregisterAllV1(0)!=CUDA_ERROR_INVALID_HANDLE)return 27;
   return 0;
 }

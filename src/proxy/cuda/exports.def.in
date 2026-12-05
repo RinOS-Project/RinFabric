@@ -67,6 +67,9 @@ EXPORTS
     rinfabricDistributedPeerBatchEnqueueV2
     rinfabricDistributedGroupEnqueueV1
     rinfabricDistributedJobResultV1
+    rinfabricDistributedRegisterV1
+    rinfabricDistributedDeregisterV1
+    rinfabricDistributedDeregisterAllV1
     rinfabricDistributedSplitControlV1
     rinfabricDistributedCloseV1
     rinfabricDistributedCloseEnqueueV1

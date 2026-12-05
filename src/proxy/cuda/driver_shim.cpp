@@ -84,6 +84,7 @@ using namespace std::chrono_literals;
 struct Context {
   std::mutex operation_mutex;
   DeviceLeases device_leases;
+  DeviceRegistrations registrations;
   // Failed distributed GPU RPCs may have submitted work. Keep leases
   // alive independently of the network job until a positive full fence.
   DeviceLeaseBatch<distributed_batch_limit> distributed_quarantine;
@@ -293,6 +294,7 @@ void discard_disconnected_remote(State& s,Context& c)noexcept{
   std::lock_guard lock(s.host_lease_mutex);
   c.transfers.discard_disconnected_remote();
   c.distributed_quarantine.clear();
+  c.registrations.clear();
 }
 template<class F> CUresult guarded(F&& f) noexcept{
   try {auto& s=state();auto lock=s.gate.exclusive();
@@ -1225,6 +1227,7 @@ struct DistributedCommunicator {
   std::size_t rank,ranks;
   std::unique_ptr<DistributedRank> connection;
   const std::shared_ptr<IoCancellation> cancel;
+  bool registered=false; // protected by the communicator mutex
   DistributedCommunicator(CUcontext c,std::size_t r,std::size_t n,std::shared_ptr<IoCancellation> token=std::make_shared<IoCancellation>()):context(c),rank(r),ranks(n),cancel(std::move(token)){}
 };
 struct DistributedCommunicators {
@@ -2309,6 +2312,83 @@ RF_EXPORT CUresult CUDAAPI rinfabricDistributedJobResultV1(std::uint64_t job,CUr
     *completion=result.status;*progress=result.distributed_progress;return CUDA_SUCCESS;
   }catch(...){return CUDA_ERROR_UNKNOWN;}
 }
+namespace {
+// Monotonic process-wide opaque handles, including across contexts.
+std::optional<std::uintptr_t> registration_token()noexcept{
+  static std::atomic<std::uintptr_t> next{1};
+  auto id=next.load();
+  while(id!=(std::numeric_limits<std::uintptr_t>::max)()){
+    if(next.compare_exchange_weak(id,id+1))return id;
+  }
+  return {};
+}
+// Caller owns group mutex. Never wait for an unrelated context's
+// execution lock during communicator retirement.
+CUresult retire_registrations(DistributedCommunicator& group,std::uint64_t comm){
+  if(!group.registered)return CUDA_SUCCESS;
+  auto& s=state();auto gate=s.gate.try_shared();
+  if(!gate.owns_lock())return CUDA_ERROR_NOT_READY;
+  if(auto* c=find_context(s,group.context)){
+    std::unique_lock lock(c->operation_mutex,std::try_to_lock);
+    if(!lock.owns_lock())return CUDA_ERROR_NOT_READY;
+    finish_queued_copy(s,*c,false);
+    if(c->pending_copy())return CUDA_ERROR_NOT_READY;
+    c->registrations.retire(comm);
+  }
+  group.registered=false;return CUDA_SUCCESS;
+}
+}
+RF_EXPORT CUresult CUDAAPI rinfabricDistributedRegisterV1(std::uint64_t comm,CUdeviceptr ptr,
+    std::uint64_t bytes,std::uintptr_t* handle){
+  if(handle)*handle=0;
+  if(staged_comm){staged_comm->batch.reject();return CUDA_ERROR_INVALID_VALUE;}
+  if(!handle||!ptr||!bytes||bytes>(std::numeric_limits<std::uint64_t>::max)()-ptr)return CUDA_ERROR_INVALID_VALUE;
+  try{
+    auto group=find_distributed(comm);if(!group)return CUDA_ERROR_INVALID_HANDLE;
+    std::unique_lock operation(group->mutex,std::try_to_lock);
+    if(!operation.owns_lock())return CUDA_ERROR_NOT_READY;
+    if(!group->connection||group->cancel->requested())return CUDA_ERROR_INVALID_HANDLE;
+    auto& s=state();auto gate=s.gate.try_shared();
+    if(!gate.owns_lock())return CUDA_ERROR_NOT_READY;
+    auto* c=find_context(s,group->context);if(!c)return CUDA_ERROR_INVALID_CONTEXT;
+    std::unique_lock lock(c->operation_mutex,std::try_to_lock);
+    if(!lock.owns_lock())return CUDA_ERROR_NOT_READY;
+    finish_queued_copy(s,*c,false);
+    if(c->pending_copy())return CUDA_ERROR_NOT_READY;
+    if(!live(c)||c->native)return CUDA_ERROR_INVALID_CONTEXT;
+    if(!s.addresses.resolve(c->id,ptr,bytes))return CUDA_ERROR_INVALID_VALUE;
+    auto lease=acquire_device_lease(s,*c,ptr,bytes);if(!lease)return CUDA_ERROR_OUT_OF_MEMORY;
+    auto id=registration_token();if(!id||!c->registrations.insert(comm,*id,std::move(lease)))return CUDA_ERROR_OUT_OF_MEMORY;
+    group->registered=true;*handle=*id;return CUDA_SUCCESS;
+  }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}catch(...){return CUDA_ERROR_UNKNOWN;}
+}
+RF_EXPORT CUresult CUDAAPI rinfabricDistributedDeregisterV1(std::uint64_t comm,std::uintptr_t handle){
+  if(staged_comm){staged_comm->batch.reject();return CUDA_ERROR_INVALID_VALUE;}
+  if(!handle)return CUDA_ERROR_INVALID_VALUE;
+  try{
+    auto group=find_distributed(comm);if(!group)return CUDA_ERROR_INVALID_HANDLE;
+    std::unique_lock operation(group->mutex,std::try_to_lock);
+    if(!operation.owns_lock())return CUDA_ERROR_NOT_READY;
+    auto& s=state();auto gate=s.gate.try_shared();
+    if(!gate.owns_lock())return CUDA_ERROR_NOT_READY;
+    auto* c=find_context(s,group->context);if(!c)return CUDA_ERROR_INVALID_CONTEXT;
+    std::unique_lock lock(c->operation_mutex,std::try_to_lock);
+    if(!lock.owns_lock())return CUDA_ERROR_NOT_READY;
+    finish_queued_copy(s,*c,false);
+    if(c->pending_copy())return CUDA_ERROR_NOT_READY;
+    return c->registrations.erase(comm,handle)?CUDA_SUCCESS:CUDA_ERROR_INVALID_HANDLE;
+  }catch(...){return CUDA_ERROR_UNKNOWN;}
+}
+// InitAll releases registrations before releasing its primary retain,
+// but leaves the bridge live for collective Close.
+RF_EXPORT CUresult CUDAAPI rinfabricDistributedDeregisterAllV1(std::uint64_t comm){
+  try{
+    auto group=find_distributed(comm);if(!group)return CUDA_ERROR_INVALID_HANDLE;
+    std::unique_lock operation(group->mutex,std::try_to_lock);
+    if(!operation.owns_lock())return CUDA_ERROR_NOT_READY;
+    return retire_registrations(*group,comm);
+  }catch(...){return CUDA_ERROR_UNKNOWN;}
+}
 RF_EXPORT CUresult CUDAAPI rinfabricDistributedSplitControlV1(std::uint64_t comm,const void* input,std::size_t bytes,
     void* output,std::size_t output_bytes,std::uint32_t timeout_ms){
   if(staged_comm){staged_comm->batch.reject();return CUDA_ERROR_INVALID_VALUE;}
@@ -2331,6 +2411,7 @@ RF_EXPORT CUresult CUDAAPI rinfabricDistributedCloseV1(std::uint64_t comm,std::u
     auto group=find_distributed(comm);if(!group)return CUDA_ERROR_INVALID_HANDLE;
     std::unique_lock operation(group->mutex,std::try_to_lock);
     if(!operation.owns_lock())return CUDA_ERROR_NOT_READY;
+    if(auto rc=retire_registrations(*group,comm);rc!=CUDA_SUCCESS)return rc;
     if(!group->connection){erase_distributed(comm);return CUDA_ERROR_INVALID_HANDLE;}
     const auto io=group->connection->close(std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms));
     group->connection.reset();erase_distributed(comm);return distributed_status(io);
@@ -2359,8 +2440,9 @@ RF_EXPORT CUresult CUDAAPI rinfabricDistributedCloseEnqueueV1(std::uint64_t comm
           CollectiveJobResult result{};result.distributed=true;
           std::unique_lock operation(group->mutex,std::try_to_lock);
           if(!operation.owns_lock()){result.status=CUDA_ERROR_NOT_READY;admission->set_value(result.status);return result;}
-          if(!group->connection){erase_distributed(comm);result.status=CUDA_ERROR_INVALID_HANDLE;admission->set_value(result.status);return result;}
           if(std::chrono::steady_clock::now()>=end){result.status=CUDA_ERROR_NOT_READY;admission->set_value(result.status);return result;}
+          if(auto rc=retire_registrations(*group,comm);rc!=CUDA_SUCCESS){result.status=rc;admission->set_value(rc);return result;}
+          if(!group->connection){erase_distributed(comm);result.status=CUDA_ERROR_INVALID_HANDLE;admission->set_value(result.status);return result;}
           // Retain lookup for cancellation until terminal close.
           struct Retire {DistributedCommunicator& group;std::uint64_t id;
             ~Retire(){group.connection.reset();erase_distributed(id);}} retire{*group,comm};
@@ -2393,6 +2475,7 @@ RF_EXPORT CUresult CUDAAPI rinfabricDistributedAbortV1(std::uint64_t comm){
     auto group=find_distributed(comm);if(!group)return CUDA_ERROR_INVALID_HANDLE;
     std::unique_lock operation(group->mutex,std::try_to_lock);
     if(!operation.owns_lock())return CUDA_ERROR_NOT_READY;
+    if(auto rc=retire_registrations(*group,comm);rc!=CUDA_SUCCESS)return rc;
     group->connection.reset();erase_distributed(comm);return CUDA_SUCCESS;
   }catch(...){return CUDA_ERROR_UNKNOWN;}
 }

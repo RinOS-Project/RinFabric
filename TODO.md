@@ -612,3 +612,5 @@
 - [x] InitAll shared shutdown cancellation published before handles, per-rank consume-once retirement and final-rank retry ownership, cancellation of remaining ranks on Close failure, and primary release outside shared retirement mutex. Final local handle stays reachable until all bridge cleanup succeeds; no forced GPU completion. CI and positive GPU validation pending.
 
 - [x] Blocking ncclCommSplit on automatic-bootstrap ordinary parents: dedicated host-only control op, rank-ordered color/key exchange, independent child bootstrap, NOCOLOR and child connection status consensus. Grouped/nonblocking/InitAll-parent split, positive multi-rank test and CI pending.
+
+- [x] Logical NCCL buffer registration/deregistration with bounded context-owned allocation leases, globally monotonic handles and communicator ownership checks. Release registrations on bridge Close/Abort and before InitAll primary retain release; disconnected sessions drop local registrations. No NIC mapping or registered-buffer fast path. CI/GPU verification pending.

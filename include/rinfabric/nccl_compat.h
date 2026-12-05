@@ -107,6 +107,10 @@ RF_NCCL_API ncclResult_t ncclCommInitRankConfig(ncclComm_t*,int,ncclUniqueId,int
 // NOCOLOR participates but returns NULL. Automatic bootstrap only;
 // grouped/nonblocking/InitAll-parent split is not supported.
 RF_NCCL_API ncclResult_t ncclCommSplit(ncclComm_t,int,int,ncclComm_t*,ncclConfig_t*);
+// Logical remote allocation registration. No direct NIC registration
+// or zero-copy acceleration is claimed. Handles are communicator-owned.
+RF_NCCL_API ncclResult_t ncclCommRegister(ncclComm_t,void*,size_t,void**);
+RF_NCCL_API ncclResult_t ncclCommDeregister(ncclComm_t,void*);
 RF_NCCL_API ncclResult_t ncclCommCount(ncclComm_t,int*);
 RF_NCCL_API ncclResult_t ncclCommUserRank(ncclComm_t,int*);
 RF_NCCL_API ncclResult_t ncclCommCuDevice(ncclComm_t,int*);
