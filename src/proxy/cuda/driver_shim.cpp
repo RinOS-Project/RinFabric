@@ -1205,8 +1205,8 @@ struct DistributedCommunicator {
   CUcontext context;
   std::size_t rank,ranks;
   std::unique_ptr<DistributedRank> connection;
-  const std::shared_ptr<IoCancellation> cancel=std::make_shared<IoCancellation>();
-  DistributedCommunicator(CUcontext c,std::size_t r,std::size_t n):context(c),rank(r),ranks(n){}
+  const std::shared_ptr<IoCancellation> cancel;
+  DistributedCommunicator(CUcontext c,std::size_t r,std::size_t n,std::shared_ptr<IoCancellation> token=std::make_shared<IoCancellation>()):context(c),rank(r),ranks(n),cancel(std::move(token)){}
 };
 struct DistributedCommunicators {
   std::mutex mutex;
@@ -1623,8 +1623,10 @@ RF_EXPORT CUresult CUDAAPI rinfabricCommDestroyV1(std::uint64_t comm){
     registry.groups.erase(i);return CUDA_SUCCESS;
   }catch(...){return CUDA_ERROR_UNKNOWN;}
 }
-RF_EXPORT CUresult CUDAAPI rinfabricDistributedConnectV1(CUcontext context,std::size_t rank,std::size_t ranks,
-    const RinFabricDistributedConfigV1* cfg,std::uint32_t timeout_ms,std::uint64_t* comm){
+namespace {
+CUresult connect_distributed(CUcontext context,std::size_t rank,std::size_t ranks,
+    const RinFabricDistributedConfigV1* cfg,std::uint32_t timeout_ms,std::uint64_t* comm,
+    std::shared_ptr<IoCancellation> cancel){
   if(!comm)return CUDA_ERROR_INVALID_VALUE;
   *comm=0;
   if(staged_comm){staged_comm->batch.reject();return CUDA_ERROR_INVALID_VALUE;}
@@ -1646,7 +1648,8 @@ RF_EXPORT CUresult CUDAAPI rinfabricDistributedConnectV1(CUcontext context,std::
     }
     TlsConfig tls{TlsRole::client,cfg->ca_file,cfg->certificate_file,cfg->key_file,cfg->server_dns_name};
     DistributedTicket ticket{};std::copy_n(cfg->ticket,ticket.size(),ticket.begin());
-    auto group=std::make_shared<DistributedCommunicator>(context,rank,ranks);
+    if(cancel->requested())return CUDA_ERROR_UNKNOWN;
+    auto group=std::make_shared<DistributedCommunicator>(context,rank,ranks,std::move(cancel));
     std::unique_lock operation(group->mutex);
     auto& registry=distributed_communicators();
     std::uint64_t id=0;
@@ -1664,9 +1667,17 @@ RF_EXPORT CUresult CUDAAPI rinfabricDistributedConnectV1(CUcontext context,std::
     const auto end=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms);
     group->connection=DistributedRank::connect(cfg->address,cfg->port,tls,rank,ranks,ticket,end,io,group->cancel);
     if(!group->connection)return distributed_status(io);
+    if(group->cancel->requested())return CUDA_ERROR_UNKNOWN;
     reservation.committed=true;*comm=id;return CUDA_SUCCESS;
   }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}
   catch(...){return CUDA_ERROR_UNKNOWN;}
+}
+}
+RF_EXPORT CUresult CUDAAPI rinfabricDistributedConnectV1(CUcontext context,std::size_t rank,std::size_t ranks,
+    const RinFabricDistributedConfigV1* cfg,std::uint32_t timeout_ms,std::uint64_t* comm){
+  if(comm)*comm=0;
+  try{return connect_distributed(context,rank,ranks,cfg,timeout_ms,comm,std::make_shared<IoCancellation>());}
+  catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}catch(...){return CUDA_ERROR_UNKNOWN;}
 }
 namespace {
 struct ConnectResult {CUresult status=CUDA_ERROR_UNKNOWN;std::uint64_t comm=0;};
@@ -1710,15 +1721,20 @@ RF_EXPORT CUresult CUDAAPI rinfabricDistributedConnectEnqueueV1(CUcontext contex
     config->address=cfg->address;config->port=cfg->port;config->ca=cfg->ca_file;
     config->cert=cfg->certificate_file;config->key=cfg->key_file;config->dns=cfg->server_dns_name;
     std::copy_n(cfg->ticket,config->ticket.size(),config->ticket.begin());
-    auto id=connect_jobs().start([context,rank,ranks,config,timeout_ms]{
+    auto cancel=std::make_shared<IoCancellation>();
+    auto id=connect_jobs().start([context,rank,ranks,config,timeout_ms,cancel]{
       ConnectResult result{};
       auto view=config->view();
-      result.status=rinfabricDistributedConnectV1(context,rank,ranks,&view,timeout_ms,&result.comm);
+      result.status=connect_distributed(context,rank,ranks,&view,timeout_ms,&result.comm,cancel);
       return result;
-    });
+    },[cancel]{cancel->request();});
     if(!id)return CUDA_ERROR_OUT_OF_MEMORY;
     *job=id;return CUDA_SUCCESS;
   }catch(const std::bad_alloc&){return CUDA_ERROR_OUT_OF_MEMORY;}catch(...){return CUDA_ERROR_UNKNOWN;}
+}
+RF_EXPORT CUresult CUDAAPI rinfabricDistributedConnectCancelV1(std::uint64_t job){
+  try{return connect_jobs().cancel(job)?CUDA_SUCCESS:CUDA_ERROR_INVALID_HANDLE;}
+  catch(...){return CUDA_ERROR_UNKNOWN;}
 }
 RF_EXPORT CUresult CUDAAPI rinfabricDistributedConnectPollV1(std::uint64_t job,CUresult* completion,std::uint64_t* comm){
   if(!completion||!comm)return CUDA_ERROR_INVALID_VALUE;

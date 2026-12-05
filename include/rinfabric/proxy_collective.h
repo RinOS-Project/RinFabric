@@ -144,6 +144,8 @@ CUresult CUDAAPI rinfabricDistributedConnectV1(CUcontext context,size_t rank,siz
 // cancellation of an in-flight TLS handshake.
 CUresult CUDAAPI rinfabricDistributedConnectEnqueueV1(CUcontext context,size_t rank,size_t rank_count,
   const RinFabricDistributedConfigV1* config,uint32_t timeout_ms,uint64_t* job);
+// Request cancellation without consuming the pending connect result.
+CUresult CUDAAPI rinfabricDistributedConnectCancelV1(uint64_t job);
 CUresult CUDAAPI rinfabricDistributedConnectPollV1(uint64_t job,CUresult* completion,uint64_t* comm);
 // Uses the rank's bound remote context, positively fences prior work,
 // and streams bounded tiles through the authenticated coordinator.

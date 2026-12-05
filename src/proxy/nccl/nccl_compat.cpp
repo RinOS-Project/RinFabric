@@ -34,15 +34,14 @@ struct LocalInitAll {
   bool failed=false;
   std::atomic<bool> retiring{false};
 };
-struct GroupInitResult {
-  ncclResult_t status=ncclSuccess;
-  std::array<uint64_t,group_comm_limit> bridges{};
-  ~GroupInitResult(){for(auto bridge:bridges)if(bridge)rinfabricDistributedAbortV1(bridge);}
-};
 struct AsyncInitGroup {
   std::mutex mutex;
-  std::future<std::shared_ptr<GroupInitResult>> worker;
-  std::shared_ptr<GroupInitResult> result;
+  std::array<uint64_t,group_comm_limit> jobs{},bridges{};
+  ncclResult_t status=ncclSuccess;
+  bool terminal=false;
+  // Normally every job is consumed by polling before the last Comm
+  // drops its reference. Unclaimed successful bridges remain owned.
+  ~AsyncInitGroup(){for(auto bridge:bridges)if(bridge)rinfabricDistributedAbortV1(bridge);}
 };
 // All admitted job IDs stay owned by this shared batch until terminal
 // query and release. No background NCCL thread or Comm reference cycle.
@@ -219,21 +218,44 @@ thread_local Group group;
 ncclResult_t reject(ncclResult_t r){if(group.depth)group.invalid=true;return r;}
 // Job registry remains owner of the async worker until positive terminal
 // status. A polling timeout never discards it or permits a replay.
+// Shared init status is committed only after every local job retires.
+void cancel_init_group(AsyncInitGroup& owner){
+  if(owner.terminal)return;
+  if(owner.status==ncclSuccess)owner.status=ncclRemoteError;
+  for(auto job:owner.jobs)if(job)rinfabricDistributedConnectCancelV1(job);
+  for(auto bridge:owner.bridges)if(bridge)rinfabricDistributedCancelV1(bridge);
+}
 ncclResult_t poll_initialization(Comm& c){
   if(c.async_init){
     auto owner=c.async_init;
     std::lock_guard lock(owner->mutex);
-    if(!owner->result){
-      if(!owner->worker.valid()){c.error=ncclInternalError;c.async_init.reset();return c.error;}
-      if(owner->worker.wait_for(std::chrono::milliseconds(0))!=std::future_status::ready)return ncclInProgress;
-      try{owner->result=owner->worker.get();}
-      catch(...){c.error=ncclInternalError;c.async_init.reset();return c.error;}
+    if(!owner->terminal){
+      for(std::size_t i=0;i<owner->jobs.size();++i){
+        auto& job=owner->jobs[i];if(!job)continue;
+        CUresult completion=CUDA_ERROR_UNKNOWN;uint64_t bridge=0;
+        auto rc=rinfabricDistributedConnectPollV1(job,&completion,&bridge);
+        if(rc==CUDA_ERROR_NOT_READY)continue;
+        if(rc!=CUDA_SUCCESS&&rc!=CUDA_ERROR_INVALID_HANDLE){
+          if(owner->status==ncclSuccess)owner->status=convert(rc);
+          continue;
+        }
+        job=0;owner->bridges[i]=bridge;
+        auto result=rc!=CUDA_SUCCESS?convert(rc):completion==CUDA_ERROR_NOT_READY?ncclTimeout:convert(completion);
+        if(result==ncclSuccess&&!bridge)result=ncclInternalError;
+        if(owner->status==ncclSuccess&&result!=ncclSuccess)owner->status=result;
+      }
+      if(owner->status!=ncclSuccess)cancel_init_group(*owner);
+      if(std::any_of(owner->jobs.begin(),owner->jobs.end(),[](auto id){return id!=0;}))return ncclInProgress;
+      if(owner->status!=ncclSuccess)for(auto& bridge:owner->bridges)if(bridge){
+        auto rc=rinfabricDistributedAbortV1(bridge);
+        if(rc==CUDA_SUCCESS||rc==CUDA_ERROR_INVALID_HANDLE)bridge=0;
+        else return ncclInProgress;
+      }
+      owner->terminal=true;
     }
-    if(!owner->result){c.error=ncclInternalError;c.async_init.reset();return c.error;}
-    auto& result=*owner->result;
-    if(c.error==ncclSuccess)c.error=result.status;
+    if(c.error==ncclSuccess)c.error=owner->status;
     if(c.error==ncclSuccess){
-      c.bridge=result.bridges[c.async_index];result.bridges[c.async_index]=0;
+      c.bridge=owner->bridges[c.async_index];owner->bridges[c.async_index]=0;
       if(!c.bridge)c.error=ncclInternalError;
     }
     c.async_init.reset();
@@ -276,6 +298,14 @@ ncclResult_t cancel_data_group(AsyncDataGroup& owner){
 }
 ncclResult_t request_abort(Comm& c){
   ncclResult_t first=ncclSuccess;
+  if(c.init_job){
+    auto rc=rinfabricDistributedConnectCancelV1(c.init_job);
+    if(rc!=CUDA_SUCCESS&&rc!=CUDA_ERROR_INVALID_HANDLE)first=convert(rc);
+  }
+  if(c.async_init){
+    std::lock_guard lock(c.async_init->mutex);
+    cancel_init_group(*c.async_init);
+  }
   if(c.async_data){
     std::lock_guard lock(c.async_data->mutex);
     first=cancel_data_group(*c.async_data);
@@ -311,7 +341,7 @@ ncclResult_t poll_data_group(Comm& c){
   // A terminal failure in any rank invalidates the rest of this
   // admitted batch. Wake peers instead of waiting for their deadlines.
   if(pending){
-    if(owner.error!=ncclSuccess)cancel_data_group(*owner);
+    if(owner->error!=ncclSuccess)cancel_data_group(*owner);
     return ncclInProgress;
   }
   owner->bridges={};
@@ -767,33 +797,22 @@ static ncclResult_t execute_init_group(Group& batch){
   }
   if(batch.inits[0].comm->nonblocking){
     auto owner=std::make_shared<AsyncInitGroup>();
-    auto result=std::make_shared<GroupInitResult>();
-    // Capture only immutable request inputs, never Comm or output slots.
-    struct Input {CUcontext context;int rank,ranks;unsigned timeout;std::shared_ptr<Bootstrap> boot;};
-    std::array<Input,group_comm_limit> inputs{};
+    // The proxy owns copied credentials and independent connect jobs.
+    // All launches are nonblocking; partial launch is kept reachable
+    // through every published handle until cancellation/reap completes.
     for(std::size_t i=0;i<count;++i){
       auto& item=batch.inits[i];auto& c=*item.comm;
-      inputs[i]={c.context,c.rank,c.ranks,c.timeout,item.bootstrap};
-    }
-    owner->worker=std::async(std::launch::async,[inputs=std::move(inputs),count,result]{
-      std::array<ncclResult_t,group_comm_limit> statuses{};
-      result->status=protect([&]{
-        if(!run_group_workers(count,[&](std::size_t i)noexcept{
-          return protect([&]{
-            const auto& in=inputs[i];
-            auto rc=rinfabricDistributedConnectV1(in.context,in.rank,in.ranks,&in.boot->config,in.timeout,&result->bridges[i]);
-            if(rc!=CUDA_SUCCESS)return rc==CUDA_ERROR_NOT_READY?ncclTimeout:convert(rc);
-            return result->bridges[i]?ncclSuccess:ncclInternalError;
-          });
-        },statuses))return ncclSystemError;
-        for(std::size_t i=0;i<count;++i)if(statuses[i]!=ncclSuccess)return statuses[i];
-        return ncclSuccess;
-      });
-      if(result->status!=ncclSuccess)for(auto& bridge:result->bridges)if(bridge){
-        if(rinfabricDistributedAbortV1(bridge)==CUDA_SUCCESS)bridge=0;
+      auto rc=rinfabricDistributedConnectEnqueueV1(c.context,c.rank,c.ranks,
+        &item.bootstrap->config,c.timeout,&owner->jobs[i]);
+      if(rc!=CUDA_SUCCESS||!owner->jobs[i]){
+        owner->status=rc==CUDA_SUCCESS?ncclInternalError:rc==CUDA_ERROR_NOT_READY?ncclTimeout:convert(rc);
+        break;
       }
-      return result;
-    });
+    }
+    if(owner->status!=ncclSuccess){
+      if(std::none_of(owner->jobs.begin(),owner->jobs.end(),[](auto id){return id!=0;}))return owner->status;
+      cancel_init_group(*owner);
+    }
     for(std::size_t i=0;i<count;++i){
       auto& c=*batch.inits[i].comm;c.async_init=owner;c.async_index=i;
       *batch.inits[i].output=handles[i];

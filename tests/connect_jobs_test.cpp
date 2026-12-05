@@ -36,5 +36,12 @@ int main(){
   };
   std::thread first(poll),second(poll);first.join();second.join();
   if(consumed!=1)return 4;
+  std::atomic<bool> cancelled{false};
+  auto cancel_id=jobs.start([&]{
+    auto end=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+    while(!cancelled.load()&&std::chrono::steady_clock::now()<end)std::this_thread::yield();
+    return cancelled.load()?77:0;
+  },[&]{cancelled.store(true);});
+  if(!cancel_id||!jobs.cancel(cancel_id)||!await(cancel_id,77)||jobs.cancel(cancel_id))return 5;
   return 0;
 }

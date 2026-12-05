@@ -52,6 +52,7 @@ EXPORTS
     rinfabricDistributedConnectV1
     rinfabricDistributedConnectEnqueueV1
     rinfabricDistributedConnectPollV1
+    rinfabricDistributedConnectCancelV1
     rinfabricDistributedSubmitV1
     rinfabricDistributedEnqueueV1
     rinfabricDistributedSubmitV2

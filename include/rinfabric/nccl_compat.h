@@ -110,8 +110,8 @@ RF_NCCL_API ncclResult_t ncclCommFinalize(ncclComm_t);
 RF_NCCL_API ncclResult_t ncclCommDestroy(ncclComm_t);
 // Requests cancellation of admitted transport I/O, including Close.
 // Retry on ncclInProgress until worker ownership is safely retired.
-// An unpublished initialization or already executing device RPC may
-// still require its original deadline; no forced GPU interruption.
+// Pending initialization jobs can also be cancelled before publication.
+// Already executing device RPC may still require its original deadline.
 RF_NCCL_API ncclResult_t ncclCommAbort(ncclComm_t);
 RF_NCCL_API ncclResult_t ncclBroadcast(const void*,void*,size_t,ncclDataType_t,int,ncclComm_t,cudaStream_t);
 RF_NCCL_API ncclResult_t ncclBcast(void*,size_t,ncclDataType_t,int,ncclComm_t,cudaStream_t);

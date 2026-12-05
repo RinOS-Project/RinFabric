@@ -600,3 +600,5 @@
 - [x] Add one-shot shared transport cancellation token, bounded cancellable TCP waits, TLS buffered-I/O cancellation and distributed rank cancellation API, including in-progress close lookup. TCP/TLS loopback regression cases added. NCCL Abort wiring, unpublished init-job cancellation and device/RPC cancellation remain pending. CI pending.
 
 - [x] Wire ncclCommAbort and abort polling to established distributed transport cancellation, including admitted asynchronous close and shared data-group jobs. Partial admission/terminal group errors request peer cancellation; preserve job ownership until terminal release. Unpublished initialization, blocking NCCL mutex wait and in-flight GPU/RPC cancellation remain pending. CI/GPU validation pending.
+
+- [x] Cancel unpublished connect jobs by job ID; replace NCCL async group-init supervisor with shared proxy-owned connect jobs, cancel on partial admission/failure, consume terminal results and retire unclaimed bridges. Fix shared_ptr member access causing previous CUDA CI compile failure. CI and positive GPU integration pending.
