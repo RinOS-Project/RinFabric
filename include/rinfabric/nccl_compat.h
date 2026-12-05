@@ -85,6 +85,9 @@ typedef struct ncclConfig_v23100 {
 RF_NCCL_API ncclResult_t ncclGetVersion(int*);
 RF_NCCL_API const char* ncclGetErrorString(ncclResult_t);
 RF_NCCL_API ncclResult_t ncclGetUniqueId(ncclUniqueId*);
+// In a blocking init-only group, capture the current remote context
+// at each call. Keep output storage valid through the outer GroupEnd;
+// handles are null until all local connections succeed (max four).
 RF_NCCL_API ncclResult_t ncclCommInitRank(ncclComm_t*,int,ncclUniqueId,int);
 // Blocking/default config uses the authenticated bootstrap. With
 // blocking=0, a successful launch returns ncclInProgress and a handle;

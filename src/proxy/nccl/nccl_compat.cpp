@@ -16,6 +16,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <string>
 #include <mutex>
 #include <unordered_map>
 #include <algorithm>
@@ -81,6 +82,9 @@ struct Bootstrap {
   DistributedTicket ticket{};
   DistributedBootstrapEndpoint endpoint{};
   RinFabricDistributedConfigV1 config{};
+  // Grouped initialization can outlive the calling thread's environment
+  // settings for this rank. Never keep borrowed getenv pointers.
+  std::array<std::string,5> strings{};
   unsigned timeout=default_timeout;
   ~Bootstrap(){OPENSSL_cleanse(id.data(),id.size());OPENSSL_cleanse(ticket.data(),ticket.size());}
   bool load(ncclUniqueId supplied,int rank,int ranks){
@@ -103,9 +107,13 @@ struct Bootstrap {
     config={address,static_cast<uint16_t>(port),
       std::getenv("RINFABRIC_NCCL_CA"),std::getenv("RINFABRIC_NCCL_CERT"),
       std::getenv("RINFABRIC_NCCL_KEY"),std::getenv("RINFABRIC_NCCL_SERVER_DNS"),ticket.data()};
-    return config.address&&*config.address&&config.ca_file&&*config.ca_file&&
-      config.certificate_file&&*config.certificate_file&&config.key_file&&*config.key_file&&
-      config.server_dns_name&&*config.server_dns_name;
+    const std::array<const char*,5> values{config.address,config.ca_file,
+      config.certificate_file,config.key_file,config.server_dns_name};
+    if(!std::all_of(values.begin(),values.end(),present))return false;
+    for(std::size_t i=0;i<values.size();++i)strings[i]=values[i];
+    config={strings[0].c_str(),static_cast<uint16_t>(port),strings[1].c_str(),
+      strings[2].c_str(),strings[3].c_str(),strings[4].c_str(),ticket.data()};
+    return true;
   }
 };
 // Each generated ID owns an already bound listener and one coordinator.
@@ -158,7 +166,14 @@ struct Operation {
   cudaStream_t stream=nullptr;
   size_t source=0;
 };
+struct InitRequest {
+  ncclComm_t* output=nullptr;
+  std::shared_ptr<Comm> comm;
+  std::shared_ptr<Bootstrap> bootstrap;
+};
 struct Group {
+  std::size_t init_size=0;
+  std::array<InitRequest,group_comm_limit> inits{};
   unsigned depth=0;
   bool invalid=false;
   std::size_t size=0;
@@ -252,7 +267,7 @@ ncclResult_t submit_locked(Comm& c,const Operation& op){
 ncclResult_t dispatch(RinFabricCollectiveOpV1 op,const void* send,void* recv,size_t count,
     ncclDataType_t type,ncclRedOp_t red,int root,ncclComm_t handle,cudaStream_t stream){
   return protect([&]{
-    if(group.depth&&group.invalid)return ncclInvalidUsage;
+    if(group.depth&&(group.invalid||group.init_size))return reject(ncclInvalidUsage);
     auto c=find(handle);if(!c)return reject(ncclInvalidArgument);
     const auto w=width(type);
     const bool sending=op==RINFABRIC_SEND_V3,receiving=op==RINFABRIC_RECV_V3,peer=sending||receiving;
@@ -323,17 +338,28 @@ ncclResult_t ncclGetUniqueId(ncclUniqueId* out){
 static ncclResult_t init_rank(ncclComm_t* out,int ranks,ncclUniqueId id,int rank,bool nonblocking){
   if(!out)return reject(ncclInvalidArgument);
   *out=nullptr;
-  if(group.depth)return reject(ncclInvalidUsage);
-  if(ranks<1||ranks>static_cast<int>(rank_limit)||rank<0||rank>=ranks)return ncclInvalidArgument;
-  return protect([&]{
-    Bootstrap boot;
-    if(!boot.load(id,rank,ranks))return ncclInvalidUsage;
+  if(group.depth&&(group.invalid||group.size||nonblocking||group.init_size==group.inits.size()))
+    return reject(ncclInvalidUsage);
+  if(ranks<1||ranks>static_cast<int>(rank_limit)||rank<0||rank>=ranks)return reject(ncclInvalidArgument);
+  auto result=protect([&]{
+    auto boot=std::make_shared<Bootstrap>();
+    if(!boot->load(id,rank,ranks))return ncclInvalidUsage;
     CUcontext ctx=nullptr;CUdevice device=0;
     auto rc=cuCtxGetCurrent(&ctx);if(rc!=CUDA_SUCCESS)return convert(rc);
     if(!ctx)return ncclInvalidUsage;
     rc=cuCtxGetDevice(&device);if(rc!=CUDA_SUCCESS)return convert(rc);
-    auto c=std::make_shared<Comm>();c->rank=rank;c->ranks=ranks;c->device=device;c->context=ctx;c->timeout=boot.timeout;
+    auto c=std::make_shared<Comm>();c->rank=rank;c->ranks=ranks;c->device=device;c->context=ctx;c->timeout=boot->timeout;
     c->nonblocking=nonblocking;
+    if(group.depth){
+      for(std::size_t i=0;i<group.init_size;++i){
+        const auto& prev=group.inits[i];
+        if(prev.output==out||prev.comm->context==ctx)return ncclInvalidUsage;
+        if(CRYPTO_memcmp(prev.bootstrap->id.data(),boot->id.data(),boot->id.size())==0&&
+           (prev.comm->ranks!=ranks||prev.comm->rank==rank))return ncclInvalidUsage;
+      }
+      group.inits[group.init_size++]={out,std::move(c),std::move(boot)};
+      return ncclSuccess;
+    }
     auto& r=registry();ncclComm_t handle=nullptr;
     {
       std::lock_guard lock(r.mutex);
@@ -347,14 +373,15 @@ static ncclResult_t init_rank(ncclComm_t* out,int ranks,ncclUniqueId id,int rank
       ~Rollback(){if(!committed){if(c.bridge)rinfabricDistributedAbortV1(c.bridge);erase(handle);}}} rollback{handle,*c};
     std::lock_guard lock(c->mutex);
     if(nonblocking){
-      rc=rinfabricDistributedConnectEnqueueV1(ctx,rank,ranks,&boot.config,c->timeout,&c->init_job);
+      rc=rinfabricDistributedConnectEnqueueV1(ctx,rank,ranks,&boot->config,c->timeout,&c->init_job);
       if(rc!=CUDA_SUCCESS)return convert(rc);
       rollback.committed=true;*out=handle;return ncclInProgress;
     }
-    rc=rinfabricDistributedConnectV1(ctx,rank,ranks,&boot.config,c->timeout,&c->bridge);
+    rc=rinfabricDistributedConnectV1(ctx,rank,ranks,&boot->config,c->timeout,&c->bridge);
     if(rc!=CUDA_SUCCESS)return rc==CUDA_ERROR_NOT_READY?ncclTimeout:convert(rc);
     rollback.committed=true;*out=handle;return ncclSuccess;
   });
+  return result==ncclSuccess||result==ncclInProgress?result:reject(result);
 }
 ncclResult_t ncclCommInitRank(ncclComm_t* out,int ranks,ncclUniqueId id,int rank){
   return init_rank(out,ranks,id,rank,false);
@@ -362,11 +389,11 @@ ncclResult_t ncclCommInitRank(ncclComm_t* out,int ranks,ncclUniqueId id,int rank
 ncclResult_t ncclCommInitRankConfig(ncclComm_t* out,int ranks,ncclUniqueId id,int rank,ncclConfig_t* config){
   if(!out)return reject(ncclInvalidArgument);
   *out=nullptr;
-  if(group.depth)return reject(ncclInvalidUsage);
-  if(ranks<1||ranks>static_cast<int>(rank_limit)||rank<0||rank>=ranks)return ncclInvalidArgument;
+  if(group.depth&&group.invalid)return ncclInvalidUsage;
+  if(ranks<1||ranks>static_cast<int>(rank_limit)||rank<0||rank>=ranks)return reject(ncclInvalidArgument);
   bool nonblocking=false;
   const auto valid=validate_nccl_config(config,&nonblocking);
-  if(valid!=ncclSuccess)return valid;
+  if(valid!=ncclSuccess)return reject(valid);
   return init_rank(out,ranks,id,rank,nonblocking);
 }
 ncclResult_t ncclCommCount(ncclComm_t h,int* out){
@@ -476,11 +503,58 @@ ncclResult_t ncclGroupStart(){
   if(group.invalid||group.depth==depth_limit)return reject(ncclInvalidUsage);
   ++group.depth;return ncclSuccess;
 }
+// All local handles are reserved before releasing the worker start gate.
+// A failed group publishes no handles; established idle bridges are
+// aborted, never replayed. Remote peers may already have joined.
+static ncclResult_t execute_init_group(Group& batch){
+  const auto count=batch.init_size;
+  std::array<ncclComm_t,group_comm_limit> handles{};
+  std::array<std::unique_lock<std::mutex>,group_comm_limit> locks{};
+  for(std::size_t i=0;i<count;++i)locks[i]=std::unique_lock(batch.inits[i].comm->mutex);
+  struct Rollback {
+    Group& batch;
+    std::array<ncclComm_t,group_comm_limit>& handles;
+    bool committed=false;
+    ~Rollback(){
+      if(committed)return;
+      for(std::size_t i=0;i<batch.init_size;++i){
+        auto& c=*batch.inits[i].comm;
+        if(c.bridge)rinfabricDistributedAbortV1(c.bridge);
+        if(handles[i])erase(handles[i]);
+      }
+    }
+  } rollback{batch,handles};
+  {
+    auto& r=registry();std::lock_guard lock(r.mutex);
+    if(count>rank_limit-r.comms.size()||
+       count>(std::numeric_limits<std::uintptr_t>::max)()-r.next)return ncclSystemError;
+    for(std::size_t i=0;i<count;++i){
+      const auto token=r.next++;
+      r.comms.emplace(token,batch.inits[i].comm);
+      handles[i]=reinterpret_cast<ncclComm_t>(token);
+    }
+  }
+  std::array<ncclResult_t,group_comm_limit> results{};
+  if(!run_group_workers(count,[&](std::size_t i)noexcept{
+    return protect([&]{
+      auto& item=batch.inits[i];auto& c=*item.comm;
+      const auto rc=rinfabricDistributedConnectV1(c.context,c.rank,c.ranks,
+        &item.bootstrap->config,c.timeout,&c.bridge);
+      if(rc!=CUDA_SUCCESS)return rc==CUDA_ERROR_NOT_READY?ncclTimeout:convert(rc);
+      return c.bridge?ncclSuccess:ncclInternalError;
+    });
+  },results))return ncclSystemError;
+  for(std::size_t i=0;i<count;++i)if(results[i]!=ncclSuccess)return results[i];
+  for(std::size_t i=0;i<count;++i)*batch.inits[i].output=handles[i];
+  rollback.committed=true;
+  return ncclSuccess;
+}
 ncclResult_t ncclGroupEnd(){
   if(!group.depth)return ncclInvalidUsage;
   if(--group.depth)return group.invalid?ncclInvalidUsage:ncclSuccess;
   auto batch=group;group={};
   if(batch.invalid)return ncclInvalidUsage;
+  if(batch.init_size)return protect([&]{return execute_init_group(batch);});
   if(!batch.size)return ncclSuccess;
   return protect([&]{
     const auto count=batch.partition.count;

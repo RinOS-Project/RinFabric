@@ -95,5 +95,17 @@ int main(){
   if(ncclCommInitRankConfig(&comm,1,id,0,&config)!=plain||comm)return 34;
   config.blocking=1;nonblocking=true;
   if(validate_nccl_config(&config,&nonblocking)!=ncclSuccess||nonblocking)return 35;
+  // Invalid init/config poisons the outer group before network work.
+  if(ncclGroupStart()!=ncclSuccess||ncclCommInitRank(&comm,0,id,0)!=ncclInvalidArgument||
+     comm||ncclGroupEnd()!=ncclInvalidUsage)return 36;
+  config=NCCL_CONFIG_INITIALIZER;config.magic=0;
+  if(ncclGroupStart()!=ncclSuccess||
+     ncclCommInitRankConfig(&comm,1,id,0,&config)!=ncclInvalidArgument||
+     comm||ncclGroupEnd()!=ncclInvalidUsage)return 37;
+  config=NCCL_CONFIG_INITIALIZER;config.blocking=0;
+  if(ncclGroupStart()!=ncclSuccess||ncclGroupStart()!=ncclSuccess||
+     ncclCommInitRankConfig(&comm,1,id,0,&config)!=ncclInvalidUsage||
+     comm||ncclGroupEnd()!=ncclInvalidUsage||ncclGroupEnd()!=ncclInvalidUsage)return 38;
+  if(ncclGroupStart()!=ncclSuccess||ncclGroupEnd()!=ncclSuccess)return 39;
   return 0;
 }
