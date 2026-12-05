@@ -23,6 +23,8 @@ using ConstBytes=std::span<const std::uint8_t>;
 // Receipt -> permission to write -> applied -> global confirmation.
 constexpr std::string_view join_tag="RFJOIN11",joined_tag="RFJACK11",round_tag="RFRND011",receipt_tag="RFRECV11",commit_tag="RFCOMM11",ready_tag="RFRDY011",applied_tag="RFAPPL11",confirmed_tag="RFCONF11";
 constexpr std::string_view window_joined_tag="RFJACK12",peer_window_joined_tag="RFJACK13",cycle_window_joined_tag="RFJACK14",batch_window_joined_tag="RFJACK15",adaptive_tile_joined_tag="RFJACK16",adaptive_batch_joined_tag="RFJACK17",direct_joined_tag="RFJACK18",reuse_joined_tag="RFJACK19",window_ready_tag="RFRDY012";
+constexpr std::string_view gpu_reduce_joined_tag="RFJACK24",gpu_reduce_ready_tag="RFGRDY24";
+bool gpu_reduce_request(DistributedRequest req){return req.op==2&&req.reduction==DistributedReduction::sum&&(req.type==DistributedType::f32||req.type==DistributedType::legacy);}
 constexpr std::string_view cycle_stage_joined_tag="RFJACK23",cycle_stage_tag="RFCSTG23",cycle_staged_tag="RFCACK23";
 constexpr std::string_view direct_cycle_joined_tag="RFJACK21",cycle_probe_tag="RFCPRO21",cycle_ready_tag="RFCRDY21",cycle_reuse_tag="RFCRUS21",cycle_send_tag="RFCSND21",cycle_recv_tag="RFCRCV21";
 constexpr std::string_view direct_batch_joined_tag="RFJACK20",batch_direct_tag="RFBDIR20",direct_decline_tag="RFBDNO20";
@@ -297,7 +299,7 @@ void store_sum(Bytes b,std::size_t at,float value,DistributedType type){
 }
 std::unique_ptr<DistributedRank> DistributedRank::connect(std::string_view address,std::uint16_t port,
     const TlsConfig& tls,std::size_t rank,std::size_t ranks,const DistributedTicket& ticket,TcpDeadline d,IoStatus& io,
-    std::shared_ptr<const IoCancellation> cancel,bool peer_window,bool cycle_window,bool batch_window,bool adaptive_tile,bool adaptive_batch,bool direct_peer,bool direct_reuse,bool direct_batch,bool direct_cycle,bool cycle_stage){
+    std::shared_ptr<const IoCancellation> cancel,bool peer_window,bool cycle_window,bool batch_window,bool adaptive_tile,bool adaptive_batch,bool direct_peer,bool direct_reuse,bool direct_batch,bool direct_cycle,bool cycle_stage,bool gpu_reduce){
   io=IoStatus::invalid_frame;
   if(tls.role!=TlsRole::client||!ranks||ranks>collective_rank_limit||rank>=ranks||!nonzero(ticket))return {};
   try{
@@ -305,7 +307,7 @@ std::unique_ptr<DistributedRank> DistributedRank::connect(std::string_view addre
     auto tcp=cancel?connect_tcp(address,port,d,[&]{return !cancel->requested();},std::chrono::milliseconds(20)):connect_tcp(address,port,d);
     io=tcp.status;if(io!=IoStatus::ok)return {};
     tcp.stream->set_cancellation(std::move(cancel));
-    auto config=tls;config.distributed_window=true;config.distributed_peer_window=peer_window;config.distributed_cycle_window=peer_window&&cycle_window;config.distributed_batch_window=peer_window&&cycle_window&&batch_window;config.distributed_adaptive_tile=config.distributed_batch_window&&adaptive_tile;config.distributed_adaptive_batch=config.distributed_adaptive_tile&&adaptive_batch;config.distributed_direct_peer=config.distributed_adaptive_batch&&direct_peer;config.distributed_direct_reuse=config.distributed_direct_peer&&direct_reuse;config.distributed_direct_batch=config.distributed_direct_reuse&&direct_batch;config.distributed_direct_cycle=config.distributed_direct_batch&&direct_cycle;config.distributed_cycle_stage=config.distributed_direct_cycle&&cycle_stage;
+    auto config=tls;config.distributed_window=true;config.distributed_peer_window=peer_window;config.distributed_cycle_window=peer_window&&cycle_window;config.distributed_batch_window=peer_window&&cycle_window&&batch_window;config.distributed_adaptive_tile=config.distributed_batch_window&&adaptive_tile;config.distributed_adaptive_batch=config.distributed_adaptive_tile&&adaptive_batch;config.distributed_direct_peer=config.distributed_adaptive_batch&&direct_peer;config.distributed_direct_reuse=config.distributed_direct_peer&&direct_reuse;config.distributed_direct_batch=config.distributed_direct_reuse&&direct_batch;config.distributed_direct_cycle=config.distributed_direct_batch&&direct_cycle;config.distributed_cycle_stage=config.distributed_direct_cycle&&cycle_stage;config.distributed_gpu_reduce=config.distributed_cycle_stage&&gpu_reduce;
     auto stream=TlsStream::authenticate(std::move(tcp.stream),config,d,io);if(!stream)return {};
     std::array<std::uint8_t,48> b{};tag(b,join_tag);put(b,8,rank,4);put(b,12,ranks,4);
     std::copy(ticket.begin(),ticket.end(),b.begin()+16);
@@ -313,7 +315,8 @@ std::unique_ptr<DistributedRank> DistributedRank::connect(std::string_view addre
     if(io!=IoStatus::ok)return {};
     std::array<std::uint8_t,16> joined{};
     io=stream->read_exact(joined);if(io!=IoStatus::ok)return {};
-    const bool cycle_stage_group=stream->distributed_cycle_stage()&&joined==marker(cycle_stage_joined_tag,0);
+    const bool gpu_reduce_group=stream->distributed_gpu_reduce()&&joined==marker(gpu_reduce_joined_tag,0);
+    const bool cycle_stage_group=gpu_reduce_group||(stream->distributed_cycle_stage()&&joined==marker(cycle_stage_joined_tag,0));
     const bool direct_cycle_group=cycle_stage_group||(stream->distributed_direct_cycle()&&joined==marker(direct_cycle_joined_tag,0));
     const bool direct_batch_group=direct_cycle_group||(stream->distributed_direct_batch()&&joined==marker(direct_batch_joined_tag,0));
     const bool reuse_group=direct_batch_group||(stream->distributed_direct_reuse()&&joined==marker(reuse_joined_tag,0));
@@ -325,7 +328,7 @@ std::unique_ptr<DistributedRank> DistributedRank::connect(std::string_view addre
     const bool peer_group=cycle_group||(stream->distributed_peer_window()&&joined==marker(peer_window_joined_tag,0));
     const bool window=peer_group||(stream->distributed_window()&&joined==marker(window_joined_tag,0));
     if(!window&&joined!=marker(joined_tag,0)){io=IoStatus::invalid_frame;return {};}
-    return std::unique_ptr<DistributedRank>(new DistributedRank(std::move(stream),rank,ranks,window,peer_group,cycle_group,batch_group,adaptive_group,adaptive_batch_group,direct_group,reuse_group,direct_batch_group,direct_cycle_group,cycle_stage_group));
+    return std::unique_ptr<DistributedRank>(new DistributedRank(std::move(stream),rank,ranks,window,peer_group,cycle_group,batch_group,adaptive_group,adaptive_batch_group,direct_group,reuse_group,direct_batch_group,direct_cycle_group,cycle_stage_group,gpu_reduce_group));
   }catch(...){io=IoStatus::error;return {};}
 }
 IoStatus DistributedRank::split_control(ConstBytes input,Bytes output,TcpDeadline d){
@@ -364,7 +367,7 @@ DistributedProgress DistributedRank::submit_progress(DistributedRequest req,Cons
 DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const DistributedRead& read,
     const DistributedWrite& write,TcpDeadline d,const DistributedFinish& finish,
     const DistributedPackedRead& packed_read,const DistributedPackedWrite& packed_write,
-    const DistributedPrefetchStop& stop_prefetch,bool output_window,const DistributedDirectPeer* direct){
+    const DistributedPrefetchStop& stop_prefetch,bool output_window,const DistributedDirectPeer* direct,const DistributedGpuReduce* gpu_reduce){
   DistributedProgress result{};
   auto fail=[&](IoStatus io){stream_.reset();result.io=io;return result;};
   if(!stream_)return {IoStatus::closed};
@@ -415,10 +418,44 @@ DistributedProgress DistributedRank::submit_tiles(DistributedRequest req,const D
     const bool direct_offer=direct_peer_group_&&direct&&peer_bit(direct->directory.id)&&direct->directory.allowed&&
       !(direct->routes&~direct_mask)&&(cycle_offer||(sending?bool(direct->send):
         req.op==distributed_recv_op&&direct->prepare&&direct->receive));
-    auto wire=request_wire(req,sequence_);put(wire,44,(offer?1u:0u)|(half_offer?2u:0u)|(direct_offer?4u:0u)|(direct_offer&&stage_offer?8u:0u),4);
+    const bool gpu_offer=gpu_reduce_group_&&rank_==0&&ranks_>1&&gpu_reduce_request(req)&&gpu_reduce&&
+      gpu_reduce->begin&&gpu_reduce->add&&gpu_reduce->read;
+    auto wire=request_wire(req,sequence_);put(wire,44,(offer?1u:0u)|(half_offer?2u:0u)|(direct_offer?4u:0u)|(direct_offer&&stage_offer?8u:0u)|(gpu_offer?16u:0u),4);
     auto io=stream_->write_exact(wire);if(io!=IoStatus::ok)return fail(io);
     std::array<std::uint8_t,16> ready{};
     io=stream_->read_exact(ready);if(io!=IoStatus::ok)return fail(io);
+    if(ready==marker(gpu_reduce_ready_tag,sequence_)){
+      if(!gpu_reduce_group_||!gpu_reduce_request(req)||ranks_<2||(rank_==0&&!gpu_offer))return fail(IoStatus::invalid_frame);
+      const auto cap=std::min(original_tile,distributed_gpu_reduce_tile);
+      while(result.completed<req.bytes){
+        const auto off=result.completed;
+        const auto n=static_cast<std::size_t>(std::min<std::uint64_t>(cap,req.bytes-off));
+        auto part=std::span(scratch).first(n);
+        if(rank_==0){
+          // Root input stays on device. Other contributions arrive in
+          // rank order; no user output is written during accumulation.
+          if(!gpu_reduce->begin(off,n))return fail(IoStatus::error);
+          for(std::size_t rank=1;rank<ranks_;++rank){
+            io=stream_->read_exact(part);if(io!=IoStatus::ok)return fail(io);
+            if(!gpu_reduce->add(part))return fail(IoStatus::error);
+          }
+          if(!gpu_reduce->read(part))return fail(IoStatus::error);
+          io=stream_->write_exact(part);if(io!=IoStatus::ok)return fail(io);
+        }else{
+          if(!read(off,part))return fail(IoStatus::error);
+          io=stream_->write_exact(part);if(io!=IoStatus::ok)return fail(io);
+        }
+        io=stream_->read_exact(part);if(io!=IoStatus::ok)return fail(io);
+        io=stream_->write_exact(tile_marker(receipt_tag,sequence_,off));if(io!=IoStatus::ok)return fail(io);
+        io=expect_tile(*stream_,commit_tag,sequence_,off);if(io!=IoStatus::ok)return fail(io);
+        result.write_uncertain=true;
+        if(!write(off,part)||(finish&&!finish()))return fail(IoStatus::error);
+        io=stream_->write_exact(tile_marker(applied_tag,sequence_,off));if(io!=IoStatus::ok)return fail(io);
+        io=expect_tile(*stream_,confirmed_tag,sequence_,off);if(io!=IoStatus::ok)return fail(io);
+        result.completed+=n;result.write_uncertain=false;
+      }
+      ++sequence_;result.io=IoStatus::ok;return result;
+    }
     if(direct_offer&&cycle_offer&&ready==marker(cycle_probe_tag,sequence_)){
       std::array<std::uint8_t,24> info{},outgoing{},incoming{};
       const auto routes=direct->routes&((direct->probe&&direct->reset&&direct->enable_reuse&&
@@ -930,7 +967,7 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
     std::array<std::unique_ptr<TlsStream>,collective_rank_limit> peers{};
     for(std::size_t i=0;i<(n?n:1);++i){
       auto tcp=listener.accept_until(join_deadline);if(tcp.status!=IoStatus::ok)return tcp.status;
-      auto config=tls;config.distributed_window=true;config.distributed_peer_window=true;config.distributed_cycle_window=true;config.distributed_batch_window=true;config.distributed_adaptive_tile=true;config.distributed_adaptive_batch=true;config.distributed_direct_peer=true;config.distributed_direct_reuse=true;config.distributed_direct_batch=true;config.distributed_direct_cycle=true;config.distributed_cycle_stage=true;
+      auto config=tls;config.distributed_window=true;config.distributed_peer_window=true;config.distributed_cycle_window=true;config.distributed_batch_window=true;config.distributed_adaptive_tile=true;config.distributed_adaptive_batch=true;config.distributed_direct_peer=true;config.distributed_direct_reuse=true;config.distributed_direct_batch=true;config.distributed_direct_cycle=true;config.distributed_cycle_stage=true;config.distributed_gpu_reduce=true;
       IoStatus io;auto stream=TlsStream::authenticate(std::move(tcp.stream),config,join_deadline,io);if(!stream)return io;
       std::array<std::uint8_t,48> b{};io=stream->read_exact(b);
       const auto rank=get(b,8,4),claimed=get(b,12,4);
@@ -953,7 +990,7 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
       n=static_cast<std::size_t>(expected);
       peers[rank]=std::move(stream);
     }
-    bool window_group=true,peer_window_group=true,cycle_window_group=true,batch_window_group=true,adaptive_tile_group=true,adaptive_batch_group=true,direct_peer_group=true,direct_reuse_group=true,direct_batch_group=true,direct_cycle_group=true,cycle_stage_group=true;
+    bool window_group=true,peer_window_group=true,cycle_window_group=true,batch_window_group=true,adaptive_tile_group=true,adaptive_batch_group=true,direct_peer_group=true,direct_reuse_group=true,direct_batch_group=true,direct_cycle_group=true,cycle_stage_group=true,gpu_reduce_group=true;
     for(std::size_t i=0;i<n;++i){
       window_group=window_group&&peers[i]->distributed_window();
       peer_window_group=peer_window_group&&peers[i]->distributed_peer_window();
@@ -966,9 +1003,10 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
       direct_batch_group=direct_batch_group&&peers[i]->distributed_direct_batch();
       direct_cycle_group=direct_cycle_group&&peers[i]->distributed_direct_cycle();
       cycle_stage_group=cycle_stage_group&&peers[i]->distributed_cycle_stage();
+      gpu_reduce_group=gpu_reduce_group&&peers[i]->distributed_gpu_reduce();
     }
     for(std::size_t i=0;i<n;++i){
-      auto io=peers[i]->write_exact(marker(cycle_stage_group?cycle_stage_joined_tag:direct_cycle_group?direct_cycle_joined_tag:direct_batch_group?direct_batch_joined_tag:direct_reuse_group?reuse_joined_tag:direct_peer_group?direct_joined_tag:adaptive_batch_group?adaptive_batch_joined_tag:adaptive_tile_group?adaptive_tile_joined_tag:batch_window_group?batch_window_joined_tag:cycle_window_group?cycle_window_joined_tag:peer_window_group?peer_window_joined_tag:window_group?window_joined_tag:joined_tag,0));if(io!=IoStatus::ok)return io;
+      auto io=peers[i]->write_exact(marker(gpu_reduce_group?gpu_reduce_joined_tag:cycle_stage_group?cycle_stage_joined_tag:direct_cycle_group?direct_cycle_joined_tag:direct_batch_group?direct_batch_joined_tag:direct_reuse_group?reuse_joined_tag:direct_peer_group?direct_joined_tag:adaptive_batch_group?adaptive_batch_joined_tag:adaptive_tile_group?adaptive_tile_joined_tag:batch_window_group?batch_window_joined_tag:cycle_window_group?cycle_window_joined_tag:peer_window_group?peer_window_joined_tag:window_group?window_joined_tag:joined_tag,0));if(io!=IoStatus::ok)return io;
     }
     // Per-rank reader owns its TLS connection only until it posts a
     // header, then parks. The dispatcher has exclusive access to posted
@@ -982,7 +1020,7 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
       std::size_t count=0;
       bool window=false,half=false;
       std::array<bool,distributed_batch_limit> half_messages{};
-      bool direct=false,stage=false;
+      bool direct=false,stage=false,gpu=false;
     };
     std::array<Pending,collective_rank_limit> pending{};
     std::array<std::uint64_t,collective_rank_limit> sequences{};
@@ -1056,12 +1094,13 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
               req.bytes>sh->tile&&AdaptiveTile::half(sh->tile,distributed_width(req.type,req.op))>=AdaptiveTile::min_half;
             const bool direct=(flags&4)&&((direct_peer_group&&(req.op==distributed_send_op||req.op==distributed_recv_op))||(batch&&direct_batch_group)||(req.op==distributed_cycle_op&&direct_cycle_group));
             const bool stage=(flags&8)&&direct&&cycle_stage_group&&req.op==distributed_cycle_op;
-            if(!tagged(wire,round_tag)||get(wire,8,8)!=seq||flags!=((window?1u:0u)|(half?2u:0u)|(direct?4u:0u)|(stage?8u:0u))||
+            const bool gpu=(flags&16)&&gpu_reduce_group&&rank==0&&n>1&&gpu_reduce_request(req);
+            if(!tagged(wire,round_tag)||get(wire,8,8)!=seq||flags!=((window?1u:0u)|(half?2u:0u)|(direct?4u:0u)|(stage?8u:0u)|(gpu?16u:0u))||
                (closing?(req.bytes||req.root||req.source||req.type!=DistributedType::legacy||req.reduction!=DistributedReduction::sum):
                 (seq==std::numeric_limits<std::uint64_t>::max()||(batch?!count:!shape(req,n,rank))))){
               fail_locked(IoStatus::invalid_frame);return;
             }
-            pending[rank]={true,req,seq,end,messages,count,window,half,half_messages,direct,stage};
+            pending[rank]={true,req,seq,end,messages,count,window,half,half_messages,direct,stage,gpu};
             changed.notify_all();
             // The coordinator controls the posted connection until it
             // clears ready. On stop, it will never return this peer to IO.
@@ -1081,6 +1120,29 @@ IoStatus serve_distributed_impl(TcpListener& listener,const TlsConfig& tls,
       // Tile order is implicit in the agreed shape; receipts bind both
       // the operation sequence and the exact logical byte offset.
       const auto tile=static_cast<std::size_t>(std::min<std::uint64_t>(req.bytes,half?AdaptiveTile::half(sh->tile,distributed_width(req.type,req.op)):sh->tile));
+      if(gpu_reduce_group&&pending[0].gpu&&gpu_reduce_request(req)&&n>1){
+        const auto cap=std::min(sh->tile,distributed_gpu_reduce_tile);
+        std::vector<std::uint8_t> data(static_cast<std::size_t>(std::min<std::uint64_t>(cap,req.bytes)));
+        for(std::size_t i=0;i<n;++i){auto io=peers[i]->write_exact(marker(gpu_reduce_ready_tag,sequences[i]));if(io!=IoStatus::ok)return io;}
+        for(std::uint64_t off=0;off<req.bytes;){
+          if(stopped->load())return IoStatus::closed;
+          const auto count=static_cast<std::size_t>(std::min<std::uint64_t>(cap,req.bytes-off));
+          auto part=std::span(data).first(count);
+          for(std::size_t rank=1;rank<n;++rank){
+            auto io=peers[rank]->read_exact(part);if(io!=IoStatus::ok)return io;
+            io=peers[0]->write_exact(part);if(io!=IoStatus::ok)return io;
+          }
+          auto io=peers[0]->read_exact(part);if(io!=IoStatus::ok)return io;
+          for(std::size_t rank=0;rank<n;++rank){io=peers[rank]->write_exact(part);if(io!=IoStatus::ok)return io;}
+          for(std::size_t rank=0;rank<n;++rank){io=expect_tile(*peers[rank],receipt_tag,sequences[rank],off);if(io!=IoStatus::ok)return io;}
+          for(std::size_t rank=0;rank<n;++rank){io=peers[rank]->write_exact(tile_marker(commit_tag,sequences[rank],off));if(io!=IoStatus::ok)return io;}
+          for(std::size_t rank=0;rank<n;++rank){io=expect_tile(*peers[rank],applied_tag,sequences[rank],off);if(io!=IoStatus::ok)return io;}
+          if(stopped->load())return IoStatus::closed;
+          for(std::size_t rank=0;rank<n;++rank){io=peers[rank]->write_exact(tile_marker(confirmed_tag,sequences[rank],off));if(io!=IoStatus::ok)return io;}
+          off+=count;
+        }
+        return IoStatus::ok;
+      }
       const auto factor=req.op==0?std::size_t{1}:req.op==3?n*n:n;
       std::vector<std::uint8_t> data(tile*factor);
       for(std::size_t i=0;i<n;++i){auto io=peers[i]->write_exact(marker(tensor_ready(window,half),sequences[i]));if(io!=IoStatus::ok)return io;}

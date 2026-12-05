@@ -1944,6 +1944,39 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
         };
       }
     }
+    DistributedGpuReduce gpu_reduce;
+    bool reduction_scratch=false;
+    struct RetireReductionScratch {
+      RemotePointers& p;bool& reserved;TcpDeadline end;
+      ~RetireReductionScratch(){if(reserved)p.release_gpu_reduce(end,false);}
+    } retire_reduction{*c->pointers,reduction_scratch,end};
+    if(i==0&&n>1&&code==2&&reduction==DistributedReduction::sum&&
+       (type==DistributedType::f32||type==DistributedType::legacy)&&group->connection->supports_gpu_reduce()){
+      const auto cap=static_cast<std::size_t>(std::min<std::uint64_t>(bytes,distributed_gpu_reduce_tile));
+      auto r=c->pointers->reserve_gpu_reduce(cap,end);
+      if(r.io!=IoStatus::ok)return status(r.io,r.status);
+      if(r.status==MemoryStatus::ok){
+        reduction_scratch=true;
+        gpu_reduce.begin=[&](auto off,auto len){
+          if(group->cancel->requested())return false;
+          const bool prior=leases.begin_io();
+          auto reply=c->pointers->begin_gpu_reduce(*input,in_bytes,off,len,end);
+          backend=status(reply.io,reply.status);
+          if(backend==CUDA_SUCCESS)leases.restore_prior(prior);
+          return backend==CUDA_SUCCESS;
+        };
+        gpu_reduce.add=[&](std::span<const std::uint8_t> data){
+          if(group->cancel->requested())return false;
+          auto reply=c->pointers->add_gpu_reduce(data,end);
+          backend=status(reply.io,reply.status);return backend==CUDA_SUCCESS;
+        };
+        gpu_reduce.read=[&](std::span<std::uint8_t> data){
+          if(group->cancel->requested())return false;
+          auto reply=c->pointers->read_gpu_reduce(data,end);
+          backend=status(reply.io,reply.status);return backend==CUDA_SUCCESS;
+        };
+      }else if(r.status!=MemoryStatus::limit&&r.status!=MemoryStatus::unavailable)return status(r.io,r.status);
+    }
     const auto result=group->connection->submit_tiles({code,bytes,root,type,reduction,source},
       [&](std::uint64_t off,std::span<std::uint8_t> data){
         if(!input||off>in_bytes||data.size()>in_bytes-off){backend=CUDA_ERROR_INVALID_VALUE;return false;}
@@ -1975,12 +2008,16 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
         if(!output||group->cancel->requested()){backend=CUDA_ERROR_UNKNOWN;return false;}
         leases.begin_io();
         return check(c->pointers->transfer_strided_resolved(*output,out_bytes,off,stride,shard,packed,{},end),packed.size());
-      },[&]{group->cancel->request();},true,&direct);
+      },[&]{group->cancel->request();},true,&direct,&gpu_reduce);
     // submit_tiles joins every speculative read before returning.
     // The context lock covers both owners and their sequential use
     // of the memory adapter; no callback accesses the collective TLS.
     progress->completed_shard_bytes=result.completed;
     progress->write_uncertain=result.write_uncertain?1u:0u;
+    if(result.io==IoStatus::ok&&reduction_scratch){
+      auto released=c->pointers->release_gpu_reduce(end,true);reduction_scratch=false;
+      if(auto rc=status(released.io,released.status);rc!=CUDA_SUCCESS)return rc;
+    }
     if(result.io==IoStatus::ok&&scratch){
       auto released=c->pointers->release_cycle_scratch(end,true);scratch=false;
       if(auto rc=status(released.io,released.status);rc!=CUDA_SUCCESS)return rc;

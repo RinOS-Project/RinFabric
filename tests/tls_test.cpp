@@ -3318,6 +3318,59 @@ bool distributed_inplace_cycle(const TlsConfig& client,const TlsConfig& server,u
   return ok&&(mode>=4?rc!=IoStatus::ok:rc==IoStatus::ok)&&
     (mode!=4||send_count[1].load()==0);
 }
+bool distributed_gpu_reduce_roundtrip(const TlsConfig& client,const TlsConfig& server,unsigned mode){
+  constexpr std::size_t ranks=3,bytes=distributed_gpu_reduce_tile+4;
+  auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
+  std::array<DistributedTicket,ranks> tickets{};for(std::size_t i=0;i<ranks;++i)tickets[i].fill(static_cast<std::uint8_t>(231+i));
+  const auto deadline=std::chrono::steady_clock::now()+15s;
+  auto service=std::async(std::launch::async,[&]{return serve_distributed_group(*listener,server,tickets,deadline,10s);});
+  auto rank=[&](std::size_t i){
+    IoStatus io;auto r=DistributedRank::connect("127.0.0.1",listener->port(),client,i,ranks,tickets[i],deadline,io,{},true,true,true,true,true,true,true,true,true,true,mode!=2||i!=1);
+    if(!r)return false;
+    const float value=i==0?16777216.f:i==1?1.f:-16777216.f;
+    std::vector<std::uint8_t> output(bytes);
+    const auto raw=std::bit_cast<std::array<std::uint8_t,4>>(value);
+    for(std::size_t j=0;j<bytes;j+=4)std::copy(raw.begin(),raw.end(),output.begin()+j);
+    std::vector<float> accumulator;
+    unsigned starts=0,adds=0,reads=0,host_reads=0,fences=0;
+    DistributedGpuReduce gpu;
+    if(i==0&&mode!=1){
+      gpu.begin=[&](auto off,auto n){
+        if(off!=std::uint64_t(starts)*distributed_gpu_reduce_tile)return false;
+        ++starts;accumulator.assign(n/4,value);return true;
+      };
+      gpu.add=[&](std::span<const std::uint8_t> data){
+        ++adds;if(mode==3&&starts==2)return false;
+        if(data.size()!=accumulator.size()*4)return false;
+        for(std::size_t j=0;j<accumulator.size();++j){
+          std::array<std::uint8_t,4> b{};std::copy_n(data.begin()+4*j,4,b.begin());
+          accumulator[j]+=std::bit_cast<float>(b);
+        }return true;
+      };
+      gpu.read=[&](std::span<std::uint8_t> data){
+        ++reads;if(data.size()!=accumulator.size()*4)return false;
+        for(std::size_t j=0;j<accumulator.size();++j){
+          const auto b=std::bit_cast<std::array<std::uint8_t,4>>(accumulator[j]);std::copy(b.begin(),b.end(),data.begin()+4*j);
+        }return true;
+      };
+    }
+    auto result=r->submit_tiles({2,bytes,0,DistributedType::f32,DistributedReduction::sum},
+      [&](auto off,std::span<std::uint8_t> b){++host_reads;std::copy_n(output.begin()+off,b.size(),b.begin());return true;},
+      [&](auto off,std::span<const std::uint8_t> b){std::copy(b.begin(),b.end(),output.begin()+off);return true;},
+      deadline,[&]{++fences;return mode!=4||i!=1||fences!=2;},{},{},{},false,nullptr,&gpu);
+    const bool prefix=std::all_of(output.begin(),output.begin()+distributed_gpu_reduce_tile,[](auto v){return v==0;});
+    if(mode>=3)return result.io!=IoStatus::ok&&result.completed==distributed_gpu_reduce_tile&&prefix&&
+      (mode!=3||!result.write_uncertain)&&(mode!=4||i!=1||result.write_uncertain);
+    if(result.io!=IoStatus::ok||result.completed!=bytes||result.write_uncertain||!prefix||
+       !std::all_of(output.end()-4,output.end(),[](auto v){return v==0;}))return false;
+    if(mode==0){if(i==0?(host_reads||starts!=2||adds!=4||reads!=2):host_reads!=2)return false;}
+    else if(!host_reads||starts||adds||reads)return false;
+    return r->close(deadline)==IoStatus::ok;
+  };
+  auto a=std::async(std::launch::async,rank,1),b=std::async(std::launch::async,rank,2);
+  const auto x=rank(0),y=a.get(),z=b.get();const auto rc=service.get();
+  return x&&y&&z&&(mode>=3?rc!=IoStatus::ok:rc==IoStatus::ok);
+}
 bool distributed_cycle_roundtrip(const TlsConfig& client,const TlsConfig& server,unsigned fault,unsigned window=0){
   auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
   std::array<DistributedTicket,4> tickets{};for(std::size_t i=0;i<4;++i)tickets[i].fill(static_cast<std::uint8_t>(91+i));
@@ -3648,7 +3701,10 @@ int main(int argc,char** argv){
       distributed_direct_cycle_parallel(client,server,10,false)&&distributed_direct_cycle_parallel(client,server,4,true)&&
       distributed_inplace_cycle(client,server,0)&&distributed_inplace_cycle(client,server,1)&&
       distributed_inplace_cycle(client,server,2)&&distributed_inplace_cycle(client,server,3)&&
-      distributed_inplace_cycle(client,server,4)&&distributed_inplace_cycle(client,server,5)?0:103;
+      distributed_inplace_cycle(client,server,4)&&distributed_inplace_cycle(client,server,5)&&
+      distributed_gpu_reduce_roundtrip(client,server,0)&&distributed_gpu_reduce_roundtrip(client,server,1)&&
+      distributed_gpu_reduce_roundtrip(client,server,2)&&distributed_gpu_reduce_roundtrip(client,server,3)&&
+      distributed_gpu_reduce_roundtrip(client,server,4)?0:103;
     if(mode=="--distributed-batch")return adaptive_batch_roundtrip(client,server,false)&&adaptive_batch_roundtrip(client,server,true)&&distributed_batch_roundtrip(client,server,false)&&
       distributed_batch_roundtrip(client,server,true)&&distributed_batch_roundtrip(client,server,false,1)&&
       distributed_batch_roundtrip(client,server,false,2)&&distributed_batch_roundtrip(client,server,false,3)?0:104;

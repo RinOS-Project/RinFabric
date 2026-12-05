@@ -47,6 +47,11 @@ public:
   MemoryReply send_cycle_scratch(std::size_t,std::uint64_t destination,const PeerTicket&,TcpDeadline,bool reuse);
   // On failure, do not free potentially in-flight device storage; disconnect.
   MemoryReply release_cycle_scratch(TcpDeadline,bool completed) noexcept;
+  MemoryReply reserve_gpu_reduce(std::size_t,TcpDeadline);
+  MemoryReply begin_gpu_reduce(const RemoteRange&,std::uint64_t extent,std::uint64_t off,std::size_t,TcpDeadline);
+  MemoryReply add_gpu_reduce(std::span<const std::uint8_t>,TcpDeadline);
+  MemoryReply read_gpu_reduce(std::span<std::uint8_t>,TcpDeadline);
+  MemoryReply release_gpu_reduce(TcpDeadline,bool completed) noexcept;
   MemoryReply copy(std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,TcpDeadline);
   // Both adapters must be exclusively owned and previously fenced.
   TransferResult copy_from(RemotePointers& source,std::uint64_t dst,std::uint64_t src,std::uint64_t bytes,TcpDeadline);
@@ -92,5 +97,7 @@ private:
   std::uint64_t session_;
   std::uint64_t cycle_scratch_=0;
   std::size_t cycle_scratch_bytes_=0,cycle_staged_bytes_=0;
+  std::uint64_t reduce_acc_=0,reduce_tmp_=0;
+  std::size_t reduce_capacity_=0,reduce_bytes_=0;
 };
 }
