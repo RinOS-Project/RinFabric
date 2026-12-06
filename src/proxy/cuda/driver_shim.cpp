@@ -1981,14 +1981,15 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
     DistributedDirectScatter scatter;
     bool scatter_reuse=false;
     const bool direct_allreduce=code==2&&group->connection->supports_direct_allreduce();
+    const bool narrow_direct=narrow_format&&group->connection->supports_narrow_direct()&&input&&output&&input->offset%2==0&&output->offset%2==0;
     if(n>1&&(code==3||direct_allreduce)&&reduction==DistributedReduction::sum&&
-       (type==DistributedType::f32||type==DistributedType::legacy)&&group->connection->supports_direct_scatter()){
+       (type==DistributedType::f32||type==DistributedType::legacy||narrow_direct)&&group->connection->supports_direct_scatter()){
       auto dir=c->pointers->direct_directory(scatter.directory,scatter.routes,end);
       if(dir.io!=IoStatus::ok)return status(dir.io,dir.status);
       if(dir.status!=MemoryStatus::ok&&dir.status!=MemoryStatus::unavailable)return status(dir.io,dir.status);
       if(dir.status==MemoryStatus::ok&&scatter.directory.id&&scatter.directory.allowed){
         auto r=reduction_scratch?MemoryReply{IoStatus::ok,MemoryStatus::ok}:
-          c->pointers->reserve_gpu_reduce(static_cast<std::size_t>(std::min<std::uint64_t>(bytes,distributed_gpu_reduce_tile)),end);
+          c->pointers->reserve_gpu_reduce(static_cast<std::size_t>(std::min<std::uint64_t>(bytes,distributed_gpu_reduce_tile)),end,narrow_format);
         if(r.io!=IoStatus::ok)return status(r.io,r.status);
         if(r.status==MemoryStatus::ok){
           reduction_scratch=true;
@@ -2032,7 +2033,7 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
             // Rank-order mode retains V28/V24 semantics. Otherwise the
             // negotiated ring is enabled by default for FP32 SUM.
             const auto* order=env("RINFABRIC_ALLREDUCE_ORDER");
-            if(group->connection->supports_ring_allreduce()&&(!order||std::string_view(order)!="rank")){
+            if(!narrow_format&&group->connection->supports_ring_allreduce()&&(!order||std::string_view(order)!="rank")){
               scatter.ring_send=[&](auto len,auto peer,const PeerTicket& ticket){
                 if(group->cancel->requested())return false;
                 auto r=c->pointers->send_gpu_ring(len,peer,ticket,end,scatter_reuse);
