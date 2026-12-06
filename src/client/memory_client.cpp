@@ -816,6 +816,19 @@ MemoryReply RemoteMemory::collective_copy(std::uint64_t dst,std::uint64_t doff,s
   auto r=call(MemoryOp::collective_copy,words({dst,doff,src,soff,n}),0,d);
   if(r.io!=IoStatus::ok||r.status==MemoryStatus::driver_error)stream_.reset();return r;
 }
+MemoryReply RemoteMemory::prepare_integer_reduce(TcpDeadline d){
+  if(!supports_integer_reduce())return {IoStatus::ok,MemoryStatus::unavailable};
+  auto r=call(MemoryOp::integer_reduce_prepare,{},0,d);
+  if(r.io!=IoStatus::ok||r.status==MemoryStatus::driver_error)stream_.reset();return r;
+}
+MemoryReply RemoteMemory::reduce_integer(IntegerReduce op,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t n,TcpDeadline d){
+  if(!supports_integer_reduce())return {IoStatus::ok,MemoryStatus::unavailable};
+  if(!valid_integer_reduce(op))return {IoStatus::ok,MemoryStatus::invalid};
+  const auto width=integer_reduce_width(op);
+  if(!dst||!src||!n||n>reduction_max_bytes||n%width||doff%width||soff%width||n>std::numeric_limits<std::uint64_t>::max()-doff||n>std::numeric_limits<std::uint64_t>::max()-soff||copy_graph_overlap(dst,doff,n,src,soff,n))return {IoStatus::ok,MemoryStatus::invalid};
+  auto r=call(MemoryOp::integer_reduce_apply,words({static_cast<std::uint64_t>(op),dst,doff,src,soff,n}),0,d);
+  if(r.io!=IoStatus::ok||r.status==MemoryStatus::driver_error)stream_.reset();return r;
+}
 MemoryReply RemoteMemory::prepare_arithmetic(TcpDeadline d){
   if(!supports_arithmetic())return {IoStatus::ok,MemoryStatus::unavailable};
   auto r=call(MemoryOp::arithmetic_prepare,{},0,d);

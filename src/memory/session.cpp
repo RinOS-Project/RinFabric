@@ -259,6 +259,19 @@ MemoryStatus MemorySession::narrow_reduce(NarrowReduce op,std::uint64_t dst,std:
   if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return MemoryStatus::driver_error;}
   return synchronize_context();
 }
+MemoryStatus MemorySession::reduce_integer(IntegerReduce op,std::uint64_t dst,std::uint64_t d,std::uint64_t src,std::uint64_t s,std::uint64_t n){
+  if(!backend_)return MemoryStatus::unavailable;
+  if(!valid_integer_reduce(op))return MemoryStatus::invalid;
+  const auto width=integer_reduce_width(op);
+  if(!n||n>reduction_max_bytes||n%width||d%width||s%width)return MemoryStatus::invalid;
+  auto a=resolve(dst,d,n),b=resolve(src,s,n);
+  if(!a||!b||*a%width||*b%width||(*a>=*b?*a-*b:*b-*a)<n)return MemoryStatus::invalid;
+  auto rc=backend_->prepare_integer_reduce();if(rc!=MemoryStatus::ok)return rc;
+  rc=synchronize_context();if(rc!=MemoryStatus::ok)return rc;
+  rc=backend_->reduce_integer(op,*a,*b,static_cast<std::size_t>(n));
+  if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return MemoryStatus::driver_error;}
+  return synchronize_context();
+}
 MemoryStatus MemorySession::reduce_arithmetic(NativeArithmetic op,std::uint64_t dst,std::uint64_t d,std::uint64_t src,std::uint64_t s,std::uint64_t n,unsigned divisor){
   if(!backend_)return MemoryStatus::unavailable;
   if(!valid_native_arithmetic(op))return MemoryStatus::invalid;

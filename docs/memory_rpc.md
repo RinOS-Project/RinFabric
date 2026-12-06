@@ -167,3 +167,7 @@ Capability 44 gates arithmetic_prepare (120, empty) and arithmetic_apply (121, s
 ### V43 narrow product and average
 
 Extension 45 gates narrow product add-phase modes 20–23 (FP16, BF16, E4M3FN, E5M2). They decode source values to FP32 and use mul.rn.f32 in the FP32 accumulator. FP8 additionally requires extension 40. The original init, SUM and finish modes are unchanged. Narrow AVG reuses SUM add and the native FP32 divide from extension 44 on the entire expanded accumulator before finish; no extra wire operation is necessary. Extension 45 requires both narrow and arithmetic capabilities.
+
+### V44 integer reductions
+
+Extension 46 gates integer_reduce_prepare (122, empty request) and integer_reduce_apply (123, six u64 words: mode, destination handle/offset, source handle/offset, bytes). Mode = type index * 4 + operation (0 SUM, 1 PROD, 2 MAX, 3 MIN), types i8/u8/i32/u32/i64/u64 in order. Three server-owned PTX entries implement modular low-bit SUM/PROD and unsigned comparison with a sign-bit flip for signed extrema. No float conversion, saturation or signed C++ overflow. Range, overlap, alignment and 2 MiB cap plus context fences are mandatory. Exact integer AVG is a separate widened-accumulator implementation.

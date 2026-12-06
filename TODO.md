@@ -700,3 +700,5 @@
 - [x] V43 narrow PROD primitive: extension 45, modes 20–23 and width-aware validation, existing FP32 final divide reused for AVG. Distributed integration and hardware validation pending.
 
 - [x] V43 narrow FP16/BF16/FP8 PROD/AVG Root and Direct integration, expanded-accumulator final division, mixed V42 fallback and direct callback tests. Hardware/JIT and CI pending; Ring/Tree and integer operations remain.
+
+- [x] V44 integer GPU primitive for six storage types and SUM/PROD/MAX/MIN: extension 46, RPC 122/123, modular overflow and sign-aware order. Distributed integration, exact integer AVG, CI and hardware validation pending.

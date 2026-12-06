@@ -132,6 +132,7 @@ public:
   Launch kernel_launch=nullptr;
   void* reduction_module=nullptr;void* reduction_fn=nullptr;
   void* narrow_module=nullptr;void* narrow_fn=nullptr;
+  void* integer_module=nullptr;std::array<void*,3> integer_fns{};
   void* arithmetic_module=nullptr;std::array<void*,4> arithmetic_fns{};
   void* extrema_module=nullptr;void* extrema_f32_fn=nullptr;void* extrema_f64_fn=nullptr;
   void* reduction_f64_module=nullptr;void* reduction_f64_fn=nullptr;
@@ -289,6 +290,32 @@ public:
     auto count=static_cast<std::uint32_t>(elements),mode=static_cast<std::uint32_t>(op);
     void* params[]{&dst,&src,&count,&mode};
     return invoke([&]{return kernel_launch(narrow_fn,(count+255)/256,1,1,256,1,1,0,nullptr,params,nullptr);});
+  }
+  MemoryStatus prepare_integer_reduce()override{
+    if(poisoned||std::this_thread::get_id()!=owner)return MemoryStatus::driver_error;
+    if(integer_fns[2])return MemoryStatus::ok;
+    if(!module_load||!module_unload||!function_get||!kernel_launch||!context_sync)return MemoryStatus::unavailable;
+    auto rc=invoke([&]{return module_load(&integer_module,bounded_integer_ptx);});
+    if(rc!=MemoryStatus::ok||!integer_module){
+      if(poisoned||integer_module)return MemoryStatus::driver_error;
+      return MemoryStatus::unavailable;
+    }
+    constexpr const char* names[]{"rf_integer_8","rf_integer_32","rf_integer_64"};
+    for(unsigned i=0;i<3;++i){
+      rc=invoke([&]{return function_get(&integer_fns[i],integer_module,names[i]);});
+      if(rc!=MemoryStatus::ok||!integer_fns[i]){poisoned=true;return MemoryStatus::driver_error;}
+    }
+    return MemoryStatus::ok;
+  }
+  MemoryStatus reduce_integer(IntegerReduce op,DeviceAddress dst,DeviceAddress src,std::size_t bytes)override{
+    if(!valid_integer_reduce(op))return MemoryStatus::invalid;
+    const auto width=integer_reduce_width(op);
+    if(!bytes||bytes>reduction_max_bytes||bytes%width||dst%width||src%width||
+       (dst>=src?dst-src:src-dst)<bytes)return MemoryStatus::invalid;
+    auto rc=prepare_integer_reduce();if(rc!=MemoryStatus::ok)return rc;
+    auto count=static_cast<std::uint32_t>(bytes/width),mode=static_cast<std::uint32_t>(integer_reduce_operation(op)),signed_order=static_cast<std::uint32_t>(integer_reduce_signed(op));
+    void* params[]{&dst,&src,&count,&mode,&signed_order};
+    return invoke([&]{return kernel_launch(integer_fns[static_cast<unsigned>(op)/8],(count+255)/256,1,1,256,1,1,0,nullptr,params,nullptr);});
   }
   MemoryStatus prepare_arithmetic()override{
     if(poisoned||std::this_thread::get_id()!=owner)return MemoryStatus::driver_error;
@@ -546,7 +573,7 @@ public:
     if(!release_scratch_pool()||!release_peer_stream()||!release_copies())return MemoryStatus::driver_error;
     if(use_staging&&(!release_downloads()||!release_uploads()||!release_staging()))return MemoryStatus::driver_error;
     if(destroy(ctx)!=0){poisoned=true;return MemoryStatus::driver_error;}
-    ctx=nullptr;reduction_module=nullptr;reduction_fn=nullptr;narrow_module=nullptr;narrow_fn=nullptr;reduction_f64_module=nullptr;reduction_f64_fn=nullptr;extrema_module=extrema_f32_fn=extrema_f64_fn=nullptr;arithmetic_module=nullptr;arithmetic_fns.fill(nullptr);
+    ctx=nullptr;reduction_module=nullptr;reduction_fn=nullptr;narrow_module=nullptr;narrow_fn=nullptr;reduction_f64_module=nullptr;reduction_f64_fn=nullptr;extrema_module=extrema_f32_fn=extrema_f64_fn=nullptr;arithmetic_module=nullptr;arithmetic_fns.fill(nullptr);integer_module=nullptr;integer_fns.fill(nullptr);
     gdr_aead_module=gdr_xor_fn=gdr_partial_fn=gdr_tag_fn=gdr_verify_fn=nullptr;gdr_aead_validated=gdr_aead_rejected=false;
     if(create_context(&ctx,0,device)!=0){poisoned=true;return MemoryStatus::driver_error;}
     Context popped=nullptr;

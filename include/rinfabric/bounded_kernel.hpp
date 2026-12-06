@@ -329,6 +329,156 @@ DONE:
 )ptx";
 // Private fixed kernels; preserve rank-ordered CPU NaN/zero policy.
 // Private arithmetic module; final division is in the native accumulator width.
+// Native integer reductions use low-bit modular arithmetic and sign-bit ordering.
+inline constexpr char bounded_integer_ptx[]=R"ptx(
+.version 6.0
+.target sm_50
+.address_size 64
+.visible .entry rf_integer_8(
+ .param .u64 dst, .param .u64 src, .param .u32 count, .param .u32 mode, .param .u32 signed_order
+){
+ .reg .pred %p<5>;
+ .reg .b32 %r<8>;
+ .reg .b64 %rd<6>;
+ .reg .b32 %v<5>;
+ ld.param.u64 %rd1,[dst];
+ ld.param.u64 %rd2,[src];
+ ld.param.u32 %r1,[count];
+ ld.param.u32 %r6,[mode];
+ ld.param.u32 %r7,[signed_order];
+ mov.u32 %r2,%ctaid.x;
+ mov.u32 %r3,%ntid.x;
+ mov.u32 %r4,%tid.x;
+ mad.lo.u32 %r5,%r2,%r3,%r4;
+ setp.ge.u32 %p0,%r5,%r1;
+ @%p0 bra DONE_8;
+ mul.wide.u32 %rd3,%r5,1;
+ add.u64 %rd4,%rd1,%rd3;
+ add.u64 %rd5,%rd2,%rd3;
+ ld.global.u8 %v0,[%rd4];
+ ld.global.u8 %v1,[%rd5];
+ setp.eq.u32 %p1,%r6,0;
+ @%p1 bra SUM_8;
+ setp.eq.u32 %p1,%r6,1;
+ @%p1 bra PROD_8;
+ setp.ne.u32 %p2,%r7,0;
+ mov.b32 %v2,%v0;
+ mov.b32 %v3,%v1;
+ @%p2 xor.b32 %v2,%v2,0x80;
+ @%p2 xor.b32 %v3,%v3,0x80;
+ setp.eq.u32 %p3,%r6,2;
+ @%p3 setp.lt.u32 %p4,%v2,%v3;
+ @!%p3 setp.gt.u32 %p4,%v2,%v3;
+ @!%p4 bra DONE_8;
+ mov.b32 %v4,%v1;
+ bra STORE_8;
+SUM_8:
+ add.u32 %v4,%v0,%v1;
+ bra STORE_8;
+PROD_8:
+ mul.lo.u32 %v4,%v0,%v1;
+STORE_8:
+ st.global.u8 [%rd4],%v4;
+DONE_8:
+ ret;
+}
+.visible .entry rf_integer_32(
+ .param .u64 dst, .param .u64 src, .param .u32 count, .param .u32 mode, .param .u32 signed_order
+){
+ .reg .pred %p<5>;
+ .reg .b32 %r<8>;
+ .reg .b64 %rd<6>;
+ .reg .b32 %v<5>;
+ ld.param.u64 %rd1,[dst];
+ ld.param.u64 %rd2,[src];
+ ld.param.u32 %r1,[count];
+ ld.param.u32 %r6,[mode];
+ ld.param.u32 %r7,[signed_order];
+ mov.u32 %r2,%ctaid.x;
+ mov.u32 %r3,%ntid.x;
+ mov.u32 %r4,%tid.x;
+ mad.lo.u32 %r5,%r2,%r3,%r4;
+ setp.ge.u32 %p0,%r5,%r1;
+ @%p0 bra DONE_32;
+ mul.wide.u32 %rd3,%r5,4;
+ add.u64 %rd4,%rd1,%rd3;
+ add.u64 %rd5,%rd2,%rd3;
+ ld.global.u32 %v0,[%rd4];
+ ld.global.u32 %v1,[%rd5];
+ setp.eq.u32 %p1,%r6,0;
+ @%p1 bra SUM_32;
+ setp.eq.u32 %p1,%r6,1;
+ @%p1 bra PROD_32;
+ setp.ne.u32 %p2,%r7,0;
+ mov.b32 %v2,%v0;
+ mov.b32 %v3,%v1;
+ @%p2 xor.b32 %v2,%v2,0x80000000;
+ @%p2 xor.b32 %v3,%v3,0x80000000;
+ setp.eq.u32 %p3,%r6,2;
+ @%p3 setp.lt.u32 %p4,%v2,%v3;
+ @!%p3 setp.gt.u32 %p4,%v2,%v3;
+ @!%p4 bra DONE_32;
+ mov.b32 %v4,%v1;
+ bra STORE_32;
+SUM_32:
+ add.u32 %v4,%v0,%v1;
+ bra STORE_32;
+PROD_32:
+ mul.lo.u32 %v4,%v0,%v1;
+STORE_32:
+ st.global.u32 [%rd4],%v4;
+DONE_32:
+ ret;
+}
+.visible .entry rf_integer_64(
+ .param .u64 dst, .param .u64 src, .param .u32 count, .param .u32 mode, .param .u32 signed_order
+){
+ .reg .pred %p<5>;
+ .reg .b32 %r<8>;
+ .reg .b64 %rd<6>;
+ .reg .b64 %v<5>;
+ ld.param.u64 %rd1,[dst];
+ ld.param.u64 %rd2,[src];
+ ld.param.u32 %r1,[count];
+ ld.param.u32 %r6,[mode];
+ ld.param.u32 %r7,[signed_order];
+ mov.u32 %r2,%ctaid.x;
+ mov.u32 %r3,%ntid.x;
+ mov.u32 %r4,%tid.x;
+ mad.lo.u32 %r5,%r2,%r3,%r4;
+ setp.ge.u32 %p0,%r5,%r1;
+ @%p0 bra DONE_64;
+ mul.wide.u32 %rd3,%r5,8;
+ add.u64 %rd4,%rd1,%rd3;
+ add.u64 %rd5,%rd2,%rd3;
+ ld.global.u64 %v0,[%rd4];
+ ld.global.u64 %v1,[%rd5];
+ setp.eq.u32 %p1,%r6,0;
+ @%p1 bra SUM_64;
+ setp.eq.u32 %p1,%r6,1;
+ @%p1 bra PROD_64;
+ setp.ne.u32 %p2,%r7,0;
+ mov.b64 %v2,%v0;
+ mov.b64 %v3,%v1;
+ @%p2 xor.b64 %v2,%v2,0x8000000000000000;
+ @%p2 xor.b64 %v3,%v3,0x8000000000000000;
+ setp.eq.u32 %p3,%r6,2;
+ @%p3 setp.lt.u64 %p4,%v2,%v3;
+ @!%p3 setp.gt.u64 %p4,%v2,%v3;
+ @!%p4 bra DONE_64;
+ mov.b64 %v4,%v1;
+ bra STORE_64;
+SUM_64:
+ add.u64 %v4,%v0,%v1;
+ bra STORE_64;
+PROD_64:
+ mul.lo.u64 %v4,%v0,%v1;
+STORE_64:
+ st.global.u64 [%rd4],%v4;
+DONE_64:
+ ret;
+}
+)ptx";
 inline constexpr char bounded_arithmetic_ptx[]=R"ptx(
 .version 6.0
 .target sm_50

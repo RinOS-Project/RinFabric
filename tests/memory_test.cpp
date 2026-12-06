@@ -51,6 +51,12 @@ struct Fake final:MemoryBackend{
   unsigned narrow_calls=0;
   MemoryStatus prepare_narrow_reduce()override{return MemoryStatus::ok;}
   MemoryStatus narrow_reduce(NarrowReduce,DeviceAddress,DeviceAddress,std::size_t)override{++narrow_calls;return MemoryStatus::ok;}
+  unsigned integer_calls=0;
+  MemoryStatus prepare_integer_reduce()override{return MemoryStatus::ok;}
+  MemoryStatus reduce_integer(IntegerReduce op,DeviceAddress d,DeviceAddress s,std::size_t n)override{
+    ++integer_calls;const auto w=integer_reduce_width(op),red=integer_reduce_operation(op);const auto sign=integer_reduce_signed(op)?std::uint64_t{1}<<(w*8-1):0;
+    for(std::size_t i=0;i<n;i+=w){std::uint64_t a=0,b=0;for(unsigned j=0;j<w;++j){a|=std::uint64_t(data[d+i+j])<<(8*j);b|=std::uint64_t(data[s+i+j])<<(8*j);}auto z=red==0?a+b:red==1?a*b:red==2?((a^sign)<(b^sign)?b:a):((a^sign)>(b^sign)?b:a);for(unsigned j=0;j<w;++j)data[d+i+j]=static_cast<std::uint8_t>(z>>(8*j));}return MemoryStatus::ok;
+  }
   unsigned arithmetic_calls=0;
   MemoryStatus prepare_arithmetic()override{return MemoryStatus::ok;}
   MemoryStatus reduce_arithmetic(NativeArithmetic op,DeviceAddress d,DeviceAddress s,std::size_t n,unsigned divisor)override{
@@ -106,6 +112,25 @@ struct Fake final:MemoryBackend{
 };
 static int run_memory_test(){
   unsigned frees=0;
+  {
+    unsigned local_frees=0;auto f=std::make_unique<Fake>(local_frees);auto* raw=f.get();raw->next=8;
+    MemorySession m(std::move(f),64,4);auto a=m.allocate(24),b=m.allocate(24);
+    if(a.status!=MemoryStatus::ok||b.status!=MemoryStatus::ok)return 252;
+    for(unsigned mode=0;mode<24;++mode){
+      const auto op=static_cast<IntegerReduce>(mode);const auto w=integer_reduce_width(op),red=integer_reduce_operation(op);
+      const auto mask=std::numeric_limits<std::uint64_t>::max()>>(64-8*w);
+      const auto high=std::uint64_t{1}<<(8*w-1);
+      std::array<std::uint8_t,8> x{},y{},z{};for(unsigned j=0;j<w;++j){x[j]=static_cast<std::uint8_t>(mask>>(8*j));y[j]=static_cast<std::uint8_t>(2u>>(j<4?8*j:0));if(j>=4)y[j]=0;}
+      const auto expected=red==0?1u:red==1?mask-1:red==2?(integer_reduce_signed(op)?2:mask):(integer_reduce_signed(op)?mask:2);
+      if(m.upload(a.handle,0,std::span(x).first(w))!=MemoryStatus::ok||m.upload(b.handle,0,std::span(y).first(w))!=MemoryStatus::ok||
+         m.reduce_integer(op,a.handle,0,b.handle,0,w)!=MemoryStatus::ok||m.download(a.handle,0,std::span(z).first(w))!=MemoryStatus::ok)return 253;
+      for(unsigned j=0;j<w;++j)if(z[j]!=static_cast<std::uint8_t>(expected>>(8*j)))return 254;
+      (void)high;
+    }
+    if(raw->integer_calls!=24||m.reduce_integer(static_cast<IntegerReduce>(24),a.handle,0,b.handle,0,8)!=MemoryStatus::invalid||
+       m.reduce_integer(IntegerReduce::i64_sum,a.handle,1,b.handle,0,8)!=MemoryStatus::invalid||
+       m.reduce_integer(IntegerReduce::u8_prod,a.handle,0,a.handle,1,8)!=MemoryStatus::invalid||raw->integer_calls!=24)return 255;
+  }
   {
     unsigned local_frees=0;auto f=std::make_unique<Fake>(local_frees);auto* raw=f.get();raw->next=8;
     MemorySession m(std::move(f),64,4);auto a=m.allocate(24),b=m.allocate(24);
