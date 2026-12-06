@@ -3600,7 +3600,11 @@ bool distributed_direct_allreduce_roundtrip(const TlsConfig& client,const TlsCon
 template<std::size_t ranks=4>
 bool distributed_ring_allreduce_roundtrip(const TlsConfig& client,const TlsConfig& server,unsigned mode){
   constexpr std::size_t cap=distributed_gpu_reduce_tile;
-  const std::size_t bytes=mode==6||mode==8?4:mode==7?(ranks+1)*4:ranks*cap+8;
+  const std::size_t bytes=mode==6||mode==8?4:mode==7||mode==9?(ranks+1)*4:ranks*cap+8;
+  auto ring_rank=[&](std::size_t pos){return mode==9&&pos==1?std::size_t{2}:mode==9&&pos==2?std::size_t{1}:pos;};
+  auto position=ring_rank; // the permutation is its own inverse
+  auto next_rank=[&](std::size_t i){return ring_rank((position(i)+1)%ranks);};
+  auto prev_rank=[&](std::size_t i){return ring_rank((position(i)+ranks-1)%ranks);};
   auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
   std::array<DistributedTicket,ranks> tickets{};for(std::size_t i=0;i<ranks;++i)tickets[i].fill(static_cast<std::uint8_t>(211+i));
   const auto deadline=std::chrono::steady_clock::now()+20s;
@@ -3616,11 +3620,11 @@ bool distributed_ring_allreduce_roundtrip(const TlsConfig& client,const TlsConfi
     if(mode!=1)out=in;
     const auto& input=mode==1?in:out;
     unsigned sent=0,prepared=0,host=0,commits=0,distribution=0;std::size_t receive_at=0,receive_n=0;unsigned next=0;
-    DistributedDirectScatter d;d.directory={i+1,peer_bit((i+1)%ranks+1)|peer_bit((i+ranks-1)%ranks+1)};d.routes=direct_rdma;
+    DistributedDirectScatter d;d.directory={i+1,peer_bit(next_rank(i)+1)|peer_bit(prev_rank(i)+1)};d.routes=direct_rdma;
     bool reuse=false;unsigned probes=0,resets=0;
     if(mode>=7)d.routes|=direct_reuse|direct_rdma_reuse;
-    d.probe=[&](auto peer,bool outgoing){++probes;return peer==(outgoing?(i+1)%ranks:(i+ranks-1)%ranks)+1?(outgoing?0:1):-1;};
-    d.reset=[&](auto peer,bool outgoing){++resets;return peer==(outgoing?(i+1)%ranks:(i+ranks-1)%ranks)+1;};
+    d.probe=[&](auto peer,bool outgoing){++probes;return peer==(outgoing?next_rank(i):prev_rank(i))+1?(outgoing?0:1):-1;};
+    d.reset=[&](auto peer,bool outgoing){++resets;return peer==(outgoing?next_rank(i):prev_rank(i))+1;};
     d.select_reuse=[&](bool enabled){reuse=enabled;};
     if(mode==3&&i==1)d.directory.allowed=peer_bit(1);
     auto put=[&](std::uint64_t off,std::size_t len,std::uint64_t peer,const PeerTicket& ticket,const std::vector<float>& data){
@@ -3638,7 +3642,7 @@ bool distributed_ring_allreduce_roundtrip(const TlsConfig& client,const TlsConfi
     d.local=[&](auto off,auto len,bool first){if(!first||off+len>bytes)return false;acc.assign(input.begin()+off/4,input.begin()+(off+len)/4);return true;};
     d.send=[&](auto off,auto len,auto peer,const PeerTicket& t){return put(off,len,peer,t,input);};
     d.prepare=[&](auto len,auto peer,auto routes,PeerTicket& t){
-      if(peer!=(i+ranks-1)%ranks+1||routes!=d.routes)return false;
+      if(peer!=prev_rank(i)+1||routes!=d.routes)return false;
       receive_n=len;++prepared;t.port=static_cast<std::uint16_t>(210+i);t.token.fill(1);return true;
     };
     d.receive=[&](auto len,bool first){return wait()&&len==receive_n&&!(mode==4&&i==1&&commits==1)&&add(std::span(mail[i]).first(len/4),first);};
@@ -3647,7 +3651,7 @@ bool distributed_ring_allreduce_roundtrip(const TlsConfig& client,const TlsConfi
       std::copy(acc.begin(),acc.end(),out.begin()+off/4);++commits;next=0;return true;
     };
     d.ring_send=[&](auto len,auto peer,const PeerTicket& t){
-      const auto dst=(i+1)%ranks;
+      const auto dst=next_rank(i);
       if(reuse!=(mode>=7)||peer!=dst+1||t.port!=210+dst||acc.size()*4!=len)return false;
       std::copy(acc.begin(),acc.end(),mail[dst].begin());++sent;ready[dst].fetch_add(1);return true;
     };
@@ -3661,9 +3665,9 @@ bool distributed_ring_allreduce_roundtrip(const TlsConfig& client,const TlsConfi
       if(alternate.size()*4!=len)return false;
       acc.swap(alternate);alternate.clear();return true;
     };
-    d.reduced_send=[&](auto off,auto len,auto peer,const PeerTicket& t){return reuse==(mode>=7)&&peer==(i+1)%ranks+1&&put(off,len,peer,t,out);};
+    d.reduced_send=[&](auto off,auto len,auto peer,const PeerTicket& t){return reuse==(mode>=7)&&peer==next_rank(i)+1&&put(off,len,peer,t,out);};
     d.gather_prepare=[&](auto off,auto len,auto peer,auto routes,PeerTicket& t){
-      if(peer!=(i+ranks-1)%ranks+1||routes!=d.routes||off+len>bytes)return false;
+      if(peer!=prev_rank(i)+1||routes!=d.routes||off+len>bytes)return false;
       receive_at=off;receive_n=len;++prepared;t.port=static_cast<std::uint16_t>(210+i);t.token.fill(2);return true;
     };
     d.gather_receive=[&]{
@@ -3681,8 +3685,8 @@ bool distributed_ring_allreduce_roundtrip(const TlsConfig& client,const TlsConfi
         const auto chunk=std::min<std::size_t>(cap/4,(bytes/4-base+ranks-1)/ranks);
         const auto owner=(j-base)/chunk;
         auto value=[&](auto rank){return rank==0?16777216.f:rank==1?1.f:rank==2?-16777216.f+static_cast<float>(2*(j%13)):4.f;};
-        const auto start=mode==2||mode==3?std::size_t{0}:(owner+1)%ranks;
-        float expected=value(start);for(std::size_t k=1;k<ranks;++k)expected+=value((start+k)%ranks);
+        const auto start=mode==2||mode==3?std::size_t{0}:next_rank(owner);
+        float expected=value(start);for(std::size_t k=1;k<ranks;++k)expected+=value(mode==2||mode==3?(start+k)%ranks:ring_rank((position(start)+k)%ranks));
         if(out[j]!=expected)return false;
       }return true;
     };
@@ -3706,7 +3710,8 @@ bool distributed_tree_allreduce_roundtrip(const TlsConfig& client,const TlsConfi
   auto service=std::async(std::launch::async,[&]{return serve_distributed_group(*listener,server,tickets,deadline,15s);});
   std::array<std::vector<float>,ranks> mail;for(auto& b:mail)b.resize(cap/4);
   std::array<std::atomic<unsigned>,ranks> ready{};
-  auto neighbors=[](std::size_t rank){
+  auto neighbors=[&](std::size_t rank){
+    if(mode==7){std::uint64_t mask=0;if(rank)return peer_bit(1);for(std::size_t i=1;i<ranks;++i)mask|=peer_bit(i+1);return mask;}
     std::uint64_t mask=0;
     for(std::size_t stride=1;stride<ranks;stride*=2){
       const auto pos=rank%(2*stride);
@@ -4117,15 +4122,23 @@ int main(int argc,char** argv){
     if(mode=="--distributed-gpu-reduce")return distributed_gpu_reduce_roundtrip(client,server,0)&&distributed_gpu_reduce_roundtrip(client,server,1)&&
       distributed_gpu_reduce_roundtrip(client,server,2)&&distributed_gpu_reduce_roundtrip(client,server,3)&&
       distributed_gpu_reduce_roundtrip(client,server,4)?0:103;
-    if(mode=="--distributed-direct-scatter")return distributed_direct_scatter_roundtrip(client,server,0)&&distributed_direct_scatter_roundtrip(client,server,1)&&
-      distributed_direct_scatter_roundtrip(client,server,2)&&distributed_direct_scatter_roundtrip(client,server,3)&&
-      distributed_direct_scatter_roundtrip(client,server,4)&&distributed_direct_scatter_roundtrip(client,server,5)&&
-      distributed_direct_scatter_roundtrip(client,server,6)&&distributed_direct_scatter_roundtrip(client,server,7)&&
-      distributed_direct_scatter_roundtrip(client,server,8)&&distributed_direct_scatter_roundtrip(client,server,9)?0:103;
-    if(mode=="--distributed-direct-gather")return distributed_direct_gather_roundtrip(client,server,0)&&distributed_direct_gather_roundtrip(client,server,1)&&
-      distributed_direct_gather_roundtrip(client,server,2)&&distributed_direct_gather_roundtrip(client,server,3)&&
-      distributed_direct_gather_roundtrip(client,server,4)&&distributed_direct_gather_roundtrip(client,server,5)&&
-      distributed_direct_gather_roundtrip(client,server,6)?0:103;
+    if(mode=="--distributed-direct-scatter-0")return distributed_direct_scatter_roundtrip(client,server,0)?0:103;
+    if(mode=="--distributed-direct-scatter-1")return distributed_direct_scatter_roundtrip(client,server,1)?0:103;
+    if(mode=="--distributed-direct-scatter-2")return distributed_direct_scatter_roundtrip(client,server,2)?0:103;
+    if(mode=="--distributed-direct-scatter-3")return distributed_direct_scatter_roundtrip(client,server,3)?0:103;
+    if(mode=="--distributed-direct-scatter-4")return distributed_direct_scatter_roundtrip(client,server,4)?0:103;
+    if(mode=="--distributed-direct-scatter-5")return distributed_direct_scatter_roundtrip(client,server,5)?0:103;
+    if(mode=="--distributed-direct-scatter-6")return distributed_direct_scatter_roundtrip(client,server,6)?0:103;
+    if(mode=="--distributed-direct-scatter-7")return distributed_direct_scatter_roundtrip(client,server,7)?0:103;
+    if(mode=="--distributed-direct-scatter-8")return distributed_direct_scatter_roundtrip(client,server,8)?0:103;
+    if(mode=="--distributed-direct-scatter-9")return distributed_direct_scatter_roundtrip(client,server,9)?0:103;
+    if(mode=="--distributed-direct-gather-0")return distributed_direct_gather_roundtrip(client,server,0)?0:103;
+    if(mode=="--distributed-direct-gather-1")return distributed_direct_gather_roundtrip(client,server,1)?0:103;
+    if(mode=="--distributed-direct-gather-2")return distributed_direct_gather_roundtrip(client,server,2)?0:103;
+    if(mode=="--distributed-direct-gather-3")return distributed_direct_gather_roundtrip(client,server,3)?0:103;
+    if(mode=="--distributed-direct-gather-4")return distributed_direct_gather_roundtrip(client,server,4)?0:103;
+    if(mode=="--distributed-direct-gather-5")return distributed_direct_gather_roundtrip(client,server,5)?0:103;
+    if(mode=="--distributed-direct-gather-6")return distributed_direct_gather_roundtrip(client,server,6)?0:103;
     if(mode=="--distributed-direct-allreduce")return distributed_direct_allreduce_roundtrip(client,server,0)&&distributed_direct_allreduce_roundtrip(client,server,1)&&
       distributed_direct_allreduce_roundtrip(client,server,2)&&distributed_direct_allreduce_roundtrip(client,server,3)&&
       distributed_direct_allreduce_roundtrip(client,server,4)&&distributed_direct_allreduce_roundtrip(client,server,5)&&
@@ -4135,6 +4148,8 @@ int main(int argc,char** argv){
       distributed_ring_allreduce_roundtrip(client,server,4)&&distributed_ring_allreduce_roundtrip(client,server,5)&&
       distributed_ring_allreduce_roundtrip(client,server,6)&&
       distributed_ring_allreduce_roundtrip<5>(client,server,7)&&distributed_ring_allreduce_roundtrip<3>(client,server,8)?0:103;
+    if(mode=="--distributed-topology-ring")return distributed_ring_allreduce_roundtrip<4>(client,server,9)?0:109;
+    if(mode=="--distributed-topology-tree")return distributed_tree_allreduce_roundtrip<5>(client,server,7)?0:110;
     if(mode=="--distributed-tree-allreduce")return distributed_tree_allreduce_roundtrip<5>(client,server,0)&&
       distributed_tree_allreduce_roundtrip<4>(client,server,1)&&distributed_tree_allreduce_roundtrip<5>(client,server,2)&&
       distributed_tree_allreduce_roundtrip<5>(client,server,3)&&distributed_tree_allreduce_roundtrip<2>(client,server,0)?0:107;
