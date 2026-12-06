@@ -698,3 +698,5 @@
 - [x] V42 FP32/FP64 native PROD/AVG Root and Direct collective integration, final division by rank count, mixed V41 fallback and root callback tests. Direct-specific arithmetic regression, narrow arithmetic, Ring/Tree, CI and hardware validation pending.
 
 - [x] V43 narrow PROD primitive: extension 45, modes 20–23 and width-aware validation, existing FP32 final divide reused for AVG. Distributed integration and hardware validation pending.
+
+- [x] V43 narrow FP16/BF16/FP8 PROD/AVG Root and Direct integration, expanded-accumulator final division, mixed V42 fallback and direct callback tests. Hardware/JIT and CI pending; Ring/Tree and integer operations remain.

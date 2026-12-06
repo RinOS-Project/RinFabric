@@ -516,3 +516,7 @@ V35 negotiates `rf-windowO` and `RFJACK35` across all ranks; mixed V34 groups re
 ### V42 native floating PROD and AVG
 
 `rf-windowU` / `RFJACK42` gates FP32/FP64 PROD and AVG in rank-ordered Root and Direct ReduceScatter/AllReduce. Capability 44 and successful module preparation precede offers. PROD uses native rounded multiplication; AVG accumulates rank-ordered SUM at native width and divides once by the agreed rank count immediately before reading or committing the result. The divisor is bounded to 1..64. No narrow conversion, intermediate scaling or reciprocal approximation. Ring/Tree arithmetic is not offered in this version. Unsupported peers retain the CPU route before admission.
+
+### V43 narrow floating PROD and AVG
+
+`rf-windowV` / `RFJACK43` gates FP16/BF16/E4M3FN/E5M2 PROD and AVG in rank-ordered Root and Direct ReduceScatter/AllReduce. Memory extension 45 (plus 44 and the appropriate narrow/FP8 capabilities) is checked before admission. PROD uses FP32 multiplication after decoding; AVG reuses narrow SUM and divides the entire expanded FP32 accumulator by the rank count once before finish. Final narrow encoding preserves the existing codec. FP8 logical tile limit is 512 KiB; FP16/BF16 1 MiB; the FP32 accumulator is at most 2 MiB. No Ring/Tree arithmetic offer is made. Mixed V42 groups fall back before admission.
