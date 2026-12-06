@@ -3372,6 +3372,39 @@ bool distributed_gpu_reduce_roundtrip(const TlsConfig& client,const TlsConfig& s
   const auto x=rank(0),y=a.get(),z=b.get();const auto rc=service.get();
   return x&&y&&z&&(mode>=3?rc!=IoStatus::ok:rc==IoStatus::ok);
 }
+bool distributed_fp8_gpu_roundtrip(const TlsConfig& client,const TlsConfig& server,bool e5,bool legacy,bool offer){
+  constexpr std::size_t ranks=3,cap=distributed_fp8_reduce_tile,bytes=cap+1;
+  auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
+  std::array<DistributedTicket,ranks> tickets{};for(std::size_t i=0;i<ranks;++i)tickets[i].fill(static_cast<std::uint8_t>(171+i));
+  const auto deadline=std::chrono::steady_clock::now()+15s;
+  auto service=std::async(std::launch::async,[&]{return serve_distributed_group(*listener,server,tickets,deadline,10s);});
+  // 32+1-32: both FP8 formats lose 1 if rounded at each addition.
+  const std::array<std::uint8_t,3> raw=e5?std::array<std::uint8_t,3>{0x50,0x3c,0xd0}:std::array<std::uint8_t,3>{0x60,0x38,0xe0};
+  auto rank=[&](std::size_t i){
+    IoStatus io;auto r=DistributedRank::connect("127.0.0.1",listener->port(),client,i,ranks,tickets[i],deadline,io,{},true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,!legacy||i!=1);
+    if(!r||r->supports_fp8_reduce()==legacy)return false;
+    std::vector<std::uint8_t> data(bytes,raw[i]);
+    unsigned starts=0,adds=0,reads=0,host=0;std::size_t size=0;float acc=0;
+    DistributedGpuReduce gpu;
+    if(i==0&&offer){
+      gpu.begin=[&](auto off,auto n){if(off!=std::uint64_t(starts)*cap||n>cap)return false;++starts;size=n;acc=32.f;return true;};
+      gpu.add=[&](std::span<const std::uint8_t> b){
+        if(b.size()!=size||!std::all_of(b.begin(),b.end(),[&](auto v){return v==raw[(adds%2)+1];}))return false;
+        acc+=(adds++%2)==0?1.f:-32.f;return true;
+      };
+      gpu.read=[&](std::span<std::uint8_t> b){if(b.size()!=size||acc!=1.f)return false;++reads;std::fill(b.begin(),b.end(),raw[1]);return true;};
+    }
+    auto result=r->submit_tiles({2,bytes,0,e5?DistributedType::e5m2:DistributedType::e4m3,DistributedReduction::sum},
+      [&](auto off,std::span<std::uint8_t> b){++host;std::copy_n(data.begin()+off,b.size(),b.begin());return true;},
+      [&](auto off,std::span<const std::uint8_t> b){std::copy(b.begin(),b.end(),data.begin()+off);return true;},
+      deadline,[]{return true;},{},{},{},false,nullptr,&gpu);
+    if(result.io!=IoStatus::ok||result.completed!=bytes||result.write_uncertain||!std::all_of(data.begin(),data.end(),[&](auto v){return v==raw[1];}))return false;
+    if(i==0){if(legacy||!offer){if(starts||adds||reads||!host)return false;}else if(starts!=2||adds!=4||reads!=2||host)return false;}
+    return r->close(deadline)==IoStatus::ok;
+  };
+  std::array<std::future<bool>,ranks> jobs;for(std::size_t i=0;i<ranks;++i)jobs[i]=std::async(std::launch::async,rank,i);
+  bool ok=true;for(auto& job:jobs)ok=job.get()&&ok;return ok&&service.get()==IoStatus::ok;
+}
 bool distributed_narrow_reduce_roundtrip(const TlsConfig& client,const TlsConfig& server,bool bf16,bool legacy){
   constexpr std::size_t ranks=3,bytes=distributed_gpu_reduce_tile+2;
   auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
@@ -4314,6 +4347,7 @@ int main(int argc,char** argv){
     if(mode=="--distributed-narrow-scatter")return distributed_narrow_direct_roundtrip(client,server,false,true,0)&&distributed_narrow_direct_roundtrip(client,server,true,true,1)&&distributed_narrow_direct_roundtrip(client,server,false,true,5)?0:112;
     if(mode=="--distributed-narrow-allreduce")return distributed_narrow_direct_roundtrip(client,server,false,false,0)&&distributed_narrow_direct_roundtrip(client,server,true,false,1)&&distributed_narrow_direct_roundtrip(client,server,true,false,4)?0:113;
     if(mode=="--distributed-narrow-fallback")return distributed_narrow_direct_roundtrip(client,server,false,false,2)&&distributed_narrow_direct_roundtrip(client,server,true,false,3)?0:114;
+    if(mode=="--distributed-fp8-gpu-reduce")return distributed_fp8_gpu_roundtrip(client,server,false,false,true)&&distributed_fp8_gpu_roundtrip(client,server,true,false,true)&&distributed_fp8_gpu_roundtrip(client,server,false,true,true)&&distributed_fp8_gpu_roundtrip(client,server,true,false,false)?0:118;
     if(mode=="--distributed-narrow-reduce")return distributed_narrow_reduce_roundtrip(client,server,false,false)&&distributed_narrow_reduce_roundtrip(client,server,true,false)&&distributed_narrow_reduce_roundtrip(client,server,false,true)&&distributed_narrow_reduce_roundtrip(client,server,true,true)?0:111;
     if(mode=="--distributed-gpu-reduce")return distributed_gpu_reduce_roundtrip(client,server,0)&&distributed_gpu_reduce_roundtrip(client,server,1)&&
       distributed_gpu_reduce_roundtrip(client,server,2)&&distributed_gpu_reduce_roundtrip(client,server,3)&&

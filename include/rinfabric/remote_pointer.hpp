@@ -111,7 +111,7 @@ private:
   std::size_t cycle_scratch_bytes_=0,cycle_staged_bytes_=0;
   std::uint64_t reduce_acc_=0,reduce_tmp_=0;
   std::size_t reduce_capacity_=0,reduce_bytes_=0,ring_received_bytes_=0;
-  unsigned reduce_narrow_format_=0; // 0 FP32, 1 FP16, 2 BF16
+  unsigned reduce_narrow_format_=0; // 0 FP32, 1 FP16, 2 BF16, 3 E4M3FN, 4 E5M2
   bool reduce_wide_ready_=false;
 };
 }

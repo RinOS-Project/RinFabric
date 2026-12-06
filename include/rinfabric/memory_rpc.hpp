@@ -536,6 +536,7 @@ public:
   MemoryReply peer_send_ordered(std::uint64_t handle,std::uint64_t offset,std::uint64_t bytes,const PeerTicket&,std::uint64_t stream,std::uint64_t event,TcpDeadline,std::uint64_t destination=0,bool reuse=false);
   MemoryReply peer_send(std::uint64_t,std::uint64_t,std::uint64_t,const PeerTicket&,TcpDeadline,std::uint64_t destination=0,bool reuse=false);
   MemoryReply peer_cancel(TcpDeadline);
+  bool supports_fp8_reduce()const noexcept{return fp8_reduce_enabled(caps_);}
   bool supports_reduce_f32()const noexcept{return reduce_f32_enabled(caps_);}
   bool supports_reduce_f32_async()const noexcept{return reduce_f32_async_enabled(caps_);}
   MemoryReply reduce_add_f32_async(std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes,std::uint64_t stream,TcpDeadline);
