@@ -21,10 +21,21 @@ inline constexpr char bounded_narrow_reduce_ptx[]=R"ptx(
  .reg .b32 %r<32>;
  .reg .b64 %rd<9>;
  .reg .f32 %f<3>;
+ .reg .b32 %red;
  ld.param.u64 %rd1,[dst];
  ld.param.u64 %rd2,[src];
  ld.param.u32 %r1,[count];
  ld.param.u32 %r6,[mode];
+ // Modes 12..19 are MAX/MIN add for each storage type.
+ mov.u32 %red,0;
+ setp.ge.u32 %p11,%r6,12;
+ @!%p11 bra DECODE_MODE;
+ sub.u32 %r6,%r6,12;
+ and.b32 %red,%r6,1;
+ add.u32 %red,%red,2;
+ shr.u32 %r6,%r6,1;
+ mad.lo.u32 %r6,%r6,3,1;
+DECODE_MODE:
  mov.u32 %r2,%ctaid.x;
  mov.u32 %r3,%ntid.x;
  mov.u32 %r4,%tid.x;
@@ -53,7 +64,33 @@ LOADED:
  setp.eq.u32 %p3,%r6,0;
  @%p3 bra STORE;
  ld.global.f32 %f1,[%rd5];
+ setp.ne.u32 %p11,%red,0;
+ @%p11 bra EXTREMA;
  add.rn.f32 %f0,%f1,%f0;
+ bra STORE;
+EXTREMA:
+ // Match CPU combine: single NaN ignored, both NaNs select source.
+ setp.nan.f32 %p7,%f1,%f1;
+ @%p7 bra STORE;
+ setp.nan.f32 %p8,%f0,%f0;
+ @%p8 bra KEEP_ACC;
+ setp.eq.f32 %p7,%f1,0f00000000;
+ setp.eq.f32 %p8,%f0,0f00000000;
+ and.pred %p7,%p7,%p8;
+ setp.eq.u32 %p8,%red,3;
+ @!%p7 bra EXTREMA_COMPARE;
+ mov.b32 %r28,%f1;
+ mov.b32 %r29,%f0;
+ @%p8 or.b32 %r29,%r28,%r29;
+ @!%p8 and.b32 %r29,%r28,%r29;
+ mov.b32 %f0,%r29;
+ bra STORE;
+EXTREMA_COMPARE:
+ @%p8 setp.lt.f32 %p7,%f1,%f0;
+ @!%p8 setp.gt.f32 %p7,%f1,%f0;
+ @!%p7 bra STORE;
+KEEP_ACC:
+ mov.f32 %f0,%f1;
 STORE:
  st.global.f32 [%rd5],%f0;
  bra DONE;

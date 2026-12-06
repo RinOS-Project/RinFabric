@@ -155,3 +155,7 @@ Capability extension 41 enables `reduce_f64_prepare` (116, empty request) and `r
 ### Native floating MAX/MIN
 
 Extension 42 enables `extrema_prepare` (118, empty request) and `extrema_apply` (119: six u64 words, operation 0/1 FP32 max/min, 2/3 FP64 max/min, destination handle/offset, source handle/offset and byte count). Requires scoped capability and 48-byte frame. Fixed server PTX compares native values; single NaN is ignored, two NaNs select the source bits, and zero ties use sign-bit AND for max or OR for min. No client kernel or launch dimensions are accepted. Range, alignment, overlap, 2 MiB cap and pre/post context fences mirror native SUM.
+
+### Narrow MAX/MIN (V41 foundation)
+
+Extension 43 enables modes 12–19 in existing bounded narrow RPC 115: FP16 max/min, BF16 max/min, E4M3FN max/min, E5M2 max/min, in that order. The new modes are add-phase only (FP32 accumulator destination, narrow source); init and finish retain their original modes. FP8 modes additionally require extension 40. The server decodes source storage exactly to FP32 and uses the same single-NaN and signed-zero selection policy as native extrema; final encoding retains the existing narrow codec. Mode, element count, range, overlap and alignment checks remain mandatory. No new client-controlled kernel input is accepted.
