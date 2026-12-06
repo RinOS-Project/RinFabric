@@ -1954,7 +1954,8 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
     const bool fp8=narrow_format>=3;
     const bool fp64=type==DistributedType::f64;
     const auto type_id=static_cast<unsigned>(type);
-    const bool integer=type_id>=1&&type_id<=6&&static_cast<unsigned>(reduction)<=3&&group->connection->supports_integer_reduce();
+    const bool integer_average=type_id>=1&&type_id<=6&&reduction==DistributedReduction::avg&&group->connection->supports_integer_average();
+    const bool integer=integer_average||(type_id>=1&&type_id<=6&&static_cast<unsigned>(reduction)<=3&&group->connection->supports_integer_reduce());
     const unsigned reduce_format=integer?type_id+5:fp64?5:narrow_format;
     const auto integer_width=integer?distributed_width(type,code):1u;
     const bool fp64_group=fp64&&group->connection->supports_fp64_reduce();
@@ -1962,12 +1963,12 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
     const bool arithmetic=(reduction==DistributedReduction::prod||reduction==DistributedReduction::avg)&&(narrow_format?group->connection->supports_narrow_arithmetic():((fp64||type==DistributedType::f32||type==DistributedType::legacy)&&group->connection->supports_arithmetic()));
     const bool gpu_reduction=reduction==DistributedReduction::sum||extrema||arithmetic||integer;
     const unsigned reduce_operation=extrema||arithmetic||integer?static_cast<unsigned>(reduction):0;
-    const unsigned divisor=reduction==DistributedReduction::avg&&arithmetic?static_cast<unsigned>(n):0;
+    const unsigned divisor=reduction==DistributedReduction::avg&&(arithmetic||integer_average)?static_cast<unsigned>(n):0;
     const auto* reduce_order=env("RINFABRIC_ALLREDUCE_ORDER");
     const bool narrow_partial=narrow_format&&!extrema&&!arithmetic&&code==2&&(fp8?group->connection->supports_fp8_partial():group->connection->supports_narrow_partial())&&(!reduce_order||std::string_view(reduce_order)!="rank");
     if(i==0&&n>1&&code==2&&gpu_reduction&&
        (type==DistributedType::f32||type==DistributedType::legacy||(integer&&input&&input->offset%integer_width==0)||(fp64_group&&input&&input->offset%8==0)||(narrow_format&&!fp8&&group->connection->supports_narrow_reduce()&&input->offset%2==0)||(fp8&&group->connection->supports_fp8_reduce()))&&group->connection->supports_gpu_reduce()){
-      const auto cap=static_cast<std::size_t>(std::min<std::uint64_t>(bytes,fp8?distributed_fp8_reduce_tile:distributed_gpu_reduce_tile));
+      const auto cap=static_cast<std::size_t>(std::min<std::uint64_t>(bytes,integer_average?std::size_t(integer_average_max_elements)*integer_width:fp8?distributed_fp8_reduce_tile:distributed_gpu_reduce_tile));
       auto r=c->pointers->reserve_gpu_reduce(cap,end,reduce_format,narrow_partial,reduce_operation,divisor);
       if(r.io!=IoStatus::ok)return status(r.io,r.status);
       if(r.status==MemoryStatus::ok){
@@ -2003,7 +2004,7 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
       if(dir.status!=MemoryStatus::ok&&dir.status!=MemoryStatus::unavailable)return status(dir.io,dir.status);
       if(dir.status==MemoryStatus::ok&&scatter.directory.id&&scatter.directory.allowed){
         auto r=reduction_scratch?MemoryReply{IoStatus::ok,MemoryStatus::ok}:
-          c->pointers->reserve_gpu_reduce(static_cast<std::size_t>(std::min<std::uint64_t>(bytes,fp8?distributed_fp8_reduce_tile:distributed_gpu_reduce_tile)),end,reduce_format,narrow_partial,reduce_operation,divisor);
+          c->pointers->reserve_gpu_reduce(static_cast<std::size_t>(std::min<std::uint64_t>(bytes,integer_average?std::size_t(integer_average_max_elements)*integer_width:fp8?distributed_fp8_reduce_tile:distributed_gpu_reduce_tile)),end,reduce_format,narrow_partial,reduce_operation,divisor);
         if(r.io!=IoStatus::ok)return status(r.io,r.status);
         if(r.status==MemoryStatus::ok){
           reduction_scratch=true;

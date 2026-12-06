@@ -524,3 +524,7 @@ V35 negotiates `rf-windowO` and `RFJACK35` across all ranks; mixed V34 groups re
 ### V44 native integer reductions
 
 `rf-windowW` / `RFJACK44` enables i8/u8/i32/u32/i64/u64 SUM, PROD, MAX, MIN in Root and Direct ReduceScatter/AllReduce. Extension 46 and successful module preparation precede admission. Storage-width scratch and stripes are preserved, up to 1 MiB per buffer. SUM/PROD wrap modulo the storage width; extrema compare signed or unsigned as appropriate. AVG retains the CPU exact wide-magnitude algorithm until a dedicated GPU widened accumulator is available. Ring/Tree remain unchanged. Mixed V43 groups fall back before admission.
+
+### V45 exact integer AVG collectives
+
+`rf-windowX` / `RFJACK45` enables exact integer AVG in Root and Direct ReduceScatter/AllReduce. Extension 47 is checked before admission. At most 131072 elements per logical tile: 128 KiB (8-bit), 512 KiB (32-bit), 1 MiB (64-bit). Accumulator is at most 2 MiB; peer transfers use original storage width, not widened partials. Init/add/finalize use integer_average modes; the rank count is supplied only for finish. Output truncates toward zero after exact accumulation. Old groups or unavailable memory primitive fall back before admission. Ring/Tree AVG remains disabled pending wide partial transport.
