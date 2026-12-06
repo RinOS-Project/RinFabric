@@ -694,3 +694,5 @@
 - [x] V41 narrow MAX/MIN Root/Direct integration with capability-gated rank ordering, width-correct stripes, FP8 bounded scratch and mixed V40 regression. Hardware/JIT and CI verification pending.
 
 - [x] V42 native FP32/FP64 PROD and final divide primitives, extension 44, RPC 120/121, bounds and divisor validation, fake-backend regressions. Distributed admission and hardware validation pending.
+
+- [x] V42 FP32/FP64 native PROD/AVG Root and Direct collective integration, final division by rank count, mixed V41 fallback and root callback tests. Direct-specific arithmetic regression, narrow arithmetic, Ring/Tree, CI and hardware validation pending.

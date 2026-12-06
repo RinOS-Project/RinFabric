@@ -512,3 +512,7 @@ V35 negotiates `rf-windowO` and `RFJACK35` across all ranks; mixed V34 groups re
 ### V41 narrow floating extrema
 
 `rf-windowT` / `RFJACK41` enables FP16/BF16/E4M3FN/E5M2 MAX/MIN on rank-ordered Root and Direct ReduceScatter/AllReduce. Extension 43 is required before scratch reservation; FP8 additionally requires extension 40. The existing FP32 accumulator retains native selection semantics without intermediate rounding. FP8 logical tiles remain at most 512 KiB (2 MiB FP32 accumulator), FP16/BF16 at most 1 MiB (2 MiB accumulator). Stripe widths use the actual storage type rather than SUM-only predicates. The output codec retains the existing NaN canonicalization behavior, so NaN payload bits are not promised across types. Ring/Tree extrema remain out of scope. Mixed V40 groups or missing kernel support retain the CPU route before admission.
+
+### V42 native floating PROD and AVG
+
+`rf-windowU` / `RFJACK42` gates FP32/FP64 PROD and AVG in rank-ordered Root and Direct ReduceScatter/AllReduce. Capability 44 and successful module preparation precede offers. PROD uses native rounded multiplication; AVG accumulates rank-ordered SUM at native width and divides once by the agreed rank count immediately before reading or committing the result. The divisor is bounded to 1..64. No narrow conversion, intermediate scaling or reciprocal approximation. Ring/Tree arithmetic is not offered in this version. Unsupported peers retain the CPU route before admission.
