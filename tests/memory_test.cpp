@@ -179,7 +179,7 @@ static int run_memory_test(){
     static_assert(narrow_dst_width(NarrowReduce::e5m2_finish)==1&&narrow_src_width(NarrowReduce::e5m2_finish)==4);
     static_assert(narrow_extrema(NarrowReduce::f16_max)&&!narrow_finish(NarrowReduce::f16_max)&&narrow_src_width(NarrowReduce::f16_max)==2);
     static_assert(narrow_extrema(NarrowReduce::e5m2_min)&&narrow_fp8(NarrowReduce::e5m2_min)&&narrow_dst_width(NarrowReduce::e5m2_min)==4&&narrow_src_width(NarrowReduce::e5m2_min)==1);
-    static_assert(!valid_narrow_reduce(static_cast<NarrowReduce>(20)));
+    static_assert(!valid_narrow_reduce(static_cast<NarrowReduce>(24)));
     unsigned local_frees=0;
     auto f=std::make_unique<Fake>(local_frees);auto* raw=f.get();raw->next=4;
     MemorySession m(std::move(f),64,4);
@@ -191,12 +191,19 @@ static int run_memory_test(){
     if(m.narrow_reduce(NarrowReduce::e4m3_init,wide.handle,1,small.handle,0,1)!=MemoryStatus::invalid||
        m.narrow_reduce(NarrowReduce::e4m3_init,wide.handle,0,small.handle,7,2)!=MemoryStatus::invalid||
        m.narrow_reduce(NarrowReduce::e4m3_finish,wide.handle,1,wide.handle,0,2)!=MemoryStatus::invalid||
-       m.narrow_reduce(static_cast<NarrowReduce>(20),wide.handle,0,small.handle,0,1)!=MemoryStatus::invalid||raw->narrow_calls!=3)return 203;
+       m.narrow_reduce(static_cast<NarrowReduce>(24),wide.handle,0,small.handle,0,1)!=MemoryStatus::invalid||raw->narrow_calls!=3)return 203;
     for(auto op:{NarrowReduce::f16_max,NarrowReduce::f16_min,NarrowReduce::bf16_max,NarrowReduce::bf16_min,NarrowReduce::e4m3_max,NarrowReduce::e4m3_min,NarrowReduce::e5m2_max,NarrowReduce::e5m2_min}){
       if(m.narrow_reduce(op,wide.handle,0,small.handle,0,3)!=MemoryStatus::ok)return 243;
       if(m.narrow_reduce(op,wide.handle,1,small.handle,0,1)!=MemoryStatus::invalid)return 244;
     }
     if(raw->narrow_calls!=11)return 245;
+    static_assert(narrow_product(NarrowReduce::f16_product)&&!narrow_finish(NarrowReduce::f16_product)&&narrow_src_width(NarrowReduce::f16_product)==2);
+    static_assert(narrow_product(NarrowReduce::e5m2_product)&&!narrow_finish(NarrowReduce::e5m2_product)&&narrow_src_width(NarrowReduce::e5m2_product)==1);
+    for(auto op:{NarrowReduce::f16_product,NarrowReduce::bf16_product,NarrowReduce::e4m3_product,NarrowReduce::e5m2_product}){
+      if(m.narrow_reduce(op,wide.handle,0,small.handle,0,3)!=MemoryStatus::ok)return 249;
+      if(m.narrow_reduce(op,wide.handle,1,small.handle,0,1)!=MemoryStatus::invalid)return 250;
+    }
+    if(raw->narrow_calls!=15)return 251;
   }
   {
     auto f=std::make_unique<Fake>(frees);auto* raw=f.get();auto m_owner=std::make_unique<MemorySession>(std::move(f),32,2);auto& m=*m_owner;

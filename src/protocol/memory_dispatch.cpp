@@ -571,9 +571,9 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     case MemoryOp::arithmetic_apply:if(b.size()!=56||get(b,0)>3||get(b,48)>arithmetic_max_divisor)return {};break;
     case MemoryOp::extrema_apply:if(b.size()!=48||get(b,0)>3)return {};break;
     case MemoryOp::narrow_reduce_apply:{
-      if(b.size()!=48||get(b,0)>19)return {};
+      if(b.size()!=48||get(b,0)>23)return {};
       const auto mode=static_cast<NarrowReduce>(get(b,0));
-      if((narrow_fp8(mode)&&!fp8_reduce_enabled(caps_))||(narrow_extrema(mode)&&!narrow_extrema_enabled(caps_)))return {};
+      if((narrow_fp8(mode)&&!fp8_reduce_enabled(caps_))||(narrow_extrema(mode)&&!narrow_extrema_enabled(caps_))||(narrow_product(mode)&&!narrow_arithmetic_enabled(caps_)))return {};
       break;
     }
     case MemoryOp::arithmetic_prepare:case MemoryOp::extrema_prepare:case MemoryOp::reduce_f64_prepare:case MemoryOp::narrow_reduce_prepare:if(!b.empty())return {};break;

@@ -862,6 +862,7 @@ MemoryReply RemoteMemory::prepare_narrow_reduce(TcpDeadline d){
 MemoryReply RemoteMemory::narrow_reduce(NarrowReduce op,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t count,TcpDeadline d){
   if(!narrow_reduce_enabled(caps_))return {IoStatus::ok,MemoryStatus::unavailable};
   if(!valid_narrow_reduce(op)||!dst||!src||!count||count>narrow_reduce_max_elements)return {IoStatus::ok,MemoryStatus::invalid};
+  if(narrow_product(op)&&!narrow_arithmetic_enabled(caps_))return {IoStatus::ok,MemoryStatus::unavailable};
   if(narrow_extrema(op)&&!narrow_extrema_enabled(caps_))return {IoStatus::ok,MemoryStatus::unavailable};
   if(narrow_fp8(op)&&!fp8_reduce_enabled(caps_))return {IoStatus::ok,MemoryStatus::unavailable};
   const auto dw=narrow_dst_width(op),sw=narrow_src_width(op);

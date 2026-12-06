@@ -26,8 +26,15 @@ inline constexpr char bounded_narrow_reduce_ptx[]=R"ptx(
  ld.param.u64 %rd2,[src];
  ld.param.u32 %r1,[count];
  ld.param.u32 %r6,[mode];
- // Modes 12..19 are MAX/MIN add for each storage type.
+ // Modes 12..19 are MAX/MIN, 20..23 are PROD, each add phase.
  mov.u32 %red,0;
+ setp.ge.u32 %p11,%r6,20;
+ @!%p11 bra CHECK_EXTREMA_MODE;
+ sub.u32 %r6,%r6,20;
+ mad.lo.u32 %r6,%r6,3,1;
+ mov.u32 %red,1;
+ bra DECODE_MODE;
+CHECK_EXTREMA_MODE:
  setp.ge.u32 %p11,%r6,12;
  @!%p11 bra DECODE_MODE;
  sub.u32 %r6,%r6,12;
@@ -64,9 +71,14 @@ LOADED:
  setp.eq.u32 %p3,%r6,0;
  @%p3 bra STORE;
  ld.global.f32 %f1,[%rd5];
+ setp.eq.u32 %p11,%red,1;
+ @%p11 bra PRODUCT;
  setp.ne.u32 %p11,%red,0;
  @%p11 bra EXTREMA;
  add.rn.f32 %f0,%f1,%f0;
+ bra STORE;
+PRODUCT:
+ mul.rn.f32 %f0,%f1,%f0;
  bra STORE;
 EXTREMA:
  // Match CPU combine: single NaN ignored, both NaNs select source.

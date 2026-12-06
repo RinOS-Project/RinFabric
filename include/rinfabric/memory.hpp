@@ -29,11 +29,12 @@ inline constexpr unsigned arithmetic_max_divisor=64;
 enum class NativeExtrema:std::uint32_t { f32_max=0,f32_min=1,f64_max=2,f64_min=3 };
 inline constexpr bool valid_native_extrema(NativeExtrema op){return static_cast<std::uint32_t>(op)<=3;}
 inline constexpr unsigned extrema_width(NativeExtrema op){return static_cast<std::uint32_t>(op)>=2?8u:4u;}
-enum class NarrowReduce:std::uint32_t { f16_init=0,f16_add=1,f16_finish=2,bf16_init=3,bf16_add=4,bf16_finish=5,e4m3_init=6,e4m3_add=7,e4m3_finish=8,e5m2_init=9,e5m2_add=10,e5m2_finish=11,f16_max=12,f16_min=13,bf16_max=14,bf16_min=15,e4m3_max=16,e4m3_min=17,e5m2_max=18,e5m2_min=19 };
-inline constexpr bool valid_narrow_reduce(NarrowReduce op){return static_cast<std::uint32_t>(op)<=19;}
-inline constexpr bool narrow_extrema(NarrowReduce op){return valid_narrow_reduce(op)&&static_cast<std::uint32_t>(op)>=12;}
-inline constexpr bool narrow_finish(NarrowReduce op){return valid_narrow_reduce(op)&&!narrow_extrema(op)&&static_cast<std::uint32_t>(op)%3==2;}
-inline constexpr bool narrow_fp8(NarrowReduce op){const auto n=static_cast<std::uint32_t>(op);return (n>=6&&n<=11)||(n>=16&&n<=19);}
+enum class NarrowReduce:std::uint32_t { f16_init=0,f16_add=1,f16_finish=2,bf16_init=3,bf16_add=4,bf16_finish=5,e4m3_init=6,e4m3_add=7,e4m3_finish=8,e5m2_init=9,e5m2_add=10,e5m2_finish=11,f16_max=12,f16_min=13,bf16_max=14,bf16_min=15,e4m3_max=16,e4m3_min=17,e5m2_max=18,e5m2_min=19,f16_product=20,bf16_product=21,e4m3_product=22,e5m2_product=23 };
+inline constexpr bool valid_narrow_reduce(NarrowReduce op){return static_cast<std::uint32_t>(op)<=23;}
+inline constexpr bool narrow_extrema(NarrowReduce op){const auto n=static_cast<std::uint32_t>(op);return n>=12&&n<=19;}
+inline constexpr bool narrow_product(NarrowReduce op){const auto n=static_cast<std::uint32_t>(op);return n>=20&&n<=23;}
+inline constexpr bool narrow_finish(NarrowReduce op){return valid_narrow_reduce(op)&&!narrow_extrema(op)&&!narrow_product(op)&&static_cast<std::uint32_t>(op)%3==2;}
+inline constexpr bool narrow_fp8(NarrowReduce op){const auto n=static_cast<std::uint32_t>(op);return (n>=6&&n<=11)||(n>=16&&n<=19)||(n>=22&&n<=23);}
 inline constexpr unsigned narrow_storage_width(NarrowReduce op){return narrow_fp8(op)?1u:2u;}
 inline constexpr unsigned narrow_dst_width(NarrowReduce op){return narrow_finish(op)?narrow_storage_width(op):4u;}
 inline constexpr unsigned narrow_src_width(NarrowReduce op){return narrow_finish(op)?4u:narrow_storage_width(op);}

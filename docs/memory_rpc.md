@@ -163,3 +163,7 @@ Extension 43 enables modes 12–19 in existing bounded narrow RPC 115: FP16 max/
 ### V42 native product and final divide
 
 Capability 44 gates arithmetic_prepare (120, empty) and arithmetic_apply (121, seven u64 words: operation, dst handle/offset, src handle/offset, bytes, divisor). Modes 0/1 are native FP32/FP64 product (divisor zero), 2/3 native FP32/FP64 in-place divide (source handle and offset zero, divisor 1..64). Requires scoped capability and 56-byte frame. Fixed kernels use mul.rn or div.rn at native precision; 2 MiB cap, alignment/range/overlap and context fences are enforced. No reciprocal multiplication or intermediate downcast.
+
+### V43 narrow product and average
+
+Extension 45 gates narrow product add-phase modes 20–23 (FP16, BF16, E4M3FN, E5M2). They decode source values to FP32 and use mul.rn.f32 in the FP32 accumulator. FP8 additionally requires extension 40. The original init, SUM and finish modes are unchanged. Narrow AVG reuses SUM add and the native FP32 divide from extension 44 on the entire expanded accumulator before finish; no extra wire operation is necessary. Extension 45 requires both narrow and arithmetic capabilities.
