@@ -500,3 +500,7 @@ V35 negotiates `rf-windowO` and `RFJACK35` across all ranks; mixed V34 groups re
 ### V37 FP8 Ring and Tree AllReduce
 
 `rf-windowQ` / `RFJACK37` negotiates FP8 partial transport across the entire group. E4M3FN/E5M2 SUM uses four-byte FP32 partials per one-byte logical element; the logical Ring/Tree tile is at most 256 KiB so every wide peer payload fits 1 MiB. Alternate device scratch is reserved before admission (up to 2 MiB accumulator plus 1 MiB alternate, retaining V36 full-mesh capacity). The final distribution sends FP8 bytes only. If alternate scratch or group capability is missing, retain the V36 rank-ordered full mesh, V35 root GPU or staged CPU path before any payload is issued. Rank-order selection continues to disable Ring/Tree; FP32 summation order in Ring/Tree can differ from rank order. Existing topology, fence, and confirmation rules apply.
+
+### V39 native FP64 SUM collectives
+
+`rf-windowR` / `RFJACK39` gates native FP64 GPU Root, Direct ReduceScatter, Direct AllReduce, Ring and Tree. All logical stripes are 8-byte aligned; accumulator and alternate buffers use the original width, at most 1 MiB each. Partial transfers remain FP64; no conversion or widened narrow path is used. Memory capability 41 and successful preparation are required before offers. Mixed V37 peers or unavailable memory capability fall back before payload admission. Rank-order mode retains rank-ordered Direct/Root, and topology mode can reorder the native FP64 additions. The current FP64 RPC fences the context; scoped nonblocking FP64 kernels are future work.

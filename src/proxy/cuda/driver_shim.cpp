@@ -1952,12 +1952,15 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
     } retire_reduction{*c->pointers,reduction_scratch,end};
     const unsigned narrow_format=type==DistributedType::f16?1:type==DistributedType::bf16?2:type==DistributedType::e4m3?3:type==DistributedType::e5m2?4:0;
     const bool fp8=narrow_format>=3;
+    const bool fp64=type==DistributedType::f64;
+    const unsigned reduce_format=fp64?5:narrow_format;
+    const bool fp64_group=fp64&&group->connection->supports_fp64_reduce();
     const auto* reduce_order=env("RINFABRIC_ALLREDUCE_ORDER");
     const bool narrow_partial=narrow_format&&code==2&&(fp8?group->connection->supports_fp8_partial():group->connection->supports_narrow_partial())&&(!reduce_order||std::string_view(reduce_order)!="rank");
     if(i==0&&n>1&&code==2&&reduction==DistributedReduction::sum&&
-       (type==DistributedType::f32||type==DistributedType::legacy||(narrow_format&&!fp8&&group->connection->supports_narrow_reduce()&&input->offset%2==0)||(fp8&&group->connection->supports_fp8_reduce()))&&group->connection->supports_gpu_reduce()){
+       (type==DistributedType::f32||type==DistributedType::legacy||(fp64_group&&input&&input->offset%8==0)||(narrow_format&&!fp8&&group->connection->supports_narrow_reduce()&&input->offset%2==0)||(fp8&&group->connection->supports_fp8_reduce()))&&group->connection->supports_gpu_reduce()){
       const auto cap=static_cast<std::size_t>(std::min<std::uint64_t>(bytes,fp8?distributed_fp8_reduce_tile:distributed_gpu_reduce_tile));
-      auto r=c->pointers->reserve_gpu_reduce(cap,end,narrow_format,narrow_partial);
+      auto r=c->pointers->reserve_gpu_reduce(cap,end,reduce_format,narrow_partial);
       if(r.io!=IoStatus::ok)return status(r.io,r.status);
       if(r.status==MemoryStatus::ok){
         reduction_scratch=true;
@@ -1986,13 +1989,13 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
     const bool direct_allreduce=code==2&&group->connection->supports_direct_allreduce();
     const bool narrow_direct=narrow_format&&input&&output&&(fp8?group->connection->supports_fp8_direct():(group->connection->supports_narrow_direct()&&input->offset%2==0&&output->offset%2==0));
     if(n>1&&(code==3||direct_allreduce)&&reduction==DistributedReduction::sum&&
-       (type==DistributedType::f32||type==DistributedType::legacy||narrow_direct)&&group->connection->supports_direct_scatter()){
+       (type==DistributedType::f32||type==DistributedType::legacy||narrow_direct||(fp64_group&&input&&output&&input->offset%8==0&&output->offset%8==0))&&group->connection->supports_direct_scatter()){
       auto dir=c->pointers->direct_directory(scatter.directory,scatter.routes,end);
       if(dir.io!=IoStatus::ok)return status(dir.io,dir.status);
       if(dir.status!=MemoryStatus::ok&&dir.status!=MemoryStatus::unavailable)return status(dir.io,dir.status);
       if(dir.status==MemoryStatus::ok&&scatter.directory.id&&scatter.directory.allowed){
         auto r=reduction_scratch?MemoryReply{IoStatus::ok,MemoryStatus::ok}:
-          c->pointers->reserve_gpu_reduce(static_cast<std::size_t>(std::min<std::uint64_t>(bytes,fp8?distributed_fp8_reduce_tile:distributed_gpu_reduce_tile)),end,narrow_format,narrow_partial);
+          c->pointers->reserve_gpu_reduce(static_cast<std::size_t>(std::min<std::uint64_t>(bytes,fp8?distributed_fp8_reduce_tile:distributed_gpu_reduce_tile)),end,reduce_format,narrow_partial);
         if(r.io!=IoStatus::ok)return status(r.io,r.status);
         if(r.status==MemoryStatus::ok){
           reduction_scratch=true;
