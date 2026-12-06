@@ -1953,7 +1953,7 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
     const unsigned narrow_format=type==DistributedType::f16?1:type==DistributedType::bf16?2:type==DistributedType::e4m3?3:type==DistributedType::e5m2?4:0;
     const bool fp8=narrow_format>=3;
     const auto* reduce_order=env("RINFABRIC_ALLREDUCE_ORDER");
-    const bool narrow_partial=narrow_format&&!fp8&&code==2&&group->connection->supports_narrow_partial()&&(!reduce_order||std::string_view(reduce_order)!="rank");
+    const bool narrow_partial=narrow_format&&code==2&&(fp8?group->connection->supports_fp8_partial():group->connection->supports_narrow_partial())&&(!reduce_order||std::string_view(reduce_order)!="rank");
     if(i==0&&n>1&&code==2&&reduction==DistributedReduction::sum&&
        (type==DistributedType::f32||type==DistributedType::legacy||(narrow_format&&!fp8&&group->connection->supports_narrow_reduce()&&input->offset%2==0)||(fp8&&group->connection->supports_fp8_reduce()))&&group->connection->supports_gpu_reduce()){
       const auto cap=static_cast<std::size_t>(std::min<std::uint64_t>(bytes,fp8?distributed_fp8_reduce_tile:distributed_gpu_reduce_tile));

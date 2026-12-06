@@ -3442,26 +3442,28 @@ bool distributed_narrow_reduce_roundtrip(const TlsConfig& client,const TlsConfig
   std::array<std::future<bool>,ranks> jobs;for(std::size_t i=0;i<ranks;++i)jobs[i]=std::async(std::launch::async,rank,i);
   bool ok=true;for(auto& job:jobs)ok=job.get()&&ok;return ok&&service.get()==IoStatus::ok;
 }
-bool distributed_narrow_partial_roundtrip(const TlsConfig& client,const TlsConfig& server,bool bf16,bool tree,unsigned mode){
-  constexpr std::size_t ranks=4,cap=distributed_narrow_partial_tile;
-  const std::size_t bytes=mode==1?2:mode==2?64:tree?cap+2:ranks*cap+4;
+bool distributed_narrow_partial_roundtrip(const TlsConfig& client,const TlsConfig& server,bool bf16,bool tree,unsigned mode,bool fp8=false){
+  constexpr std::size_t ranks=4;
+  const std::size_t cap=fp8?distributed_fp8_partial_tile:distributed_narrow_partial_tile,width=fp8?1:2,scale=4/width;
+  const std::size_t bytes=mode==1?width:mode==2?64:tree?cap+width:ranks*cap+2*width;
   auto listener=TcpListener::bind_ipv4("127.0.0.1",0);if(!listener)return false;
   std::array<DistributedTicket,ranks> tickets{};for(std::size_t i=0;i<ranks;++i)tickets[i].fill(static_cast<std::uint8_t>(121+i));
   const auto deadline=std::chrono::steady_clock::now()+20s;
   auto service=std::async(std::launch::async,[&]{return serve_distributed_group(*listener,server,tickets,deadline,15s);});
-  const auto type=bf16?DistributedType::bf16:DistributedType::f16;
-  const auto large=bf16?256.f:2048.f;
+  const auto type=fp8?(bf16?DistributedType::e5m2:DistributedType::e4m3):(bf16?DistributedType::bf16:DistributedType::f16);
+  const auto large=fp8?32.f:bf16?256.f:2048.f;
   const std::array<float,ranks> value{large,1.f,-large,1.f};
-  const std::array<std::uint16_t,ranks> raw=bf16?std::array<std::uint16_t,ranks>{0x4380,0x3f80,0xc380,0x3f80}:std::array<std::uint16_t,ranks>{0x6800,0x3c00,0xe800,0x3c00};
-  const std::uint16_t expected=bf16?0x4000:0x4000;
+  const std::array<std::uint16_t,ranks> raw=fp8?(bf16?std::array<std::uint16_t,ranks>{0x50,0x3c,0xd0,0x3c}:std::array<std::uint16_t,ranks>{0x60,0x38,0xe0,0x38}):bf16?std::array<std::uint16_t,ranks>{0x4380,0x3f80,0xc380,0x3f80}:std::array<std::uint16_t,ranks>{0x6800,0x3c00,0xe800,0x3c00};
+  const std::uint16_t expected=fp8?(bf16?0x40:0x40):0x4000;
   std::array<std::vector<std::uint8_t>,ranks> mail;
-  for(auto& m:mail)m.resize(2*cap);
+  for(auto& m:mail)m.resize(scale*cap);
   std::array<std::atomic<unsigned>,ranks> ready{};
   auto rank=[&](std::size_t i){
     IoStatus io;
-    auto r=DistributedRank::connect("127.0.0.1",listener->port(),client,i,ranks,tickets[i],deadline,io,{},true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,mode!=2||i!=1);
-    if(!r)return false;
-    std::vector<std::uint16_t> data(bytes/2,raw[i]),separate(bytes/2);
+    auto r=DistributedRank::connect("127.0.0.1",listener->port(),client,i,ranks,tickets[i],deadline,io,{},true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,!fp8?(mode!=2||i!=1):true,true,true,!fp8||mode!=2||i!=1);
+    if(!r||(fp8&&r->supports_fp8_partial()!=(mode!=2)))return false;
+    std::vector<std::uint8_t> data(bytes),separate(bytes);
+    for(std::size_t j=0;j<bytes;j+=width){data[j]=static_cast<std::uint8_t>(raw[i]);if(width==2)data[j+1]=static_cast<std::uint8_t>(raw[i]>>8);}
     auto& output=mode==0?separate:data;
     std::vector<float> acc,alternate;
     unsigned prepared=0,host=0,partial_sends=0,partial_recvs=0,commits=0;
@@ -3472,53 +3474,53 @@ bool distributed_narrow_partial_roundtrip(const TlsConfig& client,const TlsConfi
     d.directory={i+1,neighbors};d.routes=direct_rdma;d.tree_enabled=tree;
     auto allowed=[&](auto peer){return (neighbors&peer_bit(peer))!=0;};
     auto send=[&](const void* src,std::size_t len,std::uint64_t peer,const PeerTicket& t){
-      if(!allowed(peer)||t.port!=290+peer||len>2*cap)return false;
+      if(!allowed(peer)||t.port!=290+peer||len>scale*cap)return false;
       std::memcpy(mail[peer-1].data(),src,len);ready[peer-1].fetch_add(1);return true;
     };
     auto prepare=[&](std::size_t len,std::uint64_t peer,unsigned routes,PeerTicket& t,bool wide){
-      if(!allowed(peer)||routes!=d.routes||!len||len>cap||len%2)return false;
+      if(!allowed(peer)||routes!=d.routes||!len||len>cap||len%width)return false;
       pending_bytes=len;pending_partial=wide;++prepared;
       t.port=static_cast<std::uint16_t>(291+i);t.token.fill(1);return true;
     };
     auto wait=[&]{while(ready[i].load()<prepared&&std::chrono::steady_clock::now()<deadline)std::this_thread::sleep_for(1ms);return ready[i].load()==prepared;};
     d.local=[&](auto off,auto len,bool first){
-      if(!first||off+len>bytes||len%2)return false;
-      for(std::size_t j=off/2;j<(off+len)/2;++j)if(data[j]!=raw[i])return false;
-      acc.assign(len/2,value[i]);return true;
+      if(!first||off+len>bytes||len%width)return false;
+      for(std::size_t j=off;j<off+len;j+=width)if((data[j]|(width==2?(unsigned(data[j+1])<<8):0u))!=raw[i])return false;
+      acc.assign(len/width,value[i]);return true;
     };
     d.send=[](auto,auto,auto,const PeerTicket&){return false;};
     d.prepare=[](auto,auto,auto,PeerTicket&){return false;};
     d.receive=[](auto,bool){return false;};
     d.partial_prepare=[&](auto len,auto peer,auto routes,PeerTicket& t){return prepare(len,peer,routes,t,true);};
     d.ring_send=[&](auto len,auto peer,const PeerTicket& t){
-      if(acc.size()*2!=len)return false;
-      ++partial_sends;return send(acc.data(),2*len,peer,t);
+      if(acc.size()*width!=len)return false;
+      ++partial_sends;return send(acc.data(),scale*len,peer,t);
     };
     d.ring_receive=[&](auto off,auto len){
       if(!pending_partial||pending_bytes!=len||!wait()||off+len>bytes)return false;
-      alternate.resize(len/2);std::memcpy(alternate.data(),mail[i].data(),2*len);
+      alternate.resize(len/width);std::memcpy(alternate.data(),mail[i].data(),scale*len);
       for(auto& x:alternate)x+=value[i];++partial_recvs;return true;
     };
-    d.ring_advance=[&](auto len){if(alternate.size()*2!=len)return false;acc.swap(alternate);alternate.clear();return true;};
+    d.ring_advance=[&](auto len){if(alternate.size()*width!=len)return false;acc.swap(alternate);alternate.clear();return true;};
     d.partial_receive=[&](auto len){
-      if(!pending_partial||pending_bytes!=len||!wait()||acc.size()*2!=len)return false;
+      if(!pending_partial||pending_bytes!=len||!wait()||acc.size()*width!=len)return false;
       for(std::size_t j=0;j<acc.size();++j){float x;std::memcpy(&x,mail[i].data()+4*j,4);acc[j]+=x;}
       ++partial_recvs;return true;
     };
     d.commit=[&](auto off,auto len){
-      if(acc.size()*2!=len||off+len>bytes)return false;
+      if(acc.size()*width!=len||off+len>bytes)return false;
       for(auto x:acc)if(x!=2.f)return false;
-      std::fill_n(output.data()+off/2,len/2,expected);++commits;return true;
+      for(std::size_t j=off;j<off+len;j+=width){output[j]=static_cast<std::uint8_t>(expected);if(width==2)output[j+1]=static_cast<std::uint8_t>(expected>>8);}++commits;return true;
     };
-    d.reduced_send=[&](auto off,auto len,auto peer,const PeerTicket& t){return off+len<=bytes&&send(output.data()+off/2,len,peer,t);};
+    d.reduced_send=[&](auto off,auto len,auto peer,const PeerTicket& t){return off+len<=bytes&&send(output.data()+off,len,peer,t);};
     d.gather_prepare=[&](auto off,auto len,auto peer,auto routes,PeerTicket& t){pending_off=off;return off+len<=bytes&&prepare(len,peer,routes,t,false);};
-    d.gather_receive=[&]{if(pending_partial||!wait())return false;std::memcpy(output.data()+pending_off/2,mail[i].data(),pending_bytes);return true;};
+    d.gather_receive=[&]{if(pending_partial||!wait())return false;std::memcpy(output.data()+pending_off,mail[i].data(),pending_bytes);return true;};
     auto result=r->submit_tiles({2,bytes,0,type,DistributedReduction::sum},
-      [&](auto off,std::span<std::uint8_t> b){++host;std::memcpy(b.data(),data.data()+off/2,b.size());return true;},
-      [&](auto off,std::span<const std::uint8_t> b){++host;std::memcpy(output.data()+off/2,b.data(),b.size());return true;},
+      [&](auto off,std::span<std::uint8_t> b){++host;std::memcpy(b.data(),data.data()+off,b.size());return true;},
+      [&](auto off,std::span<const std::uint8_t> b){++host;std::memcpy(output.data()+off,b.data(),b.size());return true;},
       deadline,[]{return true;},{},{},{},false,nullptr,nullptr,&d);
     if(result.io!=IoStatus::ok||result.completed!=bytes||result.write_uncertain||
-       !std::all_of(output.begin(),output.end(),[&](auto x){return x==expected;}))return false;
+       !([&]{for(std::size_t j=0;j<bytes;j+=width)if((output[j]|(width==2?(unsigned(output[j+1])<<8):0u))!=expected)return false;return true;})())return false;
     if(mode==2){if(!host||partial_sends||partial_recvs||commits)return false;}
     else if(host||(!partial_sends&&!partial_recvs)||(tree&&commits!=(i?0u:static_cast<unsigned>((bytes+cap-1)/cap))))return false;
     return r->close(deadline)==IoStatus::ok;
@@ -4342,6 +4344,9 @@ int main(int argc,char** argv){
       distributed_inplace_cycle(client,server,0)&&distributed_inplace_cycle(client,server,1)&&
       distributed_inplace_cycle(client,server,2)&&distributed_inplace_cycle(client,server,3)&&
       distributed_inplace_cycle(client,server,4)&&distributed_inplace_cycle(client,server,5)?0:103;
+    if(mode=="--distributed-fp8-ring")return distributed_narrow_partial_roundtrip(client,server,false,false,0,true)&&distributed_narrow_partial_roundtrip(client,server,true,false,1,true)?0:122;
+    if(mode=="--distributed-fp8-tree")return distributed_narrow_partial_roundtrip(client,server,true,true,0,true)&&distributed_narrow_partial_roundtrip(client,server,false,true,1,true)?0:123;
+    if(mode=="--distributed-fp8-partial-fallback")return distributed_narrow_partial_roundtrip(client,server,true,true,2,true)&&distributed_narrow_partial_roundtrip(client,server,false,false,2,true)?0:124;
     if(mode=="--distributed-narrow-ring")return distributed_narrow_partial_roundtrip(client,server,false,false,0)&&distributed_narrow_partial_roundtrip(client,server,true,false,1)?0:115;
     if(mode=="--distributed-narrow-tree")return distributed_narrow_partial_roundtrip(client,server,true,true,0)&&distributed_narrow_partial_roundtrip(client,server,false,true,1)?0:116;
     if(mode=="--distributed-narrow-partial-fallback")return distributed_narrow_partial_roundtrip(client,server,true,true,2)?0:117;
