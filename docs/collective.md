@@ -504,3 +504,7 @@ V35 negotiates `rf-windowO` and `RFJACK35` across all ranks; mixed V34 groups re
 ### V39 native FP64 SUM collectives
 
 `rf-windowR` / `RFJACK39` gates native FP64 GPU Root, Direct ReduceScatter, Direct AllReduce, Ring and Tree. All logical stripes are 8-byte aligned; accumulator and alternate buffers use the original width, at most 1 MiB each. Partial transfers remain FP64; no conversion or widened narrow path is used. Memory capability 41 and successful preparation are required before offers. Mixed V37 peers or unavailable memory capability fall back before payload admission. Rank-order mode retains rank-ordered Direct/Root, and topology mode can reorder the native FP64 additions. The current FP64 RPC fences the context; scoped nonblocking FP64 kernels are future work.
+
+### V40 native floating extrema
+
+`rf-windowS` / `RFJACK40` enables rank-ordered native FP32/FP64 MAX/MIN for Root AllReduce, Direct ReduceScatter and Direct AllReduce. Backend capability 42, successful preparation and scratch reservation precede admission. Ring/Tree extrema remain disabled to preserve rank-order NaN selection; narrow and integer types use existing CPU reductions. Mixed V39 or unavailable GPU primitive falls back before payload admission.

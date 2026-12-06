@@ -380,10 +380,33 @@ constexpr unsigned char fp64_reduce_alpn[]={10,'r','f','-','w','i','n','d','o','
   10,'r','f','-','w','i','n','d','o','w','8',10,'r','f','-','w','i','n','d','o','w','7',
   10,'r','f','-','w','i','n','d','o','w','6',10,'r','f','-','w','i','n','d','o','w','5',
   10,'r','f','-','w','i','n','d','o','w','4',10,'r','f','-','w','i','n','d','o','w','3',10,'r','f','-','w','i','n','d','o','w','2'};
+constexpr unsigned char extrema_alpn[]={10,'r','f','-','w','i','n','d','o','w','S',
+  10,'r','f','-','w','i','n','d','o','w','R',
+  10,'r','f','-','w','i','n','d','o','w','Q',
+  10,'r','f','-','w','i','n','d','o','w','P',
+  10,'r','f','-','w','i','n','d','o','w','O',
+  10,'r','f','-','w','i','n','d','o','w','N',
+  10,'r','f','-','w','i','n','d','o','w','M',
+  10,'r','f','-','w','i','n','d','o','w','L',
+  10,'r','f','-','w','i','n','d','o','w','K',
+  10,'r','f','-','w','i','n','d','o','w','J',
+  10,'r','f','-','w','i','n','d','o','w','I',
+  10,'r','f','-','w','i','n','d','o','w','H',
+  10,'r','f','-','w','i','n','d','o','w','G',
+  10,'r','f','-','w','i','n','d','o','w','F',
+  10,'r','f','-','w','i','n','d','o','w','E',
+  10,'r','f','-','w','i','n','d','o','w','D',
+  10,'r','f','-','w','i','n','d','o','w','C',
+  10,'r','f','-','w','i','n','d','o','w','B',
+  10,'r','f','-','w','i','n','d','o','w','A',
+  10,'r','f','-','w','i','n','d','o','w','9',
+  10,'r','f','-','w','i','n','d','o','w','8',10,'r','f','-','w','i','n','d','o','w','7',
+  10,'r','f','-','w','i','n','d','o','w','6',10,'r','f','-','w','i','n','d','o','w','5',
+  10,'r','f','-','w','i','n','d','o','w','4',10,'r','f','-','w','i','n','d','o','w','3',10,'r','f','-','w','i','n','d','o','w','2'};
 struct WindowOffer {const unsigned char* data;unsigned int size;};
 constexpr WindowOffer window_offers[]={
   {window_alpn,sizeof(window_alpn)},{peer_window_alpn,sizeof(peer_window_alpn)},
-  {cycle_window_alpn,sizeof(cycle_window_alpn)},{batch_window_alpn,sizeof(batch_window_alpn)},{adaptive_tile_alpn,sizeof(adaptive_tile_alpn)},{adaptive_batch_alpn,sizeof(adaptive_batch_alpn)},{direct_peer_alpn,sizeof(direct_peer_alpn)},{direct_reuse_alpn,sizeof(direct_reuse_alpn)},{direct_batch_alpn,sizeof(direct_batch_alpn)},{direct_cycle_alpn,sizeof(direct_cycle_alpn)},{cycle_stage_alpn,sizeof(cycle_stage_alpn)},{gpu_reduce_alpn,sizeof(gpu_reduce_alpn)},{direct_scatter_alpn,sizeof(direct_scatter_alpn)},{scatter_parallel_alpn,sizeof(scatter_parallel_alpn)},{direct_gather_alpn,sizeof(direct_gather_alpn)},{direct_allreduce_alpn,sizeof(direct_allreduce_alpn)},{ring_allreduce_alpn,sizeof(ring_allreduce_alpn)},{tree_allreduce_alpn,sizeof(tree_allreduce_alpn)},{topology_alpn,sizeof(topology_alpn)},{narrow_reduce_alpn,sizeof(narrow_reduce_alpn)},{narrow_direct_alpn,sizeof(narrow_direct_alpn)},{narrow_partial_alpn,sizeof(narrow_partial_alpn)},{fp8_reduce_alpn,sizeof(fp8_reduce_alpn)},{fp8_direct_alpn,sizeof(fp8_direct_alpn)},{fp8_partial_alpn,sizeof(fp8_partial_alpn)},{fp64_reduce_alpn,sizeof(fp64_reduce_alpn)}};
+  {cycle_window_alpn,sizeof(cycle_window_alpn)},{batch_window_alpn,sizeof(batch_window_alpn)},{adaptive_tile_alpn,sizeof(adaptive_tile_alpn)},{adaptive_batch_alpn,sizeof(adaptive_batch_alpn)},{direct_peer_alpn,sizeof(direct_peer_alpn)},{direct_reuse_alpn,sizeof(direct_reuse_alpn)},{direct_batch_alpn,sizeof(direct_batch_alpn)},{direct_cycle_alpn,sizeof(direct_cycle_alpn)},{cycle_stage_alpn,sizeof(cycle_stage_alpn)},{gpu_reduce_alpn,sizeof(gpu_reduce_alpn)},{direct_scatter_alpn,sizeof(direct_scatter_alpn)},{scatter_parallel_alpn,sizeof(scatter_parallel_alpn)},{direct_gather_alpn,sizeof(direct_gather_alpn)},{direct_allreduce_alpn,sizeof(direct_allreduce_alpn)},{ring_allreduce_alpn,sizeof(ring_allreduce_alpn)},{tree_allreduce_alpn,sizeof(tree_allreduce_alpn)},{topology_alpn,sizeof(topology_alpn)},{narrow_reduce_alpn,sizeof(narrow_reduce_alpn)},{narrow_direct_alpn,sizeof(narrow_direct_alpn)},{narrow_partial_alpn,sizeof(narrow_partial_alpn)},{fp8_reduce_alpn,sizeof(fp8_reduce_alpn)},{fp8_direct_alpn,sizeof(fp8_direct_alpn)},{fp8_partial_alpn,sizeof(fp8_partial_alpn)},{fp64_reduce_alpn,sizeof(fp64_reduce_alpn)},{extrema_alpn,sizeof(extrema_alpn)}};
 int select_window_alpn(SSL*,const unsigned char** out,unsigned char* outlen,
     const unsigned char* in,unsigned int inlen,void* arg){
   unsigned char* selected=nullptr;
@@ -498,10 +521,15 @@ bool TlsStream::distributed_narrow_direct()const noexcept{
   SSL_get0_alpn_selected(impl_->ssl.get(),&p,&n);
   return (n==narrow_direct_alpn[0]&&p&&std::equal(p,p+n,narrow_direct_alpn+1))||distributed_narrow_partial();
 }
+bool TlsStream::distributed_extrema()const noexcept{
+  const unsigned char* p=nullptr;unsigned int n=0;
+  SSL_get0_alpn_selected(impl_->ssl.get(),&p,&n);
+  return n==extrema_alpn[0]&&p&&std::equal(p,p+n,extrema_alpn+1);
+}
 bool TlsStream::distributed_fp64_reduce()const noexcept{
   const unsigned char* p=nullptr;unsigned int n=0;
   SSL_get0_alpn_selected(impl_->ssl.get(),&p,&n);
-  return n==fp64_reduce_alpn[0]&&p&&std::equal(p,p+n,fp64_reduce_alpn+1);
+  return (n==fp64_reduce_alpn[0]&&p&&std::equal(p,p+n,fp64_reduce_alpn+1))||distributed_extrema();
 }
 bool TlsStream::distributed_fp8_partial()const noexcept{
   const unsigned char* p=nullptr;unsigned int n=0;
@@ -541,7 +569,7 @@ std::unique_ptr<TlsStream> TlsStream::authenticate(std::unique_ptr<TcpStream> tc
      SSL_CTX_use_certificate_chain_file(p->ctx.get(),cfg.certificate_file.c_str())!=1 ||
      SSL_CTX_use_PrivateKey_file(p->ctx.get(),cfg.key_file.c_str(),SSL_FILETYPE_PEM)!=1 ||
      SSL_CTX_check_private_key(p->ctx.get())!=1) return {};
-  const auto& offer=window_offers[cfg.distributed_peer_window?(cfg.distributed_cycle_window?(cfg.distributed_batch_window?(cfg.distributed_adaptive_tile?(cfg.distributed_adaptive_batch?(cfg.distributed_direct_peer?(cfg.distributed_direct_reuse?(cfg.distributed_direct_batch?(cfg.distributed_direct_cycle?(cfg.distributed_cycle_stage?(cfg.distributed_gpu_reduce?(cfg.distributed_direct_scatter?(cfg.distributed_scatter_parallel?(cfg.distributed_direct_gather?(cfg.distributed_direct_allreduce?(cfg.distributed_ring_allreduce?(cfg.distributed_tree_allreduce?(cfg.distributed_topology?(cfg.distributed_narrow_reduce?(cfg.distributed_narrow_direct?(cfg.distributed_narrow_partial?(cfg.distributed_fp8_reduce?(cfg.distributed_fp8_direct?(cfg.distributed_fp8_partial?(cfg.distributed_fp64_reduce?25:24):23):22):21):20):19):18):17):16):15):14):13):12):11):10):9):8):7):6):5):4):3):2):1):0];
+  const auto& offer=window_offers[cfg.distributed_peer_window?(cfg.distributed_cycle_window?(cfg.distributed_batch_window?(cfg.distributed_adaptive_tile?(cfg.distributed_adaptive_batch?(cfg.distributed_direct_peer?(cfg.distributed_direct_reuse?(cfg.distributed_direct_batch?(cfg.distributed_direct_cycle?(cfg.distributed_cycle_stage?(cfg.distributed_gpu_reduce?(cfg.distributed_direct_scatter?(cfg.distributed_scatter_parallel?(cfg.distributed_direct_gather?(cfg.distributed_direct_allreduce?(cfg.distributed_ring_allreduce?(cfg.distributed_tree_allreduce?(cfg.distributed_topology?(cfg.distributed_narrow_reduce?(cfg.distributed_narrow_direct?(cfg.distributed_narrow_partial?(cfg.distributed_fp8_reduce?(cfg.distributed_fp8_direct?(cfg.distributed_fp8_partial?(cfg.distributed_fp64_reduce?(cfg.distributed_extrema?26:25):24):23):22):21):20):19):18):17):16):15):14):13):12):11):10):9):8):7):6):5):4):3):2):1):0];
   if(cfg.distributed_window&&cfg.role==TlsRole::server)SSL_CTX_set_alpn_select_cb(p->ctx.get(),select_window_alpn,const_cast<WindowOffer*>(&offer));
   p->ssl.reset(SSL_new(p->ctx.get())); if(!p->ssl) return {};
   if(cfg.distributed_window&&cfg.role==TlsRole::client&&SSL_set_alpn_protos(p->ssl.get(),offer.data,offer.size)!=0)return {};

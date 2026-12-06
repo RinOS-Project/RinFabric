@@ -686,3 +686,5 @@
 - [x] V39 FP64 native SUM collective integration: negotiated Root/Direct ReduceScatter/Direct AllReduce/Ring/Tree, 8-byte stripes, native scratch and RPC dispatch, mixed-version and GPU-free callback regressions. CI and real GPU validation pending.
 
 - [x] Native FP32/FP64 MAX/MIN fixed GPU kernels and bounded RPC 118/119 (extension 42), rank-ordered NaN/signed-zero behavior and fake-backend regression. Distributed admission, narrow/integer extrema, CI and actual GPU JIT validation pending.
+
+- [x] V40 native FP32/FP64 MAX/MIN Root/Direct ReduceScatter/AllReduce integration, rank-ordered NaN/signed-zero behavior, capability fallback and GPU-free direct regressions. Narrow/integer extrema, Ring/Tree extrema, CI and actual GPU JIT validation remain pending.
