@@ -7,9 +7,11 @@
 namespace rinfabric {
 namespace {
 constexpr bool is_narrow(unsigned format){return format>=1&&format<=4;}
-constexpr unsigned reduce_width(unsigned format){return format==5?8u:format>=3?1u:format?2u:4u;}
+constexpr bool is_integer(unsigned format){return format>=6&&format<=11;}
+constexpr unsigned reduce_width(unsigned format){return is_integer(format)?(format<8?1u:format<10?4u:8u):format==5?8u:format>=3?1u:format?2u:4u;}
 constexpr std::size_t accum_bytes(unsigned format,std::size_t bytes){return is_narrow(format)?bytes/reduce_width(format)*4:bytes;}
 MemoryReply add_native(RemoteMemory& memory,unsigned format,unsigned operation,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::size_t bytes,TcpDeadline d){
+  if(is_integer(format))return memory.reduce_integer(static_cast<IntegerReduce>((format-6)*4+operation),dst,doff,src,soff,bytes,d);
   if(operation==1)return memory.reduce_arithmetic(format==5?NativeArithmetic::f64_product:NativeArithmetic::f32_product,dst,doff,src,soff,bytes,0,d);
   if(operation==2||operation==3)return memory.reduce_extrema(static_cast<NativeExtrema>((format==5?2u:0u)+(operation==3?1u:0u)),dst,doff,src,soff,bytes,d);
   return format==5?memory.reduce_add_f64(dst,doff,src,soff,bytes,d):memory.collective_add_f32(dst,doff,src,soff,bytes,d);
@@ -182,16 +184,16 @@ MemoryReply RemotePointers::release_cycle_scratch(TcpDeadline d,bool completed) 
   }catch(...){invalidate();return {IoStatus::error,MemoryStatus::driver_error};}
 }
 MemoryReply RemotePointers::reserve_gpu_reduce(std::size_t bytes,TcpDeadline d,unsigned narrow_format,bool partial,unsigned operation,unsigned divisor){
-  if(!active()||reduce_acc_||reduce_tmp_||narrow_format>5||(operation>4)||(operation==4?(!divisor||divisor>arithmetic_max_divisor):divisor!=0)||!bytes||bytes%reduce_width(narrow_format)||bytes>((narrow_format==3||narrow_format==4)?distributed_fp8_reduce_tile:distributed_gpu_reduce_tile))return invalid();
+  if(!active()||reduce_acc_||reduce_tmp_||narrow_format>11||(is_integer(narrow_format)&&operation>3)||(operation>4)||(operation==4?(!divisor||divisor>arithmetic_max_divisor):divisor!=0)||!bytes||bytes%reduce_width(narrow_format)||bytes>((narrow_format==3||narrow_format==4)?distributed_fp8_reduce_tile:distributed_gpu_reduce_tile))return invalid();
   if((narrow_format==3||narrow_format==4)&&!remote_->supports_fp8_reduce())return {IoStatus::ok,MemoryStatus::unavailable};
   if((operation==1||operation==4)&&is_narrow(narrow_format)&&!remote_->supports_narrow_arithmetic())return {IoStatus::ok,MemoryStatus::unavailable};
   if((operation==2||operation==3)&&is_narrow(narrow_format)&&!remote_->supports_narrow_extrema())return {IoStatus::ok,MemoryStatus::unavailable};
-  if(operation==1||operation==4){
+  if(!is_integer(narrow_format)&&(operation==1||operation==4)){
     auto prepared=remote_->prepare_arithmetic(d);
     if(prepared.io!=IoStatus::ok||!remote_->active()){invalidate();return {IoStatus::error,MemoryStatus::driver_error};}
     if(prepared.status!=MemoryStatus::ok)return prepared;
   }
-  auto r=is_narrow(narrow_format)?remote_->prepare_narrow_reduce(d):operation==1?MemoryReply{IoStatus::ok,MemoryStatus::ok}:(operation==2||operation==3)?remote_->prepare_extrema(d):narrow_format==5?remote_->prepare_reduce_f64(d):remote_->prepare_reduce_f32(d);
+  auto r=is_integer(narrow_format)?remote_->prepare_integer_reduce(d):is_narrow(narrow_format)?remote_->prepare_narrow_reduce(d):operation==1?MemoryReply{IoStatus::ok,MemoryStatus::ok}:(operation==2||operation==3)?remote_->prepare_extrema(d):narrow_format==5?remote_->prepare_reduce_f64(d):remote_->prepare_reduce_f32(d);
   if(r.io!=IoStatus::ok||!remote_->active()){invalidate();return {IoStatus::error,MemoryStatus::driver_error};}
   if(r.status!=MemoryStatus::ok)return r;
   partial=partial&&is_narrow(narrow_format)&&!operation;

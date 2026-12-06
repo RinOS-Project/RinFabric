@@ -781,7 +781,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     case MemoryOp::copy:return reply(id,session_->copy(get(b,0),get(b,8),get(b,16),get(b,24),get(b,32)));
     case MemoryOp::collective_copy:return reply(id,session_->collective_copy(get(b,0),get(b,8),get(b,16),get(b,24),get(b,32)));
     case MemoryOp::integer_reduce_prepare:return reply(id,session_->prepare_integer_reduce());
-    case MemoryOp::integer_reduce_apply:return reply(id,session_->reduce_integer(static_cast<IntegerReduce>(get(b,0)),get(b,8),get(b,16),get(b,24),get(b,32)));
+    case MemoryOp::integer_reduce_apply:return reply(id,session_->reduce_integer(static_cast<IntegerReduce>(get(b,0)),get(b,8),get(b,16),get(b,24),get(b,32),get(b,40)));
     case MemoryOp::arithmetic_prepare:return reply(id,session_->prepare_arithmetic());
     case MemoryOp::arithmetic_apply:return reply(id,session_->reduce_arithmetic(static_cast<NativeArithmetic>(get(b,0)),get(b,8),get(b,16),get(b,24),get(b,32),get(b,40),static_cast<unsigned>(get(b,48))));
     case MemoryOp::extrema_prepare:return reply(id,session_->prepare_extrema());
