@@ -816,6 +816,17 @@ MemoryReply RemoteMemory::collective_copy(std::uint64_t dst,std::uint64_t doff,s
   auto r=call(MemoryOp::collective_copy,words({dst,doff,src,soff,n}),0,d);
   if(r.io!=IoStatus::ok||r.status==MemoryStatus::driver_error)stream_.reset();return r;
 }
+MemoryReply RemoteMemory::prepare_reduce_f64(TcpDeadline d){
+  if(!supports_reduce_f64())return {IoStatus::ok,MemoryStatus::unavailable};
+  auto r=call(MemoryOp::reduce_f64_prepare,{},0,d);
+  if(r.io!=IoStatus::ok||r.status==MemoryStatus::driver_error)stream_.reset();return r;
+}
+MemoryReply RemoteMemory::reduce_add_f64(std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t n,TcpDeadline d){
+  if(!supports_reduce_f64())return {IoStatus::ok,MemoryStatus::unavailable};
+  if(!dst||!src||!n||n>reduction_max_bytes||n%8||doff%8||soff%8||n>std::numeric_limits<std::uint64_t>::max()-doff||n>std::numeric_limits<std::uint64_t>::max()-soff||copy_graph_overlap(dst,doff,n,src,soff,n))return {IoStatus::ok,MemoryStatus::invalid};
+  auto r=call(MemoryOp::reduce_f64_add,words({dst,doff,src,soff,n}),0,d);
+  if(r.io!=IoStatus::ok||r.status==MemoryStatus::driver_error)stream_.reset();return r;
+}
 MemoryReply RemoteMemory::prepare_narrow_reduce(TcpDeadline d){
   if(!narrow_reduce_enabled(caps_))return {IoStatus::ok,MemoryStatus::unavailable};
   auto r=call(MemoryOp::narrow_reduce_prepare,{},0,d);

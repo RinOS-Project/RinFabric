@@ -259,6 +259,17 @@ MemoryStatus MemorySession::narrow_reduce(NarrowReduce op,std::uint64_t dst,std:
   if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return MemoryStatus::driver_error;}
   return synchronize_context();
 }
+MemoryStatus MemorySession::reduce_add_f64(std::uint64_t dst,std::uint64_t d,std::uint64_t src,std::uint64_t s,std::uint64_t n){
+  if(!backend_)return MemoryStatus::unavailable;
+  if(!n||n>reduction_max_bytes||n%8||d%8||s%8)return MemoryStatus::invalid;
+  auto a=resolve(dst,d,n),b=resolve(src,s,n);
+  if(!a||!b||*a%8||*b%8||(*a>=*b?*a-*b:*b-*a)<n)return MemoryStatus::invalid;
+  auto rc=backend_->prepare_reduce_f64();if(rc!=MemoryStatus::ok)return rc;
+  rc=synchronize_context();if(rc!=MemoryStatus::ok)return rc;
+  rc=backend_->reduce_add_f64(*a,*b,static_cast<std::size_t>(n));
+  if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return MemoryStatus::driver_error;}
+  return synchronize_context();
+}
 MemoryStatus MemorySession::reduce_add_f32(std::uint64_t dst,std::uint64_t d,std::uint64_t src,std::uint64_t s,std::uint64_t n){
   if(!n||n>reduction_max_bytes||n%4||d%4||s%4)return MemoryStatus::invalid;
   auto a=resolve(dst,d,n),b=resolve(src,s,n);

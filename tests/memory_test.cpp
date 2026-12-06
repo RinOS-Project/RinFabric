@@ -49,6 +49,12 @@ struct Fake final:MemoryBackend{
   unsigned narrow_calls=0;
   MemoryStatus prepare_narrow_reduce()override{return MemoryStatus::ok;}
   MemoryStatus narrow_reduce(NarrowReduce,DeviceAddress,DeviceAddress,std::size_t)override{++narrow_calls;return MemoryStatus::ok;}
+  unsigned f64_calls=0;MemoryStatus f64_prepare=MemoryStatus::ok;bool f64_fail=false;
+  MemoryStatus prepare_reduce_f64()override{return f64_prepare;}
+  MemoryStatus reduce_add_f64(DeviceAddress d,DeviceAddress s,std::size_t n)override{
+    ++f64_calls;if(f64_fail)return MemoryStatus::driver_error;
+    for(std::size_t i=0;i<n;i+=8){double x,y;std::memcpy(&x,data.data()+d+i,8);std::memcpy(&y,data.data()+s+i,8);x+=y;std::memcpy(data.data()+d+i,&x,8);}return MemoryStatus::ok;
+  }
   MemoryStatus prepare_reduce_f32()override{return MemoryStatus::ok;}
   MemoryStatus add(DeviceAddress d,DeviceAddress s,std::size_t n){for(std::size_t i=0;i<n;i+=4){float x,y;std::memcpy(&x,data.data()+d+i,4);std::memcpy(&y,data.data()+s+i,4);x+=y;std::memcpy(data.data()+d+i,&x,4);}return MemoryStatus::ok;}
   MemoryStatus reduce_add_f32(DeviceAddress d,DeviceAddress s,std::size_t n)override{++legacy_adds;return add(d,s,n);}
@@ -84,6 +90,31 @@ struct Fake final:MemoryBackend{
 };
 static int run_memory_test(){
   unsigned frees=0;
+  {
+    unsigned local_frees=0;
+    auto f=std::make_unique<Fake>(local_frees);auto* raw=f.get();raw->next=8;
+    MemorySession m(std::move(f),64,4);
+    auto a=m.allocate(24),b=m.allocate(24);
+    if(a.status!=MemoryStatus::ok||b.status!=MemoryStatus::ok)return 204;
+    const std::array<double,3> left{16777216.0,1.0,1e100},right{1.0,0x1p-40,-1e100};
+    std::array<double,3> out{};
+    const auto upload=[&](auto handle,const auto& values){return m.upload(handle,0,{reinterpret_cast<const std::uint8_t*>(values.data()),sizeof(values)});};
+    if(upload(a.handle,left)!=MemoryStatus::ok||upload(b.handle,right)!=MemoryStatus::ok)return 205;
+    if(m.reduce_add_f64(a.handle,0,b.handle,0,24)!=MemoryStatus::ok||raw->f64_calls!=1||raw->context_fences<2||
+       m.download(a.handle,0,{reinterpret_cast<std::uint8_t*>(out.data()),sizeof(out)})!=MemoryStatus::ok||
+       out[0]!=16777217.0||out[1]!=1.0+0x1p-40||out[2]!=0.0)return 206;
+    if(m.reduce_add_f64(a.handle,1,b.handle,0,8)!=MemoryStatus::invalid||
+       m.reduce_add_f64(a.handle,0,b.handle,4,8)!=MemoryStatus::invalid||
+       m.reduce_add_f64(a.handle,0,b.handle,0,7)!=MemoryStatus::invalid||
+       m.reduce_add_f64(a.handle,16,b.handle,0,16)!=MemoryStatus::invalid||
+       m.reduce_add_f64(a.handle,0,a.handle,8,16)!=MemoryStatus::invalid||
+       m.reduce_add_f64(a.handle,0,b.handle,0,reduction_max_bytes+8)!=MemoryStatus::invalid||
+       raw->f64_calls!=1)return 207;
+    raw->f64_prepare=MemoryStatus::unavailable;
+    if(m.reduce_add_f64(a.handle,0,b.handle,0,8)!=MemoryStatus::unavailable||raw->f64_calls!=1)return 208;
+    raw->f64_prepare=MemoryStatus::ok;raw->f64_fail=true;
+    if(m.reduce_add_f64(a.handle,0,b.handle,0,8)!=MemoryStatus::driver_error||raw->f64_calls!=2)return 209;
+  }
   {
     static_assert(narrow_dst_width(NarrowReduce::e4m3_init)==4&&narrow_src_width(NarrowReduce::e4m3_init)==1);
     static_assert(narrow_dst_width(NarrowReduce::e5m2_finish)==1&&narrow_src_width(NarrowReduce::e5m2_finish)==4);

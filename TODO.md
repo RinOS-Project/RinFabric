@@ -680,3 +680,5 @@
 - [x] V36 direct FP8 SUM ReduceScatter and AllReduce: negotiated group feature, rank-ordered full mesh, 1-byte stripe partitioning and 512 KiB per-owner cap, existing FP32 GPU accumulation, direct final FP8 distribution and mixed V35/topology fallback. GPU-free in-place/out-of-place, short tail and failure regression; CI and hardware validation pending. FP8 Ring/Tree remain pending.
 
 - [x] V37 FP8 Ring/Tree SUM AllReduce: negotiated partial group, width-aware FP32 wire transfers, 256 KiB logical cap, bounded alternate GPU scratch, V36/V35/CPU fallback and sparse-topology GPU-free callback regressions including short tails. CI, CUDA JIT and hardware validation pending.
+
+- [x] V38 FP64 bounded GPU SUM foundation: capability 41, RPC 116/117, native FP64 add kernel, range/alignment/overlap validation, context fence and reset handling, fake-backend precision and failure regression. Distributed FP64 routing, CI and real GPU JIT validation pending.

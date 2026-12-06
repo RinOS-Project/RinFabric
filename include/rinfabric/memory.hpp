@@ -150,6 +150,8 @@ public:
   // Fixed, server-owned FP32 addition; no client code or launch parameters.
   virtual MemoryStatus prepare_narrow_reduce(){return MemoryStatus::unavailable;}
   virtual MemoryStatus narrow_reduce(NarrowReduce,DeviceAddress,DeviceAddress,std::size_t){return MemoryStatus::unavailable;}
+  virtual MemoryStatus prepare_reduce_f64(){return MemoryStatus::unavailable;}
+  virtual MemoryStatus reduce_add_f64(DeviceAddress,DeviceAddress,std::size_t){return MemoryStatus::unavailable;}
   virtual MemoryStatus prepare_reduce_f32(){return MemoryStatus::unavailable;}
   virtual MemoryStatus reduce_add_f32(DeviceAddress,DeviceAddress,std::size_t){return MemoryStatus::unavailable;}
   // Completed on a private nonblocking stream; unavailable only before launch.
@@ -259,6 +261,8 @@ public:
   MemoryStatus synchronize_context();
   MemoryStatus prepare_narrow_reduce(){return backend_?backend_->prepare_narrow_reduce():MemoryStatus::unavailable;}
   MemoryStatus narrow_reduce(NarrowReduce,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t elements);
+  MemoryStatus prepare_reduce_f64(){return backend_?backend_->prepare_reduce_f64():MemoryStatus::unavailable;}
+  MemoryStatus reduce_add_f64(std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes);
   MemoryStatus prepare_reduce_f32(){return backend_?backend_->prepare_reduce_f32():MemoryStatus::unavailable;}
   MemoryStatus reduce_add_f32(std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes);
   MemoryStatus collective_add_f32(std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes);
