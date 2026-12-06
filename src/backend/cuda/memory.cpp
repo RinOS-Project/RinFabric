@@ -132,6 +132,7 @@ public:
   Launch kernel_launch=nullptr;
   void* reduction_module=nullptr;void* reduction_fn=nullptr;
   void* narrow_module=nullptr;void* narrow_fn=nullptr;
+  void* extrema_module=nullptr;void* extrema_f32_fn=nullptr;void* extrema_f64_fn=nullptr;
   void* reduction_f64_module=nullptr;void* reduction_f64_fn=nullptr;
   void* gdr_aead_module=nullptr;void* gdr_xor_fn=nullptr;void* gdr_partial_fn=nullptr;void* gdr_tag_fn=nullptr;void* gdr_verify_fn=nullptr;
   bool gdr_aead_validated=false,gdr_aead_rejected=false;
@@ -287,6 +288,31 @@ public:
     auto count=static_cast<std::uint32_t>(elements),mode=static_cast<std::uint32_t>(op);
     void* params[]{&dst,&src,&count,&mode};
     return invoke([&]{return kernel_launch(narrow_fn,(count+255)/256,1,1,256,1,1,0,nullptr,params,nullptr);});
+  }
+  MemoryStatus prepare_extrema()override{
+    if(poisoned||std::this_thread::get_id()!=owner)return MemoryStatus::driver_error;
+    if(extrema_f32_fn&&extrema_f64_fn)return MemoryStatus::ok;
+    if(!module_load||!module_unload||!function_get||!kernel_launch||!context_sync)return MemoryStatus::unavailable;
+    auto rc=invoke([&]{return module_load(&extrema_module,bounded_extrema_ptx);});
+    if(rc!=MemoryStatus::ok||!extrema_module){
+      if(poisoned||extrema_module)return MemoryStatus::driver_error;
+      return MemoryStatus::unavailable;
+    }
+    rc=invoke([&]{return function_get(&extrema_f32_fn,extrema_module,"rf_extrema_f32");});
+    if(rc!=MemoryStatus::ok||!extrema_f32_fn){poisoned=true;return MemoryStatus::driver_error;}
+    rc=invoke([&]{return function_get(&extrema_f64_fn,extrema_module,"rf_extrema_f64");});
+    if(rc!=MemoryStatus::ok||!extrema_f64_fn){poisoned=true;return MemoryStatus::driver_error;}
+    return MemoryStatus::ok;
+  }
+  MemoryStatus reduce_extrema(NativeExtrema op,DeviceAddress dst,DeviceAddress src,std::size_t bytes)override{
+    if(!valid_native_extrema(op))return MemoryStatus::invalid;
+    const auto width=extrema_width(op);
+    if(!bytes||bytes>reduction_max_bytes||bytes%width||dst%width||src%width||
+       (dst>=src?dst-src:src-dst)<bytes)return MemoryStatus::invalid;
+    auto rc=prepare_extrema();if(rc!=MemoryStatus::ok)return rc;
+    auto count=static_cast<std::uint32_t>(bytes/width),minimum=static_cast<std::uint32_t>(op)&1u;
+    void* params[]{&dst,&src,&count,&minimum};
+    return invoke([&]{return kernel_launch(width==8?extrema_f64_fn:extrema_f32_fn,(count+255)/256,1,1,256,1,1,0,nullptr,params,nullptr);});
   }
   MemoryStatus prepare_reduce_f64()override{
     if(poisoned||std::this_thread::get_id()!=owner)return MemoryStatus::driver_error;
@@ -492,7 +518,7 @@ public:
     if(!release_scratch_pool()||!release_peer_stream()||!release_copies())return MemoryStatus::driver_error;
     if(use_staging&&(!release_downloads()||!release_uploads()||!release_staging()))return MemoryStatus::driver_error;
     if(destroy(ctx)!=0){poisoned=true;return MemoryStatus::driver_error;}
-    ctx=nullptr;reduction_module=nullptr;reduction_fn=nullptr;narrow_module=nullptr;narrow_fn=nullptr;reduction_f64_module=nullptr;reduction_f64_fn=nullptr;
+    ctx=nullptr;reduction_module=nullptr;reduction_fn=nullptr;narrow_module=nullptr;narrow_fn=nullptr;reduction_f64_module=nullptr;reduction_f64_fn=nullptr;extrema_module=extrema_f32_fn=extrema_f64_fn=nullptr;
     gdr_aead_module=gdr_xor_fn=gdr_partial_fn=gdr_tag_fn=gdr_verify_fn=nullptr;gdr_aead_validated=gdr_aead_rejected=false;
     if(create_context(&ctx,0,device)!=0){poisoned=true;return MemoryStatus::driver_error;}
     Context popped=nullptr;

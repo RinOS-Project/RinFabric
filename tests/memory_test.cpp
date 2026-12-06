@@ -8,6 +8,8 @@
 #include <vector>
 #include <cstring>
 #include <cstdio>
+#include <cmath>
+#include <limits>
 using namespace rinfabric;
 struct Fake final:MemoryBackend{
   std::array<std::uint8_t,128> data{};unsigned& frees;bool fail=false;DeviceAddress next=1;
@@ -49,6 +51,14 @@ struct Fake final:MemoryBackend{
   unsigned narrow_calls=0;
   MemoryStatus prepare_narrow_reduce()override{return MemoryStatus::ok;}
   MemoryStatus narrow_reduce(NarrowReduce,DeviceAddress,DeviceAddress,std::size_t)override{++narrow_calls;return MemoryStatus::ok;}
+  unsigned extrema_calls=0;
+  MemoryStatus prepare_extrema()override{return MemoryStatus::ok;}
+  MemoryStatus reduce_extrema(NativeExtrema op,DeviceAddress d,DeviceAddress s,std::size_t n)override{
+    ++extrema_calls;
+    auto apply=[&]<class F>(){for(std::size_t i=0;i<n;i+=sizeof(F)){F x,y;std::memcpy(&x,data.data()+d+i,sizeof(F));std::memcpy(&y,data.data()+s+i,sizeof(F));
+      const bool minimum=(static_cast<unsigned>(op)&1)!=0;F z=std::isnan(x)?y:std::isnan(y)?x:x==0&&y==0?((minimum?(std::signbit(x)||std::signbit(y)):(std::signbit(x)&&std::signbit(y)))?-F{0}:F{0}):minimum?(x<y?x:y):(x>y?x:y);std::memcpy(data.data()+d+i,&z,sizeof(F));}return MemoryStatus::ok;};
+    return extrema_width(op)==8?apply.template operator()<double>():apply.template operator()<float>();
+  }
   unsigned f64_calls=0;MemoryStatus f64_prepare=MemoryStatus::ok;bool f64_fail=false;
   MemoryStatus prepare_reduce_f64()override{return f64_prepare;}
   MemoryStatus reduce_add_f64(DeviceAddress d,DeviceAddress s,std::size_t n)override{
@@ -90,6 +100,28 @@ struct Fake final:MemoryBackend{
 };
 static int run_memory_test(){
   unsigned frees=0;
+  {
+    unsigned local_frees=0;auto f=std::make_unique<Fake>(local_frees);auto* raw=f.get();raw->next=8;
+    MemorySession m(std::move(f),112,4);
+    auto a=m.allocate(48),b=m.allocate(48);
+    if(a.status!=MemoryStatus::ok||b.status!=MemoryStatus::ok)return 240;
+    auto check=[&]<class F>(NativeExtrema op){
+      const F nan=std::numeric_limits<F>::quiet_NaN(),inf=std::numeric_limits<F>::infinity();
+      const std::array<F,6> x{nan,F{7},-F{0},F{0},inf,nan},y{F{3},nan,F{0},-F{0},-inf,nan};
+      std::array<F,6> z{};const bool minimum=(static_cast<unsigned>(op)&1)!=0;
+      if(m.upload(a.handle,0,{reinterpret_cast<const std::uint8_t*>(x.data()),sizeof(x)})!=MemoryStatus::ok||
+         m.upload(b.handle,0,{reinterpret_cast<const std::uint8_t*>(y.data()),sizeof(y)})!=MemoryStatus::ok||
+         m.reduce_extrema(op,a.handle,0,b.handle,0,sizeof(x))!=MemoryStatus::ok||
+         m.download(a.handle,0,{reinterpret_cast<std::uint8_t*>(z.data()),sizeof(z)})!=MemoryStatus::ok)return false;
+      return z[0]==3&&z[1]==7&&z[2]==0&&z[3]==0&&std::signbit(z[2])==minimum&&std::signbit(z[3])==minimum&&z[4]==(minimum?-inf:inf)&&std::isnan(z[5]);
+    };
+    if(!check.template operator()<float>(NativeExtrema::f32_max)||!check.template operator()<float>(NativeExtrema::f32_min)||
+       !check.template operator()<double>(NativeExtrema::f64_max)||!check.template operator()<double>(NativeExtrema::f64_min)||raw->extrema_calls!=4)return 241;
+    if(m.reduce_extrema(static_cast<NativeExtrema>(4),a.handle,0,b.handle,0,8)!=MemoryStatus::invalid||
+       m.reduce_extrema(NativeExtrema::f64_max,a.handle,4,b.handle,0,8)!=MemoryStatus::invalid||
+       m.reduce_extrema(NativeExtrema::f32_min,a.handle,0,a.handle,4,8)!=MemoryStatus::invalid||
+       m.reduce_extrema(NativeExtrema::f64_min,a.handle,40,b.handle,0,16)!=MemoryStatus::invalid||raw->extrema_calls!=4)return 242;
+  }
   {
     unsigned local_frees=0;
     auto f=std::make_unique<Fake>(local_frees);auto* raw=f.get();raw->next=8;

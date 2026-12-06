@@ -684,3 +684,5 @@
 - [x] V38 FP64 bounded GPU SUM foundation: capability 41, RPC 116/117, native FP64 add kernel, range/alignment/overlap validation, context fence and reset handling, fake-backend precision and failure regression. Distributed FP64 routing, CI and real GPU JIT validation pending.
 
 - [x] V39 FP64 native SUM collective integration: negotiated Root/Direct ReduceScatter/Direct AllReduce/Ring/Tree, 8-byte stripes, native scratch and RPC dispatch, mixed-version and GPU-free callback regressions. CI and real GPU validation pending.
+
+- [x] Native FP32/FP64 MAX/MIN fixed GPU kernels and bounded RPC 118/119 (extension 42), rank-ordered NaN/signed-zero behavior and fake-backend regression. Distributed admission, narrow/integer extrema, CI and actual GPU JIT validation pending.

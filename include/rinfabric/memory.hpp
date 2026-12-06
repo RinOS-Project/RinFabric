@@ -21,6 +21,9 @@ using DeviceAddress=std::uint64_t;
 using NativeObject=std::uintptr_t;
 enum class SyncKind { stream, event };
 // Input/output storage is 8- or 16-bit; accumulator is FP32. Count is elements.
+enum class NativeExtrema:std::uint32_t { f32_max=0,f32_min=1,f64_max=2,f64_min=3 };
+inline constexpr bool valid_native_extrema(NativeExtrema op){return static_cast<std::uint32_t>(op)<=3;}
+inline constexpr unsigned extrema_width(NativeExtrema op){return static_cast<std::uint32_t>(op)>=2?8u:4u;}
 enum class NarrowReduce:std::uint32_t { f16_init=0,f16_add=1,f16_finish=2,bf16_init=3,bf16_add=4,bf16_finish=5,e4m3_init=6,e4m3_add=7,e4m3_finish=8,e5m2_init=9,e5m2_add=10,e5m2_finish=11 };
 inline constexpr bool valid_narrow_reduce(NarrowReduce op){return static_cast<std::uint32_t>(op)<=11;}
 inline constexpr bool narrow_finish(NarrowReduce op){return static_cast<std::uint32_t>(op)%3==2;}
@@ -150,6 +153,8 @@ public:
   // Fixed, server-owned FP32 addition; no client code or launch parameters.
   virtual MemoryStatus prepare_narrow_reduce(){return MemoryStatus::unavailable;}
   virtual MemoryStatus narrow_reduce(NarrowReduce,DeviceAddress,DeviceAddress,std::size_t){return MemoryStatus::unavailable;}
+  virtual MemoryStatus prepare_extrema(){return MemoryStatus::unavailable;}
+  virtual MemoryStatus reduce_extrema(NativeExtrema,DeviceAddress,DeviceAddress,std::size_t){return MemoryStatus::unavailable;}
   virtual MemoryStatus prepare_reduce_f64(){return MemoryStatus::unavailable;}
   virtual MemoryStatus reduce_add_f64(DeviceAddress,DeviceAddress,std::size_t){return MemoryStatus::unavailable;}
   virtual MemoryStatus prepare_reduce_f32(){return MemoryStatus::unavailable;}
@@ -261,6 +266,8 @@ public:
   MemoryStatus synchronize_context();
   MemoryStatus prepare_narrow_reduce(){return backend_?backend_->prepare_narrow_reduce():MemoryStatus::unavailable;}
   MemoryStatus narrow_reduce(NarrowReduce,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t elements);
+  MemoryStatus prepare_extrema(){return backend_?backend_->prepare_extrema():MemoryStatus::unavailable;}
+  MemoryStatus reduce_extrema(NativeExtrema,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes);
   MemoryStatus prepare_reduce_f64(){return backend_?backend_->prepare_reduce_f64():MemoryStatus::unavailable;}
   MemoryStatus reduce_add_f64(std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes);
   MemoryStatus prepare_reduce_f32(){return backend_?backend_->prepare_reduce_f32():MemoryStatus::unavailable;}

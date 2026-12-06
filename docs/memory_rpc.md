@@ -151,3 +151,7 @@ Extension bit 40 enables E4M3FN and E5M2 modes 6–11 on narrow reduction apply 
 ### FP64 bounded SUM (V38 foundation)
 
 Capability extension 41 enables `reduce_f64_prepare` (116, empty request) and `reduce_f64_add` (117, five big-endian u64 words: dst handle, dst offset, src handle, src offset, byte count). Requires scoped collective capability and a 40-byte frame. The server JITs a fixed private `rf_add_f64` PTX kernel, using `add.rn.f64` without FP32 conversion. Requests must be nonempty, at most 2 MiB, 8-byte aligned, within both allocations and non-overlapping. Context fences before and after launch confirm completion. Unsupported preparation is a pre-admission decline; ambiguous execution is a driver error and the client retires its connection. Private module handles are cleared on context reset. No client PTX or launch parameters are accepted by these RPCs. Distributed FP64 admission and scratch orchestration are a separate follow-up.
+
+### Native floating MAX/MIN
+
+Extension 42 enables `extrema_prepare` (118, empty request) and `extrema_apply` (119: six u64 words, operation 0/1 FP32 max/min, 2/3 FP64 max/min, destination handle/offset, source handle/offset and byte count). Requires scoped capability and 48-byte frame. Fixed server PTX compares native values; single NaN is ignored, two NaNs select the source bits, and zero ties use sign-bit AND for max or OR for min. No client kernel or launch dimensions are accepted. Range, alignment, overlap, 2 MiB cap and pre/post context fences mirror native SUM.

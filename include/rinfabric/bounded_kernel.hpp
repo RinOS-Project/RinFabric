@@ -278,6 +278,108 @@ DONE:
  ret;
 }
 )ptx";
+// Private fixed kernels; preserve rank-ordered CPU NaN/zero policy.
+inline constexpr char bounded_extrema_ptx[]=R"ptx(
+.version 6.0
+.target sm_50
+.address_size 64
+.visible .entry rf_extrema_f32(
+ .param .u64 dst, .param .u64 src, .param .u32 count, .param .u32 minimum
+){
+ .reg .pred %p<6>;
+ .reg .b32 %r<7>;
+ .reg .b64 %rd<6>;
+ .reg .f32 %f<4>;
+ .reg .b32 %z<3>;
+ ld.param.u64 %rd1,[dst];
+ ld.param.u64 %rd2,[src];
+ ld.param.u32 %r1,[count];
+ ld.param.u32 %r6,[minimum];
+ mov.u32 %r2,%ctaid.x;
+ mov.u32 %r3,%ntid.x;
+ mov.u32 %r4,%tid.x;
+ mad.lo.u32 %r5,%r2,%r3,%r4;
+ setp.ge.u32 %p0,%r5,%r1;
+ @%p0 bra DONE_32;
+ mul.wide.u32 %rd3,%r5,4;
+ add.u64 %rd4,%rd1,%rd3;
+ add.u64 %rd5,%rd2,%rd3;
+ ld.global.b32 %z0,[%rd4];
+ ld.global.b32 %z1,[%rd5];
+ mov.b32 %f1,%z0;
+ mov.b32 %f2,%z1;
+ setp.nan.f32 %p1,%f1,%f1;
+ @%p1 bra SRC_32;
+ setp.nan.f32 %p2,%f2,%f2;
+ @%p2 bra DONE_32;
+ setp.eq.f32 %p3,%f1,0f00000000;
+ setp.eq.f32 %p4,%f2,0f00000000;
+ and.pred %p3,%p3,%p4;
+ setp.ne.u32 %p5,%r6,0;
+ @!%p3 bra COMPARE_32;
+ @%p5 or.b32 %z2,%z0,%z1;
+ @!%p5 and.b32 %z2,%z0,%z1;
+ bra STORE_32;
+COMPARE_32:
+ @%p5 setp.lt.f32 %p3,%f1,%f2;
+ @!%p5 setp.gt.f32 %p3,%f1,%f2;
+ @%p3 bra DONE_32;
+SRC_32:
+ mov.b32 %z2,%z1;
+STORE_32:
+ st.global.b32 [%rd4],%z2;
+DONE_32:
+ ret;
+}
+.visible .entry rf_extrema_f64(
+ .param .u64 dst, .param .u64 src, .param .u32 count, .param .u32 minimum
+){
+ .reg .pred %p<6>;
+ .reg .b32 %r<7>;
+ .reg .b64 %rd<6>;
+ .reg .f64 %f<4>;
+ .reg .b64 %z<3>;
+ ld.param.u64 %rd1,[dst];
+ ld.param.u64 %rd2,[src];
+ ld.param.u32 %r1,[count];
+ ld.param.u32 %r6,[minimum];
+ mov.u32 %r2,%ctaid.x;
+ mov.u32 %r3,%ntid.x;
+ mov.u32 %r4,%tid.x;
+ mad.lo.u32 %r5,%r2,%r3,%r4;
+ setp.ge.u32 %p0,%r5,%r1;
+ @%p0 bra DONE_64;
+ mul.wide.u32 %rd3,%r5,8;
+ add.u64 %rd4,%rd1,%rd3;
+ add.u64 %rd5,%rd2,%rd3;
+ ld.global.b64 %z0,[%rd4];
+ ld.global.b64 %z1,[%rd5];
+ mov.b64 %f1,%z0;
+ mov.b64 %f2,%z1;
+ setp.nan.f64 %p1,%f1,%f1;
+ @%p1 bra SRC_64;
+ setp.nan.f64 %p2,%f2,%f2;
+ @%p2 bra DONE_64;
+ setp.eq.f64 %p3,%f1,0d0000000000000000;
+ setp.eq.f64 %p4,%f2,0d0000000000000000;
+ and.pred %p3,%p3,%p4;
+ setp.ne.u32 %p5,%r6,0;
+ @!%p3 bra COMPARE_64;
+ @%p5 or.b64 %z2,%z0,%z1;
+ @!%p5 and.b64 %z2,%z0,%z1;
+ bra STORE_64;
+COMPARE_64:
+ @%p5 setp.lt.f64 %p3,%f1,%f2;
+ @!%p5 setp.gt.f64 %p3,%f1,%f2;
+ @%p3 bra DONE_64;
+SRC_64:
+ mov.b64 %z2,%z1;
+STORE_64:
+ st.global.b64 [%rd4],%z2;
+DONE_64:
+ ret;
+}
+)ptx";
 inline constexpr char bounded_mul_f32_ptx[]=R"ptx(
 .version 6.0
 .target sm_50
