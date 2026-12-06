@@ -159,3 +159,7 @@ Extension 42 enables `extrema_prepare` (118, empty request) and `extrema_apply` 
 ### Narrow MAX/MIN (V41 foundation)
 
 Extension 43 enables modes 12–19 in existing bounded narrow RPC 115: FP16 max/min, BF16 max/min, E4M3FN max/min, E5M2 max/min, in that order. The new modes are add-phase only (FP32 accumulator destination, narrow source); init and finish retain their original modes. FP8 modes additionally require extension 40. The server decodes source storage exactly to FP32 and uses the same single-NaN and signed-zero selection policy as native extrema; final encoding retains the existing narrow codec. Mode, element count, range, overlap and alignment checks remain mandatory. No new client-controlled kernel input is accepted.
+
+### V42 native product and final divide
+
+Capability 44 gates arithmetic_prepare (120, empty) and arithmetic_apply (121, seven u64 words: operation, dst handle/offset, src handle/offset, bytes, divisor). Modes 0/1 are native FP32/FP64 product (divisor zero), 2/3 native FP32/FP64 in-place divide (source handle and offset zero, divisor 1..64). Requires scoped capability and 56-byte frame. Fixed kernels use mul.rn or div.rn at native precision; 2 MiB cap, alignment/range/overlap and context fences are enforced. No reciprocal multiplication or intermediate downcast.

@@ -692,3 +692,5 @@
 - [x] V41 narrow MAX/MIN GPU primitive: extension 43, modes 12–19, width-aware RPC validation, FP32 extrema and existing output codec; group integration and hardware validation pending.
 
 - [x] V41 narrow MAX/MIN Root/Direct integration with capability-gated rank ordering, width-correct stripes, FP8 bounded scratch and mixed V40 regression. Hardware/JIT and CI verification pending.
+
+- [x] V42 native FP32/FP64 PROD and final divide primitives, extension 44, RPC 120/121, bounds and divisor validation, fake-backend regressions. Distributed admission and hardware validation pending.

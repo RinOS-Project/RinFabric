@@ -21,6 +21,11 @@ using DeviceAddress=std::uint64_t;
 using NativeObject=std::uintptr_t;
 enum class SyncKind { stream, event };
 // Input/output storage is 8- or 16-bit; accumulator is FP32. Count is elements.
+enum class NativeArithmetic:std::uint32_t { f32_product=0,f64_product=1,f32_divide=2,f64_divide=3 };
+inline constexpr bool valid_native_arithmetic(NativeArithmetic op){return static_cast<std::uint32_t>(op)<=3;}
+inline constexpr unsigned arithmetic_width(NativeArithmetic op){return (static_cast<std::uint32_t>(op)&1u)?8u:4u;}
+inline constexpr bool arithmetic_divide(NativeArithmetic op){return static_cast<std::uint32_t>(op)>=2;}
+inline constexpr unsigned arithmetic_max_divisor=64;
 enum class NativeExtrema:std::uint32_t { f32_max=0,f32_min=1,f64_max=2,f64_min=3 };
 inline constexpr bool valid_native_extrema(NativeExtrema op){return static_cast<std::uint32_t>(op)<=3;}
 inline constexpr unsigned extrema_width(NativeExtrema op){return static_cast<std::uint32_t>(op)>=2?8u:4u;}
@@ -154,6 +159,8 @@ public:
   // Fixed, server-owned FP32 addition; no client code or launch parameters.
   virtual MemoryStatus prepare_narrow_reduce(){return MemoryStatus::unavailable;}
   virtual MemoryStatus narrow_reduce(NarrowReduce,DeviceAddress,DeviceAddress,std::size_t){return MemoryStatus::unavailable;}
+  virtual MemoryStatus prepare_arithmetic(){return MemoryStatus::unavailable;}
+  virtual MemoryStatus reduce_arithmetic(NativeArithmetic,DeviceAddress,DeviceAddress,std::size_t,unsigned){return MemoryStatus::unavailable;}
   virtual MemoryStatus prepare_extrema(){return MemoryStatus::unavailable;}
   virtual MemoryStatus reduce_extrema(NativeExtrema,DeviceAddress,DeviceAddress,std::size_t){return MemoryStatus::unavailable;}
   virtual MemoryStatus prepare_reduce_f64(){return MemoryStatus::unavailable;}
@@ -267,6 +274,8 @@ public:
   MemoryStatus synchronize_context();
   MemoryStatus prepare_narrow_reduce(){return backend_?backend_->prepare_narrow_reduce():MemoryStatus::unavailable;}
   MemoryStatus narrow_reduce(NarrowReduce,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t elements);
+  MemoryStatus prepare_arithmetic(){return backend_?backend_->prepare_arithmetic():MemoryStatus::unavailable;}
+  MemoryStatus reduce_arithmetic(NativeArithmetic,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes,unsigned divisor);
   MemoryStatus prepare_extrema(){return backend_?backend_->prepare_extrema():MemoryStatus::unavailable;}
   MemoryStatus reduce_extrema(NativeExtrema,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes);
   MemoryStatus prepare_reduce_f64(){return backend_?backend_->prepare_reduce_f64():MemoryStatus::unavailable;}

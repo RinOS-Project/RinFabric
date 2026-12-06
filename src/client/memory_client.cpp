@@ -816,6 +816,20 @@ MemoryReply RemoteMemory::collective_copy(std::uint64_t dst,std::uint64_t doff,s
   auto r=call(MemoryOp::collective_copy,words({dst,doff,src,soff,n}),0,d);
   if(r.io!=IoStatus::ok||r.status==MemoryStatus::driver_error)stream_.reset();return r;
 }
+MemoryReply RemoteMemory::prepare_arithmetic(TcpDeadline d){
+  if(!supports_arithmetic())return {IoStatus::ok,MemoryStatus::unavailable};
+  auto r=call(MemoryOp::arithmetic_prepare,{},0,d);
+  if(r.io!=IoStatus::ok||r.status==MemoryStatus::driver_error)stream_.reset();return r;
+}
+MemoryReply RemoteMemory::reduce_arithmetic(NativeArithmetic op,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t n,unsigned divisor,TcpDeadline d){
+  if(!supports_arithmetic())return {IoStatus::ok,MemoryStatus::unavailable};
+  if(!valid_native_arithmetic(op))return {IoStatus::ok,MemoryStatus::invalid};
+  const auto width=arithmetic_width(op);const bool divide=arithmetic_divide(op);
+  if(!dst||!n||n>reduction_max_bytes||n%width||doff%width||n>std::numeric_limits<std::uint64_t>::max()-doff||
+     (divide?(!divisor||divisor>arithmetic_max_divisor||src||soff):(!src||divisor||soff%width||n>std::numeric_limits<std::uint64_t>::max()-soff||copy_graph_overlap(dst,doff,n,src,soff,n))))return {IoStatus::ok,MemoryStatus::invalid};
+  auto r=call(MemoryOp::arithmetic_apply,words({static_cast<std::uint64_t>(op),dst,doff,src,soff,n,divisor}),0,d);
+  if(r.io!=IoStatus::ok||r.status==MemoryStatus::driver_error)stream_.reset();return r;
+}
 MemoryReply RemoteMemory::prepare_extrema(TcpDeadline d){
   if(!supports_extrema())return {IoStatus::ok,MemoryStatus::unavailable};
   auto r=call(MemoryOp::extrema_prepare,{},0,d);

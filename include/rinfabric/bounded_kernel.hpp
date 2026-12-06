@@ -316,6 +316,114 @@ DONE:
 }
 )ptx";
 // Private fixed kernels; preserve rank-ordered CPU NaN/zero policy.
+// Private arithmetic module; final division is in the native accumulator width.
+inline constexpr char bounded_arithmetic_ptx[]=R"ptx(
+.version 6.0
+.target sm_50
+.address_size 64
+.visible .entry rf_product_f32(
+ .param .u64 dst, .param .u64 src, .param .u32 count
+){
+ .reg .pred %p;
+ .reg .b32 %r<7>;
+ .reg .b64 %rd<6>;
+ .reg .f32 %f<4>;
+ ld.param.u64 %rd1,[dst];
+ ld.param.u64 %rd2,[src];
+ ld.param.u32 %r1,[count];
+ mov.u32 %r2,%ctaid.x;
+ mov.u32 %r3,%ntid.x;
+ mov.u32 %r4,%tid.x;
+ mad.lo.u32 %r5,%r2,%r3,%r4;
+ setp.ge.u32 %p,%r5,%r1;
+ @%p bra DONE_P32;
+ mul.wide.u32 %rd3,%r5,4;
+ add.u64 %rd4,%rd1,%rd3;
+ ld.global.f32 %f1,[%rd4];
+ add.u64 %rd5,%rd2,%rd3;
+ ld.global.f32 %f2,[%rd5];
+ mul.rn.f32 %f3,%f1,%f2;
+ st.global.f32 [%rd4],%f3;
+DONE_P32:
+ ret;
+}
+.visible .entry rf_product_f64(
+ .param .u64 dst, .param .u64 src, .param .u32 count
+){
+ .reg .pred %p;
+ .reg .b32 %r<7>;
+ .reg .b64 %rd<6>;
+ .reg .f64 %f<4>;
+ ld.param.u64 %rd1,[dst];
+ ld.param.u64 %rd2,[src];
+ ld.param.u32 %r1,[count];
+ mov.u32 %r2,%ctaid.x;
+ mov.u32 %r3,%ntid.x;
+ mov.u32 %r4,%tid.x;
+ mad.lo.u32 %r5,%r2,%r3,%r4;
+ setp.ge.u32 %p,%r5,%r1;
+ @%p bra DONE_P64;
+ mul.wide.u32 %rd3,%r5,8;
+ add.u64 %rd4,%rd1,%rd3;
+ ld.global.f64 %f1,[%rd4];
+ add.u64 %rd5,%rd2,%rd3;
+ ld.global.f64 %f2,[%rd5];
+ mul.rn.f64 %f3,%f1,%f2;
+ st.global.f64 [%rd4],%f3;
+DONE_P64:
+ ret;
+}
+.visible .entry rf_divide_f32(
+ .param .u64 dst, .param .u32 divisor, .param .u32 count
+){
+ .reg .pred %p;
+ .reg .b32 %r<7>;
+ .reg .b64 %rd<6>;
+ .reg .f32 %f<4>;
+ ld.param.u64 %rd1,[dst];
+ ld.param.u32 %r6,[divisor];
+ ld.param.u32 %r1,[count];
+ mov.u32 %r2,%ctaid.x;
+ mov.u32 %r3,%ntid.x;
+ mov.u32 %r4,%tid.x;
+ mad.lo.u32 %r5,%r2,%r3,%r4;
+ setp.ge.u32 %p,%r5,%r1;
+ @%p bra DONE_D32;
+ mul.wide.u32 %rd3,%r5,4;
+ add.u64 %rd4,%rd1,%rd3;
+ ld.global.f32 %f1,[%rd4];
+ cvt.rn.f32.u32 %f2,%r6;
+ div.rn.f32 %f3,%f1,%f2;
+ st.global.f32 [%rd4],%f3;
+DONE_D32:
+ ret;
+}
+.visible .entry rf_divide_f64(
+ .param .u64 dst, .param .u32 divisor, .param .u32 count
+){
+ .reg .pred %p;
+ .reg .b32 %r<7>;
+ .reg .b64 %rd<6>;
+ .reg .f64 %f<4>;
+ ld.param.u64 %rd1,[dst];
+ ld.param.u32 %r6,[divisor];
+ ld.param.u32 %r1,[count];
+ mov.u32 %r2,%ctaid.x;
+ mov.u32 %r3,%ntid.x;
+ mov.u32 %r4,%tid.x;
+ mad.lo.u32 %r5,%r2,%r3,%r4;
+ setp.ge.u32 %p,%r5,%r1;
+ @%p bra DONE_D64;
+ mul.wide.u32 %rd3,%r5,8;
+ add.u64 %rd4,%rd1,%rd3;
+ ld.global.f64 %f1,[%rd4];
+ cvt.rn.f64.u32 %f2,%r6;
+ div.rn.f64 %f3,%f1,%f2;
+ st.global.f64 [%rd4],%f3;
+DONE_D64:
+ ret;
+}
+)ptx";
 inline constexpr char bounded_extrema_ptx[]=R"ptx(
 .version 6.0
 .target sm_50

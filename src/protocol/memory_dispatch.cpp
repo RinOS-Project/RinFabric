@@ -441,6 +441,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
   if(op==MemoryOp::reduce_f32_async&&!reduce_f32_async_enabled(caps_))return {};
   if((op==MemoryOp::collective_copy||op==MemoryOp::collective_add_f32)&&!collective_scoped_enabled(caps_))return {};
   if(op==MemoryOp::collective_add_f32&&!reduce_f32_enabled(caps_))return {};
+  if((op==MemoryOp::arithmetic_prepare||op==MemoryOp::arithmetic_apply)&&!arithmetic_enabled(caps_))return {};
   if((op==MemoryOp::extrema_prepare||op==MemoryOp::extrema_apply)&&!extrema_enabled(caps_))return {};
   if((op==MemoryOp::reduce_f64_prepare||op==MemoryOp::reduce_f64_add)&&!reduce_f64_enabled(caps_))return {};
   if((op==MemoryOp::narrow_reduce_prepare||op==MemoryOp::narrow_reduce_apply)&&!narrow_reduce_enabled(caps_))return {};
@@ -567,6 +568,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
       if(b.empty()||b.size()%8||b.size()/8>MemorySession::transfer_query_batch_limit||4+b.size()/2>caps_.frame_limit)return {};
       for(std::size_t i=0;i<b.size();i+=8)if(!get(b,i))return {};
       break;
+    case MemoryOp::arithmetic_apply:if(b.size()!=56||get(b,0)>3||get(b,48)>arithmetic_max_divisor)return {};break;
     case MemoryOp::extrema_apply:if(b.size()!=48||get(b,0)>3)return {};break;
     case MemoryOp::narrow_reduce_apply:{
       if(b.size()!=48||get(b,0)>19)return {};
@@ -574,7 +576,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
       if((narrow_fp8(mode)&&!fp8_reduce_enabled(caps_))||(narrow_extrema(mode)&&!narrow_extrema_enabled(caps_)))return {};
       break;
     }
-    case MemoryOp::extrema_prepare:case MemoryOp::reduce_f64_prepare:case MemoryOp::narrow_reduce_prepare:if(!b.empty())return {};break;
+    case MemoryOp::arithmetic_prepare:case MemoryOp::extrema_prepare:case MemoryOp::reduce_f64_prepare:case MemoryOp::narrow_reduce_prepare:if(!b.empty())return {};break;
     case MemoryOp::reduce_f32_async:case MemoryOp::copy_async:if(b.size()!=48)return {};break;
     case MemoryOp::download_async:if(b.size()!=32||!get(b,16)||get(b,16)>caps_.frame_limit-4||get(b,16)>1024*1024)return {};break;
     case MemoryOp::download_collect:if(b.size()!=16||!get(b,8)||get(b,8)>caps_.frame_limit-4||get(b,8)>1024*1024)return {};break;
@@ -776,6 +778,8 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
     }
     case MemoryOp::copy:return reply(id,session_->copy(get(b,0),get(b,8),get(b,16),get(b,24),get(b,32)));
     case MemoryOp::collective_copy:return reply(id,session_->collective_copy(get(b,0),get(b,8),get(b,16),get(b,24),get(b,32)));
+    case MemoryOp::arithmetic_prepare:return reply(id,session_->prepare_arithmetic());
+    case MemoryOp::arithmetic_apply:return reply(id,session_->reduce_arithmetic(static_cast<NativeArithmetic>(get(b,0)),get(b,8),get(b,16),get(b,24),get(b,32),get(b,40),static_cast<unsigned>(get(b,48))));
     case MemoryOp::extrema_prepare:return reply(id,session_->prepare_extrema());
     case MemoryOp::extrema_apply:return reply(id,session_->reduce_extrema(static_cast<NativeExtrema>(get(b,0)),get(b,8),get(b,16),get(b,24),get(b,32),get(b,40)));
     case MemoryOp::reduce_f64_prepare:return reply(id,session_->prepare_reduce_f64());

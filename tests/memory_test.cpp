@@ -51,6 +51,12 @@ struct Fake final:MemoryBackend{
   unsigned narrow_calls=0;
   MemoryStatus prepare_narrow_reduce()override{return MemoryStatus::ok;}
   MemoryStatus narrow_reduce(NarrowReduce,DeviceAddress,DeviceAddress,std::size_t)override{++narrow_calls;return MemoryStatus::ok;}
+  unsigned arithmetic_calls=0;
+  MemoryStatus prepare_arithmetic()override{return MemoryStatus::ok;}
+  MemoryStatus reduce_arithmetic(NativeArithmetic op,DeviceAddress d,DeviceAddress s,std::size_t n,unsigned divisor)override{
+    ++arithmetic_calls;auto apply=[&]<class F>(){for(std::size_t i=0;i<n;i+=sizeof(F)){F x,y;std::memcpy(&x,data.data()+d+i,sizeof(F));if(arithmetic_divide(op))x/=static_cast<F>(divisor);else{std::memcpy(&y,data.data()+s+i,sizeof(F));x*=y;}std::memcpy(data.data()+d+i,&x,sizeof(F));}return MemoryStatus::ok;};
+    return arithmetic_width(op)==8?apply.template operator()<double>():apply.template operator()<float>();
+  }
   unsigned extrema_calls=0;
   MemoryStatus prepare_extrema()override{return MemoryStatus::ok;}
   MemoryStatus reduce_extrema(NativeExtrema op,DeviceAddress d,DeviceAddress s,std::size_t n)override{
@@ -100,6 +106,27 @@ struct Fake final:MemoryBackend{
 };
 static int run_memory_test(){
   unsigned frees=0;
+  {
+    unsigned local_frees=0;auto f=std::make_unique<Fake>(local_frees);auto* raw=f.get();raw->next=8;
+    MemorySession m(std::move(f),64,4);auto a=m.allocate(24),b=m.allocate(24);
+    if(a.status!=MemoryStatus::ok||b.status!=MemoryStatus::ok)return 246;
+    auto check=[&]<class F>(NativeArithmetic product,NativeArithmetic divide){
+      const std::array<F,3> x{F{7},F{-6},-F{0}},y{F{3},F{2},F{2}};std::array<F,3> z{};
+      if(m.upload(a.handle,0,{reinterpret_cast<const std::uint8_t*>(x.data()),sizeof(x)})!=MemoryStatus::ok||
+         m.upload(b.handle,0,{reinterpret_cast<const std::uint8_t*>(y.data()),sizeof(y)})!=MemoryStatus::ok||
+         m.reduce_arithmetic(product,a.handle,0,b.handle,0,sizeof(x),0)!=MemoryStatus::ok||
+         m.reduce_arithmetic(divide,a.handle,0,0,0,sizeof(x),3)!=MemoryStatus::ok||
+         m.download(a.handle,0,{reinterpret_cast<std::uint8_t*>(z.data()),sizeof(z)})!=MemoryStatus::ok)return false;
+      return z[0]==7&&z[1]==-4&&z[2]==0&&std::signbit(z[2]);
+    };
+    if(!check.template operator()<float>(NativeArithmetic::f32_product,NativeArithmetic::f32_divide)||
+       !check.template operator()<double>(NativeArithmetic::f64_product,NativeArithmetic::f64_divide)||raw->arithmetic_calls!=4)return 247;
+    if(m.reduce_arithmetic(NativeArithmetic::f64_divide,a.handle,0,0,0,8,0)!=MemoryStatus::invalid||
+       m.reduce_arithmetic(NativeArithmetic::f64_divide,a.handle,0,0,0,8,65)!=MemoryStatus::invalid||
+       m.reduce_arithmetic(NativeArithmetic::f64_divide,a.handle,0,b.handle,0,8,3)!=MemoryStatus::invalid||
+       m.reduce_arithmetic(NativeArithmetic::f64_product,a.handle,0,b.handle,0,8,3)!=MemoryStatus::invalid||
+       m.reduce_arithmetic(NativeArithmetic::f64_product,a.handle,0,a.handle,0,8,0)!=MemoryStatus::invalid||raw->arithmetic_calls!=4)return 248;
+  }
   {
     unsigned local_frees=0;auto f=std::make_unique<Fake>(local_frees);auto* raw=f.get();raw->next=8;
     MemorySession m(std::move(f),112,4);
