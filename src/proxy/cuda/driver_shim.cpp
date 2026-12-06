@@ -1951,10 +1951,12 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
       ~RetireReductionScratch(){if(reserved)p.release_gpu_reduce(end,false);}
     } retire_reduction{*c->pointers,reduction_scratch,end};
     const unsigned narrow_format=type==DistributedType::f16?1:type==DistributedType::bf16?2:0;
+    const auto* reduce_order=env("RINFABRIC_ALLREDUCE_ORDER");
+    const bool narrow_partial=narrow_format&&code==2&&group->connection->supports_narrow_partial()&&(!reduce_order||std::string_view(reduce_order)!="rank");
     if(i==0&&n>1&&code==2&&reduction==DistributedReduction::sum&&
        (type==DistributedType::f32||type==DistributedType::legacy||(narrow_format&&group->connection->supports_narrow_reduce()&&input->offset%2==0))&&group->connection->supports_gpu_reduce()){
       const auto cap=static_cast<std::size_t>(std::min<std::uint64_t>(bytes,distributed_gpu_reduce_tile));
-      auto r=c->pointers->reserve_gpu_reduce(cap,end,narrow_format);
+      auto r=c->pointers->reserve_gpu_reduce(cap,end,narrow_format,narrow_partial);
       if(r.io!=IoStatus::ok)return status(r.io,r.status);
       if(r.status==MemoryStatus::ok){
         reduction_scratch=true;
@@ -1989,7 +1991,7 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
       if(dir.status!=MemoryStatus::ok&&dir.status!=MemoryStatus::unavailable)return status(dir.io,dir.status);
       if(dir.status==MemoryStatus::ok&&scatter.directory.id&&scatter.directory.allowed){
         auto r=reduction_scratch?MemoryReply{IoStatus::ok,MemoryStatus::ok}:
-          c->pointers->reserve_gpu_reduce(static_cast<std::size_t>(std::min<std::uint64_t>(bytes,distributed_gpu_reduce_tile)),end,narrow_format);
+          c->pointers->reserve_gpu_reduce(static_cast<std::size_t>(std::min<std::uint64_t>(bytes,distributed_gpu_reduce_tile)),end,narrow_format,narrow_partial);
         if(r.io!=IoStatus::ok)return status(r.io,r.status);
         if(r.status==MemoryStatus::ok){
           reduction_scratch=true;
@@ -2033,7 +2035,19 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
             // Rank-order mode retains V28/V24 semantics. Otherwise the
             // negotiated ring is enabled by default for FP32 SUM.
             const auto* order=env("RINFABRIC_ALLREDUCE_ORDER");
-            if(!narrow_format&&group->connection->supports_ring_allreduce()&&(!order||std::string_view(order)!="rank")){
+            if((!narrow_format||(narrow_partial&&c->pointers->supports_narrow_partial()))&&group->connection->supports_ring_allreduce()&&(!order||std::string_view(order)!="rank")){
+              if(narrow_format){
+                scatter.partial_prepare=[&](auto len,auto peer,auto routes,PeerTicket& ticket){
+                  if(group->cancel->requested())return false;
+                  auto r=c->pointers->prepare_gpu_partial(len,peer,routes,ticket,end,scatter_reuse);
+                  backend=status(r.io,r.status);prepared=backend==CUDA_SUCCESS;return prepared;
+                };
+                scatter.partial_receive=[&](auto len){
+                  if(!prepared||group->cancel->requested())return false;
+                  auto r=c->pointers->receive_gpu_partial(len,end);prepared=false;
+                  backend=status(r.io,r.status);return backend==CUDA_SUCCESS;
+                };
+              }
               scatter.ring_send=[&](auto len,auto peer,const PeerTicket& ticket){
                 if(group->cancel->requested())return false;
                 auto r=c->pointers->send_gpu_ring(len,peer,ticket,end,scatter_reuse);

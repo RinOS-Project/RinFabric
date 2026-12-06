@@ -670,3 +670,5 @@
 - [x] V32 root GPU FP16/BF16 SUM AllReduce with FP32 accumulator and single RNE conversion, capability-gated memory RPC 114/115 and V32 group negotiation, bounded 3 MiB scratch, old-peer fallback, callback regression for rounding and odd element tail. Direct narrow Ring/Tree/ReduceScatter and actual CUDA JIT/hardware validation remain pending.
 
 - [x] V33 direct FP16/BF16 SUM ReduceScatter and AllReduce (rank-ordered full mesh, FP32 private accumulation, single final conversion, width-aware stripe, direct result distribution). V32/CPU fallback before admission; narrow Ring/Tree wire accumulation pending. CI and real GPU validation pending.
+
+- [x] V34 FP16/BF16 direct Ring/Tree AllReduce, FP32 partial wire payloads, logical 512 KiB cap, alternating wide scratch, FP32 tree child add, single final conversion, capability and capacity admission and V33 fallback. MSVC /bigobj fix. GPU-free callback coverage; CI and physical GPU validation pending.
