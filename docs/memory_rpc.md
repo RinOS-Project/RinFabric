@@ -171,3 +171,7 @@ Extension 45 gates narrow product add-phase modes 20–23 (FP16, BF16, E4M3FN, E
 ### V44 integer reductions
 
 Extension 46 gates integer_reduce_prepare (122, empty request) and integer_reduce_apply (123, six u64 words: mode, destination handle/offset, source handle/offset, bytes). Mode = type index * 4 + operation (0 SUM, 1 PROD, 2 MAX, 3 MIN), types i8/u8/i32/u32/i64/u64 in order. Three server-owned PTX entries implement modular low-bit SUM/PROD and unsigned comparison with a sign-bit flip for signed extrema. No float conversion, saturation or signed C++ overflow. Range, overlap, alignment and 2 MiB cap plus context fences are mandatory. Exact integer AVG is a separate widened-accumulator implementation.
+
+### V45 exact integer average foundation
+
+Extension 47 requires extension 46 and a 56-byte frame. RPC 124 prepares fixed kernels; 125 accepts seven u64 words (mode, dst handle/offset, src handle/offset, count, divisor). Mode = type index * 3 + phase (init/add/finish); types i8/u8/i32/u32/i64/u64. Init sign extends to a two-limb 128-bit two's-complement sum, add propagates carry, finish converts magnitude, performs base-2^32 long division by 1..64, restores sign and stores native width. Divisor must be zero for init/add. At most 131072 elements, 2 MiB wide scratch, strict separate ranges and alignment. The quotient assumes a valid sequence of exactly divisor inputs; arbitrary callers cannot access memory outside validated buffers.

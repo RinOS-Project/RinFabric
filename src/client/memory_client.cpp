@@ -816,6 +816,21 @@ MemoryReply RemoteMemory::collective_copy(std::uint64_t dst,std::uint64_t doff,s
   auto r=call(MemoryOp::collective_copy,words({dst,doff,src,soff,n}),0,d);
   if(r.io!=IoStatus::ok||r.status==MemoryStatus::driver_error)stream_.reset();return r;
 }
+MemoryReply RemoteMemory::prepare_integer_average(TcpDeadline d){
+  if(!supports_integer_average())return {IoStatus::ok,MemoryStatus::unavailable};
+  auto r=call(MemoryOp::integer_average_prepare,{},0,d);
+  if(r.io!=IoStatus::ok||r.status==MemoryStatus::driver_error)stream_.reset();return r;
+}
+MemoryReply RemoteMemory::integer_average(IntegerAverage op,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t n,unsigned divisor,TcpDeadline d){
+  if(!supports_integer_average())return {IoStatus::ok,MemoryStatus::unavailable};
+  if(!valid_integer_average(op)||!dst||!src||!n||n>integer_average_max_elements)return {IoStatus::ok,MemoryStatus::invalid};
+  const auto dw=integer_average_dst_width(op),sw=integer_average_src_width(op);
+  if(doff%dw||soff%sw||(integer_average_phase(op)==2?(!divisor||divisor>64):divisor!=0)||
+     n*dw>std::numeric_limits<std::uint64_t>::max()-doff||n*sw>std::numeric_limits<std::uint64_t>::max()-soff||
+     copy_graph_overlap(dst,doff,n*dw,src,soff,n*sw))return {IoStatus::ok,MemoryStatus::invalid};
+  auto r=call(MemoryOp::integer_average_apply,words({static_cast<std::uint64_t>(op),dst,doff,src,soff,n,divisor}),0,d);
+  if(r.io!=IoStatus::ok||r.status==MemoryStatus::driver_error)stream_.reset();return r;
+}
 MemoryReply RemoteMemory::prepare_integer_reduce(TcpDeadline d){
   if(!supports_integer_reduce())return {IoStatus::ok,MemoryStatus::unavailable};
   auto r=call(MemoryOp::integer_reduce_prepare,{},0,d);

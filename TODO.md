@@ -704,3 +704,5 @@
 - [x] V44 integer GPU primitive for six storage types and SUM/PROD/MAX/MIN: extension 46, RPC 122/123, modular overflow and sign-aware order. Distributed integration, exact integer AVG, CI and hardware validation pending.
 
 - [x] V44 native integer SUM/PROD/MAX/MIN Root and Direct collective integration, width-correct scratch and sign-aware regression across all six types. Exact GPU integer AVG, Ring/Tree, CI and hardware validation pending.
+
+- [x] V45 exact integer AVG GPU primitive, two-limb signed/unsigned accumulator, base-2^32 division toward zero, extension 47, RPC 124/125, fake-backend edge regressions. Distributed integration and real GPU validation pending.

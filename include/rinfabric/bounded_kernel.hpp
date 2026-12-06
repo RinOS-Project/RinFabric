@@ -330,6 +330,238 @@ DONE:
 // Private fixed kernels; preserve rank-ordered CPU NaN/zero policy.
 // Private arithmetic module; final division is in the native accumulator width.
 // Native integer reductions use low-bit modular arithmetic and sign-bit ordering.
+// Two-limb integer AVG, exact sign extension and division toward zero.
+inline constexpr char bounded_integer_avg_ptx[]=R"ptx(
+.version 6.0
+.target sm_50
+.address_size 64
+.visible .entry rf_integer_avg_8(
+ .param .u64 dst, .param .u64 src, .param .u32 count, .param .u32 phase, .param .u32 signed_input, .param .u32 divisor
+){
+ .reg .pred %p<6>;
+ .reg .b32 %r<10>;
+ .reg .b64 %a<24>;
+ ld.param.u64 %a0,[dst];
+ ld.param.u64 %a1,[src];
+ ld.param.u32 %r0,[count];
+ ld.param.u32 %r1,[phase];
+ ld.param.u32 %r2,[signed_input];
+ ld.param.u32 %r3,[divisor];
+ mov.u32 %r4,%ctaid.x;
+ mov.u32 %r5,%ntid.x;
+ mov.u32 %r6,%tid.x;
+ mad.lo.u32 %r7,%r4,%r5,%r6;
+ setp.ge.u32 %p0,%r7,%r0;
+ @%p0 bra DONE_8;
+ mul.wide.u32 %a2,%r7,1;
+ mul.wide.u32 %a3,%r7,16;
+ setp.eq.u32 %p1,%r1,2;
+ @%p1 bra FINISH_8;
+ add.u64 %a4,%a0,%a3;
+ add.u64 %a5,%a1,%a2;
+ ld.global.u8 %r8,[%a5];
+ cvt.u64.u32 %a6,%r8;
+ mov.u64 %a7,0;
+ setp.ne.u32 %p2,%r2,0;
+ and.b64 %a8,%a6,0x80;
+ setp.ne.u64 %p3,%a8,0;
+ and.pred %p3,%p3,%p2;
+ @%p3 or.b64 %a6,%a6,0xffffffffffffff00;
+ @%p3 mov.u64 %a7,0xffffffffffffffff;
+ setp.eq.u32 %p4,%r1,0;
+ @%p4 bra STORE_8;
+ ld.global.u64 %a9,[%a4];
+ ld.global.u64 %a10,[%a4+8];
+ add.cc.u64 %a6,%a6,%a9;
+ addc.u64 %a7,%a7,%a10;
+STORE_8:
+ st.global.u64 [%a4],%a6;
+ st.global.u64 [%a4+8],%a7;
+ bra DONE_8;
+FINISH_8:
+ add.u64 %a4,%a0,%a2;
+ add.u64 %a5,%a1,%a3;
+ ld.global.u64 %a6,[%a5];
+ ld.global.u64 %a7,[%a5+8];
+ setp.ne.u32 %p2,%r2,0;
+ setp.lt.s64 %p3,%a7,0;
+ and.pred %p3,%p3,%p2;
+ // Convert signed two-limb sum to magnitude.
+ @%p3 not.b64 %a6,%a6;
+ @%p3 not.b64 %a7,%a7;
+ @%p3 add.cc.u64 %a6,%a6,1;
+ @%p3 addc.u64 %a7,%a7,0;
+ // A valid sum of <=64 inputs has high magnitude limb < divisor.
+ // Long division in base 2^32 avoids truncating the 128-bit sum.
+ cvt.u64.u32 %a11,%r3;
+ shl.b64 %a12,%a7,32;
+ shr.u64 %a13,%a6,32;
+ or.b64 %a12,%a12,%a13;
+ div.u64 %a14,%a12,%a11;
+ rem.u64 %a15,%a12,%a11;
+ shl.b64 %a15,%a15,32;
+ and.b64 %a16,%a6,0xffffffff;
+ or.b64 %a15,%a15,%a16;
+ div.u64 %a17,%a15,%a11;
+ shl.b64 %a14,%a14,32;
+ or.b64 %a18,%a14,%a17;
+ @%p3 neg.s64 %a18,%a18;
+ cvt.u32.u64 %r9,%a18;
+ st.global.u8 [%a4],%r9;
+DONE_8:
+ ret;
+}
+.visible .entry rf_integer_avg_32(
+ .param .u64 dst, .param .u64 src, .param .u32 count, .param .u32 phase, .param .u32 signed_input, .param .u32 divisor
+){
+ .reg .pred %p<6>;
+ .reg .b32 %r<10>;
+ .reg .b64 %a<24>;
+ ld.param.u64 %a0,[dst];
+ ld.param.u64 %a1,[src];
+ ld.param.u32 %r0,[count];
+ ld.param.u32 %r1,[phase];
+ ld.param.u32 %r2,[signed_input];
+ ld.param.u32 %r3,[divisor];
+ mov.u32 %r4,%ctaid.x;
+ mov.u32 %r5,%ntid.x;
+ mov.u32 %r6,%tid.x;
+ mad.lo.u32 %r7,%r4,%r5,%r6;
+ setp.ge.u32 %p0,%r7,%r0;
+ @%p0 bra DONE_32;
+ mul.wide.u32 %a2,%r7,4;
+ mul.wide.u32 %a3,%r7,16;
+ setp.eq.u32 %p1,%r1,2;
+ @%p1 bra FINISH_32;
+ add.u64 %a4,%a0,%a3;
+ add.u64 %a5,%a1,%a2;
+ ld.global.u32 %r8,[%a5];
+ cvt.u64.u32 %a6,%r8;
+ mov.u64 %a7,0;
+ setp.ne.u32 %p2,%r2,0;
+ and.b64 %a8,%a6,0x80000000;
+ setp.ne.u64 %p3,%a8,0;
+ and.pred %p3,%p3,%p2;
+ @%p3 or.b64 %a6,%a6,0xffffffff00000000;
+ @%p3 mov.u64 %a7,0xffffffffffffffff;
+ setp.eq.u32 %p4,%r1,0;
+ @%p4 bra STORE_32;
+ ld.global.u64 %a9,[%a4];
+ ld.global.u64 %a10,[%a4+8];
+ add.cc.u64 %a6,%a6,%a9;
+ addc.u64 %a7,%a7,%a10;
+STORE_32:
+ st.global.u64 [%a4],%a6;
+ st.global.u64 [%a4+8],%a7;
+ bra DONE_32;
+FINISH_32:
+ add.u64 %a4,%a0,%a2;
+ add.u64 %a5,%a1,%a3;
+ ld.global.u64 %a6,[%a5];
+ ld.global.u64 %a7,[%a5+8];
+ setp.ne.u32 %p2,%r2,0;
+ setp.lt.s64 %p3,%a7,0;
+ and.pred %p3,%p3,%p2;
+ // Convert signed two-limb sum to magnitude.
+ @%p3 not.b64 %a6,%a6;
+ @%p3 not.b64 %a7,%a7;
+ @%p3 add.cc.u64 %a6,%a6,1;
+ @%p3 addc.u64 %a7,%a7,0;
+ // A valid sum of <=64 inputs has high magnitude limb < divisor.
+ // Long division in base 2^32 avoids truncating the 128-bit sum.
+ cvt.u64.u32 %a11,%r3;
+ shl.b64 %a12,%a7,32;
+ shr.u64 %a13,%a6,32;
+ or.b64 %a12,%a12,%a13;
+ div.u64 %a14,%a12,%a11;
+ rem.u64 %a15,%a12,%a11;
+ shl.b64 %a15,%a15,32;
+ and.b64 %a16,%a6,0xffffffff;
+ or.b64 %a15,%a15,%a16;
+ div.u64 %a17,%a15,%a11;
+ shl.b64 %a14,%a14,32;
+ or.b64 %a18,%a14,%a17;
+ @%p3 neg.s64 %a18,%a18;
+ cvt.u32.u64 %r9,%a18;
+ st.global.u32 [%a4],%r9;
+DONE_32:
+ ret;
+}
+.visible .entry rf_integer_avg_64(
+ .param .u64 dst, .param .u64 src, .param .u32 count, .param .u32 phase, .param .u32 signed_input, .param .u32 divisor
+){
+ .reg .pred %p<6>;
+ .reg .b32 %r<10>;
+ .reg .b64 %a<24>;
+ ld.param.u64 %a0,[dst];
+ ld.param.u64 %a1,[src];
+ ld.param.u32 %r0,[count];
+ ld.param.u32 %r1,[phase];
+ ld.param.u32 %r2,[signed_input];
+ ld.param.u32 %r3,[divisor];
+ mov.u32 %r4,%ctaid.x;
+ mov.u32 %r5,%ntid.x;
+ mov.u32 %r6,%tid.x;
+ mad.lo.u32 %r7,%r4,%r5,%r6;
+ setp.ge.u32 %p0,%r7,%r0;
+ @%p0 bra DONE_64;
+ mul.wide.u32 %a2,%r7,8;
+ mul.wide.u32 %a3,%r7,16;
+ setp.eq.u32 %p1,%r1,2;
+ @%p1 bra FINISH_64;
+ add.u64 %a4,%a0,%a3;
+ add.u64 %a5,%a1,%a2;
+ ld.global.u64 %a6,[%a5];
+ mov.u64 %a7,0;
+ setp.ne.u32 %p2,%r2,0;
+ and.b64 %a8,%a6,0x8000000000000000;
+ setp.ne.u64 %p3,%a8,0;
+ and.pred %p3,%p3,%p2;
+ 
+ @%p3 mov.u64 %a7,0xffffffffffffffff;
+ setp.eq.u32 %p4,%r1,0;
+ @%p4 bra STORE_64;
+ ld.global.u64 %a9,[%a4];
+ ld.global.u64 %a10,[%a4+8];
+ add.cc.u64 %a6,%a6,%a9;
+ addc.u64 %a7,%a7,%a10;
+STORE_64:
+ st.global.u64 [%a4],%a6;
+ st.global.u64 [%a4+8],%a7;
+ bra DONE_64;
+FINISH_64:
+ add.u64 %a4,%a0,%a2;
+ add.u64 %a5,%a1,%a3;
+ ld.global.u64 %a6,[%a5];
+ ld.global.u64 %a7,[%a5+8];
+ setp.ne.u32 %p2,%r2,0;
+ setp.lt.s64 %p3,%a7,0;
+ and.pred %p3,%p3,%p2;
+ // Convert signed two-limb sum to magnitude.
+ @%p3 not.b64 %a6,%a6;
+ @%p3 not.b64 %a7,%a7;
+ @%p3 add.cc.u64 %a6,%a6,1;
+ @%p3 addc.u64 %a7,%a7,0;
+ // A valid sum of <=64 inputs has high magnitude limb < divisor.
+ // Long division in base 2^32 avoids truncating the 128-bit sum.
+ cvt.u64.u32 %a11,%r3;
+ shl.b64 %a12,%a7,32;
+ shr.u64 %a13,%a6,32;
+ or.b64 %a12,%a12,%a13;
+ div.u64 %a14,%a12,%a11;
+ rem.u64 %a15,%a12,%a11;
+ shl.b64 %a15,%a15,32;
+ and.b64 %a16,%a6,0xffffffff;
+ or.b64 %a15,%a15,%a16;
+ div.u64 %a17,%a15,%a11;
+ shl.b64 %a14,%a14,32;
+ or.b64 %a18,%a14,%a17;
+ @%p3 neg.s64 %a18,%a18;
+ st.global.u64 [%a4],%a18;
+DONE_64:
+ ret;
+}
+)ptx";
 inline constexpr char bounded_integer_ptx[]=R"ptx(
 .version 6.0
 .target sm_50

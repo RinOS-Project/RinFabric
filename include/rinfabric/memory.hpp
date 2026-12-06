@@ -21,6 +21,14 @@ using DeviceAddress=std::uint64_t;
 using NativeObject=std::uintptr_t;
 enum class SyncKind { stream, event };
 // Input/output storage is 8- or 16-bit; accumulator is FP32. Count is elements.
+enum class IntegerAverage:std::uint32_t { i8_init=0,i8_add=1,i8_finish=2,u8_init=3,u8_add=4,u8_finish=5,i32_init=6,i32_add=7,i32_finish=8,u32_init=9,u32_add=10,u32_finish=11,i64_init=12,i64_add=13,i64_finish=14,u64_init=15,u64_add=16,u64_finish=17 };
+inline constexpr bool valid_integer_average(IntegerAverage op){return static_cast<unsigned>(op)<=17;}
+inline constexpr unsigned integer_average_width(IntegerAverage op){return static_cast<unsigned>(op)<6?1u:static_cast<unsigned>(op)<12?4u:8u;}
+inline constexpr unsigned integer_average_phase(IntegerAverage op){return static_cast<unsigned>(op)%3;}
+inline constexpr bool integer_average_signed(IntegerAverage op){return (static_cast<unsigned>(op)/3)%2==0;}
+inline constexpr unsigned integer_average_dst_width(IntegerAverage op){return integer_average_phase(op)==2?integer_average_width(op):16u;}
+inline constexpr unsigned integer_average_src_width(IntegerAverage op){return integer_average_phase(op)==2?16u:integer_average_width(op);}
+inline constexpr unsigned integer_average_max_elements=128*1024;
 enum class IntegerReduce:std::uint32_t { i8_sum=0,i8_prod=1,i8_max=2,i8_min=3,u8_sum=4,u8_prod=5,u8_max=6,u8_min=7,i32_sum=8,i32_prod=9,i32_max=10,i32_min=11,u32_sum=12,u32_prod=13,u32_max=14,u32_min=15,i64_sum=16,i64_prod=17,i64_max=18,i64_min=19,u64_sum=20,u64_prod=21,u64_max=22,u64_min=23 };
 inline constexpr bool valid_integer_reduce(IntegerReduce op){return static_cast<std::uint32_t>(op)<=23;}
 inline constexpr unsigned integer_reduce_width(IntegerReduce op){return static_cast<unsigned>(op)<8?1u:static_cast<unsigned>(op)<16?4u:8u;}
@@ -165,6 +173,8 @@ public:
   // Fixed, server-owned FP32 addition; no client code or launch parameters.
   virtual MemoryStatus prepare_narrow_reduce(){return MemoryStatus::unavailable;}
   virtual MemoryStatus narrow_reduce(NarrowReduce,DeviceAddress,DeviceAddress,std::size_t){return MemoryStatus::unavailable;}
+  virtual MemoryStatus prepare_integer_average(){return MemoryStatus::unavailable;}
+  virtual MemoryStatus integer_average(IntegerAverage,DeviceAddress,DeviceAddress,std::size_t,unsigned){return MemoryStatus::unavailable;}
   virtual MemoryStatus prepare_integer_reduce(){return MemoryStatus::unavailable;}
   virtual MemoryStatus reduce_integer(IntegerReduce,DeviceAddress,DeviceAddress,std::size_t){return MemoryStatus::unavailable;}
   virtual MemoryStatus prepare_arithmetic(){return MemoryStatus::unavailable;}
@@ -282,6 +292,8 @@ public:
   MemoryStatus synchronize_context();
   MemoryStatus prepare_narrow_reduce(){return backend_?backend_->prepare_narrow_reduce():MemoryStatus::unavailable;}
   MemoryStatus narrow_reduce(NarrowReduce,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t elements);
+  MemoryStatus prepare_integer_average(){return backend_?backend_->prepare_integer_average():MemoryStatus::unavailable;}
+  MemoryStatus integer_average(IntegerAverage,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t count,unsigned divisor);
   MemoryStatus prepare_integer_reduce(){return backend_?backend_->prepare_integer_reduce():MemoryStatus::unavailable;}
   MemoryStatus reduce_integer(IntegerReduce,std::uint64_t dst,std::uint64_t doff,std::uint64_t src,std::uint64_t soff,std::uint64_t bytes);
   MemoryStatus prepare_arithmetic(){return backend_?backend_->prepare_arithmetic():MemoryStatus::unavailable;}

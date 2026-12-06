@@ -259,6 +259,19 @@ MemoryStatus MemorySession::narrow_reduce(NarrowReduce op,std::uint64_t dst,std:
   if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return MemoryStatus::driver_error;}
   return synchronize_context();
 }
+MemoryStatus MemorySession::integer_average(IntegerAverage op,std::uint64_t dst,std::uint64_t d,std::uint64_t src,std::uint64_t s,std::uint64_t n,unsigned divisor){
+  if(!backend_)return MemoryStatus::unavailable;
+  if(!valid_integer_average(op)||!n||n>integer_average_max_elements)return MemoryStatus::invalid;
+  const auto dw=integer_average_dst_width(op),sw=integer_average_src_width(op);
+  if(d%dw||s%sw||(integer_average_phase(op)==2?(!divisor||divisor>64):divisor!=0))return MemoryStatus::invalid;
+  auto a=resolve(dst,d,n*dw),b=resolve(src,s,n*sw);
+  if(!a||!b||*a%dw||*b%sw||(*a<=*b?*b-*a<n*dw:*a-*b<n*sw))return MemoryStatus::invalid;
+  auto rc=backend_->prepare_integer_average();if(rc!=MemoryStatus::ok)return rc;
+  rc=synchronize_context();if(rc!=MemoryStatus::ok)return rc;
+  rc=backend_->integer_average(op,*a,*b,static_cast<std::size_t>(n),divisor);
+  if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return MemoryStatus::driver_error;}
+  return synchronize_context();
+}
 MemoryStatus MemorySession::reduce_integer(IntegerReduce op,std::uint64_t dst,std::uint64_t d,std::uint64_t src,std::uint64_t s,std::uint64_t n){
   if(!backend_)return MemoryStatus::unavailable;
   if(!valid_integer_reduce(op))return MemoryStatus::invalid;
