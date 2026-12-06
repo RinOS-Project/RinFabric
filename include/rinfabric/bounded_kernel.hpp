@@ -16,9 +16,9 @@ inline constexpr char bounded_narrow_reduce_ptx[]=R"ptx(
 .visible .entry rf_narrow_reduce(
  .param .u64 dst, .param .u64 src, .param .u32 count, .param .u32 mode
 ){
- .reg .pred %p<6>;
+ .reg .pred %p<12>;
  .reg .b16 %h;
- .reg .b32 %r<16>;
+ .reg .b32 %r<32>;
  .reg .b64 %rd<9>;
  .reg .f32 %f<3>;
  ld.param.u64 %rd1,[dst];
@@ -31,6 +31,8 @@ inline constexpr char bounded_narrow_reduce_ptx[]=R"ptx(
  mad.lo.u32 %r5,%r2,%r3,%r4;
  setp.ge.u32 %p0,%r5,%r1;
  @%p0 bra DONE;
+ setp.ge.u32 %p5,%r6,6;
+ @%p5 bra FP8;
  setp.ge.u32 %p1,%r6,3;
  @%p1 sub.u32 %r6,%r6,3;
  mul.wide.u32 %rd3,%r5,2;
@@ -79,6 +81,136 @@ BF_DONE:
  cvt.u16.u32 %h,%r9;
 STORE_16:
  st.global.b16 [%rd5],%h;
+ bra DONE;
+FP8:
+ // E4M3FN or E5M2, software bit conversion on the GPU.
+ // r11: fraction bits, r12: bias, r13: minimum exponent,
+ // r14: maximum exponent, r15: overflow, r16: NaN, r17: max finite.
+ setp.ge.u32 %p6,%r6,9;
+ @%p6 sub.u32 %r6,%r6,9;
+ @!%p6 sub.u32 %r6,%r6,6;
+ selp.u32 %r11,2,3,%p6;
+ selp.u32 %r12,15,7,%p6;
+ selp.s32 %r13,-14,-6,%p6;
+ selp.s32 %r14,15,8,%p6;
+ selp.u32 %r15,124,127,%p6;
+ selp.u32 %r16,126,127,%p6;
+ selp.u32 %r17,123,126,%p6;
+ cvt.u64.u32 %rd3,%r5;
+ mul.wide.u32 %rd4,%r5,4;
+ setp.eq.u32 %p2,%r6,2;
+ @%p2 bra FP8_FINISH;
+ add.u64 %rd5,%rd1,%rd4;
+ add.u64 %rd6,%rd2,%rd3;
+ ld.global.u8 %r7,[%rd6];
+ and.b32 %r8,%r7,127;
+ and.b32 %r9,%r7,128;
+ shl.b32 %r9,%r9,24;
+ shl.b32 %r10,1,%r11;
+ sub.u32 %r18,%r10,1;
+ and.b32 %r19,%r8,%r18;
+ shr.u32 %r20,%r8,%r11;
+ setp.eq.u32 %p7,%r8,127;
+ setp.ge.u32 %p8,%r8,124;
+ @%p6 bra FP8_E5_SPECIAL;
+ @%p7 bra FP8_DECODE_NAN;
+ bra FP8_NORMAL_TEST;
+FP8_E5_SPECIAL:
+ @!%p8 bra FP8_NORMAL_TEST;
+ setp.eq.u32 %p9,%r19,0;
+ @%p9 bra FP8_DECODE_INF;
+FP8_DECODE_NAN:
+ or.b32 %r9,%r9,0x7fc00000;
+ bra FP8_LOADED;
+FP8_DECODE_INF:
+ or.b32 %r9,%r9,0x7f800000;
+ bra FP8_LOADED;
+FP8_NORMAL_TEST:
+ setp.ne.u32 %p9,%r20,0;
+ @%p9 bra FP8_NORMAL;
+ setp.eq.u32 %p9,%r19,0;
+ @%p9 bra FP8_LOADED;
+ mov.s32 %r20,%r13;
+FP8_NORMALIZE:
+ and.b32 %r21,%r19,%r10;
+ setp.ne.u32 %p9,%r21,0;
+ @%p9 bra FP8_PACK;
+ shl.b32 %r19,%r19,1;
+ sub.s32 %r20,%r20,1;
+ bra FP8_NORMALIZE;
+FP8_NORMAL:
+ sub.s32 %r20,%r20,%r12;
+FP8_PACK:
+ and.b32 %r19,%r19,%r18;
+ add.s32 %r20,%r20,127;
+ shl.b32 %r20,%r20,23;
+ sub.u32 %r21,23,%r11;
+ shl.b32 %r19,%r19,%r21;
+ or.b32 %r9,%r9,%r20;
+ or.b32 %r9,%r9,%r19;
+FP8_LOADED:
+ mov.b32 %f0,%r9;
+ bra LOADED;
+FP8_FINISH:
+ add.u64 %rd5,%rd1,%rd3;
+ add.u64 %rd6,%rd2,%rd4;
+ ld.global.f32 %f0,[%rd6];
+ mov.b32 %r7,%f0;
+ shr.u32 %r9,%r7,24;
+ and.b32 %r9,%r9,128;
+ shr.u32 %r8,%r7,23;
+ and.b32 %r8,%r8,255;
+ and.b32 %r19,%r7,0x7fffff;
+ setp.eq.u32 %p7,%r8,255;
+ @%p7 bra FP8_ENCODE_SPECIAL;
+ setp.eq.u32 %p7,%r8,0;
+ @%p7 bra FP8_STORE;
+ sub.s32 %r20,%r8,127;
+ setp.gt.s32 %p7,%r20,%r14;
+ @%p7 bra FP8_OVERFLOW;
+ sub.s32 %r21,%r13,%r11;
+ sub.s32 %r21,%r21,1;
+ setp.lt.s32 %p7,%r20,%r21;
+ @%p7 bra FP8_STORE;
+ sub.u32 %r22,23,%r11;
+ mov.u32 %r23,0;
+ setp.lt.s32 %p7,%r20,%r13;
+ @%p7 bra FP8_SUBNORMAL;
+ add.s32 %r23,%r20,%r12;
+ shl.b32 %r23,%r23,%r11;
+ bra FP8_ROUND;
+FP8_SUBNORMAL:
+ add.s32 %r22,%r22,%r13;
+ sub.s32 %r22,%r22,%r20;
+ or.b32 %r19,%r19,0x800000;
+FP8_ROUND:
+ // shift 20..24; ties to even; rounding can carry into exponent.
+ shr.u32 %r24,%r19,%r22;
+ sub.u32 %r25,%r22,1;
+ shl.b32 %r25,1,%r25;
+ shl.b32 %r26,%r25,1;
+ sub.u32 %r26,%r26,1;
+ and.b32 %r26,%r19,%r26;
+ setp.gt.u32 %p8,%r26,%r25;
+ setp.eq.u32 %p9,%r26,%r25;
+ and.b32 %r27,%r24,1;
+ setp.ne.u32 %p10,%r27,0;
+ and.pred %p9,%p9,%p10;
+ or.pred %p8,%p8,%p9;
+ @%p8 add.u32 %r24,%r24,1;
+ add.u32 %r24,%r24,%r23;
+ setp.gt.u32 %p8,%r24,%r17;
+ @%p8 bra FP8_OVERFLOW;
+ or.b32 %r9,%r9,%r24;
+ bra FP8_STORE;
+FP8_ENCODE_SPECIAL:
+ setp.ne.u32 %p7,%r19,0;
+ @%p7 or.b32 %r9,%r9,%r16;
+ @%p7 bra FP8_STORE;
+FP8_OVERFLOW:
+ or.b32 %r9,%r9,%r15;
+FP8_STORE:
+ st.global.u8 [%rd5],%r9;
 DONE:
  ret;
 }

@@ -46,6 +46,9 @@ struct Fake final:MemoryBackend{
   }
   bool scoped_fail=false;unsigned scoped_adds=0,legacy_adds=0;
   MemoryStatus peer_copy_completed(DeviceAddress d,DeviceAddress s,std::size_t n)override{if(!scoped)return MemoryStatus::unavailable;++scoped_copies;if(scoped_fail)return MemoryStatus::driver_error;return copy(d,s,n);}
+  unsigned narrow_calls=0;
+  MemoryStatus prepare_narrow_reduce()override{return MemoryStatus::ok;}
+  MemoryStatus narrow_reduce(NarrowReduce,DeviceAddress,DeviceAddress,std::size_t)override{++narrow_calls;return MemoryStatus::ok;}
   MemoryStatus prepare_reduce_f32()override{return MemoryStatus::ok;}
   MemoryStatus add(DeviceAddress d,DeviceAddress s,std::size_t n){for(std::size_t i=0;i<n;i+=4){float x,y;std::memcpy(&x,data.data()+d+i,4);std::memcpy(&y,data.data()+s+i,4);x+=y;std::memcpy(data.data()+d+i,&x,4);}return MemoryStatus::ok;}
   MemoryStatus reduce_add_f32(DeviceAddress d,DeviceAddress s,std::size_t n)override{++legacy_adds;return add(d,s,n);}
@@ -81,6 +84,22 @@ struct Fake final:MemoryBackend{
 };
 static int run_memory_test(){
   unsigned frees=0;
+  {
+    static_assert(narrow_dst_width(NarrowReduce::e4m3_init)==4&&narrow_src_width(NarrowReduce::e4m3_init)==1);
+    static_assert(narrow_dst_width(NarrowReduce::e5m2_finish)==1&&narrow_src_width(NarrowReduce::e5m2_finish)==4);
+    unsigned local_frees=0;
+    auto f=std::make_unique<Fake>(local_frees);auto* raw=f.get();raw->next=4;
+    MemorySession m(std::move(f),64,4);
+    auto wide=m.allocate(16),small=m.allocate(8);
+    if(wide.status!=MemoryStatus::ok||small.status!=MemoryStatus::ok)return 201;
+    if(m.narrow_reduce(NarrowReduce::e4m3_init,wide.handle,0,small.handle,1,3)!=MemoryStatus::ok||
+       m.narrow_reduce(NarrowReduce::e5m2_add,wide.handle,0,small.handle,1,3)!=MemoryStatus::ok||
+       m.narrow_reduce(NarrowReduce::e5m2_finish,small.handle,1,wide.handle,0,3)!=MemoryStatus::ok||raw->narrow_calls!=3)return 202;
+    if(m.narrow_reduce(NarrowReduce::e4m3_init,wide.handle,1,small.handle,0,1)!=MemoryStatus::invalid||
+       m.narrow_reduce(NarrowReduce::e4m3_init,wide.handle,0,small.handle,7,2)!=MemoryStatus::invalid||
+       m.narrow_reduce(NarrowReduce::e4m3_finish,wide.handle,1,wide.handle,0,2)!=MemoryStatus::invalid||
+       m.narrow_reduce(static_cast<NarrowReduce>(12),wide.handle,0,small.handle,0,1)!=MemoryStatus::invalid||raw->narrow_calls!=3)return 203;
+  }
   {
     auto f=std::make_unique<Fake>(frees);auto* raw=f.get();auto m_owner=std::make_unique<MemorySession>(std::move(f),32,2);auto& m=*m_owner;
     raw->fail=true;if(m.allocate(8).status!=MemoryStatus::driver_error||m.used_bytes())return 1;

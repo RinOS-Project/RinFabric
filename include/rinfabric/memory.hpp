@@ -20,10 +20,14 @@ using PeerDownloadSink=std::function<bool(std::span<const std::uint8_t>)>;
 using DeviceAddress=std::uint64_t;
 using NativeObject=std::uintptr_t;
 enum class SyncKind { stream, event };
-// Input/output storage is 16-bit; accumulator is FP32. Count is elements.
-enum class NarrowReduce:std::uint32_t { f16_init=0,f16_add=1,f16_finish=2,bf16_init=3,bf16_add=4,bf16_finish=5 };
-inline constexpr bool valid_narrow_reduce(NarrowReduce op){return static_cast<std::uint32_t>(op)<=5;}
+// Input/output storage is 8- or 16-bit; accumulator is FP32. Count is elements.
+enum class NarrowReduce:std::uint32_t { f16_init=0,f16_add=1,f16_finish=2,bf16_init=3,bf16_add=4,bf16_finish=5,e4m3_init=6,e4m3_add=7,e4m3_finish=8,e5m2_init=9,e5m2_add=10,e5m2_finish=11 };
+inline constexpr bool valid_narrow_reduce(NarrowReduce op){return static_cast<std::uint32_t>(op)<=11;}
 inline constexpr bool narrow_finish(NarrowReduce op){return static_cast<std::uint32_t>(op)%3==2;}
+inline constexpr bool narrow_fp8(NarrowReduce op){return static_cast<std::uint32_t>(op)>=6&&valid_narrow_reduce(op);}
+inline constexpr unsigned narrow_storage_width(NarrowReduce op){return narrow_fp8(op)?1u:2u;}
+inline constexpr unsigned narrow_dst_width(NarrowReduce op){return narrow_finish(op)?narrow_storage_width(op):4u;}
+inline constexpr unsigned narrow_src_width(NarrowReduce op){return narrow_finish(op)?4u:narrow_storage_width(op);}
 inline constexpr std::size_t narrow_reduce_max_elements=512*1024;
 struct TransferCredits {std::uint64_t upload=0,download=0;};
 struct MemoryInfo {std::uint64_t free_bytes=0,total_bytes=0;};

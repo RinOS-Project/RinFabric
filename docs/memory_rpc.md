@@ -143,3 +143,7 @@ Word 0 bit 9 / opcode 79 extends the explicit graph API to v2 HtoD, DtoD, DtoH a
 ### Narrow reduction (extension 39)
 
 Opcodes 114 (prepare, empty request) and 115 (apply, six big-endian u64 words: mode, destination handle, destination offset, source handle, source offset, element count) require collective-scoped negotiation and a frame limit of at least 48 bytes. Mode 0/1/2 = FP16 init/add/finish; 3/4/5 = BF16 init/add/finish. Init/add: 4-byte destination and 2-byte source per element; finish reverses widths. Count 1..524288. Both extents, alignment, non-overlap, and mode are checked before launch. Fixed server-owned CUDA PTX, context fence before and after; unsupported prepare declines before launch. No user PTX or launch dimensions. Response is status only.
+
+### FP8 GPU reduction primitive (V35 foundation)
+
+Extension bit 40 enables E4M3FN and E5M2 modes 6–11 on narrow reduction apply (115); modes 0–5 retain their prior meaning. FP8 storage uses byte alignment, FP32 accumulation uses four-byte alignment. The bounded server-owned PTX converts by integer bit manipulation, uses FP32 addition, and rounds once to nearest-even on finish with the same non-saturating overflow policy as the host codec. No native FP8 tensor-core instruction is required. Range, overlap, count and completion checks remain mandatory. Distributed FP8 admission and hardware/JIT parity are separate follow-up work; old peers never receive the new modes.

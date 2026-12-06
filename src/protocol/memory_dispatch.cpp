@@ -565,7 +565,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
       if(b.empty()||b.size()%8||b.size()/8>MemorySession::transfer_query_batch_limit||4+b.size()/2>caps_.frame_limit)return {};
       for(std::size_t i=0;i<b.size();i+=8)if(!get(b,i))return {};
       break;
-    case MemoryOp::narrow_reduce_apply:if(b.size()!=48||get(b,0)>5)return {};break;
+    case MemoryOp::narrow_reduce_apply:if(b.size()!=48||get(b,0)>11||(get(b,0)>5&&!fp8_reduce_enabled(caps_)))return {};break;
     case MemoryOp::narrow_reduce_prepare:if(!b.empty())return {};break;
     case MemoryOp::reduce_f32_async:case MemoryOp::copy_async:if(b.size()!=48)return {};break;
     case MemoryOp::download_async:if(b.size()!=32||!get(b,16)||get(b,16)>caps_.frame_limit-4||get(b,16)>1024*1024)return {};break;

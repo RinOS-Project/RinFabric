@@ -248,7 +248,7 @@ MemoryStatus MemorySession::download(std::uint64_t id,std::uint64_t offset,std::
 }
 MemoryStatus MemorySession::narrow_reduce(NarrowReduce op,std::uint64_t dst,std::uint64_t d,std::uint64_t src,std::uint64_t s,std::uint64_t elements){
   if(!backend_||!valid_narrow_reduce(op)||!elements||elements>narrow_reduce_max_elements)return MemoryStatus::invalid;
-  const auto dw=narrow_finish(op)?2u:4u,sw=narrow_finish(op)?4u:2u;
+  const auto dw=narrow_dst_width(op),sw=narrow_src_width(op);
   const auto dn=elements*dw,sn=elements*sw;
   if(d%dw||s%sw)return MemoryStatus::invalid;
   auto a=resolve(dst,d,dn),b=resolve(src,s,sn);

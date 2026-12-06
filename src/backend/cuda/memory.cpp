@@ -281,7 +281,7 @@ public:
   }
   MemoryStatus narrow_reduce(NarrowReduce op,DeviceAddress dst,DeviceAddress src,std::size_t elements)override{
     if(!valid_narrow_reduce(op)||!elements||elements>narrow_reduce_max_elements||
-       dst%(narrow_finish(op)?2:4)||src%(narrow_finish(op)?4:2))return MemoryStatus::invalid;
+       dst%narrow_dst_width(op)||src%narrow_src_width(op))return MemoryStatus::invalid;
     auto rc=prepare_narrow_reduce();if(rc!=MemoryStatus::ok)return rc;
     auto count=static_cast<std::uint32_t>(elements),mode=static_cast<std::uint32_t>(op);
     void* params[]{&dst,&src,&count,&mode};
