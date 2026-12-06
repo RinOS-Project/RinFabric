@@ -246,6 +246,19 @@ MemoryStatus MemorySession::download(std::uint64_t id,std::uint64_t offset,std::
   auto rc=backend_->download(*p,b);if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return rc;}
   return synchronize_context();
 }
+MemoryStatus MemorySession::narrow_reduce(NarrowReduce op,std::uint64_t dst,std::uint64_t d,std::uint64_t src,std::uint64_t s,std::uint64_t elements){
+  if(!backend_||!valid_narrow_reduce(op)||!elements||elements>narrow_reduce_max_elements)return MemoryStatus::invalid;
+  const auto dw=narrow_finish(op)?2u:4u,sw=narrow_finish(op)?4u:2u;
+  const auto dn=elements*dw,sn=elements*sw;
+  if(d%dw||s%sw)return MemoryStatus::invalid;
+  auto a=resolve(dst,d,dn),b=resolve(src,s,sn);
+  if(!a||!b||*a%dw||*b%sw||(*a>=*b?*a-*b<sn:*b-*a<dn))return MemoryStatus::invalid;
+  auto rc=backend_->prepare_narrow_reduce();if(rc!=MemoryStatus::ok)return rc;
+  rc=synchronize_context();if(rc!=MemoryStatus::ok)return rc;
+  rc=backend_->narrow_reduce(op,*a,*b,static_cast<std::size_t>(elements));
+  if(rc!=MemoryStatus::ok){ordering_uncertain_=true;return MemoryStatus::driver_error;}
+  return synchronize_context();
+}
 MemoryStatus MemorySession::reduce_add_f32(std::uint64_t dst,std::uint64_t d,std::uint64_t src,std::uint64_t s,std::uint64_t n){
   if(!n||n>reduction_max_bytes||n%4||d%4||s%4)return MemoryStatus::invalid;
   auto a=resolve(dst,d,n),b=resolve(src,s,n);

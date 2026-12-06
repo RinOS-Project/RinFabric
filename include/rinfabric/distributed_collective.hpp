@@ -181,7 +181,7 @@ class DistributedRank {
   std::uint64_t sequence_=1;
   AdaptiveWindow adaptive_window_;
   AdaptiveTile adaptive_tile_;
-  bool adaptive_tile_group_=false,adaptive_batch_group_=false,direct_peer_group_=false,direct_reuse_group_=false,direct_batch_group_=false,direct_cycle_group_=false,cycle_stage_group_=false,gpu_reduce_group_=false,direct_scatter_group_=false,scatter_parallel_group_=false,direct_gather_group_=false,direct_allreduce_group_=false,ring_allreduce_group_=false,tree_allreduce_group_=false,topology_group_=false;
+  bool adaptive_tile_group_=false,adaptive_batch_group_=false,direct_peer_group_=false,direct_reuse_group_=false,direct_batch_group_=false,direct_cycle_group_=false,cycle_stage_group_=false,gpu_reduce_group_=false,direct_scatter_group_=false,scatter_parallel_group_=false,direct_gather_group_=false,direct_allreduce_group_=false,ring_allreduce_group_=false,tree_allreduce_group_=false,topology_group_=false,narrow_reduce_group_=false;
   struct BatchTileHistory {
     AdaptiveTile policy;
     std::size_t peer=0;
@@ -190,12 +190,12 @@ class DistributedRank {
   };
   std::array<BatchTileHistory,distributed_batch_limit> adaptive_batch_;
   bool window_group_=false,peer_window_group_=false,cycle_window_group_=false,batch_window_group_=false;
-  DistributedRank(std::unique_ptr<TlsStream> stream,std::size_t rank,std::size_t ranks,bool window,bool peer_window,bool cycle_window,bool batch_window,bool adaptive_tile,bool adaptive_batch,bool direct_peer,bool direct_reuse,bool direct_batch,bool direct_cycle,bool cycle_stage,bool gpu_reduce,bool direct_scatter,bool scatter_parallel,bool direct_gather,bool direct_allreduce,bool ring_allreduce,bool tree_allreduce,bool topology)
-    :stream_(std::move(stream)),rank_(rank),ranks_(ranks),adaptive_tile_group_(adaptive_tile),adaptive_batch_group_(adaptive_batch),direct_peer_group_(direct_peer),direct_reuse_group_(direct_reuse),direct_batch_group_(direct_batch),direct_cycle_group_(direct_cycle),cycle_stage_group_(cycle_stage),gpu_reduce_group_(gpu_reduce),direct_scatter_group_(direct_scatter),scatter_parallel_group_(scatter_parallel),direct_gather_group_(direct_gather),direct_allreduce_group_(direct_allreduce),ring_allreduce_group_(ring_allreduce),tree_allreduce_group_(tree_allreduce),topology_group_(topology),window_group_(window),peer_window_group_(peer_window),cycle_window_group_(cycle_window),batch_window_group_(batch_window){}
+  DistributedRank(std::unique_ptr<TlsStream> stream,std::size_t rank,std::size_t ranks,bool window,bool peer_window,bool cycle_window,bool batch_window,bool adaptive_tile,bool adaptive_batch,bool direct_peer,bool direct_reuse,bool direct_batch,bool direct_cycle,bool cycle_stage,bool gpu_reduce,bool direct_scatter,bool scatter_parallel,bool direct_gather,bool direct_allreduce,bool ring_allreduce,bool tree_allreduce,bool topology,bool narrow_reduce)
+    :stream_(std::move(stream)),rank_(rank),ranks_(ranks),adaptive_tile_group_(adaptive_tile),adaptive_batch_group_(adaptive_batch),direct_peer_group_(direct_peer),direct_reuse_group_(direct_reuse),direct_batch_group_(direct_batch),direct_cycle_group_(direct_cycle),cycle_stage_group_(cycle_stage),gpu_reduce_group_(gpu_reduce),direct_scatter_group_(direct_scatter),scatter_parallel_group_(scatter_parallel),direct_gather_group_(direct_gather),direct_allreduce_group_(direct_allreduce),ring_allreduce_group_(ring_allreduce),tree_allreduce_group_(tree_allreduce),topology_group_(topology),narrow_reduce_group_(narrow_reduce),window_group_(window),peer_window_group_(peer_window),cycle_window_group_(cycle_window),batch_window_group_(batch_window){}
 public:
   static std::unique_ptr<DistributedRank> connect(std::string_view address,std::uint16_t port,
     const TlsConfig&,std::size_t rank,std::size_t ranks,const DistributedTicket&,TcpDeadline,IoStatus&,
-    std::shared_ptr<const IoCancellation> cancel={},bool peer_window=true,bool cycle_window=true,bool batch_window=true,bool adaptive_tile=true,bool adaptive_batch=true,bool direct_peer=true,bool direct_reuse=true,bool direct_batch=true,bool direct_cycle=true,bool cycle_stage=true,bool gpu_reduce=true,bool direct_scatter=true,bool scatter_parallel=true,bool direct_gather=true,bool direct_allreduce=true,bool ring_allreduce=true,bool tree_allreduce=true,bool topology=true);
+    std::shared_ptr<const IoCancellation> cancel={},bool peer_window=true,bool cycle_window=true,bool batch_window=true,bool adaptive_tile=true,bool adaptive_batch=true,bool direct_peer=true,bool direct_reuse=true,bool direct_batch=true,bool direct_cycle=true,bool cycle_stage=true,bool gpu_reduce=true,bool direct_scatter=true,bool scatter_parallel=true,bool direct_gather=true,bool direct_allreduce=true,bool ring_allreduce=true,bool tree_allreduce=true,bool topology=true,bool narrow_reduce=true);
   bool supports_direct_peer()const noexcept{return direct_peer_group_;}
   bool supports_direct_batch()const noexcept{return direct_batch_group_;}
   bool supports_direct_cycle()const noexcept{return direct_cycle_group_;}
@@ -208,6 +208,7 @@ public:
   bool supports_ring_allreduce()const noexcept{return ring_allreduce_group_;}
   bool supports_tree_allreduce()const noexcept{return tree_allreduce_group_;}
   bool supports_topology()const noexcept{return topology_group_;}
+  bool supports_narrow_reduce()const noexcept{return narrow_reduce_group_;}
   // One caller owns this connection. Each tile is written only after
   // all ranks receive it, and confirmed only after all rank writes
   // succeed. Failed operations may have modified output; no replay.

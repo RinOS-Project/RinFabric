@@ -131,6 +131,7 @@ public:
   ParamInfo param_info=nullptr;
   Launch kernel_launch=nullptr;
   void* reduction_module=nullptr;void* reduction_fn=nullptr;
+  void* narrow_module=nullptr;void* narrow_fn=nullptr;
   void* gdr_aead_module=nullptr;void* gdr_xor_fn=nullptr;void* gdr_partial_fn=nullptr;void* gdr_tag_fn=nullptr;void* gdr_verify_fn=nullptr;
   bool gdr_aead_validated=false,gdr_aead_rejected=false;
   std::thread::id owner=std::this_thread::get_id();
@@ -263,6 +264,28 @@ public:
   }
   MemoryStatus synchronize_context() override {
     return context_sync?invoke([&]{return context_sync();}):MemoryStatus::unavailable;
+  }
+  MemoryStatus prepare_narrow_reduce()override{
+    if(poisoned||std::this_thread::get_id()!=owner)return MemoryStatus::driver_error;
+    if(narrow_fn)return MemoryStatus::ok;
+    if(!module_load||!module_unload||!function_get||!kernel_launch||!context_sync)return MemoryStatus::unavailable;
+    auto rc=invoke([&]{return module_load(&narrow_module,bounded_narrow_reduce_ptx);});
+    // A rejected optional module with a healthy context is a pre-launch decline.
+    if(rc!=MemoryStatus::ok||!narrow_module){
+      if(poisoned||narrow_module)return MemoryStatus::driver_error;
+      return MemoryStatus::unavailable;
+    }
+    rc=invoke([&]{return function_get(&narrow_fn,narrow_module,"rf_narrow_reduce");});
+    if(rc!=MemoryStatus::ok||!narrow_fn){poisoned=true;return MemoryStatus::driver_error;}
+    return MemoryStatus::ok;
+  }
+  MemoryStatus narrow_reduce(NarrowReduce op,DeviceAddress dst,DeviceAddress src,std::size_t elements)override{
+    if(!valid_narrow_reduce(op)||!elements||elements>narrow_reduce_max_elements||
+       dst%(narrow_finish(op)?2:4)||src%(narrow_finish(op)?4:2))return MemoryStatus::invalid;
+    auto rc=prepare_narrow_reduce();if(rc!=MemoryStatus::ok)return rc;
+    auto count=static_cast<std::uint32_t>(elements),mode=static_cast<std::uint32_t>(op);
+    void* params[]{&dst,&src,&count,&mode};
+    return invoke([&]{return kernel_launch(narrow_fn,(count+255)/256,1,1,256,1,1,0,nullptr,params,nullptr);});
   }
   MemoryStatus prepare_reduce_f32()override{
     if(poisoned||std::this_thread::get_id()!=owner)return MemoryStatus::driver_error;
@@ -447,7 +470,7 @@ public:
     if(!release_scratch_pool()||!release_peer_stream()||!release_copies())return MemoryStatus::driver_error;
     if(use_staging&&(!release_downloads()||!release_uploads()||!release_staging()))return MemoryStatus::driver_error;
     if(destroy(ctx)!=0){poisoned=true;return MemoryStatus::driver_error;}
-    ctx=nullptr;reduction_module=nullptr;reduction_fn=nullptr;
+    ctx=nullptr;reduction_module=nullptr;reduction_fn=nullptr;narrow_module=nullptr;narrow_fn=nullptr;
     gdr_aead_module=gdr_xor_fn=gdr_partial_fn=gdr_tag_fn=gdr_verify_fn=nullptr;gdr_aead_validated=gdr_aead_rejected=false;
     if(create_context(&ctx,0,device)!=0){poisoned=true;return MemoryStatus::driver_error;}
     Context popped=nullptr;

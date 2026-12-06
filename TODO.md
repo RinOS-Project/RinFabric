@@ -666,3 +666,5 @@
 - [x] V30 binomial direct GPU FP32 SUM Tree AllReduce, bounded level waves, private child reduction, root commit/fence, reverse-tree forwarding, reciprocal tree-only consent, small-message selection and large tree-only fallback, rank-order override. GPU-free callback tests cover sparse trees, old peers, multi-tile, aliases and failures; CI and hardware validation pending.
 
 - [x] V31 topology-adaptive Ring/Tree AllReduce: reciprocal link graph, bounded deterministic cycle search, BFS spanning tree, original logical rank/shard identity, fixed topology compatibility, sparse graph regression cases. Per-scenario Windows scatter/gather CI diagnostics. Hardware link metrics and GPU FP16/BF16 reduction remain pending.
+
+- [x] V32 root GPU FP16/BF16 SUM AllReduce with FP32 accumulator and single RNE conversion, capability-gated memory RPC 114/115 and V32 group negotiation, bounded 3 MiB scratch, old-peer fallback, callback regression for rounding and odd element tail. Direct narrow Ring/Tree/ReduceScatter and actual CUDA JIT/hardware validation remain pending.

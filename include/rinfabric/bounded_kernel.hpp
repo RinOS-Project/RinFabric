@@ -6,6 +6,83 @@
 namespace rinfabric {
 // This complete source, not a function name or an untrusted argument
 // annotation, is the first server-owned bounded kernel profile.
+// Server-owned kernel. BF16 uses integer conversion so it does not
+// require native BF16 instructions or an Ampere-class device.
+// The FP32 accumulator is written only by init/add, rounded once by finish.
+inline constexpr char bounded_narrow_reduce_ptx[]=R"ptx(
+.version 6.0
+.target sm_50
+.address_size 64
+.visible .entry rf_narrow_reduce(
+ .param .u64 dst, .param .u64 src, .param .u32 count, .param .u32 mode
+){
+ .reg .pred %p<6>;
+ .reg .b16 %h;
+ .reg .b32 %r<16>;
+ .reg .b64 %rd<9>;
+ .reg .f32 %f<3>;
+ ld.param.u64 %rd1,[dst];
+ ld.param.u64 %rd2,[src];
+ ld.param.u32 %r1,[count];
+ ld.param.u32 %r6,[mode];
+ mov.u32 %r2,%ctaid.x;
+ mov.u32 %r3,%ntid.x;
+ mov.u32 %r4,%tid.x;
+ mad.lo.u32 %r5,%r2,%r3,%r4;
+ setp.ge.u32 %p0,%r5,%r1;
+ @%p0 bra DONE;
+ setp.ge.u32 %p1,%r6,3;
+ @%p1 sub.u32 %r6,%r6,3;
+ mul.wide.u32 %rd3,%r5,2;
+ mul.wide.u32 %rd4,%r5,4;
+ setp.eq.u32 %p2,%r6,2;
+ @%p2 bra FINISH;
+ add.u64 %rd5,%rd1,%rd4;
+ add.u64 %rd6,%rd2,%rd3;
+ ld.global.b16 %h,[%rd6];
+ @%p1 bra LOAD_BF;
+ cvt.f32.f16 %f0,%h;
+ bra LOADED;
+LOAD_BF:
+ cvt.u32.u16 %r7,%h;
+ shl.b32 %r7,%r7,16;
+ mov.b32 %f0,%r7;
+LOADED:
+ setp.eq.u32 %p3,%r6,0;
+ @%p3 bra STORE;
+ ld.global.f32 %f1,[%rd5];
+ add.rn.f32 %f0,%f1,%f0;
+STORE:
+ st.global.f32 [%rd5],%f0;
+ bra DONE;
+FINISH:
+ add.u64 %rd5,%rd1,%rd3;
+ add.u64 %rd6,%rd2,%rd4;
+ ld.global.f32 %f0,[%rd6];
+ @%p1 bra STORE_BF;
+ cvt.rn.f16.f32 %h,%f0;
+ bra STORE_16;
+STORE_BF:
+ mov.b32 %r7,%f0;
+ and.b32 %r8,%r7,0x7fffffff;
+ setp.gt.u32 %p4,%r8,0x7f800000;
+ shr.u32 %r9,%r7,16;
+ @%p4 bra NAN_BF;
+ and.b32 %r10,%r9,1;
+ add.u32 %r7,%r7,0x7fff;
+ add.u32 %r7,%r7,%r10;
+ shr.u32 %r9,%r7,16;
+ bra BF_DONE;
+NAN_BF:
+ or.b32 %r9,%r9,0x40;
+BF_DONE:
+ cvt.u16.u32 %h,%r9;
+STORE_16:
+ st.global.b16 [%rd5],%h;
+DONE:
+ ret;
+}
+)ptx";
 inline constexpr char bounded_add_f32_ptx[]=R"ptx(
 .version 6.0
 .target sm_50

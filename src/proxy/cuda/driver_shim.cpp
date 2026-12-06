@@ -1950,10 +1950,11 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
       RemotePointers& p;bool& reserved;TcpDeadline end;
       ~RetireReductionScratch(){if(reserved)p.release_gpu_reduce(end,false);}
     } retire_reduction{*c->pointers,reduction_scratch,end};
+    const unsigned narrow_format=type==DistributedType::f16?1:type==DistributedType::bf16?2:0;
     if(i==0&&n>1&&code==2&&reduction==DistributedReduction::sum&&
-       (type==DistributedType::f32||type==DistributedType::legacy)&&group->connection->supports_gpu_reduce()){
+       (type==DistributedType::f32||type==DistributedType::legacy||(narrow_format&&group->connection->supports_narrow_reduce()&&input->offset%2==0))&&group->connection->supports_gpu_reduce()){
       const auto cap=static_cast<std::size_t>(std::min<std::uint64_t>(bytes,distributed_gpu_reduce_tile));
-      auto r=c->pointers->reserve_gpu_reduce(cap,end);
+      auto r=c->pointers->reserve_gpu_reduce(cap,end,narrow_format);
       if(r.io!=IoStatus::ok)return status(r.io,r.status);
       if(r.status==MemoryStatus::ok){
         reduction_scratch=true;
