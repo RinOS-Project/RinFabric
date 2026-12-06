@@ -492,3 +492,7 @@ Unanimous V34 and per-rank wide-scratch admission extend FP16/BF16 SUM to the ex
 ### V35 FP8 root GPU AllReduce
 
 V35 negotiates `rf-windowO` and `RFJACK35` across all ranks; mixed V34 groups retain the CPU FP8 path. E4M3FN and E5M2 SUM use rank-zero private FP32 accumulation and one final narrowing. The logical tile is bounded at 512 KiB (512K elements), with up to 2 MiB FP32 accumulator and 512 KiB narrow staging. Memory capability 40 and successful scratch preparation are required before admission. Non-root ranks retain staged narrow transfers; direct FP8 ReduceScatter and Ring/Tree are not admitted yet. Existing confirmation and no-replay behavior is unchanged.
+
+### V36 direct FP8 ReduceScatter and AllReduce
+
+`rf-windowP` / `RFJACK36` gates direct E4M3FN and E5M2 SUM. The rank-ordered full-mesh scheduler transfers original FP8 bytes to each shard owner, accumulates in private FP32 scratch, then narrows once. AllReduce uses one-byte element stripes and distributes the final FP8 shard; ReduceScatter writes only its own output after all contributions arrive. The logical per-owner cap is 512 KiB, so the accumulator is at most 2 MiB and narrow staging at most 512 KiB. All ranks must offer the path and have a compatible directory before payload admission. Otherwise V35 root GPU AllReduce (if offered) or the staged CPU path remains available. Ring/Tree FP8 partial transport is not advertised in V36. Confirmation and no-replay rules are unchanged.

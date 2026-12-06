@@ -1984,7 +1984,7 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
     DistributedDirectScatter scatter;
     bool scatter_reuse=false;
     const bool direct_allreduce=code==2&&group->connection->supports_direct_allreduce();
-    const bool narrow_direct=narrow_format&&!fp8&&group->connection->supports_narrow_direct()&&input&&output&&input->offset%2==0&&output->offset%2==0;
+    const bool narrow_direct=narrow_format&&input&&output&&(fp8?group->connection->supports_fp8_direct():(group->connection->supports_narrow_direct()&&input->offset%2==0&&output->offset%2==0));
     if(n>1&&(code==3||direct_allreduce)&&reduction==DistributedReduction::sum&&
        (type==DistributedType::f32||type==DistributedType::legacy||narrow_direct)&&group->connection->supports_direct_scatter()){
       auto dir=c->pointers->direct_directory(scatter.directory,scatter.routes,end);
@@ -1992,7 +1992,7 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
       if(dir.status!=MemoryStatus::ok&&dir.status!=MemoryStatus::unavailable)return status(dir.io,dir.status);
       if(dir.status==MemoryStatus::ok&&scatter.directory.id&&scatter.directory.allowed){
         auto r=reduction_scratch?MemoryReply{IoStatus::ok,MemoryStatus::ok}:
-          c->pointers->reserve_gpu_reduce(static_cast<std::size_t>(std::min<std::uint64_t>(bytes,distributed_gpu_reduce_tile)),end,narrow_format,narrow_partial);
+          c->pointers->reserve_gpu_reduce(static_cast<std::size_t>(std::min<std::uint64_t>(bytes,fp8?distributed_fp8_reduce_tile:distributed_gpu_reduce_tile)),end,narrow_format,narrow_partial);
         if(r.io!=IoStatus::ok)return status(r.io,r.status);
         if(r.status==MemoryStatus::ok){
           reduction_scratch=true;
