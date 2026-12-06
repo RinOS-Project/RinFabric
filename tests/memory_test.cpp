@@ -114,7 +114,7 @@ static int run_memory_test(){
   unsigned frees=0;
   {
     unsigned local_frees=0;auto f=std::make_unique<Fake>(local_frees);auto* raw=f.get();raw->next=8;
-    MemorySession m(std::move(f),64,4);auto a=m.allocate(24),b=m.allocate(24);
+    auto m_owner=std::make_unique<MemorySession>(std::move(f),64,4);auto& m=*m_owner;auto a=m.allocate(24),b=m.allocate(24);
     if(a.status!=MemoryStatus::ok||b.status!=MemoryStatus::ok)return 252;
     for(unsigned mode=0;mode<24;++mode){
       const auto op=static_cast<IntegerReduce>(mode);const auto w=integer_reduce_width(op),red=integer_reduce_operation(op);
@@ -133,7 +133,7 @@ static int run_memory_test(){
   }
   {
     unsigned local_frees=0;auto f=std::make_unique<Fake>(local_frees);auto* raw=f.get();raw->next=8;
-    MemorySession m(std::move(f),64,4);auto a=m.allocate(24),b=m.allocate(24);
+    auto m_owner=std::make_unique<MemorySession>(std::move(f),64,4);auto& m=*m_owner;auto a=m.allocate(24),b=m.allocate(24);
     if(a.status!=MemoryStatus::ok||b.status!=MemoryStatus::ok)return 246;
     auto check=[&]<class F>(NativeArithmetic product,NativeArithmetic divide){
       const std::array<F,3> x{F{7},F{-6},-F{0}},y{F{3},F{2},F{2}};std::array<F,3> z{};
@@ -154,7 +154,7 @@ static int run_memory_test(){
   }
   {
     unsigned local_frees=0;auto f=std::make_unique<Fake>(local_frees);auto* raw=f.get();raw->next=8;
-    MemorySession m(std::move(f),112,4);
+    auto m_owner=std::make_unique<MemorySession>(std::move(f),112,4);auto& m=*m_owner;
     auto a=m.allocate(48),b=m.allocate(48);
     if(a.status!=MemoryStatus::ok||b.status!=MemoryStatus::ok)return 240;
     auto check=[&]<class F>(NativeExtrema op){
@@ -177,7 +177,7 @@ static int run_memory_test(){
   {
     unsigned local_frees=0;
     auto f=std::make_unique<Fake>(local_frees);auto* raw=f.get();raw->next=8;
-    MemorySession m(std::move(f),64,4);
+    auto m_owner=std::make_unique<MemorySession>(std::move(f),64,4);auto& m=*m_owner;
     auto a=m.allocate(24),b=m.allocate(24);
     if(a.status!=MemoryStatus::ok||b.status!=MemoryStatus::ok)return 204;
     const std::array<double,3> left{16777216.0,1.0,1e100},right{1.0,0x1p-40,-1e100};
@@ -207,7 +207,7 @@ static int run_memory_test(){
     static_assert(!valid_narrow_reduce(static_cast<NarrowReduce>(24)));
     unsigned local_frees=0;
     auto f=std::make_unique<Fake>(local_frees);auto* raw=f.get();raw->next=4;
-    MemorySession m(std::move(f),64,4);
+    auto m_owner=std::make_unique<MemorySession>(std::move(f),64,4);auto& m=*m_owner;
     auto wide=m.allocate(16),small=m.allocate(8);
     if(wide.status!=MemoryStatus::ok||small.status!=MemoryStatus::ok)return 201;
     if(m.narrow_reduce(NarrowReduce::e4m3_init,wide.handle,0,small.handle,1,3)!=MemoryStatus::ok||
