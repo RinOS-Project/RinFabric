@@ -13,7 +13,7 @@ MemoryReply add_native(RemoteMemory& memory,unsigned format,unsigned operation,s
   if(operation==2||operation==3)return memory.reduce_extrema(static_cast<NativeExtrema>((format==5?2u:0u)+(operation==3?1u:0u)),dst,doff,src,soff,bytes,d);
   return format==5?memory.reduce_add_f64(dst,doff,src,soff,bytes,d):memory.collective_add_f32(dst,doff,src,soff,bytes,d);
 }
-constexpr NarrowReduce reduce_mode(unsigned format,unsigned phase){return static_cast<NarrowReduce>((format-1)*3+phase);}
+constexpr NarrowReduce reduce_mode(unsigned format,unsigned phase,unsigned operation=0){return static_cast<NarrowReduce>(phase==1&&operation?12+(format-1)*2+(operation==3?1:0):(format-1)*3+phase);}
 MemoryReply invalid(){return {IoStatus::ok,MemoryStatus::invalid};}
 TransferResult invalid_transfer(){return {IoStatus::ok,MemoryStatus::invalid,0};}
 }
@@ -181,12 +181,13 @@ MemoryReply RemotePointers::release_cycle_scratch(TcpDeadline d,bool completed) 
   }catch(...){invalidate();return {IoStatus::error,MemoryStatus::driver_error};}
 }
 MemoryReply RemotePointers::reserve_gpu_reduce(std::size_t bytes,TcpDeadline d,unsigned narrow_format,bool partial,unsigned operation){
-  if(!active()||reduce_acc_||reduce_tmp_||narrow_format>5||(operation!=0&&operation!=2&&operation!=3)||(operation&&is_narrow(narrow_format))||!bytes||bytes%reduce_width(narrow_format)||bytes>((narrow_format==3||narrow_format==4)?distributed_fp8_reduce_tile:distributed_gpu_reduce_tile))return invalid();
+  if(!active()||reduce_acc_||reduce_tmp_||narrow_format>5||(operation!=0&&operation!=2&&operation!=3)||!bytes||bytes%reduce_width(narrow_format)||bytes>((narrow_format==3||narrow_format==4)?distributed_fp8_reduce_tile:distributed_gpu_reduce_tile))return invalid();
   if((narrow_format==3||narrow_format==4)&&!remote_->supports_fp8_reduce())return {IoStatus::ok,MemoryStatus::unavailable};
-  auto r=operation?remote_->prepare_extrema(d):is_narrow(narrow_format)?remote_->prepare_narrow_reduce(d):narrow_format==5?remote_->prepare_reduce_f64(d):remote_->prepare_reduce_f32(d);
+  if(operation&&is_narrow(narrow_format)&&!remote_->supports_narrow_extrema())return {IoStatus::ok,MemoryStatus::unavailable};
+  auto r=is_narrow(narrow_format)?remote_->prepare_narrow_reduce(d):operation?remote_->prepare_extrema(d):narrow_format==5?remote_->prepare_reduce_f64(d):remote_->prepare_reduce_f32(d);
   if(r.io!=IoStatus::ok||!remote_->active()){invalidate();return {IoStatus::error,MemoryStatus::driver_error};}
   if(r.status!=MemoryStatus::ok)return r;
-  partial=partial&&is_narrow(narrow_format);
+  partial=partial&&is_narrow(narrow_format)&&!operation;
   if(partial){
     auto prepared=remote_->prepare_reduce_f32(d);
     if(prepared.io!=IoStatus::ok||!remote_->active()){invalidate();return {IoStatus::error,MemoryStatus::driver_error};}
@@ -234,7 +235,7 @@ MemoryReply RemotePointers::add_gpu_reduce(std::span<const std::uint8_t> bytes,T
   auto r=remote_->context_sync(d);
   if(r.io!=IoStatus::ok||!remote_->active()){invalidate();return {IoStatus::error,MemoryStatus::driver_error};}
   if(r.status!=MemoryStatus::ok)return r;
-  r=is_narrow(reduce_narrow_format_)?remote_->narrow_reduce(reduce_mode(reduce_narrow_format_,1),reduce_acc_,0,reduce_tmp_,0,bytes.size()/reduce_width(reduce_narrow_format_),d):
+  r=is_narrow(reduce_narrow_format_)?remote_->narrow_reduce(reduce_mode(reduce_narrow_format_,1,reduce_operation_),reduce_acc_,0,reduce_tmp_,0,bytes.size()/reduce_width(reduce_narrow_format_),d):
     add_native(*remote_,reduce_narrow_format_,reduce_operation_,reduce_acc_,0,reduce_tmp_,0,bytes.size(),d);
   if(r.io!=IoStatus::ok||!remote_->active()){invalidate();return {IoStatus::error,MemoryStatus::driver_error};}
   if(r.status!=MemoryStatus::ok)return r;
@@ -272,7 +273,7 @@ MemoryReply RemotePointers::local_gpu_scatter(const RemoteRange& input,std::uint
     std::uint64_t off,std::size_t bytes,bool first,TcpDeadline d){
   if(first)return begin_gpu_reduce(input,extent,off,bytes,d);
   if(!active()||!reduce_acc_||!bytes||bytes!=reduce_bytes_||!valid_resolved(input,session_,extent,off,bytes))return invalid();
-  auto r=is_narrow(reduce_narrow_format_)?remote_->narrow_reduce(reduce_mode(reduce_narrow_format_,1),reduce_acc_,0,input.handle,input.offset+off,bytes/reduce_width(reduce_narrow_format_),d):
+  auto r=is_narrow(reduce_narrow_format_)?remote_->narrow_reduce(reduce_mode(reduce_narrow_format_,1,reduce_operation_),reduce_acc_,0,input.handle,input.offset+off,bytes/reduce_width(reduce_narrow_format_),d):
     add_native(*remote_,reduce_narrow_format_,reduce_operation_,reduce_acc_,0,input.handle,input.offset+off,bytes,d);
   if(r.io!=IoStatus::ok||!remote_->active()){invalidate();return {IoStatus::error,MemoryStatus::driver_error};}
   if(r.status!=MemoryStatus::ok)return r;
@@ -296,7 +297,7 @@ MemoryReply RemotePointers::receive_gpu_scatter(std::size_t bytes,bool first,Tcp
   if(r.io!=IoStatus::ok||!remote_->active()){invalidate();return {IoStatus::error,MemoryStatus::driver_error};}
   if(r.status!=MemoryStatus::ok)return r;
   if(is_narrow(reduce_narrow_format_)){
-    const auto mode=reduce_mode(reduce_narrow_format_,first?0:1);
+    const auto mode=reduce_mode(reduce_narrow_format_,first?0:1,reduce_operation_);
     r=remote_->narrow_reduce(mode,reduce_acc_,0,reduce_tmp_,0,bytes/reduce_width(reduce_narrow_format_),d);
   }else r=first?remote_->collective_copy(reduce_acc_,0,reduce_tmp_,0,bytes,d):
     add_native(*remote_,reduce_narrow_format_,reduce_operation_,reduce_acc_,0,reduce_tmp_,0,bytes,d);
@@ -349,7 +350,7 @@ MemoryReply RemotePointers::receive_gpu_ring(const RemoteRange& input,std::uint6
   r=remote_->context_sync(d);
   if(r.io!=IoStatus::ok||!remote_->active()){invalidate();return {IoStatus::error,MemoryStatus::driver_error};}
   if(r.status!=MemoryStatus::ok)return r;
-  r=is_narrow(reduce_narrow_format_)?remote_->narrow_reduce(reduce_mode(reduce_narrow_format_,1),reduce_tmp_,0,input.handle,input.offset+off,bytes/reduce_width(reduce_narrow_format_),d):
+  r=is_narrow(reduce_narrow_format_)?remote_->narrow_reduce(reduce_mode(reduce_narrow_format_,1,reduce_operation_),reduce_tmp_,0,input.handle,input.offset+off,bytes/reduce_width(reduce_narrow_format_),d):
     add_native(*remote_,reduce_narrow_format_,reduce_operation_,reduce_tmp_,0,input.handle,input.offset+off,bytes,d);
   if(r.io!=IoStatus::ok||!remote_->active()){invalidate();return {IoStatus::error,MemoryStatus::driver_error};}
   if(r.status!=MemoryStatus::ok)return r;

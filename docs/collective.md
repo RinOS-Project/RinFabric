@@ -508,3 +508,7 @@ V35 negotiates `rf-windowO` and `RFJACK35` across all ranks; mixed V34 groups re
 ### V40 native floating extrema
 
 `rf-windowS` / `RFJACK40` enables rank-ordered native FP32/FP64 MAX/MIN for Root AllReduce, Direct ReduceScatter and Direct AllReduce. Backend capability 42, successful preparation and scratch reservation precede admission. Ring/Tree extrema remain disabled to preserve rank-order NaN selection; narrow and integer types use existing CPU reductions. Mixed V39 or unavailable GPU primitive falls back before payload admission.
+
+### V41 narrow floating extrema
+
+`rf-windowT` / `RFJACK41` enables FP16/BF16/E4M3FN/E5M2 MAX/MIN on rank-ordered Root and Direct ReduceScatter/AllReduce. Extension 43 is required before scratch reservation; FP8 additionally requires extension 40. The existing FP32 accumulator retains native selection semantics without intermediate rounding. FP8 logical tiles remain at most 512 KiB (2 MiB FP32 accumulator), FP16/BF16 at most 1 MiB (2 MiB accumulator). Stripe widths use the actual storage type rather than SUM-only predicates. The output codec retains the existing NaN canonicalization behavior, so NaN payload bits are not promised across types. Ring/Tree extrema remain out of scope. Mixed V40 groups or missing kernel support retain the CPU route before admission.

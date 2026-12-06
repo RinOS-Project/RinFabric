@@ -38,6 +38,7 @@ struct TlsConfig {
   bool distributed_fp8_partial=false;
   bool distributed_fp64_reduce=false;
   bool distributed_extrema=false;
+  bool distributed_narrow_extrema=false;
 };
 // Bounded caller-owned plaintext buffers; no record/application replay.
 inline constexpr std::size_t tls_exchange_byte_limit=8*1024*1024+4096;
@@ -80,6 +81,7 @@ public:
   bool distributed_fp8_partial()const noexcept;
   bool distributed_fp64_reduce()const noexcept;
   bool distributed_extrema()const noexcept;
+  bool distributed_narrow_extrema()const noexcept;
   // Owner-only scoped attachment. A cancelled TLS operation is fatal;
   // removing a token never revives a failed session.
   void set_cancellation(std::shared_ptr<const IoCancellation>) noexcept;

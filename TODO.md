@@ -690,3 +690,5 @@
 - [x] V40 native FP32/FP64 MAX/MIN Root/Direct ReduceScatter/AllReduce integration, rank-ordered NaN/signed-zero behavior, capability fallback and GPU-free direct regressions. Narrow/integer extrema, Ring/Tree extrema, CI and actual GPU JIT validation remain pending.
 
 - [x] V41 narrow MAX/MIN GPU primitive: extension 43, modes 12–19, width-aware RPC validation, FP32 extrema and existing output codec; group integration and hardware validation pending.
+
+- [x] V41 narrow MAX/MIN Root/Direct integration with capability-gated rank ordering, width-correct stripes, FP8 bounded scratch and mixed V40 regression. Hardware/JIT and CI verification pending.
