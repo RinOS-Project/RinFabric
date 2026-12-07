@@ -1049,9 +1049,10 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
         ok=ok&&ok_reply(receive)&&receive.handle;
         if(ok){
           auto submit=[&](std::uint64_t target,std::uint64_t stream){
-            for(unsigned i=0;i<40;++i){
+            while(std::chrono::steady_clock::now()<deadline){
               auto result=dst.peer_side_work(receive.handle,MemoryOp::copy_async,target,0,a.handle,0,4,stream,deadline);
               if(result.io!=IoStatus::ok||result.status!=MemoryStatus::limit)return result;
+              std::this_thread::sleep_for(1ms);
             }
             return MemoryReply{IoStatus::ok,MemoryStatus::limit};
           };
@@ -1095,9 +1096,10 @@ bool peer_transfer_roundtrip(const TlsConfig& client,const TlsConfig& server,boo
         if(ok){
           auto send=src.peer_send_ordered(views[0].handle,0,4,ticket,ss.handle,se.handle,deadline,directory?2:0,directory);
           auto submit=[&](std::uint64_t target,std::uint64_t stream){
-            for(unsigned i=0;i<40;++i){
+            while(std::chrono::steady_clock::now()<deadline){
               auto r=src.peer_side_work(send.handle,MemoryOp::copy_async,target,0,sa.handle,0,4,stream,deadline);
               if(r.io!=IoStatus::ok||r.status!=MemoryStatus::limit)return r;
+              std::this_thread::sleep_for(1ms);
             }
             return MemoryReply{IoStatus::ok,MemoryStatus::limit};
           };
