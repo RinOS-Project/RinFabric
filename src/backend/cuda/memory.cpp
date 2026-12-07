@@ -403,13 +403,16 @@ public:
     if(rc!=MemoryStatus::ok||!reduction_f64_fn){poisoned=true;return MemoryStatus::driver_error;}
     return MemoryStatus::ok;
   }
-  MemoryStatus reduce_add_f64(DeviceAddress dst,DeviceAddress src,std::size_t bytes)override{
+  MemoryStatus reduce_f64_on_stream(DeviceAddress dst,DeviceAddress src,std::size_t bytes,NativeObject stream){
     if(!bytes||bytes>reduction_max_bytes||bytes%8||dst%8||src%8||
        (dst>=src?dst-src:src-dst)<bytes)return MemoryStatus::invalid;
     auto rc=prepare_reduce_f64();if(rc!=MemoryStatus::ok)return rc;
     auto count=static_cast<std::uint32_t>(bytes/8);
     void* params[]{&dst,&src,&count};
-    return invoke([&]{return kernel_launch(reduction_f64_fn,(count+255)/256,1,1,256,1,1,0,nullptr,params,nullptr);});
+    return invoke([&]{return kernel_launch(reduction_f64_fn,(count+255)/256,1,1,256,1,1,0,reinterpret_cast<void*>(stream),params,nullptr);});
+  }
+  MemoryStatus reduce_add_f64(DeviceAddress dst,DeviceAddress src,std::size_t bytes)override{
+    return reduce_f64_on_stream(dst,src,bytes,0);
   }
   MemoryStatus prepare_reduce_f32()override{
     if(poisoned||std::this_thread::get_id()!=owner)return MemoryStatus::driver_error;
