@@ -58,7 +58,8 @@ struct Fake final:MemoryBackend{
     auto load=[&](DeviceAddress at,unsigned width){std::uint64_t x=0;for(unsigned j=0;j<width;++j)x|=std::uint64_t(data[at+j])<<(8*j);return x;};
     auto store=[&](DeviceAddress at,unsigned width,std::uint64_t x){for(unsigned j=0;j<width;++j)data[at+j]=static_cast<std::uint8_t>(x>>(8*j));};
     for(std::size_t i=0;i<n;++i){
-      if(phase==2){auto lo=load(s+i*16,8),hi=load(s+i*16+8,8);bool neg=integer_average_signed(op)&&(hi>>63);
+      if(op==IntegerAverage::merge){auto a=load(d+i*16,8),b=load(s+i*16,8),lo=a+b;store(d+i*16,8,lo);store(d+i*16+8,8,load(d+i*16+8,8)+load(s+i*16+8,8)+(lo<a));}
+      else if(phase==2){auto lo=load(s+i*16,8),hi=load(s+i*16+8,8);bool neg=integer_average_signed(op)&&(hi>>63);
         if(neg){lo=~lo+1;hi=~hi+(lo==0);}
         auto upper=(hi<<32)|(lo>>32),lower=((upper%divisor)<<32)|(lo&0xffffffffu);
         auto q=((upper/divisor)<<32)|(lower/divisor);store(d+i*w,w,neg?0-q:q);
@@ -148,12 +149,22 @@ static int run_memory_test(){
        !check(3,0xffffffff,0xffffffff,0xffffffff,64)||!check(4,0x8000000000000000ull,0x7fffffffffffffffull,0,2)||
        !check(4,0x8000000000000000ull,0x8000000000000000ull,0x8000000000000000ull,64)||
        !check(5,0xffffffffffffffffull,0xffffffffffffffffull,0xffffffffffffffffull,64))return 257;
+    // Merge independently accumulated wide sums, including a low-limb carry.
+    auto other=m.allocate(16);if(other.status!=MemoryStatus::ok)return 259;
+    std::array<std::uint8_t,8> max{};max.fill(255);
+    if(m.upload(small.handle,0,max)!=MemoryStatus::ok||
+       m.integer_average(IntegerAverage::u64_init,wide.handle,0,small.handle,0,1,0)!=MemoryStatus::ok||
+       m.integer_average(IntegerAverage::u64_init,other.handle,0,small.handle,0,1,0)!=MemoryStatus::ok||
+       m.integer_average(IntegerAverage::merge,wide.handle,0,other.handle,0,1,0)!=MemoryStatus::ok||
+       m.integer_average(IntegerAverage::u64_finish,out.handle,0,wide.handle,0,1,2)!=MemoryStatus::ok)return 260;
+    std::array<std::uint8_t,8> merged{};if(m.download(out.handle,0,merged)!=MemoryStatus::ok||merged!=max)return 261;
     const auto calls=raw->integer_avg_calls;
     if(m.integer_average(IntegerAverage::i64_finish,out.handle,0,wide.handle,0,1,0)!=MemoryStatus::invalid||
        m.integer_average(IntegerAverage::i64_finish,out.handle,0,wide.handle,0,1,65)!=MemoryStatus::invalid||
        m.integer_average(IntegerAverage::i64_init,wide.handle,0,small.handle,0,1,1)!=MemoryStatus::invalid||
        m.integer_average(IntegerAverage::i64_add,wide.handle,1,small.handle,0,1,0)!=MemoryStatus::invalid||
-       m.integer_average(IntegerAverage::i64_init,wide.handle,0,wide.handle,8,1,0)!=MemoryStatus::invalid||raw->integer_avg_calls!=calls)return 258;
+       m.integer_average(IntegerAverage::i64_init,wide.handle,0,wide.handle,8,1,0)!=MemoryStatus::invalid||m.integer_average(IntegerAverage::merge,wide.handle,0,other.handle,0,1,2)!=MemoryStatus::invalid||
+       m.integer_average(IntegerAverage::merge,wide.handle,0,wide.handle,0,1,0)!=MemoryStatus::invalid||raw->integer_avg_calls!=calls)return 258;
   }
   {
     unsigned local_frees=0;auto f=std::make_unique<Fake>(local_frees);auto* raw=f.get();raw->next=8;

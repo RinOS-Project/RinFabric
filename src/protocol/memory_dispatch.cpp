@@ -570,7 +570,7 @@ std::optional<Frame> MemoryDispatcher::dispatch_impl(const Frame& f,const Respon
       if(b.empty()||b.size()%8||b.size()/8>MemorySession::transfer_query_batch_limit||4+b.size()/2>caps_.frame_limit)return {};
       for(std::size_t i=0;i<b.size();i+=8)if(!get(b,i))return {};
       break;
-    case MemoryOp::integer_average_apply:if(b.size()!=56||get(b,0)>17||get(b,48)>64)return {};break;
+    case MemoryOp::integer_average_apply:if(b.size()!=56||get(b,0)>18||get(b,48)>64||(get(b,0)==18&&!integer_average_partial_enabled(caps_)))return {};break;
     case MemoryOp::integer_reduce_apply:if(b.size()!=48||get(b,0)>23)return {};break;
     case MemoryOp::arithmetic_apply:if(b.size()!=56||get(b,0)>3||get(b,48)>arithmetic_max_divisor)return {};break;
     case MemoryOp::extrema_apply:if(b.size()!=48||get(b,0)>3)return {};break;

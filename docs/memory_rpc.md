@@ -175,3 +175,7 @@ Extension 46 gates integer_reduce_prepare (122, empty request) and integer_reduc
 ### V45 exact integer average foundation
 
 Extension 47 requires extension 46 and a 56-byte frame. RPC 124 prepares fixed kernels; 125 accepts seven u64 words (mode, dst handle/offset, src handle/offset, count, divisor). Mode = type index * 3 + phase (init/add/finish); types i8/u8/i32/u32/i64/u64. Init sign extends to a two-limb 128-bit two's-complement sum, add propagates carry, finish converts magnitude, performs base-2^32 long division by 1..64, restores sign and stores native width. Divisor must be zero for init/add. At most 131072 elements, 2 MiB wide scratch, strict separate ranges and alignment. The quotient assumes a valid sequence of exactly divisor inputs; arbitrary callers cannot access memory outside validated buffers.
+
+### V46 integer AVG wide partial merge
+
+Extension 48 requires 47. RPC 125 mode 18 merges two non-overlapping 16-byte-per-element accumulators with carry, divisor zero. It does not round or finalize. Existing modes and limits are unchanged. An old peer cannot receive mode 18; support is negotiated separately from integer AVG.

@@ -132,7 +132,7 @@ public:
   Launch kernel_launch=nullptr;
   void* reduction_module=nullptr;void* reduction_fn=nullptr;
   void* narrow_module=nullptr;void* narrow_fn=nullptr;
-  void* integer_avg_module=nullptr;std::array<void*,3> integer_avg_fns{};
+  void* integer_avg_module=nullptr;std::array<void*,4> integer_avg_fns{};
   void* integer_module=nullptr;std::array<void*,3> integer_fns{};
   void* arithmetic_module=nullptr;std::array<void*,4> arithmetic_fns{};
   void* extrema_module=nullptr;void* extrema_f32_fn=nullptr;void* extrema_f64_fn=nullptr;
@@ -294,12 +294,12 @@ public:
   }
   MemoryStatus prepare_integer_average()override{
     if(poisoned||std::this_thread::get_id()!=owner)return MemoryStatus::driver_error;
-    if(integer_avg_fns[2])return MemoryStatus::ok;
+    if(integer_avg_fns[3])return MemoryStatus::ok;
     if(!module_load||!module_unload||!function_get||!kernel_launch||!context_sync)return MemoryStatus::unavailable;
     auto rc=invoke([&]{return module_load(&integer_avg_module,bounded_integer_avg_ptx);});
     if(rc!=MemoryStatus::ok||!integer_avg_module){if(poisoned||integer_avg_module)return MemoryStatus::driver_error;return MemoryStatus::unavailable;}
-    constexpr const char* names[]{"rf_integer_avg_8","rf_integer_avg_32","rf_integer_avg_64"};
-    for(unsigned i=0;i<3;++i){rc=invoke([&]{return function_get(&integer_avg_fns[i],integer_avg_module,names[i]);});if(rc!=MemoryStatus::ok||!integer_avg_fns[i]){poisoned=true;return MemoryStatus::driver_error;}}
+    constexpr const char* names[]{"rf_integer_avg_8","rf_integer_avg_32","rf_integer_avg_64","rf_integer_avg_merge"};
+    for(unsigned i=0;i<4;++i){rc=invoke([&]{return function_get(&integer_avg_fns[i],integer_avg_module,names[i]);});if(rc!=MemoryStatus::ok||!integer_avg_fns[i]){poisoned=true;return MemoryStatus::driver_error;}}
     return MemoryStatus::ok;
   }
   MemoryStatus integer_average(IntegerAverage op,DeviceAddress dst,DeviceAddress src,std::size_t elements,unsigned divisor)override{

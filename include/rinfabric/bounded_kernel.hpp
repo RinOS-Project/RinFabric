@@ -561,6 +561,35 @@ FINISH_64:
 DONE_64:
  ret;
 }
+.visible .entry rf_integer_avg_merge(
+ .param .u64 dst, .param .u64 src, .param .u32 count, .param .u32 phase, .param .u32 signed_input, .param .u32 divisor
+){
+ .reg .pred %p;
+ .reg .b32 %r<6>;
+ .reg .b64 %a<10>;
+ ld.param.u64 %a0,[dst];
+ ld.param.u64 %a1,[src];
+ ld.param.u32 %r0,[count];
+ mov.u32 %r1,%ctaid.x;
+ mov.u32 %r2,%ntid.x;
+ mov.u32 %r3,%tid.x;
+ mad.lo.u32 %r4,%r1,%r2,%r3;
+ setp.ge.u32 %p,%r4,%r0;
+ @%p bra MERGE_DONE;
+ mul.wide.u32 %a2,%r4,16;
+ add.u64 %a3,%a0,%a2;
+ add.u64 %a4,%a1,%a2;
+ ld.global.u64 %a5,[%a3];
+ ld.global.u64 %a6,[%a3+8];
+ ld.global.u64 %a7,[%a4];
+ ld.global.u64 %a8,[%a4+8];
+ add.cc.u64 %a5,%a5,%a7;
+ addc.u64 %a6,%a6,%a8;
+ st.global.u64 [%a3],%a5;
+ st.global.u64 [%a3+8],%a6;
+MERGE_DONE:
+ ret;
+}
 )ptx";
 inline constexpr char bounded_integer_ptx[]=R"ptx(
 .version 6.0

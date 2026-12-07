@@ -708,3 +708,5 @@
 - [x] V45 exact integer AVG GPU primitive, two-limb signed/unsigned accumulator, base-2^32 division toward zero, extension 47, RPC 124/125, fake-backend edge regressions. Distributed integration and real GPU validation pending.
 
 - [x] V45 integer AVG Root and Direct integration, storage-width tile bounds, 128-bit scratch, mixed V44 fallback and signed/unsigned direct regressions. CI and real GPU/JIT validation pending; Ring/Tree remains future work.
+
+- [x] V46 integer AVG wide partial merge primitive, extension 48, carry-preserving two-limb addition and bounded RPC validation. Group transport integration and hardware validation pending.
