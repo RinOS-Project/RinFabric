@@ -200,9 +200,9 @@ MemoryReply RemotePointers::reserve_gpu_reduce(std::size_t bytes,TcpDeadline d,u
   auto r=is_integer_average(narrow_format,operation)?remote_->prepare_integer_average(d):is_integer(narrow_format)?remote_->prepare_integer_reduce(d):is_narrow(narrow_format)?remote_->prepare_narrow_reduce(d):operation==1?MemoryReply{IoStatus::ok,MemoryStatus::ok}:(operation==2||operation==3)?remote_->prepare_extrema(d):narrow_format==5?remote_->prepare_reduce_f64(d):remote_->prepare_reduce_f32(d);
   if(r.io!=IoStatus::ok||!remote_->active()){invalidate();return {IoStatus::error,MemoryStatus::driver_error};}
   if(r.status!=MemoryStatus::ok)return r;
-  partial=partial&&((is_narrow(narrow_format)&&!operation)||(is_integer_average(narrow_format,operation)&&remote_->supports_integer_average_partial()));
+  partial=partial&&(is_narrow(narrow_format)||(is_integer_average(narrow_format,operation)&&remote_->supports_integer_average_partial()));
   if(partial&&!is_integer_average(narrow_format,operation)){
-    auto prepared=remote_->prepare_reduce_f32(d);
+    auto prepared=operation==1?remote_->prepare_arithmetic(d):(operation==2||operation==3)?remote_->prepare_extrema(d):remote_->prepare_reduce_f32(d);
     if(prepared.io!=IoStatus::ok||!remote_->active()){invalidate();return {IoStatus::error,MemoryStatus::driver_error};}
     if(prepared.status==MemoryStatus::unavailable)partial=false;
     else if(prepared.status!=MemoryStatus::ok)return prepared;
@@ -349,7 +349,7 @@ MemoryReply RemotePointers::receive_gpu_partial(std::size_t bytes,TcpDeadline d)
   r=remote_->context_sync(d);
   if(r.io!=IoStatus::ok||!remote_->active()){invalidate();return {IoStatus::error,MemoryStatus::driver_error};}
   if(r.status!=MemoryStatus::ok)return r;
-  r=is_integer_average(reduce_narrow_format_,reduce_operation_)?remote_->integer_average(IntegerAverage::merge,reduce_acc_,0,reduce_tmp_,0,bytes/reduce_width(reduce_narrow_format_),0,d):remote_->collective_add_f32(reduce_acc_,0,reduce_tmp_,0,accum_bytes(reduce_narrow_format_,bytes),d);
+  r=is_integer_average(reduce_narrow_format_,reduce_operation_)?remote_->integer_average(IntegerAverage::merge,reduce_acc_,0,reduce_tmp_,0,bytes/reduce_width(reduce_narrow_format_),0,d):add_native(*remote_,0,reduce_operation_,reduce_acc_,0,reduce_tmp_,0,accum_bytes(reduce_narrow_format_,bytes),d);
   if(r.io!=IoStatus::ok||!remote_->active()){invalidate();return {IoStatus::error,MemoryStatus::driver_error};}
   if(r.status!=MemoryStatus::ok)return r;
   r=remote_->context_sync(d);

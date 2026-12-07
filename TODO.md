@@ -712,3 +712,5 @@
 - [x] V46 integer AVG wide partial merge primitive, extension 48, carry-preserving two-limb addition and bounded RPC validation. Group transport integration and hardware validation pending.
 
 - [x] V46 integer Ring/Tree SUM/PROD/MAX/MIN/AVG, RFJACK46, wide partial merge/transport and alternate scratch gating. Topology callback regression added for integer modular overflow, signed extrema, wide unsigned/signed AVG and mixed V45 fallback; floating non-SUM topology, CI and hardware validation pending.
+
+- [x] V47 floating MAX/MIN/PROD/AVG Ring/Tree integration: RFJACK47, native and FP32 partial combines, single final AVG division, rank-order override and mixed-peer admission. Dedicated regression tests and real GPU validation pending.
