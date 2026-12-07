@@ -528,3 +528,7 @@ V35 negotiates `rf-windowO` and `RFJACK35` across all ranks; mixed V34 groups re
 ### V45 exact integer AVG collectives
 
 `rf-windowX` / `RFJACK45` enables exact integer AVG in Root and Direct ReduceScatter/AllReduce. Extension 47 is checked before admission. At most 131072 elements per logical tile: 128 KiB (8-bit), 512 KiB (32-bit), 1 MiB (64-bit). Accumulator is at most 2 MiB; peer transfers use original storage width, not widened partials. Init/add/finalize use integer_average modes; the rank count is supplied only for finish. Output truncates toward zero after exact accumulation. Old groups or unavailable memory primitive fall back before admission. Ring/Tree AVG remains disabled pending wide partial transport.
+
+### V46 integer topology reductions
+
+`rf-windowY` / `RFJACK46` enables integer SUM/PROD/MAX/MIN on Ring/Tree and exact AVG with 128-bit partial transfers. SUM/PROD modular arithmetic and signed/unsigned extrema are order-independent; AVG merges exact two-limb sums and divides only after the final reduction. AVG requires extension 48 and alternate wide scratch before offers. Wide topology tiles use at most 65536 elements (64/256/512 KiB logical for 8/32/64-bit), corresponding to 1 MiB per partial buffer. Direct/Root retains V45 tile caps. Mixed V45 groups or missing partial scratch retain non-topology routes. Rank-order environment override still applies. Floating non-SUM topology remains separate because of rounding and NaN payload order.

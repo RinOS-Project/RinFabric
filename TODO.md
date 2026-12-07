@@ -710,3 +710,5 @@
 - [x] V45 integer AVG Root and Direct integration, storage-width tile bounds, 128-bit scratch, mixed V44 fallback and signed/unsigned direct regressions. CI and real GPU/JIT validation pending; Ring/Tree remains future work.
 
 - [x] V46 integer AVG wide partial merge primitive, extension 48, carry-preserving two-limb addition and bounded RPC validation. Group transport integration and hardware validation pending.
+
+- [x] V46 integer Ring/Tree SUM/PROD/MAX/MIN/AVG, RFJACK46, wide partial merge/transport and alternate scratch gating. Topology callback regression, floating non-SUM topology, CI and hardware validation pending.

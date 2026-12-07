@@ -1965,7 +1965,7 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
     const unsigned reduce_operation=extrema||arithmetic||integer?static_cast<unsigned>(reduction):0;
     const unsigned divisor=reduction==DistributedReduction::avg&&(arithmetic||integer_average)?static_cast<unsigned>(n):0;
     const auto* reduce_order=env("RINFABRIC_ALLREDUCE_ORDER");
-    const bool narrow_partial=narrow_format&&!extrema&&!arithmetic&&code==2&&(fp8?group->connection->supports_fp8_partial():group->connection->supports_narrow_partial())&&(!reduce_order||std::string_view(reduce_order)!="rank");
+    const bool narrow_partial=((narrow_format&&!extrema&&!arithmetic&&(fp8?group->connection->supports_fp8_partial():group->connection->supports_narrow_partial()))||(integer_average&&group->connection->supports_integer_topology()))&&code==2&&(!reduce_order||std::string_view(reduce_order)!="rank");
     if(i==0&&n>1&&code==2&&gpu_reduction&&
        (type==DistributedType::f32||type==DistributedType::legacy||(integer&&input&&input->offset%integer_width==0)||(fp64_group&&input&&input->offset%8==0)||(narrow_format&&!fp8&&group->connection->supports_narrow_reduce()&&input->offset%2==0)||(fp8&&group->connection->supports_fp8_reduce()))&&group->connection->supports_gpu_reduce()){
       const auto cap=static_cast<std::size_t>(std::min<std::uint64_t>(bytes,integer_average?std::size_t(integer_average_max_elements)*integer_width:fp8?distributed_fp8_reduce_tile:distributed_gpu_reduce_tile));
@@ -2048,8 +2048,8 @@ CUresult execute_distributed_rank(const std::shared_ptr<DistributedCommunicator>
             // Rank-order mode retains V28/V24 semantics. Otherwise the
             // negotiated ring is enabled by default for FP32 SUM.
             const auto* order=env("RINFABRIC_ALLREDUCE_ORDER");
-            if(!integer&&!extrema&&!arithmetic&&(!narrow_format||(narrow_partial&&c->pointers->supports_narrow_partial()))&&group->connection->supports_ring_allreduce()&&(!order||std::string_view(order)!="rank")){
-              if(narrow_format){
+            if((integer?(group->connection->supports_integer_topology()&&(!integer_average||c->pointers->supports_narrow_partial())):!extrema&&!arithmetic&&(!narrow_format||(narrow_partial&&c->pointers->supports_narrow_partial())))&&group->connection->supports_ring_allreduce()&&(!order||std::string_view(order)!="rank")){
+              if(narrow_format||integer_average){
                 scatter.partial_prepare=[&](auto len,auto peer,auto routes,PeerTicket& ticket){
                   if(group->cancel->requested())return false;
                   auto r=c->pointers->prepare_gpu_partial(len,peer,routes,ticket,end,scatter_reuse);
