@@ -3485,7 +3485,7 @@ bool distributed_narrow_partial_roundtrip(const TlsConfig& client,const TlsConfi
   const auto large=fp8?32.f:bf16?256.f:2048.f;
   const std::array<float,ranks> value=extra?std::array<float,ranks>{1,2,3,4}:std::array<float,ranks>{large,1.f,-large,1.f};
   const std::array<std::uint16_t,ranks> raw=extra?(fp8?(bf16?std::array<std::uint16_t,ranks>{0x3c,0x40,0x42,0x44}:std::array<std::uint16_t,ranks>{0x38,0x40,0x44,0x48}):bf16?std::array<std::uint16_t,ranks>{0x3f80,0x4000,0x4040,0x4080}:std::array<std::uint16_t,ranks>{0x3c00,0x4000,0x4200,0x4400}):fp8?(bf16?std::array<std::uint16_t,ranks>{0x50,0x3c,0xd0,0x3c}:std::array<std::uint16_t,ranks>{0x60,0x38,0xe0,0x38}):bf16?std::array<std::uint16_t,ranks>{0x4380,0x3f80,0xc380,0x3f80}:std::array<std::uint16_t,ranks>{0x6800,0x3c00,0xe800,0x3c00};
-  const std::uint16_t expected=extra?(reduction==DistributedReduction::max?raw[3]:reduction==DistributedReduction::min?raw[0]:reduction==DistributedReduction::prod?(fp8?(bf16?0x4e:0x5c):bf16?0x41c0:0x4e00):(fp8?(bf16?0x41:0x42):bf16?0x4020:0x4100)):0x4000;
+  const std::uint16_t expected=extra?(reduction==DistributedReduction::max?raw[3]:reduction==DistributedReduction::min?raw[0]:reduction==DistributedReduction::prod?(fp8?(bf16?0x4e:0x5c):bf16?0x41c0:0x4e00):(fp8?(bf16?0x41:0x42):bf16?0x4020:0x4100)):(fp8?0x40:0x4000);
   const float expected_value=extra?(reduction==DistributedReduction::max?4.f:reduction==DistributedReduction::min?1.f:reduction==DistributedReduction::prod?24.f:2.5f):2.f;
   auto combine=[&](float x,float y){return reduction==DistributedReduction::max?std::max(x,y):reduction==DistributedReduction::min?std::min(x,y):reduction==DistributedReduction::prod?x*y:x+y;};
   std::array<std::vector<std::uint8_t>,ranks> mail;
